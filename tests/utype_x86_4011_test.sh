@@ -108,13 +108,10 @@ laut() { # name, quelle
   "$LYXC" "$TMP/g.lyx" -o "$TMP/g" > "$TMP/l" 2>&1; local rc=$?
   [ $rc != 0 ] && grep -q "#4011" "$TMP/l" && [ ! -e "$TMP/g" ] && pass "weist ab: $1" || fail "$1 rc $rc"
 }
-laut "zwei Einheiten als Array-Element" 'fn main(): int64 { var xs: [2]M; var ys: [2]Km; return 0; }'
-laut "Alias auf utype" 'type K2 = Km; fn main(): int64 { var a: K2 := 2; return 0; }'
 laut "fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
 laut "match mit int- und f64-Zweig" 'fn main(): int64 { var i: int64 := 2; var m: M := match i { case 1 => 2.5 case _ => 1 }; return 0; }'
 laut "Funktion als Wert" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
-laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
 laut "Closure-Parameter" 'fn main(): int64 { var f := fn(x: M): int64 { return 1; }; return 0; }'
-laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := fAbs(a); return 0; }'
+laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

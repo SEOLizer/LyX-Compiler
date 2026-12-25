@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.13C-blue)
+![Version](https://img.shields.io/badge/version-v1.3.14B-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -642,9 +642,9 @@ the compiler accepts but does not prove says so (#2936):
 - `@wcet(iterations)` — an upper bound on **loop iterations**, not on cycles. A cycle count
   would need a microarchitecture model, and any number in such a cost table would be
   invented — see `docs/ebnf.md` §20.1. WCET in cycles has to be established externally.
-- Triple Modular Redundancy — **x86-64 only**. On arm64/riscv/lyxos `@redundant` currently
-  yields an ordinary variable without a voter and `--verify-tmr` stays silent (#2913); the
-  voter has no error state for a three-way disagreement (#2912).
+- Triple Modular Redundancy — x86-64 for locals and module variables; arm64, riscv64,
+  lyxos and wasm32 for locals and for module variables in a memory region. Other targets
+  reject `@redundant`. `--verify-tmr` is x86-64 only.
 - Deterministic floating-point execution — holds for the **arithmetic**: x86-64, arm64 and
   riscv produce bit-identical results, there is no FMA contraction and no reassociation.
   It does **not** extend to the math library, whose two families differ in accuracy and

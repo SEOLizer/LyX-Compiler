@@ -97,9 +97,8 @@ laut "Rueckgabe" 'fn f(): M { var a: Km := 2; return a; } fn main(): int64 { var
 laut "Array-Element" 'fn main(): int64 { var a: Km := 2; var xs: [3]M; xs[0] := a; return 0; }'
 laut "Tupel" 'fn f(): (M, int64) { var a: Km := 2; return (a, 1); } fn main(): int64 { var p, q := f(); return 0; }'
 laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
-laut "Alias auf utype" 'type K2 = Km; fn main(): int64 { var a: K2 := 2; return 0; }'
 laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: M := match i { case 1 => 2.5 case _ => 1.5 }; return 0; }'
-laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := fAbs(a); return 0; }'
+laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
 printf 'unit u.glob;\nimport u.einh;\npub var gm: Km := 2;\n' > "$TMP/u/glob.lyx"

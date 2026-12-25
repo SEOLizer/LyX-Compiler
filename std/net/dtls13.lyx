@@ -58,6 +58,7 @@ import std.crypto.x509;
 import std.crypto.x25519;
 import std.crypto.pqc.mlkem;
 import std.crypto.pqc.mldsa;
+import std.crypto.pqc.slhdsa;
 import std.crypto.ed25519;
 import std.crypto.sha256;
 import std.crypto.sha512;
@@ -284,7 +285,17 @@ con D_O_FLUG: int64 := 96848;         // 95824 + 1024
 // keine DH_-Zahl von Hand angefasst werden.
 con D_EDGELESEN: int64 := 117688;     // Server: frueh gelesene Byte
 con D_EDFLAG:    int64 := 117696;     // 1 = letztes Lesen war frueh
-con D_SIZE:   int64 := 117704;        // 117688 + 16 (#2726)
+// #4024: Zeiger auf den Block mit grossen Handschlagpuffern (nur mit 0x0915),
+// sonst 0 (immer 0 nach DtlsNeu). Aufbau: HSM (4 Plaetze) | BM (4) | CERTDER | FL_PUF | MSG.
+con D_GROSS:  int64 := 117704;
+con D_SIZE:   int64 := 117712;
+con GD_HSM:     int64 := 98304;       // eine Nachricht: Kette bzw. -256s-Signatur
+con GD_BM:      int64 := 12288;       // GD_HSM / 8
+con GD_O_BM:    int64 := 393216;      // 4 * GD_HSM
+con GD_O_CERT:  int64 := 442368;
+con GD_O_FL:    int64 := 540672;
+con GD_O_MSG:   int64 := 638976;
+con GD_SUMME:   int64 := 679936;      // DH_MSG: 40960
 
 pub fn DtlsSpeicherBedarf(): int64 { return D_SIZE; }
 
@@ -292,8 +303,48 @@ fn pOut(z: int64): int64 { return z + D_O_OUT; }
 
 // Zeiger auf Platz k: Verwaltungseintrag, Rumpf, Bitmaske.
 fn pPl(z: int64, k: int64): int64  { return z + D_O_PLTAB + k * D_PL_EINTRAG; }
-fn pHsmK(z: int64, k: int64): int64 { return z + D_O_HSM + k * B_HSM; }
-fn pBmK(z: int64, k: int64): int64  { return z + D_O_BM + k * B_BM; }
+fn pHsmK(z: int64, k: int64): int64 {
+    var g: int64 := peek64(z + D_GROSS);
+    if (g != 0) { return g + k * GD_HSM; }
+    return z + D_O_HSM + k * B_HSM;
+}
+fn pBmK(z: int64, k: int64): int64 {
+    var g: int64 := peek64(z + D_GROSS);
+    if (g != 0) { return g + GD_O_BM + k * GD_BM; }
+    return z + D_O_BM + k * B_BM;
+}
+fn bHsm(z: int64): int64 { if (peek64(z + D_GROSS) != 0) { return GD_HSM; } return B_HSM; }
+fn bBm(z: int64): int64  { if (peek64(z + D_GROSS) != 0) { return GD_BM; }  return B_BM; }
+fn pCertDer(z: int64): int64 {
+    var g: int64 := peek64(z + D_GROSS);
+    if (g != 0) { return g + GD_O_CERT; }
+    return z + DH_CERTDER;
+}
+fn bCertDer(z: int64): int64 { if (peek64(z + D_GROSS) != 0) { return 98304; } return 24576; }
+fn pFlPuf(z: int64): int64 {
+    var g: int64 := peek64(z + D_GROSS);
+    if (g != 0) { return g + GD_O_FL; }
+    return z + DH_FL_PUF;
+}
+fn bFlPuf(z: int64): int64 { if (peek64(z + D_GROSS) != 0) { return 98304; } return 32768; }
+fn pDhMsg(z: int64): int64 {
+    var g: int64 := peek64(z + D_GROSS);
+    if (g != 0) { return g + GD_O_MSG; }
+    return z + DH_MSG;
+}
+// Fuer DtlsFlugMerken aus dem Handschlag: dort zaehlt nur die FRIST (gesendet
+// wird der Nachrichtenflug), der Bytepuffer fasst aber nur B_OUT.
+fn dhFristLen(len: int64): int64 { if (len > B_OUT) { return B_OUT; } return len; }
+
+// Den grossen Block anlegen, falls die Konfiguration ihn verlangt. Nur
+// DtlsHandschlagNeu: die Record-Schicht (DtlsNeu) liest die cfg nicht.
+fn dhGrossAnlegen(z: int64, cfg: int64): bool {
+    if (cfg == 0 || !TlsCfgGrosseSignatur(cfg)) { return true; }
+    var g: int64 := alloc(GD_SUMME);
+    if (g == 0) { return false; }
+    poke64(z + D_GROSS, g);
+    return true;
+}
 
 // Felder im Platzeintrag.
 con PL_AKTIV: int64 := 0;
@@ -374,6 +425,7 @@ pub fn DtlsNeu(cfg: int64): int64 {
 
 pub fn DtlsFrei(z: int64): void {
     if (z == 0) { return; }
+    if (peek64(z + D_GROSS) != 0) { free(peek64(z + D_GROSS), GD_SUMME); }
     SecureZero(z, D_SIZE);
     free(z, D_SIZE);
 }
@@ -1059,7 +1111,7 @@ pub fn DtlsHsSenden(z: int64, typ: int64, rumpf: int64, len: int64,
 pub fn DtlsHsSendenMitSeq(z: int64, typ: int64, rumpf: int64, len: int64,
                           seq: int64, mtu: int64, out: int64, outCap: int64): int64 {
     if (z == 0 || out == 0 || len < 0) { return DE_FORMAT; }
-    if (len > B_HSM) { return DE_UEBERLANG; }
+    if (len > bHsm(z)) { return DE_UEBERLANG; }
 
     var mehr: int64 := 13 + HS_KOPF;                  // Klartextform
     if (peek64(z + D_W_DA) == 1) { mehr := 5 + HS_KOPF + 1 + 16; }
@@ -1166,7 +1218,7 @@ fn hsNeuBeginnenK(z: int64, k: int64, typ: int64, len: int64, seq: int64): void 
     poke64(e + PL_DA, 0);
     var bm: int64 := pBmK(z, k);
     var i: int64 := 0;
-    while (i < B_BM) { poke8(bm + i, 0); i := i + 1; }
+    while (i < bBm(z)) { poke8(bm + i, 0); i := i + 1; }
 }
 
 pub fn DtlsHsFragmentEinspeisen(z: int64, daten: int64, len: int64): int64 {
@@ -1191,7 +1243,7 @@ pub fn DtlsHsFragmentEinspeisen(z: int64, daten: int64, len: int64): int64 {
                          | ((peek8(daten + p + 10) & 0xFF) << 8)
                          |  (peek8(daten + p + 11) & 0xFF);
         if (p + HS_KOPF + fLen > len) { return DE_FORMAT; }
-        if (gLen > B_HSM) { return DE_UEBERLANG; }
+        if (gLen > bHsm(z)) { return DE_UEBERLANG; }
         if (off + fLen > gLen) { return DE_FORMAT; }
 
         // #2693: der Platz wird ueber die message_seq GESUCHT, nicht
@@ -1800,7 +1852,13 @@ con DH_KEM_PEER: int64 := D_SIZE + 46344;
 con DH_MSG:      int64 := D_SIZE + 104968;
 con DH_SIGL:     int64 := D_SIZE + 129544;
 con DH_ZWEIT:     int64 := D_SIZE + 129928;   // 1 = CH trug x25519 neben Hybrid
-con DH_SIZE2:     int64 := D_SIZE + 129936;
+// #4024: empfangene Anwendungsdaten bis zur Abholung durch DtlsLese. Eintraege
+// hintereinander: Laenge(8) | frueh(8) | Daten, auf 8 aufgerundet.
+con DH_APPN:      int64 := D_SIZE + 129936;  // belegte Byte in DH_APPQ
+con DH_APPVERL:   int64 := D_SIZE + 129944;  // verworfene Datagramme (voll)
+con DH_APPQ:      int64 := D_SIZE + 129952;
+con DH_APPQ_MAX:  int64 := 32768;            // fasst einen groessten Record
+con DH_SIZE2:     int64 := D_SIZE + 162720;
 con DH_RANDOM: int64 := D_SIZE + 752;
 con DH_PEERRAND: int64 := D_SIZE + 784;
 con DH_SID: int64 := D_SIZE + 816;   // bis 32 Byte session_id der Gegenseite
@@ -1930,6 +1988,7 @@ pub fn DtlsHandschlagNeu(cfg: int64, rolle: int64): int64 {
     poke64(z + D_HASHLEN, 32);
     poke64(z + DH_ROLLE, rolle);
     poke64(z + DH_CFG, cfg);
+    if (!dhGrossAnlegen(z, cfg)) { free(z, DtlsHandschlagBedarf()); return 0; }
     // #2690: Vorgabe bis zur Aushandlung. Sie bestimmt nur, welcher der
     // beiden mitlaufenden Transkriptzustaende GELESEN wird; geschrieben
     // werden immer beide.
@@ -2792,7 +2851,7 @@ fn dhHrrSenden(z: int64, ch: int64, chLen: int64, extPos: int64, extLen: int64,
     poke64(z + DH_HRRDA, 1);
     poke64(z + DH_GRUPPE, grp);
 
-    var rumpf: int64 := z + DH_MSG;
+    var rumpf: int64 := pDhMsg(z);
     var p: int64 := TkW16(rumpf, 0, TkDtlsLegacyFassung());
     TkHrrRandom(rumpf + p);
     p := p + 32;
@@ -2809,7 +2868,7 @@ fn dhHrrSenden(z: int64, ch: int64, chLen: int64, extPos: int64, extLen: int64,
     dhFlugLeeren(z);
     var rc: int64 := dhSenden(z, DH_SH, rumpf, p, out, outCap, mtu);
     if (rc < 0) { return rc; }
-    DtlsFlugMerken(z, out, rc, jetztMs);
+    DtlsFlugMerken(z, out, dhFristLen(rc), jetztMs);
     return rc;
 }
 
@@ -3074,6 +3133,8 @@ fn dhSchluesselart(z: int64): int64 {
     var eck: int64 := PkeyLiesEcPrivat(der, len, priv);
     if (eck == 1) { return DH_ART_EC256; }
     if (eck == 2) { return DH_ART_EC384; }
+    var slhArt: int64 := PkeyLiesSlhdsa(der, len, 0);
+    if (slhArt != 0) { return slhArt; }          // 11 = -128s, 12 = -256s
     if (PkeyLiesMldsa(der, len, 0) == 44) { return DH_ART_MLDSA44; }
     if (PkeyLiesMldsa(der, len, 0) == 65) { return DH_ART_MLDSA44 + 1; }
     if (PkeyLiesMldsa(der, len, 0) == 87) { return DH_ART_MLDSA44 + 2; }
@@ -3101,6 +3162,8 @@ fn dhEigeneSchemata(art: int64, out: int64): int64 {
         return 3;
     }
     if (art == DH_ART_ED) { poke64(out, 0x0807); return 1; }
+    if (art == 11) { poke64(out, 0x0911); return 1; }
+    if (art == 12) { poke64(out, 0x0915); return 1; }
     if (art >= DH_ART_MLDSA44 && art <= DH_ART_MLDSA44 + 2) {
         poke64(out, 0x0904 + art - DH_ART_MLDSA44);
         return 1;
@@ -3110,9 +3173,10 @@ fn dhEigeneSchemata(art: int64, out: int64): int64 {
 
 // Alle Verfahren, die wir PRUEFEN koennen — das ist die Liste, die der
 // Client anbietet. Sie ist laenger als die, die er selbst leisten kann.
-// SLH-DSA (0x0911) gibt es hier nicht.
+// 0x0915 steht nur in der eigenen Liste des Betreibers (TlsCfgGrosseSignatur).
 fn dhKannPruefen(s: int64): bool {
     if (s == 0x0807 || s == 0x0403 || s == 0x0503) { return true; }
+    if (s == 0x0911 || s == 0x0915) { return true; }
     if (s >= 0x0804 && s <= 0x0806) { return true; }
     return s >= 0x0904 && s <= 0x0906;
 }
@@ -3141,7 +3205,8 @@ fn dhAlleSchemata(z: int64, out: int64): int64 {
     poke64(out + 48, 0x0905);     // mldsa65
     poke64(out + 56, 0x0906);     // mldsa87
     poke64(out + 64, 0x0904);     // mldsa44
-    return 9;
+    poke64(out + 72, 0x0911);     // slhdsa_sha2_128s (#4024)
+    return 10;
 }
 
 fn dhBietetSchema(liste: int64, listeLen: int64, schema: int64): bool {
@@ -3207,7 +3272,6 @@ fn dhHashNach(schema: int64, daten: int64, len: int64, out: int64): void {
     dhHashLaenge(dhSchemaHashLen(schema), daten, len, out);
 }
 
-// Certificate (§4.4.2): Kontext leer, EIN Eintrag, keine Erweiterungen.
 // ML-DSA-CertificateVerify pruefen: Schema, Schluesselart und -laenge des
 // Zertifikats muessen dieselbe Stufe nennen.
 fn dhMldsaPruefen(satz: int64, schema: int64, inhalt: int64, iLen: int64,
@@ -3222,6 +3286,25 @@ fn dhMldsaPruefen(satz: int64, schema: int64, inhalt: int64, iLen: int64,
     return MLDSAVerify(k, stufe, inhalt, iLen, sig, sigLen) == 1;
 }
 
+// SLH-DSA-CertificateVerify pruefen (#4024), dieselben Bedingungen wie in
+// std.net.tls13: Schema, Schluesselart und -laenge muessen zusammenpassen.
+fn dhSlhPruefen(satz: int64, schema: int64, inhalt: int64, iLen: int64,
+                sig: int64, sigLen: int64): bool {
+    var art: int64 := 11;
+    var pkSoll: int64 := SLH_128S_PK;
+    var sigSoll: int64 := SLH_128S_SIG;
+    if (schema == 0x0915) { art := 12; pkSoll := SLH_256S_PK; sigSoll := SLH_256S_SIG; }
+    if (X509KeyAlg(satz) != art || X509PubKeyLen(satz) != pkSoll
+        || sigLen != sigSoll) { return false; }
+    var ps: int64 := alloc(SLH_PS);
+    if (art == 11) { SLHParams128s(ps); } else { SLHParams256s(ps); }
+    var k: int64 := X509DerPuffer(satz) + X509PubKeyPos(satz);
+    var ok: int64 := SLHDSAVerifyCtx(ps, k, inhalt, iLen, 0, 0, sig, sigLen);
+    free(ps, SLH_PS);
+    return ok == 1;
+}
+
+// Certificate (§4.4.2): Kontext leer, EIN Eintrag, keine Erweiterungen.
 fn dhCertBauen(z: int64, out: int64): int64 {
     var cfg: int64 := peek64(z + DH_CFG);
     var der: int64 := TlsCfgCert(cfg);
@@ -3232,6 +3315,11 @@ fn dhCertBauen(z: int64, out: int64): int64 {
     // Zwischenzertifikaten braucht die Schleife, die tls13.lyx hat.
     var d0: int64 := peek64(der);
     var l0: int64 := peek64(der + 8);
+    // #4024: der Rumpf geht nach DH_MSG; ein -256s-signiertes Blatt passt
+    // nur in den grossen Block und darf die Nachbarfelder nicht treffen.
+    var msgMax: int64 := 24576;
+    if (peek64(z + D_GROSS) != 0) { msgMax := 40960; }
+    if (l0 + 16 > msgMax) { return 0 - 1; }
     // #2619: Der Rumpf kommt aus std.net.tls_kern -- dieselbe Form wie in
     // TLS, und damit keine zweite Fassung.
     return TkCertEinEintrag(out, 0, d0, l0);
@@ -3266,6 +3354,31 @@ fn dhCvBauen(z: int64, out: int64): int64 {
         }
         Ed25519Sign(seed, inhalt, iLen, sig);
         return TkCvRumpf(out, 0, 0x0807, sig, 64);
+    }
+
+    // SLH-DSA (draft-reddy-tls-slhdsa): rein, leerer Kontext, hedged.
+    if (art == 11 || art == 12) {
+        var sigLenS: int64 := SLH_128S_SIG;
+        if (art == 12) { sigLenS := SLH_256S_SIG; }
+        var skS: int64 := alloc(SLH_256S_SK);
+        var sigS: int64 := alloc(sigLenS);
+        var ps: int64 := alloc(SLH_PS);
+        var rnd: int64 := alloc(32);
+        var nR: int64 := 16;
+        if (art == 11) { SLHParams128s(ps); } else { SLHParams256s(ps); nR := 32; }
+        var nS: int64 := 0;
+        if (PkeyLiesSlhdsa(key, TlsCfgKeyLen(cfg), skS) == art
+            && RandBytesExact(rnd, nR) == nR) {
+            nS := SLHDSASignCtx(ps, skS, inhalt, iLen, 0, 0, rnd, sigS);
+        }
+        SecureZero(skS, SLH_256S_SK);
+        free(skS, SLH_256S_SK);
+        free(ps, SLH_PS);
+        free(rnd, 32);
+        var rS: int64 := 0 - 1;
+        if (nS == sigLenS) { rS := TkCvRumpf(out, 0, schema, sigS, nS); }
+        free(sigS, sigLenS);
+        return rS;
     }
 
     // ML-DSA (draft-ietf-tls-mldsa): rein, leerer Kontext, kein Vorhash.
@@ -3347,7 +3460,7 @@ fn dhFlugMerken(z: int64, typ: int64, seq: int64, rumpf: int64, len: int64): boo
     var anz: int64 := peek64(z + DH_FL_ANZ);
     var pufPos: int64 := peek64(z + DH_FL_PUFPOS);
     if (anz >= DH_FL_MAX) { return false; }
-    if (pufPos + len > 32768) { return false; }
+    if (pufPos + len > bFlPuf(z)) { return false; }
     var e: int64 := z + DH_FL_TAB + anz * DH_FL_EINTRAG;
     poke64(e, typ);
     poke64(e + 8, seq);
@@ -3363,7 +3476,7 @@ fn dhFlugMerken(z: int64, typ: int64, seq: int64, rumpf: int64, len: int64): boo
     var ep: int64 := 0;
     if (peek64(z + D_W_DA) == 1) { ep := peek64(z + D_W_EPOCHE); }
     poke64(e + 32, ep);
-    var ziel: int64 := z + DH_FL_PUF + pufPos;
+    var ziel: int64 := pFlPuf(z) + pufPos;
     var i: int64 := 0;
     while (i < len) { poke8(ziel + i, peek8(rumpf + i)); i := i + 1; }
     poke64(z + DH_FL_PUFPOS, pufPos + len);
@@ -3441,7 +3554,7 @@ fn dhFlugNeuSenden(z: int64, out: int64, outCap: int64, mtu: int64): int64 {
         // nachzieht, laesst die alte Anfangsnummer stehen und bestaetigt die
         // Nachricht ueber eine Nummer, die niemand mehr gesendet hat.
         var vonW: int64 := peek64(z + D_W_SEQ);
-        var rc: int64 := DtlsHsSendenMitSeq(z, peek64(e), z + DH_FL_PUF + peek64(e + 24),
+        var rc: int64 := DtlsHsSendenMitSeq(z, peek64(e), pFlPuf(z) + peek64(e + 24),
                                             peek64(e + 16), peek64(e + 8), mtu,
                                             out + geschrieben, outCap - geschrieben);
         if (rc < 0) {
@@ -3462,9 +3575,9 @@ fn dhFlugNeuSenden(z: int64, out: int64, outCap: int64, mtu: int64): int64 {
 
 // Die ACK-Liste als Record (Typ 26) hinter `out`.
 fn dhAckSenden(z: int64, out: int64, outCap: int64): int64 {
-    var al: int64 := DtlsAckBauen(z, z + DH_MSG, 24576);
+    var al: int64 := DtlsAckBauen(z, pDhMsg(z), 24576);
     if (al < 0) { return al; }
-    return DtlsRecordSchreiben(z, 26, z + DH_MSG, al, out, outCap);
+    return DtlsRecordSchreiben(z, 26, pDhMsg(z), al, out, outCap);
 }
 
 // ── Nachrichten verarbeiten ──────────────────────────────────────────────
@@ -3716,7 +3829,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
 
         // ServerHello geht in Epoche 0 hinaus, der Rest in Epoche 2. Der
         // Schluesselplan haengt am Transkript BIS zum ServerHello.
-        var rumpf2: int64 := z + DH_MSG;
+        var rumpf2: int64 := pDhMsg(z);
         var geschrieben: int64 := 0;
         var shLen: int64 := dhShBauen(z, rumpf2);
         var rc: int64 := dhSenden(z, DH_SH, rumpf2, shLen, out, outCap, mtu);
@@ -3731,7 +3844,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         // (§4.2.10) und LEER -- max_early_data_size steht nur im Ticket.
         // Fehlt sie, gilt das als Ablehnung; es gibt keine eigene
         // Ablehnungsform.
-        var eeRumpf: int64 := z + DH_MSG;
+        var eeRumpf: int64 := pDhMsg(z);
         var eeLen: int64 := 2;
         if (peek64(z + DH_EDZUSTAND) == 2) {
             var eeP: int64 := TkExtLeer(eeRumpf, 2, DH_EXT_EARLY);
@@ -3747,7 +3860,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         // #2692: CertificateRequest VOR dem eigenen Certificate (§4.4.2:
         // die Reihenfolge des Flugs ist EE, CR, Cert, CV, Fin).
         if (TlsCfgClientAuth(peek64(z + DH_CFG)) != 0) {
-            var crRumpf: int64 := z + DH_MSG;
+            var crRumpf: int64 := pDhMsg(z);
             var crLen: int64 := dhCrBauen(z, crRumpf);
             if (crLen < 0) { return DE_SCHLUESSEL; }
             rc := dhSenden(z, DH_CR, crRumpf, crLen,
@@ -3756,21 +3869,21 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             geschrieben := geschrieben + rc;
         }
 
-        var certRumpf: int64 := z + DH_MSG;
+        var certRumpf: int64 := pDhMsg(z);
         var cLen: int64 := dhCertBauen(z, certRumpf);
         if (cLen < 0) { return DE_SCHLUESSEL; }
         rc := dhSenden(z, DH_CERT, certRumpf, cLen, out + geschrieben, outCap - geschrieben, mtu);
         if (rc < 0) { return rc; }
         geschrieben := geschrieben + rc;
 
-        var cvRumpf: int64 := z + DH_MSG;
+        var cvRumpf: int64 := pDhMsg(z);
         var cvLen: int64 := dhCvBauen(z, cvRumpf);
         if (cvLen < 0) { return DE_SCHLUESSEL; }
         rc := dhSenden(z, DH_CV, cvRumpf, cvLen, out + geschrieben, outCap - geschrieben, mtu);
         if (rc < 0) { return rc; }
         geschrieben := geschrieben + rc;
 
-        var finRumpf: int64 := z + DH_MSG;
+        var finRumpf: int64 := pDhMsg(z);
         var fLen: int64 := dhFinBauen(z, finRumpf);
         if (fLen < 0) { return DE_SCHLUESSEL; }
         rc := dhSenden(z, DH_FIN, finRumpf, fLen, out + geschrieben, outCap - geschrieben, mtu);
@@ -3782,7 +3895,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         // Clients.
         if (!dhPlanAnwendung(z)) { return DE_SCHLUESSEL; }
         if (!dhEpocheHandschlag(z, true)) { return DE_SCHLUESSEL; }
-        DtlsFlugMerken(z, out, geschrieben, jetztMs);
+        DtlsFlugMerken(z, out, dhFristLen(geschrieben), jetztMs);
         poke64(z + DH_ZUSTAND, DZ_WARTE_CF);
         return geschrieben;
     }
@@ -3860,7 +3973,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             while (fi < fa) {
                 var fe: int64 := z + DH_FL_TAB + fi * DH_FL_EINTRAG;
                 if (peek64(fe) == DH_CH) {
-                    ch1 := z + DH_FL_PUF + peek64(fe + 24);
+                    ch1 := pFlPuf(z) + peek64(fe + 24);
                     ch1Len := peek64(fe + 16);
                 }
                 fi := fi + 1;
@@ -3872,7 +3985,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             // ClientHello2, jetzt mit Cookie. Der Flug wird ersetzt; die
             // message_seq zaehlt weiter (der Zaehler steht in D_HS_SEQ_SCHR).
             dhFlugLeeren(z);
-            var ch2: int64 := z + DH_MSG;
+            var ch2: int64 := pDhMsg(z);
             var ch2Len: int64 := dhChBauen(z, ch2);
             if (ch2Len < 0) { return DE_SCHLUESSEL; }
             // Der Binder wird NEU gerechnet: das zweite ClientHello ist
@@ -3880,7 +3993,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             if (!dhBinderEintragen(z, ch2, ch2Len)) { return DE_SCHLUESSEL; }
             var rc2b: int64 := dhSenden(z, DH_CH, ch2, ch2Len, out, outCap, mtu);
             if (rc2b < 0) { return rc2b; }
-            DtlsFlugMerken(z, out, rc2b, jetztMs);
+            DtlsFlugMerken(z, out, dhFristLen(rc2b), jetztMs);
             return rc2b;
         }
 
@@ -4031,13 +4144,13 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             while (pos2 + 3 <= ende2 && kn < DH_CERTMAX) {
                 var cLen2: int64 := TkR24(rumpf, pos2);
                 if (cLen2 <= 0 || pos2 + 3 + cLen2 > ende2) { return DE_FORMAT; }
-                if (kopf2 + cLen2 > 24576) { return DE_UEBERLANG; }
+                if (kopf2 + cLen2 > bCertDer(z)) { return DE_UEBERLANG; }
                 var ci2: int64 := 0;
                 while (ci2 < cLen2) {
-                    poke8(z + DH_CERTDER + kopf2 + ci2, peek8(rumpf + pos2 + 3 + ci2));
+                    poke8(pCertDer(z) + kopf2 + ci2, peek8(rumpf + pos2 + 3 + ci2));
                     ci2 := ci2 + 1;
                 }
-                poke64(z + DH_CERTTAB + kn * 16, z + DH_CERTDER + kopf2);
+                poke64(z + DH_CERTTAB + kn * 16, pCertDer(z) + kopf2);
                 poke64(z + DH_CERTTAB + kn * 16 + 8, cLen2);
                 kopf2 := kopf2 + cLen2;
                 kn := kn + 1;
@@ -4115,6 +4228,8 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
 
             if (cvSchema >= 0x0904 && cvSchema <= 0x0906) {
                 if (!dhMldsaPruefen(satz, cvSchema, inhalt2, iLen2, rumpf + 4, sLen)) { return DE_TAG; }
+            } else if (cvSchema == 0x0911 || cvSchema == 0x0915) {
+                if (!dhSlhPruefen(satz, cvSchema, inhalt2, iLen2, rumpf + 4, sLen)) { return DE_TAG; }
             } else if (cvSchema == 0x0807) {
                 // Ed25519: 32 rohe Byte, und die Signatur ist 64 lang.
                 if (kLen != 32) { return DE_UNTERSTUETZT; }
@@ -4204,7 +4319,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
                 if (hatKette) {
                     schemaC := dhSchemaWaehlen(z, z + DH_CRSIG, peek64(z + DH_CRSIGLEN));
                 }
-                var ccRumpf: int64 := z + DH_MSG;
+                var ccRumpf: int64 := pDhMsg(z);
                 var ccLen: int64 := 0;
                 if (hatKette && schemaC != 0) {
                     ccLen := dhCertBauen(z, ccRumpf);
@@ -4220,7 +4335,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
                 gesch2 := rcc;
                 if (hatKette && schemaC != 0) {
                     poke64(z + DH_SIGALG, schemaC);
-                    var ccvRumpf: int64 := z + DH_MSG;
+                    var ccvRumpf: int64 := pDhMsg(z);
                     var ccvLen: int64 := dhCvBauen(z, ccvRumpf);
                     if (ccvLen < 0) { return DE_SCHLUESSEL; }
                     var rcv: int64 := dhSenden(z, DH_CV, ccvRumpf, ccvLen,
@@ -4230,7 +4345,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
                 }
             }
 
-            var finRumpf2: int64 := z + DH_MSG;
+            var finRumpf2: int64 := pDhMsg(z);
             var fl2: int64 := dhFinBauen(z, finRumpf2);
             if (fl2 < 0) { return DE_SCHLUESSEL; }
             var rc2: int64 := dhSenden(z, DH_FIN, finRumpf2, fl2,
@@ -4242,7 +4357,7 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
             if (!dhPlanWiederaufnahme(z)) { return DE_SCHLUESSEL; }
             if (!dhEpocheAnwendung(z, false)) { return DE_SCHLUESSEL; }
             if (!dhEpocheAnwendung(z, true)) { return DE_SCHLUESSEL; }
-            DtlsFlugMerken(z, out, rc2, jetztMs);
+            DtlsFlugMerken(z, out, dhFristLen(rc2), jetztMs);
             poke64(z + DH_ZUSTAND, DZ_FERTIG);
             return rc2;
         }
@@ -4281,13 +4396,13 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         while (pos3 + 3 <= ende3 && kn2 < DH_CERTMAX) {
             var cl3: int64 := TkR24(rumpf, pos3);
             if (cl3 <= 0 || pos3 + 3 + cl3 > ende3) { return DE_FORMAT; }
-            if (kopf3 + cl3 > 24576) { return DE_UEBERLANG; }
+            if (kopf3 + cl3 > bCertDer(z)) { return DE_UEBERLANG; }
             var cj: int64 := 0;
             while (cj < cl3) {
-                poke8(z + DH_CERTDER + kopf3 + cj, peek8(rumpf + pos3 + 3 + cj));
+                poke8(pCertDer(z) + kopf3 + cj, peek8(rumpf + pos3 + 3 + cj));
                 cj := cj + 1;
             }
-            poke64(z + DH_CERTTAB + kn2 * 16, z + DH_CERTDER + kopf3);
+            poke64(z + DH_CERTTAB + kn2 * 16, pCertDer(z) + kopf3);
             poke64(z + DH_CERTTAB + kn2 * 16 + 8, cl3);
             kopf3 := kopf3 + cl3;
             kn2 := kn2 + 1;
@@ -4346,6 +4461,8 @@ fn dhNachricht(z: int64, typ: int64, rumpf: int64, len: int64,
         var kLenS: int64 := X509PubKeyLen(satzS);
         if (cvS >= 0x0904 && cvS <= 0x0906) {
             if (!dhMldsaPruefen(satzS, cvS, inhS, iLenS, rumpf + 4, sLenS)) { return DE_TAG; }
+        } else if (cvS == 0x0911 || cvS == 0x0915) {
+            if (!dhSlhPruefen(satzS, cvS, inhS, iLenS, rumpf + 4, sLenS)) { return DE_TAG; }
         } else if (cvS == 0x0807) {
             if (kLenS != 32) { return DE_UNTERSTUETZT; }
             if (sLenS != 64) { return DE_FORMAT; }
@@ -4515,7 +4632,7 @@ pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
         poke64(z + DH_SIDLEN, 0);
         dhHashInit(z);
         dhFlugLeeren(z);
-        var rumpf: int64 := z + DH_MSG;
+        var rumpf: int64 := pDhMsg(z);
         var chLen: int64 := dhChBauen(z, rumpf);
         // #2699: der Binder kann erst eingetragen werden, wenn alles davor
         // steht — und MUSS vor dem Senden drin sein, weil dhSenden die
@@ -4523,7 +4640,7 @@ pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
         if (!dhBinderEintragen(z, rumpf, chLen)) { return DE_SCHLUESSEL; }
         var rc: int64 := dhSenden(z, DH_CH, rumpf, chLen, out, outCap, mtu);
         if (rc < 0) { return rc; }
-        DtlsFlugMerken(z, out, rc, jetztMs);
+        DtlsFlugMerken(z, out, dhFristLen(rc), jetztMs);
         // #2700: der fruehe Schreibschluessel steht erst JETZT -- er haengt
         // am Transkript "genau das ClientHello", und das ist erst mit dem
         // eingetragenen Binder vollstaendig. Epoche 1, nicht 2 (§6.1).
@@ -4562,6 +4679,57 @@ pub fn DtlsSchritt(z: int64, out: int64, outCap: int64, mtu: int64,
     return 0;
 }
 
+// ── Anwendungsdaten (#4024) ──────────────────────────────────────────────
+
+fn dhAppMerken(z: int64, daten: int64, len: int64, frueh: int64): void {
+    if (len <= 0) { return; }          // leer: DtlsLese koennte es nicht melden
+    var n: int64 := peek64(z + DH_APPN);
+    var platz: int64 := 16 + ((len + 7) & ~7);
+    if (n + platz > DH_APPQ_MAX) {
+        poke64(z + DH_APPVERL, peek64(z + DH_APPVERL) + 1);
+        return;
+    }
+    var e: int64 := z + DH_APPQ + n;
+    poke64(e, len);
+    poke64(e + 8, frueh);
+    var i: int64 := 0;
+    while (i < len) { poke8(e + 16 + i, peek8(daten + i)); i := i + 1; }
+    poke64(z + DH_APPN, n + platz);
+}
+
+// Die Daten EINES empfangenen Records abholen (Datagrammgrenzen bleiben).
+// Rueckgabe: Laenge, 0 = nichts da, DE_PUFFER = `cap` zu klein (bleibt
+// liegen). Nach jedem DtlsPaketLesen abholen, bis 0 kommt: ist der Speicher
+// voll, werden weitere verworfen und in DtlsLeseVerworfen gezaehlt.
+// DtlsLetzteLeseFrueh gilt fuer die hier gelieferten Byte.
+pub fn DtlsLese(z: int64, buf: int64, cap: int64): int64 {
+    if (z == 0 || buf == 0) { return DE_FORMAT; }
+    var n: int64 := peek64(z + DH_APPN);
+    if (n == 0) { return 0; }
+    var q: int64 := z + DH_APPQ;
+    var len: int64 := peek64(q);
+    if (cap < len) { return DE_PUFFER; }
+    var i: int64 := 0;
+    while (i < len) { poke8(buf + i, peek8(q + 16 + i)); i := i + 1; }
+    poke64(z + D_EDFLAG, peek64(q + 8));
+    var platz: int64 := 16 + ((len + 7) & ~7);
+    i := 0;
+    while (i < n - platz) { poke8(q + i, peek8(q + platz + i)); i := i + 1; }
+    poke64(z + DH_APPN, n - platz);
+    return len;
+}
+
+pub fn DtlsLeseVerworfen(z: int64): int64 { return peek64(z + DH_APPVERL); }
+
+// Anwendungsdaten als EIN Record unter Epoche 3. Rueckgabe: Byte in `out`,
+// DE_ABLAUF vor dem Ende des Handschlags, DE_PUFFER bei mehr als 16383 Byte.
+pub fn DtlsSchreibe(z: int64, daten: int64, len: int64,
+                    out: int64, outCap: int64): int64 {
+    if (z == 0 || daten == 0 || out == 0 || len < 0) { return DE_FORMAT; }
+    if (peek64(z + DH_ZUSTAND) != DZ_FERTIG) { return DE_ABLAUF; }
+    return DtlsRecordSchreiben(z, 23, daten, len, out, outCap);
+}
+
 // Ein Datagramm hereingeben. Rueckgabe: Byte in `out` (die Antwort), 0 =
 // keine Antwort, negativ = Fehler.
 //
@@ -4579,6 +4747,7 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
     var schonGeantwortet: int64 := 0;
 
     while (pos + 5 <= len) {
+        var erstes: int64 := peek8(paket + pos) & 0xFF;
         var gl: int64 := DtlsRecordLesen(z, paket + pos, len - pos,
                                          typOut, rumpf, 16384, verbr);
         if (gl < 0) {
@@ -4671,12 +4840,17 @@ pub fn DtlsPaketLesen(z: int64, paket: int64, len: int64,
             }
         }
 
-        // Anwendungsdaten nach dem Handschlag liegen in `rumpf`; diese Stufe
-        // gibt sie nicht nach aussen (DtlsLese kommt mit dem naechsten
-        // Schritt). Verworfen werden sie NICHT still: der Zaehler sagt, dass
-        // etwas da war.
-        if (peek64(typOut) == 23) {
-            poke64(z + D_Z_NACHRICHTEN, peek64(z + D_Z_NACHRICHTEN));
+        // Anwendungsdaten (#4024): angenommen wird nur, was unter einem
+        // Verkehrsschluessel kam -- Epoche 3 (den gibt es erst nach
+        // geprueftem Finished) oder 0-RTT beim Server. Ein Klartextrecord
+        // vom Typ 23 ist eine Einschleusung und faellt heraus.
+        if (peek64(typOut) == 23 && (erstes & 0xE0) == 0x20) {
+            var frueh: int64 := peek64(z + D_EDFLAG);
+            if ((frueh == 1 && peek64(z + DH_ROLLE) == 1)
+                || (frueh == 0 && (erstes & 3) == 3
+                    && peek64(z + DH_ZUSTAND) == DZ_FERTIG)) {
+                dhAppMerken(z, rumpf, gl, frueh);
+            }
         }
         // #2691: ein eingehendes ACK (Typ 26, §7) streicht die bestaetigten
         // Nachrichten aus dem Flug. Ist danach keine mehr offen, wird die

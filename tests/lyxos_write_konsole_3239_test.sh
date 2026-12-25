@@ -13,7 +13,7 @@
 # und damit Dateischreiben (fd >= 3) zerstoert:
 #   Konsole:  LEA rcx,[rax-1]; CMP rcx,1; JA rel32   (48 8D 48 FF 48 83 F9 01 0F 87)
 #             dahinter MOV rax,0x203
-#   VFS:      MOV rax,95 (48 B8 5F 00 00 00 00 00 00 00) bleibt im Erzeugnis
+#   VFS:      MOV rax,1 (48 B8 01 00 00 00 00 00 00 00) bleibt im Erzeugnis
 # Vor dem Fix fehlte die Pruefung, und 0x203 stand nur im PrintStr-Builtin.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -77,8 +77,10 @@ PY
 )
 [ "$k" -ge 3 ] && ok "hinter jeder Pruefung folgt der Konsolen-Syscall 0x203 ($k)" || no "Konsolen-Syscall 0x203 fehlt hinter der Pruefung ($k von 3)"
 
-# VFS: der Zweig fuer andere fds ruft weiter sys_write (95).
-v=$(cnt "$TMP/mit.lbf" "48b85f00000000000000")
-[ "$v" -ge 3 ] && ok "VFS-Zweig bleibt: mov rax,95 steht $v mal" || no "VFS-Zweig (95) fehlt ($v)"
+# VFS: der Zweig fuer andere fds ruft sys_write 1 -- 95 kommt am SYSCALL-Eingang nicht an (#4028).
+v=$(cnt "$TMP/mit.lbf" "48b80100000000000000")
+alt=$(cnt "$TMP/mit.lbf" "48b85f00000000000000")
+[ "$alt" = 0 ] && ok "keine 95 mehr im Erzeugnis" || no "noch $alt mal mov rax,95"
+[ "$v" -ge 3 ] && ok "VFS-Zweig bleibt: mov rax,1 steht $v mal" || no "VFS-Zweig (1) fehlt ($v)"
 
 echo; echo "$PASS PASS, $FAIL FAIL"; [ "$FAIL" = "0" ]

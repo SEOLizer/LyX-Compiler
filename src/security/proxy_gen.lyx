@@ -120,6 +120,7 @@ pub fn proxy_build_filter(bpfBuf: int64): int64 {
   n := px_allow_nr(bpfBuf, n, 46);   // sendmsg
   n := px_allow_nr(bpfBuf, n, 47);   // recvmsg
   if px_restr != 0 { n := px_allow_nr(bpfBuf, n, 55); }  // #3890: getsockopt(SO_TYPE)
+  if (px_restr & 2) != 0 { n := px_allow_nr(bpfBuf, n, 51); }  // #4023: getsockname (listen)
   // Default: Kill
   px_emit(bpfBuf, n, PX_RET_K, 0, 0, PX_KILL); n := n + 1;
   return n;
@@ -153,6 +154,7 @@ pub fn proxy_build_filter(bpfBuf: int64): int64 {
 //   4 SPAWN   a1 = argc, data = argc nullterminierte Strings (Pfad = argv[0]),
 //             a2 Bit 0: zwei fds (stdin, stdout) per SCM_RIGHTS; res = pid
 //   5 WAIT4   a1 pid, a2 options; res = wait4-Ergebnis, extra = Status
+//   6 LISTEN  nur bei eingeschraenktem tcp.bind: a2 = backlog, fd per SCM_RIGHTS
 
 pub con PX_CLIENT_FD: int64 := 1019;
 pub con PX_OP_PING:    int64 := 0;
@@ -161,6 +163,7 @@ pub con PX_OP_CONNECT: int64 := 2;
 pub con PX_OP_BIND:    int64 := 3;
 pub con PX_OP_SPAWN:   int64 := 4;
 pub con PX_OP_WAIT4:   int64 := 5;
+pub con PX_OP_LISTEN:  int64 := 6;   // #4023: a2 = backlog, fd per SCM_RIGHTS
 
 // Rahmenlayout (Server und Client teilen den Anfang)
 con PXF_MH:    int64 := 0x240;   // msghdr (56)
@@ -199,31 +202,37 @@ var px_leaPos: int64 := 0; // Position des rip-Feldes der BPF-Adresse
 
 // #3890: Einschraenkungen aus Capability-Argumenten. Der Codegen setzt sie VOR
 // proxy_build_filter/px_build_server. Regeln je Operation: 0 tcp.connect,
-// 1 tcp.bind, 2 udp.bind. udp.connect fehlt mit Absicht: sendto/sendmsg mit
-// Zieladresse sind dem Hauptprozess erlaubt, eine Pruefung hier waere umgehbar.
+// 1 tcp.bind, 2 udp.bind, 3 udp.connect. Op 3 gilt nur, wenn der Hauptfilter
+// sendto/sendmsg mit Zieladresse sperrt (seccomp_set_udp_sperre, #4023).
 pub con PX_MAX_RULES: int64 := 32;
 pub con PX_MAX_EXEC:  int64 := 16;
 var px_restr: int64 := 0;    // Bit je Operation: nur Regeln erlaubt
 var px_nrule: int64 := 0;
-var px_rule:  int64 := 0;    // je 40 Byte: op, lo, hi, Adresse, Maske (LE-Bytefolge)
+// je 64 Byte: op, lo, hi, Familie (0 beliebig, 2, 10), Adresse (2x8), Maske (2x8),
+// Adresse und Maske in Netz-Bytefolge
+var px_rule:  int64 := 0;
 var px_execRestr: int64 := 0;
 var px_nexec: int64 := 0;
 var px_exec:  int64 := 0;    // je 16 Byte: Zeiger, Laenge
 
 pub fn px_restrict_reset(): void {
-  if px_rule == 0 { px_rule := alloc(32 * 40); px_exec := alloc(16 * 16); }
+  if px_rule == 0 { px_rule := alloc(32 * 64); px_exec := alloc(16 * 16); }
   px_restr := 0; px_nrule := 0; px_execRestr := 0; px_nexec := 0;
 }
 pub fn px_restrict_ops(bits: int64): void { px_restr := bits; }
 // 0 = kein Platz mehr (der Aufrufer bricht ab, statt die Regel fallen zu lassen)
-pub fn px_add_rule(op: int64, lo: int64, hi: int64, addr: int64, amask: int64): int64 {
+// ip: die fuenf Woerter aus px_ip (Familie, Adresse, Maske)
+pub fn px_add_rule(op: int64, lo: int64, hi: int64, ip: int64): int64 {
   if px_nrule >= PX_MAX_RULES { return 0; }
-  var r: int64 := px_rule + px_nrule * 40;
-  poke64(r, op); poke64(r + 8, lo); poke64(r + 16, hi); poke64(r + 24, addr); poke64(r + 32, amask);
+  var r: int64 := px_rule + px_nrule * 64;
+  poke64(r, op); poke64(r + 8, lo); poke64(r + 16, hi);
+  var w: int64 := 0;
+  while w < 5 { poke64(r + 24 + w * 8, peek64(ip + w * 8)); w := w + 1; }
   px_nrule := px_nrule + 1;
   return 1;
 }
 pub fn px_restrict_exec(on: int64): void { px_execRestr := on; }
+pub fn px_restr_bits(): int64 { return px_restr; }
 pub fn px_add_exec(p: int64, len: int64): int64 {
   if px_nexec >= PX_MAX_EXEC || len > 511 { return 0; }
   poke64(px_exec + px_nexec * 16, p); poke64(px_exec + px_nexec * 16 + 8, len);
@@ -231,12 +240,27 @@ pub fn px_add_exec(p: int64, len: int64): int64 {
   return 1;
 }
 
-// IPv4-Literal "a.b.c.d" oder "a.b.c.d/n". Rueckgabe 1: Adresse und Maske in
-// der Bytefolge von sin_addr (erstes Oktett im niedrigsten Byte) nach out,
-// out+8. 0 = kein IPv4-Literal. Sema und Codegen benutzen dieselbe Funktion,
-// damit die Warnung genau dort entfaellt, wo eine Regel entsteht.
-pub fn px_ipv4(s: pchar, len: int64, out: int64): int64 {
-  var i: int64 := 0; var oct: int64 := 0; var addr: int64 := 0; var pre: int64 := 32;
+// "/n" am Ende abtrennen: Rueckgabe Laenge des Adressteils, *out = Praefix
+// (max, wenn keins da steht); -1 = fehlerhaftes Praefix.
+fn pxPraefix(s: pchar, len: int64, max: int64, out: int64): int64 {
+  var i: int64 := 0;
+  poke64(out, max);
+  while i < len && (StrCharAt(s, i) & 255) != 47 { i := i + 1; }
+  if i == len { return len; }
+  var j: int64 := i + 1; var pre: int64 := 0; var pd: int64 := 0;
+  while j < len && pd < 3 {
+    var c: int64 := StrCharAt(s, j) & 255;
+    if c < 48 || c > 57 { break; }
+    pre := pre * 10 + c - 48; pd := pd + 1; j := j + 1;
+  }
+  if pd == 0 || j != len || pre > max { return 0 - 1; }
+  poke64(out, pre);
+  return i;
+}
+
+// "a.b.c.d" ohne Praefix nach dst (4 Byte, Netzfolge). 0 = kein IPv4-Literal.
+fn pxV4(s: pchar, len: int64, dst: int64): int64 {
+  var i: int64 := 0; var oct: int64 := 0;
   while oct < 4 {
     var v: int64 := 0; var d: int64 := 0;
     while i < len && d < 4 {
@@ -245,7 +269,7 @@ pub fn px_ipv4(s: pchar, len: int64, out: int64): int64 {
       v := v * 10 + c - 48; d := d + 1; i := i + 1;
     }
     if d == 0 || v > 255 { return 0; }
-    addr := addr | (v << (oct * 8));
+    poke8(dst + oct, v);
     oct := oct + 1;
     if oct < 4 {
       if i >= len { return 0; }
@@ -253,22 +277,88 @@ pub fn px_ipv4(s: pchar, len: int64, out: int64): int64 {
       i := i + 1;
     }
   }
-  if i < len {
-    if (StrCharAt(s, i) & 255) == 47 {
-      i := i + 1; pre := 0; var pd: int64 := 0;
-      while i < len && pd < 3 {
-        var c2: int64 := StrCharAt(s, i) & 255;
-        if c2 < 48 || c2 > 57 { break; }
-        pre := pre * 10 + c2 - 48; pd := pd + 1; i := i + 1;
+  if i != len { return 0; }
+  return 1;
+}
+
+fn pxHex(c: int64): int64 {
+  if c >= 48 && c <= 57  { return c - 48; }
+  if c >= 65 && c <= 70  { return c - 55; }
+  if c >= 97 && c <= 102 { return c - 87; }
+  return 0 - 1;
+}
+
+// #4023: IPv6-Literal (RFC 4291: Hex-Gruppen, "::", IPv4-Ende) ohne Praefix
+// nach dst (16 Byte). Eine Zonenkennung ("%eth0") ist kein Literal.
+fn pxV6(s: pchar, len: int64, dst: int64): int64 {
+  var i: int64 := 0; var n: int64 := 0; var gap: int64 := 0 - 1;
+  if len >= 2 && (StrCharAt(s, 0) & 255) == 58 && (StrCharAt(s, 1) & 255) == 58 { gap := 0; i := 2; }
+  while i < len {
+    var j: int64 := i; var v: int64 := 0; var d: int64 := 0;
+    while j < len && pxHex(StrCharAt(s, j) & 255) >= 0 {
+      v := v * 16 + pxHex(StrCharAt(s, j) & 255); d := d + 1; j := j + 1;
+      if d > 4 { return 0; }
+    }
+    if j < len && (StrCharAt(s, j) & 255) == 46 {          // IPv4-Ende
+      if n > 12 { return 0; }
+      if pxV4((s as int64 + i) as pchar, len - i, dst + n) == 0 { return 0; }
+      n := n + 4; i := len;
+    } else {
+      if d == 0 || n > 14 { return 0; }
+      poke8(dst + n, v >> 8); poke8(dst + n + 1, v & 255); n := n + 2;
+      i := j;
+      if i < len {
+        if (StrCharAt(s, i) & 255) != 58 { return 0; }
+        i := i + 1;
+        if i < len && (StrCharAt(s, i) & 255) == 58 {
+          if gap >= 0 { return 0; }
+          gap := n; i := i + 1;
+        } else if i >= len { return 0; }
       }
-      if pd == 0 || pre > 32 { return 0; }
     }
   }
-  if i != len { return 0; }
-  var amask: int64 := 0; var b: int64 := 0;
-  while b < pre { amask := amask | (1 << ((b / 8) * 8 + 7 - (b % 8))); b := b + 1; }
-  poke64(out, addr & amask); poke64(out + 8, amask);
+  if gap < 0 {
+    if n != 16 { return 0; }
+    return 1;
+  }
+  if n > 14 { return 0; }
+  var k: int64 := 15;                       // Rest ans Ende schieben, Luecke nullen
+  var q: int64 := n - 1;
+  while q >= gap { poke8(dst + k, peek8(dst + q)); k := k - 1; q := q - 1; }
+  while k >= gap { poke8(dst + k, 0); k := k - 1; }
   return 1;
+}
+
+// IPv4- oder IPv6-Literal bzw. -Netz ("a.b.c.d/n", "x::y/n"). Rueckgabe 2 oder
+// 10 (Familie), 0 = kein Literal. out (40 Byte): Familie, Adresse (2x8), Maske
+// (2x8), Netz-Bytefolge. Sema und Codegen benutzen dieselbe Funktion, damit die
+// Warnung genau dort entfaellt, wo eine Regel entsteht.
+pub fn px_ip(s: pchar, len: int64, out: int64): int64 {
+  var w: int64 := 0;
+  while w < 5 { poke64(out + w * 8, 0); w := w + 1; }
+  var v6: int64 := 0; var i: int64 := 0;
+  while i < len { if (StrCharAt(s, i) & 255) == 58 { v6 := 1; } i := i + 1; }
+  var max: int64 := 32; var fam: int64 := 2;
+  if v6 != 0 { max := 128; fam := 10; }
+  var pb: int64 := alloc(8);
+  var al: int64 := pxPraefix(s, len, max, pb);
+  var pre: int64 := peek64(pb);
+  free(pb, 8);
+  if al <= 0 { return 0; }
+  if v6 != 0 {
+    if pxV6(s, al, out + 8) == 0 { return 0; }
+  } else {
+    if pxV4(s, al, out + 8) == 0 { return 0; }
+  }
+  var b: int64 := 0;
+  while b < pre {
+    poke8(out + 24 + b / 8, peek8(out + 24 + b / 8) | (128 >> (b % 8)));
+    b := b + 1;
+  }
+  poke64(out + 8,  peek64(out + 8)  & peek64(out + 24));
+  poke64(out + 16, peek64(out + 16) & peek64(out + 32));
+  poke64(out, fam);
+  return fam;
 }
 
 fn pxB(v: int64): void { poke8(px_b + px_p, v & 0xFF); px_p := px_p + 1; }
@@ -296,6 +386,8 @@ fn pxLdB(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x0F
 fn pxStB(base: int64, disp: int64, r: int64): void { pxRex(0, r, base); pxB(0x88); pxMem(r, base, disp); }
 fn pxLea(r: int64, base: int64, disp: int64): void { pxRex(1, r, base); pxB(0x8D); pxMem(r, base, disp); }
 fn pxAluI(ext: int64, r: int64, imm: int64): void { pxRex(1, 0, r); pxB(0x81); pxB(0xC0 | (ext << 3) | (r & 7)); pxD(imm); }
+// mov rcx, imm64
+fn pxMovRcx64(v: int64): void { pxB(0x48); pxB(0xB9); pxD(v); pxD(v >> 32); }
 fn pxTest(a: int64, b: int64): void { pxRex(1, b, a); pxB(0x85); pxB(0xC0 | ((b & 7) << 3) | (a & 7)); }
 fn pxSyscall(): void { pxB(0x0F); pxB(0x05); }
 fn pxPush(r: int64): void { if r >= 8 { pxB(0x41); } pxB(0x50 + (r & 7)); }
@@ -366,18 +458,17 @@ fn pxNetPruefung(pass: int64, mask: int64, lRun: int64, lDeny: int64, lInval: in
   pxNetOp(strom, mask & strBit, lRun, lDeny, lInval);
   pxLabel(lDg);
   pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lDeny);
-  if pass == 0 { pxNetOp(0 - 1, mask & 4, lRun, lDeny, lInval); }
+  if pass == 0 { pxNetOp(3, mask & 4, lRun, lDeny, lInval); }
   else { pxNetOp(2, mask & 8, lRun, lDeny, lInval); }
 }
 
 fn pxNetOp(op: int64, erlaubt: int64, lRun: int64, lDeny: int64, lInval: int64): void {
   if erlaubt == 0 { pxJmp(lDeny); return; }
-  if op < 0 { pxJmp(lRun); return; }
   if (px_restr & (1 << op)) == 0 { pxJmp(lRun); return; }
   pxLd(PXR_RAX, PXR_R12, 32); pxAluI(PXA_CMP, PXR_RAX, 8); pxJcc(PXC_L, lInval);
   var i: int64 := 0;
   while i < px_nrule {
-    var r: int64 := px_rule + i * 40;
+    var r: int64 := px_rule + i * 64;
     if peek64(r) == op {
       var lNext: int64 := pxNewLab();
       // Port in Netzreihenfolge: sockaddr+2, +3
@@ -385,13 +476,22 @@ fn pxNetOp(op: int64, erlaubt: int64, lRun: int64, lDeny: int64, lInval: int64):
       pxLdB(PXR_RCX, PXR_R12, 43); pxB(0x48); pxB(0x09); pxB(0xC8);              // or rax,rcx
       pxAluI(PXA_CMP, PXR_RAX, peek64(r + 8));  pxJcc(PXC_B, lNext);
       pxAluI(PXA_CMP, PXR_RAX, peek64(r + 16)); pxJcc(PXC_A, lNext);
-      if peek64(r + 32) != 0 {
-        pxLdW(PXR_RAX, PXR_R12, 40); pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_NE, lNext);
-        pxLd32s(PXR_RAX, PXR_R12, 44);
-        pxAluI(PXA_AND, PXR_RAX, peek64(r + 32));
-        pxMovRI(PXR_RCX, peek64(r + 24));
-        pxB(0x39); pxB(0xC8);                                                    // cmp eax,ecx
-        pxJcc(PXC_NE, lNext);
+      var fam: int64 := peek64(r + 24);
+      if fam != 0 {
+        pxLdW(PXR_RAX, PXR_R12, 40); pxAluI(PXA_CMP, PXR_RAX, fam); pxJcc(PXC_NE, lNext);
+        // sin_addr liegt bei sockaddr+4, sin6_addr bei sockaddr+8
+        var w: int64 := 0; var bis: int64 := 1; var off: int64 := 44;
+        if fam == 10 { bis := 2; off := 48; }
+        while w < bis {
+          if fam == 2 { pxLd32s(PXR_RAX, PXR_R12, off); } else { pxLd(PXR_RAX, PXR_R12, off + w * 8); }
+          pxMovRcx64(peek64(r + 48 + w * 8));
+          pxB(0x48); pxB(0x21); pxB(0xC8);                                       // and rax,rcx
+          pxMovRcx64(peek64(r + 32 + w * 8));
+          if fam == 2 { pxB(0x39); pxB(0xC8); }                                  // cmp eax,ecx
+          else { pxB(0x48); pxB(0x39); pxB(0xC8); }                              // cmp rax,rcx
+          pxJcc(PXC_NE, lNext);
+          w := w + 1;
+        }
       }
       pxJmp(lRun);
       pxLabel(lNext);
@@ -459,6 +559,8 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
   pxAluI(PXA_CMP, PXR_RAX, 3); pxJcc(PXC_E, lBind);
   pxAluI(PXA_CMP, PXR_RAX, 4); pxJcc(PXC_E, lSpawn);
   pxAluI(PXA_CMP, PXR_RAX, 5); pxJcc(PXC_E, lWait);
+  var lListen: int64 := 0 - 1;
+  if (px_restr & 2) != 0 { lListen := pxNewLab(); pxAluI(PXA_CMP, PXR_RAX, 6); pxJcc(PXC_E, lListen); }
   pxJmp(lRep);
 
   pxLabel(lPing);
@@ -515,6 +617,30 @@ pub fn px_build_server(buf: int64, mask: int64, filtered: int64, bpfCnt: int64):
     if px_restr != 0 { pxLd(PXR_RDX, PXR_R12, 32); }   // #3890: die Pruefung belegt rdx
     pxMovRI(PXR_RAX, sysnr); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX); pxJmp(lRep);
     pass := pass + 1;
+  }
+
+  // LISTEN (#4023): listen ohne bind waehlt einen freien Port und umging damit
+  // tcp.bind(port:/host:) -- die Regel wird an der Adresse des Sockets geprueft.
+  if lListen >= 0 {
+    var lLu: int64 := pxNewLab(); var lLi: int64 := pxNewLab(); var lLr: int64 := pxNewLab();
+    pxLabel(lListen);
+    pxAluI(PXA_CMP, PXR_R14, 0); pxJcc(PXC_L, lBadf);
+    pxMovRI(PXR_RAX, 128); pxSt(PXR_R12, 32, PXR_RAX);
+    pxMovRI(PXR_RAX, 0); pxSt(PXR_R12, 40, PXR_RAX);
+    pxMovRR(PXR_RDI, PXR_R14); pxLea(PXR_RSI, PXR_R12, 40); pxLea(PXR_RDX, PXR_R12, 32);
+    pxMovRI(PXR_RAX, 51); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX);
+    pxTest(PXR_RAX, PXR_RAX); pxJcc(PXC_S, lRep);
+    pxLdW(PXR_RAX, PXR_R12, 40);
+    pxAluI(PXA_CMP, PXR_RAX, 1); pxJcc(PXC_NE, lLu);
+    pxMovRI(PXR_RCX, mask); pxAluI(PXA_AND, PXR_RCX, 16); pxJcc(PXC_E, lDeny); pxJmp(lLr);
+    pxLabel(lLu);
+    pxAluI(PXA_CMP, PXR_RAX, 2); pxJcc(PXC_E, lLi);
+    pxAluI(PXA_CMP, PXR_RAX, 10); pxJcc(PXC_NE, lDeny);
+    pxLabel(lLi);
+    pxNetOp(1, mask & 2, lLr, lDeny, lInval);
+    pxLabel(lLr);
+    pxMovRR(PXR_RDI, PXR_R14); pxLd(PXR_RSI, PXR_R12, 16);
+    pxMovRI(PXR_RAX, 50); pxSyscall(); pxMovRR(PXR_R15, PXR_RAX); pxJmp(lRep);
   }
 
   // SPAWN
@@ -654,6 +780,7 @@ pub fn px_build_client(buf: int64): int64 {
   pxLea(PXR_RAX, PXR_R12, PXF_IOV); pxSt(PXR_R12, PXF_MH + 16, PXR_RAX);
   pxMovRI(PXR_RAX, 1); pxSt(PXR_R12, PXF_MH + 24, PXR_RAX);
   pxAluI(PXA_CMP, PXR_R13, 2); pxJcc(PXC_E, lHasFd);
+  pxAluI(PXA_CMP, PXR_R13, 6); pxJcc(PXC_E, lHasFd);
   pxAluI(PXA_CMP, PXR_R13, 3); pxJcc(PXC_NE, lSend);
   pxLabel(lHasFd);
   pxLea(PXR_RAX, PXR_R12, PXF_CMSG); pxSt(PXR_R12, PXF_MH + 32, PXR_RAX);

@@ -157,7 +157,7 @@ grep -q "NICHT durchgesetzt" "$TMP/s1.log" && nok "bus/cs faelschlich gemeldet" 
 devprog g1 'hardware.gpio(pin: 40)'
 grep -q "nur den Chip" "$TMP/g1.log" && ok "pin wird gemeldet" || nok "pin ohne Meldung"
 devprog u1 'hardware.usb(vendor: 1, product: 2)'
-[ "$(grep -c "ganz /dev/bus/usb" "$TMP/u1.log")" = 2 ] && ok "vendor und product werden gemeldet" || nok "vendor/product ohne Meldung"
+grep -q "NICHT durchgesetzt" "$TMP/u1.log" && nok "vendor/product faelschlich gemeldet" || ok "vendor und product ohne Meldung (#4023 setzt sie durch)"
 
 # --- 5. "/"-Regel traegt nur die Rechte OHNE path: ------------------------
 mkdir -p "$TMP/in" "$TMP/aus"; echo x > "$TMP/in/f"; echo x > "$TMP/aus/f"
@@ -202,9 +202,9 @@ udpprog tu3 "$BEIDE" $B1 1 && expect "TCP auf dem TCP-Port" 0 "$TMP/tu3"
 udpprog tu4 "$BEIDE" $B2 2 && expect "UDP auf dem UDP-Port" 0 "$TMP/tu4"
 
 # --- 6. Ohne Sandbox am Ziel wird jede Angabe gemeldet -----------------------
-printf '@capabilities([fs.perm(path: "/tmp"), network.udp.connect(port: 53), system.exit])\nfn main(): int64 { return 0; }\n' > "$TMP/un.lyx"
+printf '@capabilities([fs.perm(path: "/tmp"), network.unix(port: 53), system.exit])\nfn main(): int64 { return 0; }\n' > "$TMP/un.lyx"
 "$LYXC" --std-path="$ROOT" "$TMP/un.lyx" -o "$TMP/un" >"$TMP/un.log" 2>&1
-[ "$(grep -c "NICHT durchgesetzt" "$TMP/un.log")" = 2 ] && ok "fs.perm(path:) und udp.connect(port:) werden gemeldet" || nok "nicht durchsetzbare Angabe still"
+[ "$(grep -c "NICHT durchgesetzt" "$TMP/un.log")" = 2 ] && ok "fs.perm(path:) und unix(port:) werden gemeldet" || nok "nicht durchsetzbare Angabe still"
 "$LYXC" --std-path="$ROOT" --capabilities=compat "$TMP/c_ok.lyx" -o "$TMP/compat" >"$TMP/compat.log" 2>&1
 grep -q "NICHT durchgesetzt" "$TMP/compat.log" && ok "compat: port: wird gemeldet" || nok "compat: port: still"
 

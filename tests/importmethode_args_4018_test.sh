@@ -91,17 +91,17 @@ for z in x86 arm64 riscv64; do
   eval "o=\$OUT_$z"; o="$(echo $o)"
   [ "$o" = "$W" ] && pass "$z: benannte Argumente, Methoden dieser Datei" || fail "$z lokal: [$o] $(eval "cat $TMP/log_$z" | grep -i error | head -2)"
 done
-printf 'type C = class { fn d(a: int64 = 1, b: int64 = 2) { PrintLn(a); } };\nfn main(): int64 { var c: C := new C(); c.d(b: 3); return 0; }\n' > "$TMP/n.lyx"
-"$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -o "$TMP/n" > "$TMP/l" 2>&1; rc=$?
-[ $rc != 0 ] && grep -q "ohne Argument" "$TMP/l" && pass "weist ab: Luecke, lokale Methode" || fail "Luecke lokal rc $rc"
+# #4039: eine Luecke vor einem belegten Parameter gilt an Methoden wie an freien Funktionen.
+printf 'type C = class { fn d(a: int64 = 1, b: int64 = 2) { PrintLn(a * 10 + b); } };\nfn main(): int64 { var c: C := new C(); c.d(b: 3); return 0; }\n' > "$TMP/n.lyx"
+ziele_lauf "$TMP/n.lyx" --std-path="$ROOT"
+[ "$OUT_x86 $OUT_arm64 $OUT_riscv64" = "13 13 13" ] && pass "Luecke, lokale Methode: 13 auf allen Zielen" || fail "Luecke lokal: [$OUT_x86|$OUT_arm64|$OUT_riscv64]"
 printf 'unit u.i;\npub type I = interface { fn m(a: int64, b: int64); };\npub type C = class implements I { fn m(a: int64, b: int64) { PrintLn(a * 10 + b); } };\npub fn mk(): I { return new C(); }\npub fn inner() { var c: C := new C(); c.m(b: 2, a: 1); }\n' > "$TMP/u/i.lyx"
 printf 'import u.i;\nfn main(): int64 { var i: I := mk(); i.m(b: 2, a: 1); return 0; }\n' > "$TMP/n.lyx"
 "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/n2" > "$TMP/l" 2>&1; rc=$?
 [ $rc != 0 ] && grep -q "benannte Argumente" "$TMP/l" && pass "weist ab: benannt, importiertes Interface" || fail "Interface importiert rc $rc"
-# Aufruf IM Unit-Rumpf; nur x86: auf dem IR-Weg bleiben benannte Argumente in Units
-# positionell (auch an freien Funktionen, Altbestand).
+# Aufruf IM Unit-Rumpf (#4039: auch auf dem IR-Weg nach Namen).
 printf 'import u.i;\ncon A: int64 := 1;\ncon B: int64 := 2;\nfn h(): int64 { return A + B; }\nfn main(): int64 { inner(); return 0; }\n' > "$TMP/g.lyx"
 ziele_lauf "$TMP/g.lyx" --std-path="$ROOT" -I "$TMP"
-[ "$OUT_x86" = 12 ] && pass "x86: benannt im Unit-Rumpf" || fail "x86 Unit-Rumpf: [$OUT_x86]"
+[ "$OUT_x86 $OUT_arm64 $OUT_riscv64" = "12 12 12" ] && pass "benannt im Unit-Rumpf, alle Ziele" || fail "Unit-Rumpf: [$OUT_x86|$OUT_arm64|$OUT_riscv64]"
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

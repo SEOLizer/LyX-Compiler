@@ -250,3 +250,37 @@ Das jeweils erste Hindernis der 19 Dateien ohne Urteil:
 Ebenfalls ohne Urteil: `for k, v in m` über mehr als einen Eintrag, `delete m[k]`,
 Tupel- und Strukturmuster, generische Methoden, `?.`, `as?`, `throw` bei
 angemeldetem `defer`, `defer` mit Methodenaufruf, `import ... as`.
+
+### Stand #4031
+
+Orakel: 157 von 163 Dateien mit Urteil, keine unbekannte Abweichung
+(`tests/differenz_bestand_test.sh` mit `lyxref`). Vor #4031 waren es 143.
+Die Tabelle „Rest (Stand Stufe 3)“ gilt damit nicht mehr.
+
+Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
+(`tests/lyxref/modul/modul_r1_*.lyx`):
+
+- Funktionsnamen und Methoden als Wert (`obj.M`), Aufruf über Variable und Feld (#4027, #4038).
+- Typen aus späteren Units an Modulvariablen.
+- `open`, `close`, `read`, `lseek`, `write`. Erlaubt sind nur relative Pfade ohne `..`
+  und Deskriptoren, die das Programm selbst geöffnet hat.
+- `malloc`, `free_mem`, `StrFree`, `StrAppend`, `atomic_cas`, `dispose`.
+- `ref`-Parameter mit einer lokalen Variable als Argument, `@redundant`, `@packed`.
+- `@overflow_check(true)` in `main`. Ein Überlauf ergibt rc 120.
+- Berechnete Startwerte von Modulvariablen ohne Aufruf.
+- `parallel Array<f32>`: anlegen, Elemente, `+ - * /` und Vorzeichen auf Variablen, `.len`.
+- Lambdas. Beim Anlegen erfasst `lyxref` die lokalen Variablen by value. Eine Zuweisung
+  an eine erfasste Variable ergibt rc 120.
+- `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append`.
+  `append(a, b)` mit zwei Feldern hängt den Zeiger als ein Element an, wie der Compiler.
+
+### Rest (Stand #4031)
+
+| Dateien ohne Urteil | Grund |
+|---|---|
+| `examples/test_exec.lyx`, `test_exec3.lyx` | Prozessstart und `sys_sendmsg` (externe Wirkung) |
+| `test_hmac.lyx`, `test_sha256.lyx` | `cpu_id`: das Ergebnis hängt an der Maschine |
+| `test_meta_safe.lyx` | liest das eigene Binary |
+| `test_map_stats.lyx` | liest eine `Map` als `int64`; der Innenaufbau ist nicht Teil der Sprache |
+
+Außerdem ohne Urteil: `parallel for`.

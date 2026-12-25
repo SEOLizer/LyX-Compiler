@@ -36,6 +36,7 @@
 import src.emit_write;
 import src.backend.builtin_namen;   // #3158: Namen je Builtin-ID fuer die Meldung
 import src.std.alloc;
+import src.speicherprofil;   // #4021: base=
 // #3847: Zahl der Funktionen, deren Adresse das Backend fuehrt. Bis 1.3.10A stand
 // hier 256 -- ein groesseres Programm (std.zlib allein) verlor die Aufrufziele
 // der hinteren Funktionen, auch __lyx_modinit_<n>, still.
@@ -67,6 +68,23 @@ con CM_RAM_TOP:    int64 := 0x20002000;   // top of 8KB SRAM
 // sie nicht liegen: dorthin laesst sich nicht schreiben.
 con CM_GLOBALS_BASE: int64 := 0x20000000;
 
+// #4021: Adresse der Modulvariablen-Zelle gi -- in einer Region mit base= dort.
+fn cmZelle(gi: int64): int64 {
+  var i: int64 := gi;
+  if spAktiv != 0 {
+    var a: int64 := SpSlotAdresse(gi);
+    if a >= 0 { return a; }
+    i := gi - SpBasisPlaetzeUnter(gi);
+  }
+  // #4028: 8 KB SRAM, darueber waechst der Stapel nach unten. Ohne Grenze lagen grosse
+  // Regionen und ihre @redundant-Kopien still im oder ueber dem Stapel; 1 KB bleibt ihm.
+  if i * 8 >= 7168 {
+    EPrintStrLn("error: arm-cm: Modulvariablen und Regionen ueber 7168 Byte -- der Platz bis zum Stapel reicht nicht (8 KB SRAM)"c);
+    exit(1);
+  }
+  return CM_GLOBALS_BASE + i * 8;
+}
+
 // ============================================================================
 // EmitARMCM  —  IR → Thumb-2 machine code
 // ============================================================================
@@ -84,7 +102,11 @@ pub type EmitARMCM = class {
   funcCount:  int64;
   cmMainOff:  int64;   // #1765: Code-Offset von main (-1 = nicht gefunden)
   spExtra:    int64;   // #1765: zusaetzlicher Abstand, solange Stapelargumente liegen
-  wort32Merker: int64; // #2239: _irWort32Merker-Tabelle (0 = keine)
+  slotRecCur: int64;   // #4026: Slot-Abbildung der laufenden Funktion (0 = keine)
+  lebendBuf:  int64;   // #4026: je Funktion 1 = erreichbar (0 = alles)
+  udivOff:    int64;   // #4026: Code-Offset der 64-Bit-Division ohne Vorzeichen
+  sdivOff:    int64;   // #4026: dito mit Vorzeichen
+  printIntOff: int64;  // #4026: PrintInt (64 Bit)
 
   // --------------------------------------------------------------------------
   // Code emission primitives
@@ -145,10 +167,16 @@ pub type EmitARMCM = class {
   // nach dem Aufruf wieder frei.
   fn cm_ADD_sp(bytes: int64) { self.cm_spImm(bytes, 0xB000, 0xF20D); }
   fn cm_spImm(bytes: int64, kurz: int64, lang: int64) {
-    if bytes < 0 || bytes > 4095 {
-      EPrintStr("error: arm-cm: Stapelrahmen von "c); EPrintInt(bytes);
-      EPrintStrLn(" Byte -- mehr als 4095 erreicht die Slot-Adressierung nicht (#2228)."c);
+    if bytes < 0 {
+      EPrintStr("error: arm-cm: negativer Stapelrahmen "c); EPrintInt(bytes); EPrintStrLn(""c);
       exit(1);
+    }
+    // #4026: ueber ADDW/SUBW hinaus ueber r12 (ein int64 braucht acht Byte,
+    // 512 Slots sprengten sonst schon die 4095).
+    if bytes > 4095 {
+      self.cm_LI(12, bytes);
+      if kurz == 0xB080 { self.cm_SUB(13, 13, 12); } else { self.cm_ADD(13, 13, 12); }
+      return;
     }
     if bytes <= 508 && (bytes & 3) == 0 {
       self.cm_e16(kurz | (bytes >> 2));
@@ -208,8 +236,8 @@ pub type EmitARMCM = class {
     // #2237: Hier wurde jeder Wert still auf seine unteren 32 Bit gekuerzt —
     // XXHash64 uebersetzte fuer arm-cm4 und lieferte 98376185. Jetzt dieselbe
     // Regel wie xt_li auf esp32 (#2149): zulaessig ist, was vorzeichenbehaftet
-    // oder vorzeichenlos in 32 Bit passt (int64 ist hier ein Wort); alles
-    // andere wird laut abgewiesen.
+    // oder vorzeichenlos in 32 Bit passt (ein Register ist 32 Bit; int64
+    // laedt seit #4026 zwei Haelften); alles andere wird laut abgewiesen.
     var v32: int64 := imm & 0xFFFFFFFF;
     if (v32 & 0x80000000) != 0 { v32 := v32 - 4294967296; }
     if v32 != imm && imm != (imm & 0xFFFFFFFF) {
@@ -220,12 +248,7 @@ pub type EmitARMCM = class {
     self.cm_LIroh(rd, imm);
   }
 
-  // Laedt die unteren 32 Bit OHNE Pruefung. Nur fuer die Anfangswerte der
-  // Modulvariablen (main, Startcode): dort waere ein Abbruch zu weit — jede
-  // importierte Unit mit einer ungenutzten 64-Bit-Konstante (std.hash: FNV)
-  // braechte das Uebersetzen, auch fuer MD5/DJB2. Der gekuerzte Wert wird
-  // nie gelesen: seit #2239 traegt ein solches Global einen Merker, und
-  // Lesen vor dem ersten Schreiben haelt an (IRO_LOAD_GLOBAL).
+  // #4026: Laedt die unteren 32 Bit OHNE Pruefung -- die Haelften eines int64.
   fn cm_LIroh(rd: int64, imm: int64) {
     var imm32: int64 := imm & 0xFFFFFFFF;
     if imm32 >= 0 && imm32 <= 255 && rd < 8 {
@@ -406,29 +429,43 @@ pub type EmitARMCM = class {
   // Stack slot helpers: slot i → [r7, #-(i+1)*4]
   // --------------------------------------------------------------------------
 
-  fn slotOff(i: int64): int64 { return (i + 1) * 4; }
+  // #4026: Ein Slot ist ein int64, also acht Byte: untere Haelfte bei off,
+  // obere bei off+4 (little-endian, wie im Speicher).
+  fn spSlotOff(s: int64): int64 { return self.stackSize + self.spExtra - (self._physSlot(s) + 1) * 8; }
 
-  // #1765: Die Slots wurden ueber LDR/STR mit NEGATIVEM Offset vom
-  // Rahmenzeiger angesprochen — und dieses Befehlsformat traegt nur ACHT Bit.
-  // Ab Slot 63 fiel der Offset ab: der Zugriff traf einen fremden Slot, still
-  // und ohne Meldung. Kleine Funktionen liefen deshalb, groessere lieferten
-  // Unsinn (IntToStrIn schrieb "10" statt "1234").
-  //
-  // Jetzt wird vom STAPELZEIGER aus positiv adressiert: dieses Format traegt
-  // zwoelf Bit, also 4096 Byte oder 1024 Slots. Der Abstand steht fest, weil
-  // calcStackFrame die Rahmengroesse vor dem Erzeugen kennt.
-  fn spSlotOff(s: int64): int64 { return self.stackSize + self.spExtra - (s + 1) * 4; }
-
-  fn cm_loadSlot(s: int64) {
-    self.cm_LDR_sp(CM_R4, self.spSlotOff(s));
+  // Ein Wort eines Slots laden/speichern; jenseits von 4095 Byte ueber r12.
+  fn cm_slotWort(rt: int64, off: int64, speichern: int64) {
+    if off >= 0 && off <= 4095 {
+      if speichern != 0 { self.cm_STR_sp(rt, off); } else { self.cm_LDR_sp(rt, off); }
+      return;
+    }
+    self.cm_LIroh(12, off);
+    self.cm_ADD(12, 13, 12);
+    if speichern != 0 { self.cm_STR_pos(rt, 12, 0); } else { self.cm_LDR_pos(rt, 12, 0); }
   }
 
-  fn cm_loadSlot2(s: int64) {
-    self.cm_LDR_sp(CM_R5, self.spSlotOff(s));
-  }
+  // Nur die untere Haelfte (Adressen, Zeichen, Weiten).
+  fn cm_loadSlot(s: int64)  { self.cm_slotWort(CM_R4, self.spSlotOff(s), 0); }
+  fn cm_loadSlot2(s: int64) { self.cm_slotWort(CM_R5, self.spSlotOff(s), 0); }
 
+  // Operand A = r4 (unten), r5 (oben); Operand B = r2, r3.
+  fn cm_loadPaar(lo: int64, hi: int64, s: int64) {
+    self.cm_slotWort(lo, self.spSlotOff(s), 0);
+    self.cm_slotWort(hi, self.spSlotOff(s) + 4, 0);
+  }
+  fn cm_loadA(s: int64) { self.cm_loadPaar(CM_R4, CM_R5, s); }
+  fn cm_loadB(s: int64) { self.cm_loadPaar(CM_R2, CM_R3, s); }
+  fn cm_loadAB(a: int64, b: int64) { self.cm_loadA(a); self.cm_loadB(b); }
+
+  fn cm_storePaar(lo: int64, hi: int64, s: int64) {
+    self.cm_slotWort(lo, self.spSlotOff(s), 1);
+    self.cm_slotWort(hi, self.spSlotOff(s) + 4, 1);
+  }
+  fn cm_storeA(s: int64) { self.cm_storePaar(CM_R4, CM_R5, s); }
+  // r4 als vorzeichenlosen Wert ablegen (obere Haelfte 0). Aendert r5.
   fn cm_storeSlot(s: int64) {
-    self.cm_STR_sp(CM_R4, self.spSlotOff(s));
+    self.cm_MOVW(CM_R5, 0);
+    self.cm_storeA(s);
   }
 
   // LDR.W Rt, [SP, #off12]  /  STR.W Rt, [SP, #off12]
@@ -453,10 +490,34 @@ pub type EmitARMCM = class {
   // Stack frame
   // --------------------------------------------------------------------------
 
-  fn calcStackFrame(funcId: int64) {
+  // #2270/#4026: virtueller Slot -> physischer Slot ueber den Satz aus ir_lower
+  // (_slotRecNeu): Temps, deren Anweisung vorbei ist, teilen sich Slots. Mit
+  // acht Byte je Slot und 8 KB RAM ist das hier noetig. Dieselbe Abbildung wie
+  // in riscv_linux.lyx und emit_arm64.lyx — sie muessen uebereinstimmen.
+  fn _physSlot(slot: int64): int64 {
+    var r: int64 := self.slotRecCur;
+    if r == 0 || slot < 0 { return slot; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    if slot < n { return peek64(peek64(r + IR_SLOT_OFF_MAP) + slot * 8); }
+    return peek64(r + IR_SLOT_OFF_ANZ) + (slot - n);
+  }
+
+  // Satz der Funktion merken und die Zahl der Slots im Rahmen liefern.
+  fn _rahmenSlots(funcId: int64): int64 {
     var locals: int64 := self.getFuncLocalCount(funcId);
-    var sz: int64 := locals * 4;
-    if (sz & 7) != 0 { sz := (sz + 8) & -8; }
+    self.slotRecCur := 0;
+    var pc: int64 := peek64(self.ir + IR_MOD_OFF_PHYSCAP);
+    if funcId >= 0 && funcId < pc { self.slotRecCur := peek64(peek64(self.ir + IR_MOD_OFF_PHYSBUF) + funcId * 8); }
+    var r: int64 := self.slotRecCur;
+    if r == 0 { return locals; }
+    var n: int64 := peek64(r + IR_SLOT_OFF_VIRT);
+    var anz: int64 := peek64(r + IR_SLOT_OFF_ANZ);
+    if locals > n { return anz + (locals - n); }
+    return anz;
+  }
+
+  fn calcStackFrame(funcId: int64) {
+    var sz: int64 := self._rahmenSlots(funcId) * 8;
     if sz < 8 { sz := 8; }
     self.stackSize := sz;
   }
@@ -468,7 +529,8 @@ pub type EmitARMCM = class {
   }
 
   fn emitEpilogue() {
-    self.cm_LDR_neg(CM_R0, CM_R7, 4);   // r0 = slot 0 (return value)
+    self.cm_slotWort(CM_R0, self.spSlotOff(0), 0);   // r0:r1 = slot 0 (return value)
+    self.cm_slotWort(CM_R1, self.spSlotOff(0) + 4, 0);
     self.cm_MOV_sp_r7();                  // sp = r7
     self.cm_POP_r7_pc();                  // restore r7, return via pc←lr
   }
@@ -574,11 +636,13 @@ pub type EmitARMCM = class {
     if (op == IRO_CONST_INT || op == IRO_DIV || op == IRO_FREE || op == IRO_FTOI) { return 1; }
     if (op == IRO_ITOF || op == IRO_JMP || op == IRO_LABEL) { return 1; }
     if (op == IRO_LOAD_FIELD || op == IRO_LOAD_GLOBAL || op == IRO_LOAD_LOCAL) { return 1; }
+    if (op == IRO_LOAD_GLOBAL_ADDR) { return 1; }
     if (op == IRO_MOD || op == IRO_MUL || op == IRO_NEG || op == IRO_NOT) { return 1; }
     if (op == IRO_OR || op == IRO_PANIC || op == IRO_SHL) { return 1; }
     if (op == IRO_SHR || op == IRO_SAR || op == IRO_STORE_FIELD || op == IRO_STORE_GLOBAL) { return 1; }
     if (op == IRO_STORE_LOCAL || op == IRO_SUB || op == IRO_THROW) { return 1; }
     if (op == IRO_XOR) { return 1; }
+    if (op == IRO_LOAD_LOCAL_ADDR || op == IRO_LOAD_GLOBAL_ADDR) { return 1; }   // #4026
     return 0;
   }
 
@@ -599,236 +663,189 @@ pub type EmitARMCM = class {
     var imm:  int64 := self.getInstrImmInt(idx);
 
     // --- Constants ---
+    // #4026: int64 ist ein Registerpaar.
     if op == IRO_CONST_INT {
-      self.cm_LI(CM_R4, imm);
-      self.cm_storeSlot(dest);
+      self.cm_LIroh(CM_R4, imm);
+      self.cm_LIroh(CM_R5, imm >> 32);
+      self.cm_storeA(dest);
     }
 
     // --- Integer arithmetic ---
     if op == IRO_ADD {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_ADD(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_t32(0xEB10 | CM_R4, (CM_R4 << 8) | CM_R2);   // ADDS.W
+      self.cm_t32(0xEB40 | CM_R5, (CM_R5 << 8) | CM_R3);   // ADC.W
+      self.cm_storeA(dest);
     }
     if op == IRO_SUB {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_SUB(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_t32(0xEBB0 | CM_R4, (CM_R4 << 8) | CM_R2);   // SUBS.W
+      self.cm_t32(0xEB60 | CM_R5, (CM_R5 << 8) | CM_R3);   // SBC.W
+      self.cm_storeA(dest);
     }
     if op == IRO_MUL {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_MUL(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_t32(0xFBA0 | CM_R4, (CM_R0 << 12) | (CM_R1 << 8) | CM_R2);   // UMULL r0,r1,r4,r2
+      self.cm_MUL(CM_R6, CM_R4, CM_R3);
+      self.cm_t32(0xFB00 | CM_R5, (CM_R6 << 12) | (CM_R6 << 8) | CM_R2);   // MLA r6,r5,r2,r6
+      self.cm_ADD(CM_R5, CM_R1, CM_R6);
+      self.cm_MOV(CM_R4, CM_R0);
+      self.cm_storeA(dest);
     }
-    if op == IRO_DIV {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_SDIV(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
-    }
-    if op == IRO_MOD {
-      // a%b = a - b*(a/b): SDIV r6,r4,r5; MLS r4,r5,r6,r4
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_SDIV(CM_R6, CM_R4, CM_R5);
-      self.cm_MLS(CM_R4, CM_R5, CM_R6, CM_R4);
-      self.cm_storeSlot(dest);
+    if op == IRO_DIV || op == IRO_MOD {
+      self.cm_loadAB(src1, src2);
+      self.cm_BLzu(self.sdivOff);                 // q = r4:r5, rest = r0:r1
+      if op == IRO_MOD { self.cm_MOV(CM_R4, CM_R0); self.cm_MOV(CM_R5, CM_R1); }
+      self.cm_storeA(dest);
     }
     if op == IRO_NEG {
-      self.cm_loadSlot(src1);
-      self.cm_NEG(CM_R4, CM_R4); self.cm_storeSlot(dest);
+      self.cm_loadA(src1);
+      self.cm_negPaar(CM_R4, CM_R5);
+      self.cm_storeA(dest);
     }
 
     // --- Bitwise ---
     if op == IRO_AND || op == IRO_BITAND {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_AND(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_AND(CM_R4, CM_R4, CM_R2); self.cm_AND(CM_R5, CM_R5, CM_R3); self.cm_storeA(dest);
     }
     if op == IRO_OR {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_ORR(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_ORR(CM_R4, CM_R4, CM_R2); self.cm_ORR(CM_R5, CM_R5, CM_R3); self.cm_storeA(dest);
     }
     if op == IRO_XOR {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_EOR(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+      self.cm_loadAB(src1, src2);
+      self.cm_EOR(CM_R4, CM_R4, CM_R2); self.cm_EOR(CM_R5, CM_R5, CM_R3); self.cm_storeA(dest);
     }
     if op == IRO_NOT || op == IRO_BITNOT {
-      self.cm_loadSlot(src1);
-      self.cm_MVN(CM_R4, CM_R4); self.cm_storeSlot(dest);
+      self.cm_loadA(src1);
+      self.cm_MVN(CM_R4, CM_R4); self.cm_MVN(CM_R5, CM_R5); self.cm_storeA(dest);
     }
-    if op == IRO_SHL {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_LSL(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
-    }
-    if op == IRO_SHR {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_LSR(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
-    }
-    if op == IRO_SAR {                       // #2236: arithmetisch
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_ASR(CM_R4, CM_R4, CM_R5); self.cm_storeSlot(dest);
+    if op == IRO_SHL || op == IRO_SHR || op == IRO_SAR {   // #2236: SAR arithmetisch
+      self.cm_loadA(src1);
+      self.cm_loadSlot2Weite(src2);
+      if op == IRO_SHL { self.cm_shl64(); }
+      if op == IRO_SHR { self.cm_shr64(); }
+      if op == IRO_SAR { self.cm_sar64(); }
+      self.cm_storeA(dest);
     }
 
-    // --- Comparisons: CMP r4,r5 + MOVS r4,#0 + B<inv_cond>.N +2 + MOVS r4,#1 ---
-    // #1765: Hier stand ueberall `MOVS r4, #0` ZWISCHEN dem CMP und dem
-    // bedingten Sprung. MOVS setzt in Thumb die Flags — der Vergleich war
-    // damit ueberschrieben, bevor ihn jemand las, und die Bedingung fiel
-    // immer gleich aus. `if 3 < 5` nahm den else-Zweig, jede while-Schleife
-    // lief null Mal. Jetzt wird ZUERST gesprungen und danach gesetzt.
-    if op == IRO_CMP_EQ {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xD101, dest);   // BNE.N ueberspringt die 1
+    // --- Comparisons: Flags aus dem 64-Bit-Vergleich, dann cmSetzeAusFlag ---
+    // #1765: MOVS setzt in Thumb die Flags -- zwischen Vergleich und Sprung
+    // steht deshalb nichts.
+    if op == IRO_CMP_EQ || op == IRO_CMP_NEQ {
+      self.cm_loadAB(src1, src2);
+      self.cm_EOR(CM_R6, CM_R4, CM_R2);
+      self.cm_EOR(12, CM_R5, CM_R3);
+      self.cm_t32(0xEA50 | CM_R6, (CM_R6 << 8) | 12);      // ORRS.W
+      if op == IRO_CMP_EQ { self.cmSetzeAusFlag(0xD101, dest); }   // BNE.N ueberspringt die 1
+      else { self.cmSetzeAusFlag(0xD001, dest); }                  // BEQ.N
     }
-    if op == IRO_CMP_NEQ {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xD001, dest);   // BEQ.N
+    // #2655: vorzeichenlos sind HS=2, LO=3; GT/LE/UGT/ULE ueber getauschte
+    // Operanden. cmSetzeAusFlag bekommt den UEBERSPRINGENDEN Zweig.
+    // Dieselbe Rechnung wie in xtensa.lyx, emit_arm64.lyx, riscv_linux.lyx.
+    if op == IRO_CMP_LT || op == IRO_CMP_GE || op == IRO_CMP_ULT || op == IRO_CMP_UGE {
+      self.cm_loadAB(src1, src2);
+      self.cm_cmp64(CM_R4, CM_R5, CM_R2, CM_R3);
+      if op == IRO_CMP_LT  { self.cmSetzeAusFlag(0xDA01, dest); }   // BGE.N
+      if op == IRO_CMP_GE  { self.cmSetzeAusFlag(0xDB01, dest); }   // BLT.N
+      if op == IRO_CMP_ULT { self.cmSetzeAusFlag(0xD201, dest); }   // BHS.N
+      if op == IRO_CMP_UGE { self.cmSetzeAusFlag(0xD301, dest); }   // BLO.N
     }
-    if op == IRO_CMP_LT {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xDA01, dest);   // BGE.N
-    }
-    if op == IRO_CMP_GE {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xDB01, dest);   // BLT.N
-    }
-    if op == IRO_CMP_GT {
-      // r4 > r5  entspricht  r5 < r4: Operanden im CMP tauschen
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R5, CM_R4);
-      self.cmSetzeAusFlag(0xDA01, dest);   // BGE.N
-    }
-    if op == IRO_CMP_LE {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xDC01, dest);   // BGT.N
-    }
-    // #2655: vorzeichenlose Vergleiche. Thumb fuehrt sie als eigene
-    // Bedingungen: HS=2 (>=), LO=3 (<), HI=8 (>), LS=9 (<=); cmSetzeAusFlag
-    // bekommt wie oben den UEBERSPRINGENDEN Zweig, also die Gegenbedingung.
-    // Dieselbe Rechnung wie in emit_arm64.lyx, riscv_linux.lyx und
-    // emit_lyxos.lyx -- die vier muessen uebereinstimmen.
-    if op == IRO_CMP_ULT {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xD201, dest);   // BHS.N
-    }
-    if op == IRO_CMP_UGE {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xD301, dest);   // BLO.N
-    }
-    if op == IRO_CMP_UGT {
-      // r4 > r5 vorzeichenlos entspricht r5 < r4: Operanden tauschen
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R5, CM_R4);
-      self.cmSetzeAusFlag(0xD201, dest);   // BHS.N
-    }
-    if op == IRO_CMP_ULE {
-      self.cm_loadSlot(src1); self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
-      self.cmSetzeAusFlag(0xD801, dest);   // BHI.N
+    if op == IRO_CMP_GT || op == IRO_CMP_LE || op == IRO_CMP_UGT || op == IRO_CMP_ULE {
+      self.cm_loadAB(src1, src2);
+      self.cm_cmp64(CM_R2, CM_R3, CM_R4, CM_R5);
+      if op == IRO_CMP_GT  { self.cmSetzeAusFlag(0xDA01, dest); }
+      if op == IRO_CMP_LE  { self.cmSetzeAusFlag(0xDB01, dest); }
+      if op == IRO_CMP_UGT { self.cmSetzeAusFlag(0xD201, dest); }
+      if op == IRO_CMP_ULE { self.cmSetzeAusFlag(0xD301, dest); }
     }
 
     // --- Memory: locals / globals ---
     if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL {
-      self.cm_loadSlot(src1); self.cm_storeSlot(dest);
+      self.cm_loadA(src1); self.cm_storeA(dest);
+    }
+    if op == IRO_LOAD_LOCAL_ADDR {
+      self.cm_LIroh(12, self.spSlotOff(src1));
+      self.cm_ADD(CM_R4, 13, 12);
+      self.cm_storeSlot(dest);
+    }
+    // #4021: Adresse einer Modulvariablen-Zelle (Struct in einer Region, `@g`).
+    if op == IRO_LOAD_GLOBAL_ADDR {
+      self.cm_LI(CM_R4, cmZelle(src1));
+      self.cm_storeSlot(dest);
     }
     // #1765: src1 bzw. das DEST-Feld tragen einen globalIdx, KEINE Adresse.
-    // arm-cm lud ihn als Zahl und griff darauf zu — der Zugriff auf die erste
-    // globale Variable ging also auf Adresse 0, was auf einem Cortex-M im
-    // Stillstand endet. Jetzt zeigt die Rechnung in den RAM-Bereich.
-    //
-    // Beim Schreiben steht der Index im DEST-Feld, nicht in src2: ir_lower
-    // erzeugt STORE_GLOBAL als (dest = gIdx, src1 = Wert, src2 = -1). Aus src2
-    // gelesen wurde -1, geschrieben also vier Byte VOR den Bereich.
+    // Beim Schreiben steht der Index im DEST-Feld: ir_lower erzeugt
+    // STORE_GLOBAL als (dest = gIdx, src1 = Wert, src2 = -1).
     if op == IRO_LOAD_GLOBAL {
-      // #2239: Anfangswert passte nicht in ein Wort und es wurde noch nicht
-      // geschrieben → Debug-Halt wie bei IRO_PANIC statt eines still
-      // gekuerzten Werts.
-      var lMerk: int64 := _irWort32MerkerFuer(self.wort32Merker, src1);
-      if lMerk >= 0 {
-        self.cm_LI(CM_R6, CM_GLOBALS_BASE + lMerk * 4);
-        self.cm_LDR_pos(CM_R4, CM_R6, 0);
-        self.cm_CMP0(CM_R4);
-        self.cm_e16(0xD100);       // BNE +0 → ueberspringt das folgende BKPT
-        self.cm_e16(0xBE00);       // bkpt #0
-      }
-      self.cm_LI(CM_R6, CM_GLOBALS_BASE + src1 * 4);
-      self.cm_LDR_pos(CM_R4, CM_R6, 0); self.cm_storeSlot(dest);
+      self.cm_LI(CM_R6, cmZelle(src1));
+      self.cm_LDR_pos(CM_R4, CM_R6, 0); self.cm_LDR_pos(CM_R5, CM_R6, 4);
+      self.cm_storeA(dest);
     }
     if op == IRO_STORE_GLOBAL {
-      self.cm_LI(CM_R6, CM_GLOBALS_BASE + dest * 4);
-      self.cm_loadSlot(src1);
-      self.cm_STR_pos(CM_R4, CM_R6, 0);
-      var sMerk: int64 := _irWort32MerkerFuer(self.wort32Merker, dest);
-      if sMerk >= 0 {              // #2239: ab jetzt ist der Wert gueltig
-        self.cm_LI(CM_R6, CM_GLOBALS_BASE + sMerk * 4);
-        self.cm_LI(CM_R4, 1);
-        self.cm_STR_pos(CM_R4, CM_R6, 0);
-      }
+      self.cm_loadA(src1);
+      self.cm_LI(CM_R6, cmZelle(dest));
+      self.cm_STR_pos(CM_R4, CM_R6, 0); self.cm_STR_pos(CM_R5, CM_R6, 4);
     }
 
     // --- Struct field access ---
     // #2147: imm = Breite | (vorzeichenbehaftet << 8) — wie emitLoadFieldArt
-    // in emit_arm64.lyx. Bis 1.2.16C immer ein ganzes Wort.
+    // in emit_arm64.lyx.
     if op == IRO_LOAD_FIELD {
       self.cm_loadSlot(src1);
+      var cfOff: int64 := self.cm_feldAdr(src2);
       var cfW: int64 := imm & 255;
       var cfVz: int64 := (imm >> 8) & 1;
-      if cfW == 1 && cfVz == 0 { self.cm_LDRB(CM_R4, CM_R4, src2); }
-      else if cfW == 2 && cfVz == 0 { self.cm_LDRH(CM_R4, CM_R4, src2); }
-      else if cfW == 1 { self.cm_t32(0xF990 | CM_R4, (CM_R4 << 12) | (src2 & 0xFFF)); }   // LDRSB.W
-      else if cfW == 2 { self.cm_t32(0xF9B0 | CM_R4, (CM_R4 << 12) | (src2 & 0xFFF)); }   // LDRSH.W
-      else { self.cm_LDR_pos(CM_R4, CM_R4, src2); }
-      self.cm_storeSlot(dest);
+      if cfW == 1 || cfW == 2 || cfW == 4 {
+        if cfW == 4 { self.cm_LDR_pos(CM_R4, CM_R6, cfOff); }
+        else if cfVz == 0 && cfW == 1 { self.cm_LDRB(CM_R4, CM_R6, cfOff); }
+        else if cfVz == 0 { self.cm_LDRH(CM_R4, CM_R6, cfOff); }
+        else if cfW == 1 { self.cm_t32(0xF990 | CM_R6, (CM_R4 << 12) | (cfOff & 0xFFF)); }   // LDRSB.W
+        else { self.cm_t32(0xF9B0 | CM_R6, (CM_R4 << 12) | (cfOff & 0xFFF)); }               // LDRSH.W
+        if cfVz != 0 { self.cm_SHI(CM_R5, CM_R4, 2, 31); self.cm_storeA(dest); }
+        else { self.cm_storeSlot(dest); }
+      } else {
+        self.cm_LDR_pos(CM_R4, CM_R6, cfOff);
+        self.cm_LDR_pos(CM_R5, CM_R6, cfOff + 4);
+        self.cm_storeA(dest);
+      }
     }
-    // #1765: Beim Schreiben steht der Feld-Offset im DEST-Feld, nicht in imm —
-    // dieselbe Verwechslung wie auf riscv (#1767), wo jedes Feld auf Offset 0
-    // landete und das zweite das erste ueberschrieb.
+    // #1765: Beim Schreiben steht der Feld-Offset im DEST-Feld, nicht in imm.
     if op == IRO_STORE_FIELD {
       self.cm_loadSlot(src2);                // r4 = base ptr
-      self.cm_MOV(CM_R6, CM_R4);             // r6 = base
-      self.cm_loadSlot(src1);                // r4 = value
+      var csOff: int64 := self.cm_feldAdr(dest);
+      self.cm_loadA(src1);                   // Wert
       var csW: int64 := imm & 255;          // #2147
-      if csW == 1 { self.cm_STRB(CM_R4, CM_R6, dest); }
-      else if csW == 2 { self.cm_STRH(CM_R4, CM_R6, dest); }
-      else { self.cm_STR_pos(CM_R4, CM_R6, dest); }   // dest = Feld-Offset in Byte
+      if csW == 1 { self.cm_STRB(CM_R4, CM_R6, csOff); }
+      else if csW == 2 { self.cm_STRH(CM_R4, CM_R6, csOff); }
+      else if csW == 4 { self.cm_STR_pos(CM_R4, CM_R6, csOff); }
+      else { self.cm_STR_pos(CM_R4, CM_R6, csOff); self.cm_STR_pos(CM_R5, CM_R6, csOff + 4); }
     }
 
-    // --- Function calls (AAPCS: r0-r3 args) ---
+    // --- Function calls ---
     if op == IRO_CALL {
       // #1765: Die Argumente liegen im reservierten Block ab src2 (argBase),
-      // nicht in den Slots 0..N-1 — die gehoeren den Locals des Aufrufers.
-      // arm-cm las sie bis hierher aus Slot 0 und uebergab damit irgendeinen
-      // fremden Wert; arm64, lyxos und riscv rechnen laengst ab argBase.
+      // nicht in den Slots 0..N-1.
+      // #4026: ALLE Argumente gehen als Acht-Byte-Plaetze ueber den Stapel --
+      // beide Seiten erzeugt dieses Backend selbst (kein FFI auf blankem
+      // Metall). Der Platz wird VORHER am Stueck reserviert; solange er liegt,
+      // verschiebt er den Abstand zu den eigenen Slots (spExtra).
       var argCount: int64 := imm;
       var argBase:  int64 := src2;
       if argBase < 0 { argBase := 0; }
-      // #1765: Ab dem FUENFTEN Argument geht es nach AAPCS ueber den Stapel.
-      // Bis hierher fielen diese Argumente still weg (`while ai < 4`) — genau
-      // die Sorte Fehler, die auf lyxos #1761 war: die Funktion rechnete mit
-      // dem letzten Registerwert weiter.
-      //
-      // Der Platz wird VORHER am Stueck reserviert statt einzeln gepusht:
-      // solange er liegt, verschiebt er den Abstand zu den eigenen Slots, und
-      // dieser Versatz steht so an einer einzigen Stelle (spExtra).
-      var nStack: int64 := 0;
-      if argCount > 4 { nStack := argCount - 4; }
-      var stackBytes: int64 := nStack * 4;
-      if (stackBytes % 8) != 0 { stackBytes := stackBytes + 4; }   // 8-Byte-Ausrichtung
+      var stackBytes: int64 := argCount * 8;
+      if stackBytes > 4000 { self.cm_voll("mehr als 500 Argumente"c); }
       if stackBytes > 0 {
         self.cm_SUB_sp(stackBytes);
         self.spExtra := stackBytes;
-        var si: int64 := 4;
+        var si: int64 := 0;
         while si < argCount {
-          self.cm_loadSlot(argBase + si);
-          self.cm_STR_sp(CM_R4, (si - 4) * 4);
+          self.cm_loadA(argBase + si);
+          self.cm_STR_sp(CM_R4, si * 8);
+          self.cm_STR_sp(CM_R5, si * 8 + 4);
           si := si + 1;
         }
-      }
-      var ai: int64 := 0;
-      while ai < argCount && ai < 4 {
-        self.cm_loadSlot(argBase + ai);
-        self.cm_MOV(CM_R0 + ai, CM_R4);
-        ai := ai + 1;
       }
       var patchOff: int64 := self.codeLen;
       self.cm_t32(0xF000, 0xD000);   // BL placeholder
@@ -838,7 +855,8 @@ pub type EmitARMCM = class {
         self.spExtra := 0;
       }
       self.cm_MOV(CM_R4, CM_R0);
-      self.cm_storeSlot(dest);
+      self.cm_MOV(CM_R5, CM_R1);
+      self.cm_storeA(dest);
     }
     if op == IRO_CALL_BUILTIN {
       self.emitBuiltinCall(imm, src1, dest);
@@ -850,19 +868,13 @@ pub type EmitARMCM = class {
       self.cm_t32(0xF000, 0x9000);   // B.W placeholder (T4)
       self.addPatch(patchOff, imm, CM_PATCH_B);
     }
-    if op == IRO_BR_TRUE {
-      self.cm_loadSlot(src1);
-      self.cm_CMP0(CM_R4);            // CMP r4, #0
+    if op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+      self.cm_loadA(src1);
+      self.cm_t32(0xEA50 | CM_R4, (CM_R6 << 8) | CM_R5);   // ORRS.W r6, r4, r5
       var patchOff: int64 := self.codeLen;
-      self.cm_t32(0xF000, 0x8000);   // BNE.W T3 placeholder (cond=1)
-      self.addPatch(patchOff, imm, CM_PATCH_BNE);
-    }
-    if op == IRO_BR_FALSE {
-      self.cm_loadSlot(src1);
-      self.cm_CMP0(CM_R4);            // CMP r4, #0
-      var patchOff: int64 := self.codeLen;
-      self.cm_t32(0xF000, 0x8000);   // BEQ.W T3 placeholder (cond=0)
-      self.addPatch(patchOff, imm, CM_PATCH_BEQ);
+      self.cm_t32(0xF000, 0x8000);   // B<cond>.W T3 placeholder
+      if op == IRO_BR_TRUE { self.addPatch(patchOff, imm, CM_PATCH_BNE); }
+      else { self.addPatch(patchOff, imm, CM_PATCH_BEQ); }
     }
     if op == IRO_LABEL {
       if imm >= 8192 { self.cm_voll("mehr als 8192 Sprungmarken"c); }
@@ -870,11 +882,7 @@ pub type EmitARMCM = class {
     }
 
     // --- Speicherbeschaffung ---
-    // #1783: Hier stand ein Stummel, der 0 lieferte — ohne ein Wort. Wer
-    // `alloc` oder `new` benutzte, bekam einen Nullzeiger und schrieb darauf;
-    // auf einem Cortex-M endet das im Stillstand, und die Ursache liegt dann
-    // weit weg von der Zeile, die sie verursacht hat. Genau so ist
-    // std/io.PrintInt hier ausgefallen: es holt sich 32 Byte vom Heap.
+    // #1783: Hier stand ein Stummel, der 0 lieferte — ohne ein Wort.
     //
     // Ein freistehendes Ziel hat keinen Allokator. Das ist kein Versehen,
     // sondern die Eigenschaft der Plattform — also wird es benannt, statt
@@ -890,11 +898,12 @@ pub type EmitARMCM = class {
     }
     if op == IRO_FREE { }   // no-op for bare-metal
 
-    // --- Type conversions: copy only (no FP hardware used) ---
-    // #2160: wie ITOF/FTOI hier — dieses Ziel rechnet Gleitkomma nicht
-    // (keine FPU-Befehle im Backend), der Wert wird durchgereicht.
+    // --- Type conversions ---
+    // #4026: Bis hierher wurde der Slot durchgereicht -- `x as int64` lieferte
+    // das Bitmuster statt der Zahl. Dieses Backend rechnet kein Gleitkomma.
     if op == IRO_F64_ZU_F32 || op == IRO_F32_ZU_F64 || op == IRO_ITOF || op == IRO_FTOI {
-      self.cm_loadSlot(src1); self.cm_storeSlot(dest);
+      EPrintStrLn("error: arm-cm: Umwandlung von/nach f64 oder f32 gibt es ohne Gleitkommabackend nicht (#4026)."c);
+      exit(1);
     }
 
     // --- WSP-05: Inline-Assembly (imm = arch-Mnemonic-Id aus ir_lower Thumb-2-Tabelle).
@@ -965,8 +974,8 @@ pub type EmitARMCM = class {
     // dasselbe wie bei IRO_PANIC. BNE ueberspringt ihn (T1-Sprungweite in
     // Zweibyte-Schritten: 1 Befehl = imm8 0).
     if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
-      self.cm_loadSlot(src1);
-      self.cm_CMP0(CM_R4);
+      self.cm_loadA(src1);
+      self.cm_t32(0xEA50 | CM_R4, (CM_R6 << 8) | CM_R5);   // ORRS.W r6, r4, r5
       self.cm_e16(0xD100);       // BNE +0 → ueberspringt das folgende BKPT
       self.cm_e16(0xBE00);       // bkpt #0
     }
@@ -974,9 +983,8 @@ pub type EmitARMCM = class {
     // ASSERT_BOUNDS: src1 = Index, src2 = Laenge; vorzeichenlos verglichen
     // (BLO), damit ein negativer Index als sehr grosse Zahl auffaellt.
     if op == IRO_ASSERT_BOUNDS {
-      self.cm_loadSlot(src1);
-      self.cm_loadSlot2(src2);
-      self.cm_CMP(CM_R4, CM_R5);
+      self.cm_loadAB(src1, src2);
+      self.cm_cmp64(CM_R4, CM_R5, CM_R2, CM_R3);
       self.cm_e16(0xD300);       // BLO +0 → Index < Laenge: ueberspringen
       self.cm_e16(0xBE00);       // bkpt #0
     }
@@ -1029,14 +1037,39 @@ pub type EmitARMCM = class {
     var sBase: int64 := argBase;
     if (sBase < 0) { sBase := 0; }
     if (id == 200 || id == 208 || id == 201 || id == 202) {
-      // peek8/16/32/64 — Adresse aus Slot 0. Cortex-M ist 32-bittig; peek64
-      // liest darum das untere Wort und wird als solches gemeldet, wenn es
-      // jemand braucht.
+      // peek8/16/32/64 — Adresse aus Slot 0. peek8/16 erweitern mit Null,
+      // peek32 mit dem Vorzeichen (#2300, wie emit_arm64), peek64 liest beide
+      // Woerter (#4026).
       self.cm_loadSlot(sBase);                  // r4 = Adresse
       if (id == 200) { self.cm_LDRB(CM_R4, CM_R4, 0); }
       if (id == 208) { self.cm_LDRH(CM_R4, CM_R4, 0); }
-      if (id == 201 || id == 202) { self.cm_LDR_pos(CM_R4, CM_R4, 0); }
+      if (id == 201) {
+        self.cm_LDR_pos(CM_R4, CM_R4, 0);
+        self.cm_SHI(CM_R5, CM_R4, 2, 31);
+        self.cm_storeA(dest);
+        return;
+      }
+      if (id == 202) {
+        self.cm_LDR_pos(CM_R5, CM_R4, 4);
+        self.cm_LDR_pos(CM_R4, CM_R4, 0);
+        self.cm_storeA(dest);
+        return;
+      }
       self.cm_storeSlot(dest);
+      return;
+    }
+    // #4028: Semihosting mit Parameterblock (nur die MC/DC-Laufzeit): r0 = Operation,
+    // r1 = Block, Ergebnis in r0.
+    if (id == 872) {
+      self.cm_loadSlot(sBase);      self.cm_MOV(CM_R0, CM_R4);
+      self.cm_loadSlot(sBase + 1);  self.cm_MOV(CM_R1, CM_R4);
+      self.cm_e16(0xBEAB);                                    // BKPT 0xAB
+      // #4026: int64 -- ein Fehlerwert -1 braucht das Vorzeichen auch oben.
+      self.cm_MOV(CM_R4, CM_R0);
+      self.cm_MOV(CM_R5, CM_R0);
+      self.cm_LI(CM_R6, 31);
+      self.cm_ASR(CM_R5, CM_R5, CM_R6);
+      self.cm_storeA(dest);
       return;
     }
     if (id == 15) {
@@ -1108,10 +1141,11 @@ pub type EmitARMCM = class {
     if (id == 203 || id == 209 || id == 204 || id == 205) {
       // poke8/16/32/64 — Adresse aus Slot 0, Wert aus Slot 1.
       self.cm_loadSlot(sBase);                  // r4 = Adresse
-      self.cm_loadSlot2(sBase + 1);             // r5 = Wert
-      if (id == 203) { self.cm_STRB(CM_R5, CM_R4, 0); }
-      if (id == 209) { self.cm_STRH(CM_R5, CM_R4, 0); }
-      if (id == 204 || id == 205) { self.cm_STR_pos(CM_R5, CM_R4, 0); }
+      self.cm_loadB(sBase + 1);                 // r2:r3 = Wert
+      if (id == 203) { self.cm_STRB(CM_R2, CM_R4, 0); }
+      if (id == 209) { self.cm_STRH(CM_R2, CM_R4, 0); }
+      if (id == 204 || id == 205) { self.cm_STR_pos(CM_R2, CM_R4, 0); }
+      if (id == 205) { self.cm_STR_pos(CM_R3, CM_R4, 4); }   // #4026
       self.cm_MOVS_imm(CM_R4, 0);
       self.cm_storeSlot(dest);
       return;
@@ -1150,12 +1184,12 @@ pub type EmitARMCM = class {
       return;
     }
     if (id == 2) {
-      // PrintInt(n): Ziffern in einen Stapelpuffer, dann zeichenweise
-      // ausgeben. Der Puffer lebt nur waehrend des Aufrufs — das genuegt hier,
-      // weil die Ausgabe im selben Aufruf passiert. Genau darin unterscheidet
-      // sich der Fall von IntToStr, das einen Zeiger ZURUECKGIBT (#1744).
-      self.cm_loadSlot(sBase);                  // r4 = Zahl
-      self.emitSemihostInt();
+      // PrintInt(n): Ziffern in einen Stapelpuffer (Hilfsroutine). Der Puffer
+      // lebt nur waehrend des Aufrufs — das genuegt hier, weil die Ausgabe im
+      // selben Aufruf passiert. Genau darin unterscheidet sich der Fall von
+      // IntToStr, das einen Zeiger ZURUECKGIBT (#1744).
+      self.cm_loadA(sBase);                     // r4:r5 = Zahl
+      self.cm_BLzu(self.printIntOff);
       self.cm_MOVS_imm(CM_R4, 0);
       self.cm_storeSlot(dest);
       return;
@@ -1178,90 +1212,272 @@ pub type EmitARMCM = class {
     self._builtinUnsupportedCM(id);
   }
 
-  // #2228: Bit-Rechenwerke (#2190, #2177) auf Cortex-M4.
-  //
-  // DARSTELLUNG: dieses Backend haelt jeden int64-Wert als EIN 32-Bit-Wort
-  // im Slot (cm_loadSlot/cm_storeSlot, LDR/STR). Vergleiche (CMP + BGE/BLT),
-  // SDIV und PrintInt lesen das Wort vorzeichenbehaftet; der dargestellte
-  // int64-Wert ist die Vorzeichenerweiterung des Wortes. Gerechnet wird unter
-  // genau dieser Annahme — fuer jeden Wert in [-2^31, 2^31) ist das Ergebnis
-  // dasselbe wie auf x86:
-  //
-  //   popcount(x) = popcount32(w) + (w < 0 ? 32 : 0)       SWAR + MUL
-  //   clz(x)      = clz32(w) + (w >= 0 ? 32 : 0)           CLZ (clz(0) == 64)
-  //   ctz(x)      = ctz32(w) + (w == 0 ? 32 : 0)           RBIT + CLZ
-  //   rotl32/rotr32: NEG + ROR bzw. ROR. Das Ergebniswort sind exakt die
-  //     unteren 32 Bit des x86-Ergebnisses; ein Ergebnis >= 2^31 liest dieses
-  //     Ziel — wie jede solche Konstante — als negativ.
-  //
-  // bswap64, rotl und rotr (64 Bit) haben KEIN darstellbares Ergebnis: die
-  // unteren 32 Bit des Ergebnisses kaemen aus dem oberen Wort, das es hier
-  // nicht gibt. Laut abgewiesen statt still auf 32 Bit gerechnet (REV und
-  // ROR waeren da — sie lieferten nur das Falsche).
-  //
+  // #2228/#4026: Bit-Rechenwerke (#2190, #2177) auf Cortex-M4 ueber beide
+  // Haelften. rotl32/rotr32 liefern das Ergebnis mit Null erweitert, wie x86.
   // Dieselbe Rechnung steht in xtensa.lyx (xt_emitBitBuiltin) — die beiden
   // muessen uebereinstimmen.
+  fn cm_popcount32() {                        // r4 = popcount(r4); aendert r5, r6
+    self.cm_SHI(CM_R5, CM_R4, 1, 1);
+    self.cm_LIroh(CM_R6, 0x55555555);
+    self.cm_AND(CM_R5, CM_R5, CM_R6);
+    self.cm_SUB(CM_R4, CM_R4, CM_R5);
+    self.cm_LIroh(CM_R6, 0x33333333);
+    self.cm_SHI(CM_R5, CM_R4, 1, 2);
+    self.cm_AND(CM_R5, CM_R5, CM_R6);
+    self.cm_AND(CM_R4, CM_R4, CM_R6);
+    self.cm_ADD(CM_R4, CM_R4, CM_R5);
+    self.cm_SHI(CM_R5, CM_R4, 1, 4);
+    self.cm_ADD(CM_R4, CM_R4, CM_R5);
+    self.cm_LIroh(CM_R6, 0x0F0F0F0F);
+    self.cm_AND(CM_R4, CM_R4, CM_R6);
+    self.cm_LIroh(CM_R6, 0x01010101);
+    self.cm_MUL(CM_R4, CM_R4, CM_R6);         // Bytesummen im obersten Byte
+    self.cm_SHI(CM_R4, CM_R4, 1, 24);
+  }
+
   fn cm_emitBitBuiltin(id: int64, sBase: int64, dest: int64) {
-    if (id == 258 || id == 259 || id == 260) {
-      EPrintStr("error: arm-cm: "c);
-      if (id == 258) { EPrintStr("bswap64"c); }
-      if (id == 259) { EPrintStr("rotl"c); }
-      if (id == 260) { EPrintStr("rotr"c); }
-      EPrintStrLn(" braucht 64 Bit -- dieses Ziel haelt int64 als ein 32-Bit-Wort (#2228)."c);
-      EPrintStrLn("  Die unteren 32 Bit des Ergebnisses kaemen aus dem oberen Wort, das es"c);
-      EPrintStrLn("  hier nicht gibt; ein Ergebnis auf 32 Bit waere still falsch."c);
-      EPrintStrLn("  Fuer 32-Bit-Woerter: rotl32/rotr32."c);
-      exit(1);
+    if (id == 255) {
+      self.cm_loadA(sBase);
+      self.cm_popcount32();
+      self.cm_MOV(CM_R0, CM_R4);
+      self.cm_MOV(CM_R4, CM_R5);              // popcount32 hat r5 verbraucht
+      self.cm_loadSlot(sBase);
+      self.cm_slotWort(CM_R4, self.spSlotOff(sBase) + 4, 0);
+      self.cm_popcount32();
+      self.cm_ADD(CM_R4, CM_R4, CM_R0);
+      self.cm_storeSlot(dest);
+      return;
     }
-    self.cm_loadSlot(sBase);                    // r4 = w
+    if (id == 256 || id == 257) {
+      self.cm_loadA(sBase);
+      // clz: erst oben, dann unten; ctz: umgekehrt ueber RBIT.
+      if (id == 256) { self.cm_CLZ(CM_R6, CM_R5); self.cm_CLZ(CM_R2, CM_R4); }
+      else {
+        self.cm_RBIT(CM_R6, CM_R4); self.cm_CLZ(CM_R6, CM_R6);
+        self.cm_RBIT(CM_R2, CM_R5); self.cm_CLZ(CM_R2, CM_R2);
+      }
+      self.cm_SHI(CM_R3, CM_R6, 1, 5);        // 1 genau bei 32 (erste Haelfte leer)
+      self.cm_MUL(CM_R2, CM_R2, CM_R3);
+      self.cm_ADD(CM_R4, CM_R6, CM_R2);
+      self.cm_storeSlot(dest);
+      return;
+    }
+    if (id == 258) {
+      self.cm_loadA(sBase);
+      self.cm_REV(CM_R0, CM_R5);
+      self.cm_REV(CM_R5, CM_R4);
+      self.cm_MOV(CM_R4, CM_R0);
+      self.cm_storeA(dest);
+      return;
+    }
     if (id == 261 || id == 262) {
+      self.cm_loadSlot(sBase);                  // r4 = w
       self.cm_loadSlot2(sBase + 1);             // r5 = Weite
       if (id == 261) { self.cm_NEG(CM_R5, CM_R5); }   // links um n = rechts um -n (mod 32)
       self.cm_ROR(CM_R4, CM_R4, CM_R5);
       self.cm_storeSlot(dest);
       return;
     }
-    if (id == 255) {
-      self.cm_MOV(CM_R0, CM_R4);                // r0 = w (fuer das Vorzeichen)
-      self.cm_SHI(CM_R5, CM_R4, 1, 1);
-      self.cm_LI(CM_R6, 0x55555555);
-      self.cm_AND(CM_R5, CM_R5, CM_R6);
-      self.cm_SUB(CM_R4, CM_R4, CM_R5);
-      self.cm_LI(CM_R6, 0x33333333);
-      self.cm_SHI(CM_R5, CM_R4, 1, 2);
-      self.cm_AND(CM_R5, CM_R5, CM_R6);
-      self.cm_AND(CM_R4, CM_R4, CM_R6);
-      self.cm_ADD(CM_R4, CM_R4, CM_R5);
-      self.cm_SHI(CM_R5, CM_R4, 1, 4);
-      self.cm_ADD(CM_R4, CM_R4, CM_R5);
-      self.cm_LI(CM_R6, 0x0F0F0F0F);
-      self.cm_AND(CM_R4, CM_R4, CM_R6);
-      self.cm_LI(CM_R6, 0x01010101);
-      self.cm_MUL(CM_R4, CM_R4, CM_R6);         // Bytesummen im obersten Byte
-      self.cm_SHI(CM_R4, CM_R4, 1, 24);
-      self.cm_SHI(CM_R5, CM_R0, 2, 31);         // -1 bei w < 0, sonst 0
-      self.cm_LI(CM_R6, 32);
-      self.cm_AND(CM_R5, CM_R5, CM_R6);
-      self.cm_ADD(CM_R4, CM_R4, CM_R5);
-      self.cm_storeSlot(dest);
-      return;
-    }
-    if (id == 256) {
-      self.cm_CLZ(CM_R5, CM_R4);                // clz32, 32 bei w == 0
-      self.cm_MVN(CM_R6, CM_R4);
-      self.cm_SHI(CM_R6, CM_R6, 1, 31);         // 1 bei w >= 0
-      self.cm_SHI(CM_R6, CM_R6, 0, 5);          // 32 bei w >= 0
-      self.cm_ADD(CM_R4, CM_R5, CM_R6);
-      self.cm_storeSlot(dest);
-      return;
-    }
-    // id == 257: ctz32 = CLZ(RBIT w); 32 genau bei w == 0, dann 64.
-    self.cm_RBIT(CM_R5, CM_R4);
-    self.cm_CLZ(CM_R5, CM_R5);
-    self.cm_LI(CM_R6, 32);
-    self.cm_AND(CM_R6, CM_R5, CM_R6);
-    self.cm_ADD(CM_R4, CM_R5, CM_R6);
-    self.cm_storeSlot(dest);
+    // 259 rotl / 260 rotr (64 Bit): (x << n) | (x >>> -n), Weiten mod 64.
+    self.cm_loadA(sBase);
+    self.cm_loadSlot2Weite(sBase + 1);
+    if (id == 260) { self.cm_NEG(CM_R2, CM_R2); }
+    self.cm_shl64();
+    self.cm_MOV(CM_R0, CM_R4);
+    self.cm_MOV(CM_R1, CM_R5);
+    self.cm_loadA(sBase);
+    self.cm_loadSlot2Weite(sBase + 1);
+    if (id == 259) { self.cm_NEG(CM_R2, CM_R2); }
+    self.cm_shr64();
+    self.cm_ORR(CM_R4, CM_R4, CM_R0);
+    self.cm_ORR(CM_R5, CM_R5, CM_R1);
+    self.cm_storeA(dest);
+  }
+
+  // ------------------------------------------------------------------
+  // #4026: 64-Bit-Bausteine
+  // ------------------------------------------------------------------
+  fn cm_REV(rd: int64, rm: int64) { self.cm_t32(0xFA90 | rm, 0xF080 | (rd << 8) | rm); }
+
+  // Schiebeweite nach r2.
+  fn cm_loadSlot2Weite(s: int64) { self.cm_slotWort(CM_R2, self.spSlotOff(s), 0); }
+
+  // Flags von (alo:ahi) - (blo:bhi); aendert r6.
+  fn cm_cmp64(alo: int64, ahi: int64, blo: int64, bhi: int64) {
+    self.cm_t32(0xEBB0 | alo, (CM_R6 << 8) | blo);   // SUBS.W r6, alo, blo
+    self.cm_t32(0xEB70 | ahi, (CM_R6 << 8) | bhi);   // SBCS.W r6, ahi, bhi
+  }
+
+  // (lo:hi) := 0 - (lo:hi); aendert r12.
+  fn cm_negPaar(lo: int64, hi: int64) {
+    self.cm_MOVW(12, 0);
+    self.cm_NEG(lo, lo);                          // NEGS setzt das Borgen
+    self.cm_t32(0xEB60 | 12, (hi << 8) | hi);     // SBC.W hi, r12, hi
+  }
+
+  // Schieben eines Paars r4:r5 um r2 (mod 64, wie x86). Registerweiten ab 32
+  // liefern bei LSL/LSR 0 -- das traegt SHL und SHR ohne Sprung. Aendert r2,
+  // r6, r12.
+  fn cm_weiteHilf() {
+    self.cm_t32(0xF000 | CM_R2, (CM_R2 << 8) | 63);        // AND.W r2, r2, #63
+    self.cm_t32(0xF1C0 | CM_R2, (CM_R6 << 8) | 32);        // RSB.W r6, r2, #32
+  }
+  fn cm_shl64() {
+    self.cm_weiteHilf();
+    self.cm_LSL(CM_R5, CM_R5, CM_R2);
+    self.cm_LSR(12, CM_R4, CM_R6);
+    self.cm_ORR(CM_R5, CM_R5, 12);
+    self.cm_t32(0xF1A0 | CM_R2, (CM_R6 << 8) | 32);        // SUB.W r6, r2, #32
+    self.cm_LSL(12, CM_R4, CM_R6);
+    self.cm_ORR(CM_R5, CM_R5, 12);
+    self.cm_LSL(CM_R4, CM_R4, CM_R2);
+  }
+  fn cm_shr64() {
+    self.cm_weiteHilf();
+    self.cm_LSR(CM_R4, CM_R4, CM_R2);
+    self.cm_LSL(12, CM_R5, CM_R6);
+    self.cm_ORR(CM_R4, CM_R4, 12);
+    self.cm_t32(0xF1A0 | CM_R2, (CM_R6 << 8) | 32);        // SUB.W r6, r2, #32
+    self.cm_LSR(12, CM_R5, CM_R6);
+    self.cm_ORR(CM_R4, CM_R4, 12);
+    self.cm_LSR(CM_R5, CM_R5, CM_R2);
+  }
+  // ASR fuellt bei Weiten ab 32 mit dem Vorzeichen -- hier braucht es zwei Wege.
+  fn cm_sar64() {
+    self.cm_weiteHilf();
+    self.cm_t32(0xF1B0 | CM_R2, 0x0F20);                   // CMP.W r2, #32
+    var bGross: int64 := self.codeLen; self.cm_e16(0);     // BHS
+    self.cm_LSR(CM_R4, CM_R4, CM_R2);
+    self.cm_LSL(12, CM_R5, CM_R6);
+    self.cm_ORR(CM_R4, CM_R4, 12);
+    self.cm_ASR(CM_R5, CM_R5, CM_R2);
+    var bEnde: int64 := self.codeLen; self.cm_e16(0);      // B
+    var lGross: int64 := self.codeLen;
+    self.cm_t32(0xF1A0 | CM_R2, (CM_R6 << 8) | 32);
+    self.cm_ASR(CM_R4, CM_R5, CM_R6);
+    self.cm_SHI(CM_R5, CM_R5, 2, 31);
+    self.cm_bedingt(bGross, 0xD200, lGross);
+    self.cm_weit(bEnde, self.codeLen);
+  }
+
+  // 16-Bit-Spruenge nachtragen (B<cond> +-256 Byte, B +-2 KB).
+  fn cm_bedingt(off: int64, op: int64, ziel: int64) {
+    self.cm_poke16at(off, op | (((ziel - (off + 4)) / 2) & 0xFF));
+  }
+  fn cm_weit(off: int64, ziel: int64) {
+    self.cm_poke16at(off, 0xE000 | (((ziel - (off + 4)) / 2) & 0x7FF));
+  }
+
+  // BL auf eine Hilfsroutine an bekanntem Code-Offset.
+  fn cm_BLzu(ziel: int64) {
+    var enc: int64 := self.cm_buildBL(ziel - (self.codeLen + 4));
+    self.cm_t32((enc >> 16) & 0xFFFF, enc & 0xFFFF);
+  }
+
+  // Ohne Vorzeichen: r4:r5 / r2:r3 -> Quotient r4:r5, Rest r0:r1. Schiebe- und
+  // Abziehverfahren, 64 Schritte. Aendert r6, r12; r7 bleibt (PUSH/POP). Gilt
+  // fuer Teiler bis 2^63 (mehr kommt hier nicht an).
+  fn cm_emitUDiv() {
+    self.udivOff := self.codeLen;
+    self.cm_PUSH_r7_lr();
+    self.cm_MOVS_imm(CM_R0, 0);
+    self.cm_MOVS_imm(CM_R1, 0);
+    self.cm_MOVW(12, 64);
+    var oben: int64 := self.codeLen;
+    self.cm_e16(0x1924);                                   // ADDS r4, r4, r4
+    self.cm_e16(0x416D);                                   // ADCS r5, r5
+    self.cm_e16(0x4140);                                   // ADCS r0, r0
+    self.cm_e16(0x4149);                                   // ADCS r1, r1
+    self.cm_t32(0xEBB0 | CM_R0, (CM_R7 << 8) | CM_R2);     // SUBS.W r7, r0, r2
+    self.cm_t32(0xEB70 | CM_R1, (CM_LR << 8) | CM_R3);     // SBCS.W lr, r1, r3
+    var bKlein: int64 := self.codeLen; self.cm_e16(0);     // BLO
+    self.cm_MOV(CM_R0, CM_R7);
+    self.cm_MOV(CM_R1, CM_LR);
+    self.cm_e16(0x3401);                                   // ADDS r4, #1
+    self.cm_bedingt(bKlein, 0xD300, self.codeLen);
+    self.cm_t32(0xF1BC, 0x0C01);                           // SUBS.W r12, r12, #1
+    self.cm_bedingt(self.codeLen, 0xD100, oben);           // BNE oben
+    self.codeLen := self.codeLen + 2;
+    self.cm_POP_r7_pc();
+  }
+
+  // Mit Vorzeichen: Betraege teilen, dann Vorzeichen setzen. Der Rest folgt
+  // dem Dividenden (wie x86 und xt_emitDivHelper).
+  fn cm_emitSDiv() {
+    self.sdivOff := self.codeLen;
+    self.cm_PUSH_r7_lr();
+    self.cm_MOVS_imm(CM_R6, 0);
+    self.cm_CMP0(CM_R5);
+    var bA: int64 := self.codeLen; self.cm_e16(0);         // BGE
+    self.cm_negPaar(CM_R4, CM_R5);
+    self.cm_MOVS_imm(CM_R6, 3);
+    self.cm_bedingt(bA, 0xDA00, self.codeLen);
+    self.cm_CMP0(CM_R3);
+    var bB: int64 := self.codeLen; self.cm_e16(0);         // BGE
+    self.cm_negPaar(CM_R2, CM_R3);
+    self.cm_t32(0xF080 | CM_R6, (CM_R6 << 8) | 1);         // EOR.W r6, r6, #1
+    self.cm_bedingt(bB, 0xDA00, self.codeLen);
+    self.cm_e16(0xB440);                                   // PUSH {r6}
+    self.cm_BLzu(self.udivOff);
+    self.cm_e16(0xBC40);                                   // POP {r6}
+    self.cm_t32(0xF010 | CM_R6, 0x0F01);                   // TST.W r6, #1
+    var bQ: int64 := self.codeLen; self.cm_e16(0);         // BEQ
+    self.cm_negPaar(CM_R4, CM_R5);
+    self.cm_bedingt(bQ, 0xD000, self.codeLen);
+    self.cm_t32(0xF010 | CM_R6, 0x0F02);                   // TST.W r6, #2
+    var bR: int64 := self.codeLen; self.cm_e16(0);         // BEQ
+    self.cm_negPaar(CM_R0, CM_R1);
+    self.cm_bedingt(bR, 0xD000, self.codeLen);
+    self.cm_POP_r7_pc();
+  }
+
+  // PrintInt: r4:r5. Ziffern rueckwaerts in einen 32-Byte-Stapelpuffer, r7 ist
+  // die Schreibmarke (die Division laesst r7 stehen).
+  fn cm_emitPrintIntRoutine() {
+    self.printIntOff := self.codeLen;
+    self.cm_PUSH_r7_lr();
+    self.cm_e16(0xB088);                                   // SUB sp, #32
+    self.cm_MOVS_imm(CM_R6, 0);
+    self.cm_CMP0(CM_R5);
+    var bPos: int64 := self.codeLen; self.cm_e16(0);       // BGE
+    self.cm_negPaar(CM_R4, CM_R5);
+    self.cm_MOVS_imm(CM_R6, 1);
+    self.cm_bedingt(bPos, 0xDA00, self.codeLen);
+    self.cm_STR_sp(CM_R6, 0);                              // Vorzeichen merken
+    self.cm_t32(0xF10D, 0x0720);                           // ADD.W r7, sp, #32
+    var zLoop: int64 := self.codeLen;
+    self.cm_MOVS_imm(CM_R2, 10);
+    self.cm_MOVS_imm(CM_R3, 0);
+    self.cm_BLzu(self.udivOff);
+    self.cm_e16(0x3030);                                   // ADDS r0, #48
+    self.cm_e16(0x3F01);                                   // SUBS r7, #1
+    self.cm_STRB(CM_R0, CM_R7, 0);
+    self.cm_t32(0xEA50 | CM_R4, (CM_R6 << 8) | CM_R5);     // ORRS.W r6, r4, r5
+    self.cm_bedingt(self.codeLen, 0xD100, zLoop);          // BNE
+    self.codeLen := self.codeLen + 2;
+    self.cm_LDR_sp(CM_R6, 0);
+    self.cm_CMP0(CM_R6);
+    var bOhne: int64 := self.codeLen; self.cm_e16(0);      // BEQ
+    self.cm_MOVS_imm(CM_R0, 45);                           // '-'
+    self.cm_e16(0x3F01);
+    self.cm_STRB(CM_R0, CM_R7, 0);
+    self.cm_bedingt(bOhne, 0xD000, self.codeLen);
+    self.cm_MOV(CM_R4, CM_R7);
+    self.cm_t32(0xF10D, 0x0520);                           // ADD.W r5, sp, #32
+    self.cm_SUB(CM_R5, CM_R5, CM_R7);
+    self.emitSemihostWrite();
+    self.cm_e16(0xB008);                                   // ADD sp, #32
+    self.cm_POP_r7_pc();
+  }
+
+  // Feldzugriff: r4 (Basis) nach r6; ein Versatz jenseits des 12-Bit-Felds
+  // wird aufaddiert. Liefert den Versatz fuer den Zugriffsbefehl.
+  fn cm_feldAdr(off: int64): int64 {
+    self.cm_MOV(CM_R6, CM_R4);
+    if off >= 0 && off <= 4091 { return off; }
+    self.cm_LI(12, off);
+    self.cm_ADD(CM_R6, CM_R6, 12);
+    return 0;
   }
 
   // #1744: r4 = Puffer, r5 = Laenge (negativ heisst "bis zum Nullbyte").
@@ -1300,54 +1516,6 @@ pub type EmitARMCM = class {
     self.cm_poke16at(bEndeFest, 0xDA00 | (((lEnde     - (bEndeFest + 4)) / 2) & 0xFF));  // BGE
     self.cm_poke16at(jSchreib,  0xE000 | (((lSchreib  - (jSchreib  + 4)) / 2) & 0x7FF)); // B
     self.cm_poke16at(bEndeNull, 0xD000 | (((lEnde     - (bEndeNull + 4)) / 2) & 0xFF));  // BEQ
-  }
-
-  // #1744: r4 = Zahl, zeichenweise ausgegeben. Ein ganzer Ziffernpuffer waere
-  // unnoetig: jede Ziffer geht sofort raus, es muss also nur EIN Byte
-  // irgendwo liegen. Dafuer dient ein Stapelwort, dessen Adresse in r6 steht.
-  fn emitSemihostInt() {
-    self.cm_e16(0xB081);                        // SUB sp, #4
-    self.cm_MOV(CM_R6, 13);                     // r6 = sp
-    self.cm_CMP0(CM_R4);
-    var bNichtNeg: int64 := self.codeLen; self.cm_e16(0);   // BGE
-    self.cm_MOVS_imm(CM_R2, 45);                // '-'
-    self.cm_STRB(CM_R2, CM_R6, 0);
-    self.cm_MOVS_imm(CM_R0, 3);
-    self.cm_MOV(CM_R1, CM_R6);
-    self.cm_e16(0xBEAB);
-    self.cm_MOVS_imm(CM_R2, 0);
-    self.cm_SUB(CM_R4, CM_R2, CM_R4);           // r4 = -r4
-    var lPositiv: int64 := self.codeLen;
-    self.cm_MOVS_imm(CM_R5, 1);                 // Teiler
-    var gLoop: int64 := self.codeLen;
-    self.cm_MOVS_imm(CM_R2, 10);
-    self.cm_SDIV(CM_R0, CM_R4, CM_R5);
-    self.cm_CMP(CM_R0, CM_R2);
-    var bTeilerFertig: int64 := self.codeLen; self.cm_e16(0);   // BLT
-    self.cm_MUL(CM_R5, CM_R5, CM_R2);
-    self.cm_e16(0xE000 | (((gLoop - (self.codeLen + 4)) / 2) & 0x7FF));
-    var lZiffern: int64 := self.codeLen;
-    var zLoop: int64 := self.codeLen;
-    self.cm_MOVS_imm(CM_R2, 10);
-    self.cm_SDIV(CM_R0, CM_R4, CM_R5);          // r0 = Zahl / Teiler
-    self.cm_SDIV(CM_R1, CM_R0, CM_R2);
-    self.cm_MLS(CM_R0, CM_R1, CM_R2, CM_R0);    // r0 = r0 - (r0/10)*10
-    self.cm_MOVS_imm(CM_R1, 48);
-    self.cm_ADD(CM_R0, CM_R0, CM_R1);           // '0' + Ziffer
-    self.cm_STRB(CM_R0, CM_R6, 0);
-    self.cm_MOVS_imm(CM_R0, 3);
-    self.cm_MOV(CM_R1, CM_R6);
-    self.cm_e16(0xBEAB);                        // SYS_WRITEC
-    self.cm_MOVS_imm(CM_R2, 10);
-    self.cm_SDIV(CM_R5, CM_R5, CM_R2);          // Teiler /= 10
-    self.cm_CMP0(CM_R5);
-    var bEndeZ: int64 := self.codeLen; self.cm_e16(0);          // BEQ
-    self.cm_e16(0xE000 | (((zLoop - (self.codeLen + 4)) / 2) & 0x7FF));
-    var lEndeZ: int64 := self.codeLen;
-    self.cm_e16(0xB001);                        // ADD sp, #4
-    self.cm_poke16at(bNichtNeg,     0xDA00 | (((lPositiv - (bNichtNeg + 4)) / 2) & 0xFF));
-    self.cm_poke16at(bTeilerFertig, 0xDB00 | (((lZiffern - (bTeilerFertig + 4)) / 2) & 0xFF));
-    self.cm_poke16at(bEndeZ,        0xD000 | (((lEndeZ   - (bEndeZ + 4)) / 2) & 0xFF));
   }
 
   // #1744: SYS_EXIT (0x18) mit erweitertem Block {Grund, Code} auf dem Stapel.
@@ -1438,23 +1606,16 @@ pub type EmitARMCM = class {
     while li < 8192 { poke64(self.labelAddrs + li * 8, -1); li := li + 1; }
     self.calcStackFrame(funcId);
     self.emitPrologue();
-    // #1765: eingehende Argumentregister r0..r3 in die Param-Slots spillen.
-    // Ohne das las ein LOAD_LOCAL eines Parameters uninitialisierten Stapel.
-    // Die Parameter liegen hinter dem Kratzstreifen (IR_BARG_SLOTS), wie bei
+    // #1765: die eingehenden Argumente in die Param-Slots spillen -- #4026:
+    // alle liegen als Acht-Byte-Plaetze oberhalb von r7/lr, das erste bei
+    // [r7+8]. Die Parameter liegen hinter dem Kratzstreifen (IR_BARG_SLOTS), wie bei
     // arm64 (#1388) und riscv (#1740).
     var pSpill: int64 := peek64(peek64(self.ir + 80) + funcId * 80 + 40);
     var pi: int64 := 0;
     while pi < pSpill {
-      if pi < 4 {
-        self.cm_MOV(CM_R4, CM_R0 + pi);
-        self.cm_storeSlot(IR_BARG_SLOTS + pi);
-      } else {
-        // #1765: Argumente ab dem fuenften liegen beim Aufrufer auf dem
-        // Stapel, oberhalb des geretteten r7 und der Ruecksprungadresse:
-        // [r7+8] ist das fuenfte, [r7+12] das sechste.
-        self.cm_LDR_pos(CM_R4, CM_R7, 8 + (pi - 4) * 4);
-        self.cm_storeSlot(IR_BARG_SLOTS + pi);
-      }
+      self.cm_LDR_pos(CM_R4, CM_R7, 8 + pi * 8);
+      self.cm_LDR_pos(CM_R5, CM_R7, 12 + pi * 8);
+      self.cm_storeA(IR_BARG_SLOTS + pi);
       pi := pi + 1;
     }
     // #1765: Die Anfangswerte der globalen Variablen stehen im Flash und
@@ -1469,9 +1630,11 @@ pub type EmitARMCM = class {
       while gi < gCount {
         var gv: int64 := 0;
         if gBuf != 0 { gv := peek64(gBuf + gi * 8); }
-        self.cm_LIroh(CM_R4, gv);   // #2239: gekuerzt, aber durch den Merker gesperrt (cm_LIroh)
-        self.cm_LI(CM_R6, CM_GLOBALS_BASE + gi * 4);
+        self.cm_LIroh(CM_R4, gv);
+        self.cm_LIroh(CM_R5, gv >> 32);
+        self.cm_LI(CM_R6, cmZelle(gi));
         self.cm_STR_pos(CM_R4, CM_R6, 0);
+        self.cm_STR_pos(CM_R5, CM_R6, 4);
         gi := gi + 1;
       }
     }
@@ -1487,10 +1650,20 @@ pub type EmitARMCM = class {
   // Public interface
   // --------------------------------------------------------------------------
 
+  // #4026: siehe IrErreichbare in src/ir.lyx -- wie EmitARM64.setLebend. Ohne
+  // das uebersetzte schon `import std.io` aus der .lyu jede Funktion der Unit,
+  // auch die mit Aufrufen, die es hier nicht gibt.
+  pub fn setLebend(buf: int64) { self.lebendBuf := buf; }
+  fn cm_lebt(funcId: int64): int64 {
+    if self.lebendBuf != 0 && peek8(self.lebendBuf + funcId) == 0 { return 0; }
+    return 1;
+  }
+
   pub fn init(irMod: int64) {
     self.cmMainOff  := 0 - 1;
     self.spExtra    := 0;
-    self.wort32Merker := 0;
+    self.lebendBuf  := 0;
+    self.slotRecCur := 0;
     self.ir         := irMod;
     self.codeBuf    := alloc(4194304);
     self.codeCap    := 4194304;
@@ -1504,12 +1677,33 @@ pub type EmitARMCM = class {
   }
 
   pub fn emit(): int64 {
-    // #2239: Merker anlegen, bevor main die Anfangswerte setzt — sie gehoeren
-    // dazu (Anfangswert 0).
-    self.wort32Merker := _irWort32Merker(self.ir);
     var n: int64 := self.getFuncCount();
+    // #4026: Hilfsroutinen nur, wenn das Programm sie braucht; sie stehen vor
+    // dem Nutzercode, damit ihre Offsets beim Aufruf feststehen.
+    var brauchtDiv: int64 := 0;
+    var brauchtPrintInt: int64 := 0;
+    var fi: int64 := 0;
+    while fi < n {
+      if self.cm_lebt(fi) != 0 {
+        var a: int64 := self.getFuncInstrStart(fi);
+        var e: int64 := a + self.getFuncInstrCount(fi);
+        while a < e {
+          var op: int64 := self.getInstrOp(a);
+          if op == IRO_DIV || op == IRO_MOD { brauchtDiv := 1; }
+          if op == IRO_CALL_BUILTIN && self.getInstrImmInt(a) == 2 { brauchtPrintInt := 1; }
+          a := a + 1;
+        }
+      }
+      fi := fi + 1;
+    }
+    if brauchtDiv != 0 || brauchtPrintInt != 0 { self.cm_emitUDiv(); }
+    if brauchtDiv != 0 { self.cm_emitSDiv(); }
+    if brauchtPrintInt != 0 { self.cm_emitPrintIntRoutine(); }
     var i: int64 := 0;
-    while i < n { self.emitFunc(i); i := i + 1; }
+    while i < n {
+      if self.cm_lebt(i) != 0 { self.emitFunc(i); }
+      i := i + 1;
+    }
     // #1765: jetzt steht jede Funktionsadresse fest — offene Vorwaertsaufrufe
     // aufloesen.
     self.applyPatches();

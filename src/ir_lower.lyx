@@ -744,7 +744,8 @@ pub fn IrDivFalleImBackend(ziel: int64): int64 {
 // #3879: Ziele, auf denen `region`/`move` umgesetzt und gemessen sind.
 pub fn IrRegionZiel(ziel: int64): int64 {
   if ziel == 0 || ziel == LYX_TC_X86_64 || ziel == LYX_TC_ARM64 || ziel == LYX_TC_RISCV64
-     || ziel == LYX_TC_LINUX_RISCV64 || ziel == LYX_TC_LYXOS || ziel == LYX_TC_WASM32 { return 1; }
+     || ziel == LYX_TC_LINUX_RISCV64 || ziel == LYX_TC_LYXOS || ziel == LYX_TC_WASM32
+     || ziel == LYX_TC_ARM_CM4 || ziel == LYX_TC_XTENSA { return 1; }
   return 0;
 }
 
@@ -752,11 +753,10 @@ pub fn IrOvfZielUnterstuetzt(ziel: int64): int64 {
   if ziel == LYX_TC_ARM64 || ziel == LYX_TC_LINUX_RISCV64 { return 1; }
   if ziel == LYX_TC_MACOS_ARM64 || ziel == LYX_TC_WINDOWS_ARM64 || ziel == LYX_TC_ANDROID_ARM64 { return 1; }
   // #3389: wasm32 (IRO_PANIC = `unreachable`, die Laufzeit wirft) und lyxos
-  // (IRO_PANIC = Meldung + exit(1) im Kernel-Aufruf). Es fehlen mit Absicht
-  // xtensa und arm-cm/cm4: sie rechnen mit 32-Bit-Registern (der int64-Wert
-  // passt dort nicht einmal als Konstante, #2237) -- die 64-Bit-Formeln
-  // von _irOvfPruefe prueften etwas anderes als die Sprache verspricht, und
-  // xtensa weist IRO_PANIC beim UEBERSETZEN ab. Diese drei weist lyxc.lyx laut ab.
+  // (IRO_PANIC = Meldung + exit(1) im Kernel-Aufruf). Es fehlen xtensa und
+  // arm-cm/cm4: seit #4026 haben sie 64-Bit-int64 und IRO_PANIC, aber die
+  // Formeln von _irOvfPruefe sind dort nicht gemessen. Diese drei weist
+  // lyxc.lyx laut ab.
   if ziel == LYX_TC_WASM32 || ziel == LYX_TC_LYXOS { return 1; }
   return 0;
 }
@@ -1630,6 +1630,16 @@ fn _irMethodenKnoten(l: IRLower, typeDecl: int64, np: pchar, nl: int64): int64 {
   return 0 - 1;
 }
 
+// #4039: ohne Deklaration (Unit nur als .lyu) kennt der Aufruf keine Vorgaben.
+// Fehlende Argumente lasen sonst Registerreste -- laut abweisen.
+fn _irVorgabeFehlt(l: IRLower, idx: int64, cnt: int64, np: pchar, nl: int64) {
+  if idx < 0 || l.irFuncParamZahl(idx) <= cnt { return; }
+  EPrintStr("codegen error: Vorgabewert einer Methode aus einer .lyu ohne Quelle wird nicht eingesetzt -- alle Argumente angeben, im Aufruf von "c);
+  sys_write(2, np as int64, nl);
+  EPrintStrLn(" (#4039)"c);
+  exit(1);
+}
+
 // #4027: Typ eines Locals aus `var f := obj.M` (ohne Typangabe): Methodenzeiger
 // {Code, self}; abgelegt als IR_METHODEN_TYP - Stelligkeit. Negativ, damit jede `tn < 0`-Frage "kein Typknoten" sieht; die
 // Erfassung eines Lambdas nimmt ihn mit.
@@ -1662,6 +1672,7 @@ fn _irMethodenZahl(l: IRLower, expr: int64): int64 {
       zahl := 0;
       var p: int64 := l.nodeC0(m);
       while p >= 0 { zahl := zahl + 1; p := l.nodeNext(p); }
+      l.irGlTmp := l._glMaskeKette(l.nodeC0(m), 1);   // #4038
     } else {
       var pn: int64 := l.nodeC2(td);
       if pn < 0 { break; }
@@ -1714,6 +1725,16 @@ fn _irVermittlerRumpf(l: IRLower, b: int64, pErst: int64) {
   l.irAddInstrDirect(IRO_STORE_LOCAL, l.retValTemp, erg, -1, 0);
 }
 
+// Globale g := wert, erst jetzt sichtbar; fuer andere Faeden auf arm64/riscv64 braucht
+// es die Ordnung.
+fn _irSatzVeroeffentlichen(l: IRLower, g: int64, wert: int64) {
+  if l._arenaAtomar() != 0 {
+    var ga: int64 := l.allocTemp();
+    l.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, ga, g, -1, 0);
+    l._rufArg(250, ga, wert, 0 - 1);   // atomic_store
+  } else { l.irAddInstrDirect(IRO_STORE_GLOBAL, g, wert, -1, 0); }
+}
+
 // Satz {code, obj} -- oder, mit `kopf` >= 0, der closure-Satz
 // {kopf, -> {code, obj}, code, obj}. Je Stelle eine verborgene Globale: dasselbe
 // Paar bekommt denselben Satz; ein neuer kommt aus der Bump-Arena (ein IRO_ALLOC
@@ -1753,6 +1774,68 @@ fn _irSatzMerken(l: IRLower, code: int64, obj: int64, kopf: int64): int64 {
   l.irEmitBrFalse(gO, lNeu);
   l.irEmitJmp(lEnde);
   l.irEmitLabel(lNeu);
+  // Nur auf Zielen, deren IRO_ALLOC genullte Seiten liefert (arm64, riscv64 und
+  // Verwandte; LyxOS nullt in emitAlloc, #1848); die 32-Bit-Ziele belegen je Wechsel.
+  var mitTab: int64 := 0;
+  if l._arenaAtomar() != 0 { mitTab := 1; }
+  var platz: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_STORE_LOCAL, platz, nullT, -1, 0);
+  var lFertig: int64 := l.genLabel();
+  if mitTab != 0 {
+  // #4038: anderes Paar als zuletzt -- programmweite Tabelle ueber (code, obj), damit
+  // wiederkehrende Paare nur einmal belegen. Wie cg_emitMethodSatz.
+  // shortcut: 4096 Plaetze, 8 Proben; darueber belegt jede Bindung wieder einen Satz.
+  var tg: int64 := l.mrTab0;
+  if kopf >= 0 { tg := l.mrTab1; }
+  if tg < 0 {
+    var tnm: int64 := alloc(32);
+    if kopf >= 0 { memcpy(tnm, "__lyx_mrtab1000"c as int64, 16); }
+    else { memcpy(tnm, "__lyx_mrtab0000"c as int64, 16); }
+    tg := l._versteckteGlobale(tnm as pchar, 15);
+    if kopf >= 0 { l.mrTab1 := tg; } else { l.mrTab0 := tg; }
+  }
+  var tab: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_GLOBAL, tab, tg, -1, 0);
+  var lDa: int64 := l.genLabel();
+  var lSuche: int64 := l.genLabel();
+  var lLeer: int64 := l.genLabel();
+  var lWeiter: int64 := l.genLabel();
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, tab, nullT), lDa);
+  var bytes: int64 := l._konst(32768);
+  var frisch: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_ALLOC, frisch, bytes, -1, 0);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, tab, frisch, -1, 0);
+  _irSatzVeroeffentlichen(l, tg, tab);
+  l.irEmitLabel(lDa);
+  var idx: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_STORE_LOCAL, idx, l._t1Rechnung(IRO_XOR,
+    l._t1Rechnung(IRO_SHR, obj, l._konst(3)), l._t1Rechnung(IRO_SHR, code, l._konst(2))), -1, 0);
+  var proben: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_STORE_LOCAL, proben, l._konst(8), -1, 0);
+  l.irEmitLabel(lSuche);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, platz, l._t1Rechnung(IRO_ADD, tab,
+    l._t1Rechnung(IRO_MUL, l._t1Rechnung(IRO_AND, idx, l._konst(4095)), l._konst(8))), -1, 0);
+  var e: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, e, platz, 0, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, e, nullT), lWeiter);
+  l.irEmitJmp(lLeer);
+  l.irEmitLabel(lWeiter);
+  var lNaechster: int64 := l.genLabel();
+  var eC: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, eC, e, ab, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, eC, code), lNaechster);
+  var eO: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, eO, e, ab + 8, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, eO, obj), lNaechster);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, satz, e, -1, 0);
+  l.irEmitJmp(lFertig);
+  l.irEmitLabel(lNaechster);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, idx, l._t1Rechnung(IRO_ADD, idx, l._konst(1)), -1, 0);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, proben, l._t1Rechnung(IRO_SUB, proben, l._konst(1)), -1, 0);
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, proben, nullT), lSuche);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, platz, nullT, -1, 0);   // Tabelle voll
+  l.irEmitLabel(lLeer);
+  }
   // satz wird zweimal beschrieben -- nur ueber STORE_LOCAL (siehe _arenaAlloc).
   var neu: int64 := l._arenaAlloc(groesse);
   l.irAddInstrDirect(IRO_STORE_LOCAL, satz, neu, -1, 0);
@@ -1768,12 +1851,16 @@ fn _irSatzMerken(l: IRLower, code: int64, obj: int64, kopf: int64): int64 {
     l.irAddInstrDirect(IRO_FUNC_ADDR, k, kopf, -1, 0);
     l.irAddInstrDirect(IRO_STORE_FIELD, 0, k, satz, 0);
   }
-  // Erst jetzt sichtbar; fuer andere Faeden auf arm64/riscv64 braucht es die Ordnung.
-  if l._arenaAtomar() != 0 {
-    var ga: int64 := l.allocTemp();
-    l.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, ga, g, -1, 0);
-    l._rufArg(250, ga, satz, 0 - 1);   // atomic_store
-  } else { l.irAddInstrDirect(IRO_STORE_GLOBAL, g, satz, -1, 0); }
+  var lOhne: int64 := l.genLabel();
+  var lNicht: int64 := l.genLabel();
+  l.irEmitBrFalse(l._t1Rechnung(IRO_CMP_EQ, platz, nullT), lNicht);
+  l.irEmitJmp(lOhne);
+  l.irEmitLabel(lNicht);
+  if l._arenaAtomar() != 0 { l._rufArg(250, platz, satz, 0 - 1); }
+  else { l.irAddInstrDirect(IRO_STORE_FIELD, 0, satz, platz, 0); }
+  l.irEmitLabel(lOhne);
+  l.irEmitLabel(lFertig);
+  _irSatzVeroeffentlichen(l, g, satz);
   l.irEmitLabel(lEnde);
   return satz;
 }
@@ -1837,7 +1924,7 @@ fn _irMethodenRuf(l: IRLower, p: int64, arg0: int64, dest: int64): int64 {
   l.irAddInstrDirect(IRO_LOAD_FIELD, data, p, 8, 0);
   var b: int64 := l._irArgBlock(arg0, 1);
   l.irAddInstrDirect(IRO_STORE_LOCAL, b, data, -1, 0);
-  var n: int64 := l._irArgsLegen(arg0, b, 1, 0 - 1);
+  var n: int64 := l._irArgsLegen(arg0, b, 1, 0 - 1, 0 - 1, "?"c, 1);
   l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, code, b, n);
   return dest;
 }
@@ -1985,7 +2072,7 @@ fn _irMethodVerteilen(l: IRLower, mcCName: pchar, mcCNameL: int64, mcLocal: int6
         mcIdx := l._findFuncByName(sMang as pchar, mcCNameL + 1 + mNameL);
       }
     }
-    if mcIdx >= 0 { l.irAddInstrDirect(IRO_CALL, mcDest, mcIdx, mcArgBase, mcCnt); }
+    if mcIdx >= 0 { _irVorgabeFehlt(l, mcIdx, mcCnt, mNameP, mNameL); l.irAddInstrDirect(IRO_CALL, mcDest, mcIdx, mcArgBase, mcCnt); }
     else {
       // #1976: Ohne diesen Zweig wurde bei misslungener Auflösung
       // schlicht NICHTS emittiert — kein Aufruf, keine Meldung, und das
@@ -2134,6 +2221,8 @@ fn _irMethodVerteilen(l: IRLower, mcCName: pchar, mcCNameL: int64, mcLocal: int6
   return mcDest;
 }
 
+con IR_AL_CAP: int64 := 1024;   // #4034
+
 pub type IRLower = class {
   // Global function count workaround (since IRModule access is broken across S1/S2)
   // Initialized in init() method
@@ -2213,6 +2302,8 @@ pub type IRLower = class {
   // NK_IDENT lookups as the final fallback (after locals + params).
   globalNameBuf: int64;
   globalNameCnt: int64;
+  mrTab0: int64;   // #4038: Globale der Satz-Tabelle (blank / mit closure-Kopf), -1 = keine
+  mrTab1: int64;
   globalNameCap: int64;
 
   // #2019: Modulkonstanten mit String-Anfangswert. Sie stehen NICHT in
@@ -2343,7 +2434,10 @@ pub type IRLower = class {
   _regTab:      int64;   // #3879: je Region [Basisindex + 1, belegte Byte]
   _redGList:    int64;   // #3879: Indizes der @redundant-Variablen in Regionen
   _redGN:       int64;
+  _redGGesweept: int64;  // #4028: ein Sweep wurde schon gesenkt (spaetere Registrierung fehlte ihm)
   _redG:        int64;   // 1 = Voter arbeitet gerade auf einer Modulvariablen
+  _redGBasis:   int64;   // #4042: Block fuer @redundant-Globale ohne Region (Index + 1, 0 = keiner)
+  _redGFrei:    int64;   // naechste freie Zelle darin
   // #3486: --mcdc-laufzeit auf arm64/riscv64. _mcBlob ist die Arena im selben Format wie
   // auf x86 (doc/mcdc-format.md), _mcMap je Entscheidung (Schluessel, Nummer, Offset, n).
   _mcOn:        int64;
@@ -2501,6 +2595,12 @@ pub type IRLower = class {
   // einen Satz liefern (nicht auspacken). clVdSatz: Entscheidung der gerade
   // gesenkten Variablendeklaration (fuer _clVarMerken).
   clSatzKontext: int64; clVdSatz: int64;
+  irRufIn:   int64;   // #4042: indirekter Aufruf+1, dessen Parametertypen gerade gelten
+  irRufArg0: int64;   // #4042: dessen erstes Argument (+1) und fn-Typknoten
+  irRufTyp:  int64;   // #4042: Bit i = Parameter i des gerufenen Werts ist Gleitkomma
+  irVnBits: int64; irVnSeen: int64; irVnN: int64;   // Namensfilter der Variablensuche
+  irGlBuf: int64; irGlN: int64; irGlCap: int64;   // #4038: {Funktion, Slot, Maske} je Local ohne Typangabe
+  irGlTmp: int64;
   clPlatzAktiv: int64;   // #3171: Knoten+1, dessen Laden gerade gesenkt wird
   // #2133: Verzeichnis der Deklarationen mit Funktionstyp-Rueckgabe ueber
   // alle Module (_clDeclFnWert), gebaut je Importstand.
@@ -2562,6 +2662,7 @@ pub type IRLower = class {
   tsRt:         int64;
   tsDecl:       int64;   // #4019: zuletzt von _tupelSuche gefundene Methode
   tsDeclMod:    int64;
+  irArgM:       int64;   // #4039: Modul der Deklaration aus _irMethodenDekl, -1 = laufende Tabelle
   utTab:      int64;   // #3894: Einheitentypen, je 56 B {np,nl,zaehler,nenner,lo,hi,flags}
   utN:        int64;
   utScharf:   int64;   // 1 = irgendein Faktor != 1 oder eine Grenze
@@ -2622,6 +2723,11 @@ pub type IRLower = class {
   //   modInitNoetig — 1, wenn irgendeine Unit einen Laufzeit-Anfangswert hat
   //   modInitBuf   — je 16 B: Zeiger auf den Namen der Unit-Funktion, Laenge
   irInitModus:   int64;
+  // #4034: ausgerichtete Modulvariablen (Paare Platz, N) -- --compile-unit
+  // schreibt sie in den .lyu-Anhang, damit sie das Anhaengen ueberstehen.
+  irAlTab:       int64;
+  irAlN:         int64;
+  irAlMax:       int64;
   modInitNoetig: int64;
   modInitBuf:    int64;
   modInitN:      int64;
@@ -2682,6 +2788,7 @@ pub type IRLower = class {
     self.globalNameCap := 32;
     self.globalNameBuf := alloc(32 * 32);
     self.globalNameCnt := 0;
+    self.mrTab0 := 0 - 1; self.mrTab1 := 0 - 1;
     self.conStrCap := 16;                 // #2019
     self.conStrBuf := alloc(16 * 24);
     self.conStrCnt := 0;
@@ -2818,6 +2925,9 @@ self.irAliasRuf := 0;
     memset(self._regTab, 0, SP_MAX_REGIONEN * 16);
     self._redGList := alloc(64 * 8);
     self._redGN := 0;
+    self._redGBasis := 0;
+    self._redGFrei := 0;
+    self._redGGesweept := 0;
     self._redG := 0;
     self._mcOn := 0;
     self._mcMapN := 0;
@@ -2826,6 +2936,9 @@ self.irAliasRuf := 0;
     self.pendingGenBuf   := alloc(16 * PENDING_REC_SIZE);
     self.pendingGenCount := 0;
     self.irInitModus := 0;     // #2123
+    self.irAlTab := alloc(IR_AL_CAP * 16);
+    self.irAlN := 0;
+    self.irAlMax := 0;
     self.modInitNoetig := 0;
     self.modInitCap := 16;
     self.modInitBuf := alloc(self.modInitCap * 16);
@@ -2992,6 +3105,21 @@ self.irAliasRuf := 0;
   // #2914: je Heilung +1 auf tmr_korrigiert_zaehler, gesaettigt bei int64-Maximum
   // (wie cg_emitTmrZaehlen auf x86: kein stiller Ueberlauf). Nur wenn das Modul
   // den Zaehler fuehrt; sonst ist es ein No-op, genau wie auf x86.
+  // #4044: Heilen und Zaehlen; bei einer Modulvariablen nicht mitten in einem
+  // Schreibzugriff (Marke in slot + 1) -- wie cg_emitTmrHeil auf x86.
+  fn _redHeil(opS: int64, ziel: int64, val: int64, slot: int64) {
+    var lAus: int64 := 0 - 1;
+    if (self._redG != 0) {
+      var m: int64 := self.allocTemp();
+      self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_GLOBAL, m, slot + 1, -1, 0));
+      lAus := self.genLabel();
+      self.irAddInstrDirect(IRO_BR_TRUE, -1, m, -1, lAus);
+    }
+    self._markVolatileInstr(self.irAddInstrDirect(opS, ziel, val, -1, 0));
+    self._redZaehlen();
+    if (lAus >= 0) { self.irEmitLabel(lAus); }
+  }
+
   fn _redZaehlen() {
     var zn: pchar := "tmr_korrigiert_zaehler"c;
     var gi: int64 := self._irGlobalIdx(zn, 22);
@@ -3047,16 +3175,14 @@ self.irAliasRuf := 0;
     var cac: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CMP_EQ, cac, a, c, 0);
     self.irAddInstrDirect(IRO_BR_TRUE, -1, cac, -1, lEnd);
-    self._markVolatileInstr(self.irAddInstrDirect(opS, sc, a, -1, 0));
-    self._redZaehlen();
+    self._redHeil(opS, sc, a, slot);
     self.irEmitJmp(lEnd);
     // A != B: liegt C bei A, ist B die Minderheit
     self.irEmitLabel(lNb);
     var cac2: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CMP_EQ, cac2, a, c, 0);
     self.irEmitBrFalse(cac2, lNac);
-    self._markVolatileInstr(self.irAddInstrDirect(opS, sb, a, -1, 0));
-    self._redZaehlen();
+    self._redHeil(opS, sb, a, slot);
     self.irEmitJmp(lEnd);
     // A != B, A != C: nur B == C ergibt eine Mehrheit, sonst Abbruch
     self.irEmitLabel(lNac);
@@ -3064,8 +3190,7 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_CMP_EQ, cbc, b, c, 0);
     self.irEmitBrFalse(cbc, lPan);
     self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_LOCAL, res, b, -1, 0));
-    self._markVolatileInstr(self.irAddInstrDirect(opS, slot, b, -1, 0));
-    self._redZaehlen();
+    self._redHeil(opS, slot, b, slot);
     self.irEmitJmp(lEnd);
     self.irEmitLabel(lPan);
     // #4022: bei einer Modulvariablen erst nachsehen, ob noch dieselben Werte im Speicher
@@ -3101,7 +3226,9 @@ self.irAliasRuf := 0;
   // Programm, vor jeder Schleifenbedingung; die beiden muessen uebereinstimmen). Er liest jede
   // @redundant-Lokale im Gueltigkeitsbereich durch den Voter, der heilt oder abbricht.
   fn _tmrSweep() {
-    if (self._tmrPer == 0 || self._redN == 0) { return; }
+    if (self._tmrPer == 0) { return; }
+    self._redGGesweept := 1;
+    if (self._redN == 0 && self._redGN == 0) { return; }
     var vM: int64 := self.tempCount;
     var pM: int64 := self._slotTop();
     var gi: int64 := self._versteckteGlobale("__lyx_tmr_sweep"c, 15);
@@ -3116,6 +3243,15 @@ self.irAliasRuf := 0;
     while (ri < self._redN) {
       self._redLoad(self.allocTemp(), peek64(self._redList + ri * 24));
       ri += 1;
+    }
+    // #4028: auch die @redundant-Modulvariablen in Regionen (wie cg_emitTmrSweepKern).
+    var si: int64 := 0;
+    while (si < self._redGN) {
+      var st: int64 := self.allocTemp();
+      self._redG := 1;
+      self._redLoad(st, peek64(self._redGList + si * 8));
+      self._redG := 0;
+      si += 1;
     }
     self.irEmitLabel(lSkip);
     self._slotsFrei(vM, pM);
@@ -3140,14 +3276,19 @@ self.irAliasRuf := 0;
   // Die Laufzeit selbst wird nicht vermessen und dumpt nicht vor ihrem eigenen exit(3).
   fn _mcInLaufzeit(): bool {
     if (self.curFunc < 0 || self.nodeSLen(self.curFunc) < 10) { return false; }
-    return self.seq(self.nodeSVal(self.curFunc), 10, "__lyx_mcdc", 10);
+    // #4026: auch die PrintFloat-Laufzeit (__lyx_printf64, __lyx_pf_*, lyxc.lyx).
+    return self.seq(self.nodeSVal(self.curFunc), 10, "__lyx_mcdc", 10)
+      || self.seq(self.nodeSVal(self.curFunc), 9, "__lyx_pf_", 9)
+      || self.seq(self.nodeSVal(self.curFunc), 9, "__lyx_pri", 9);
   }
 
   // #3895: die vom Compiler eingefuegten Map-Helfer `_lyx_map_*` (std/mapops) sind keine
   // Entscheidungen des Programms -- dieselbe Frage wie cg_mcdcInHelfer auf x86. Nur fuers
   // Zaehlen: der Dump vor einem Ausstieg bleibt auch dort (_mcDumpRuf).
   fn _mcInHelfer(): bool {
-    return self.curFunc >= 0 && self.nodeSLen(self.curFunc) >= 9 && self.seq(self.nodeSVal(self.curFunc), 9, "_lyx_map_", 9);
+    if (self.curFunc < 0) { return false; }
+    if (self.nodeSLen(self.curFunc) >= 10 && self.seq(self.nodeSVal(self.curFunc), 10, "_lyx_enum_", 10)) { return true; }   // #4015
+    return self.nodeSLen(self.curFunc) >= 9 && self.seq(self.nodeSVal(self.curFunc), 9, "_lyx_map_", 9);
   }
 
   fn _mcDumpRuf() {
@@ -3170,7 +3311,7 @@ self.irAliasRuf := 0;
       if (peek64(self._mcMap + i * 32) == key) { return self._mcMap + i * 32; }
       i += 1;
     }
-    var nbytes: int64 := 2064;                       // n > 8: Anzahl, Ueberlauf, 256 Zeilen
+    var nbytes: int64 := 16 + 256 * 8 * ((2 * n + 64) / 64);   // n > 8: Anzahl, Ueberlauf, 256 Zeilen zu W Woertern
     if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
     // #3529: hinter der Bitmap die n Bedingungsnamen, Blocklaenge auf 8 aufgerundet.
     var cond: int64 := self.nodeC0(stmt);
@@ -3201,7 +3342,7 @@ self.irAliasRuf := 0;
     return e;
   }
 
-  // Nummer einer Entscheidung ohne Block (mehr als 31 Bedingungen), einmal je Anweisung.
+  // Nummer einer Entscheidung ohne Block (mehr als 255 Bedingungen), einmal je Anweisung.
   fn _mcNummerOhneBlock(stmt: int64): int64 {
     var key: int64 := self.nodeOff(stmt);
     var i: int64 := 0;
@@ -3221,6 +3362,7 @@ self.irAliasRuf := 0;
   }
 
   // Bedingung mit Kurzschluss auswerten; acc sammelt je Blatt "ausgewertet" und "wahr".
+  // acc zeigt auf die Slot-Nummern der W Zeilenwoerter (#4028).
   fn _mcVal(node: int64, acc: int64, res: int64, leaf: int64, n: int64): int64 {
     if (self.nodeKind(node) == NK_BINOP && (self.nodeIVal(node) == 85 || self.nodeIVal(node) == 86)) {
       var lEnd: int64 := self.genLabel();
@@ -3235,20 +3377,40 @@ self.irAliasRuf := 0;
     }
     var v: int64 := self._t1Rechnung(IRO_CMP_NEQ, self.lowerExpr(node), self._konst(0));
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, v, -1, 0);
-    var a: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
-    a := self._t1Rechnung(IRO_OR, a, self._konst(1 << leaf));
-    a := self._t1Rechnung(IRO_OR, a, self._t1Rechnung(IRO_MUL, v, self._konst(1 << (n + leaf))));
-    self.irAddInstrDirect(IRO_STORE_LOCAL, acc, a, -1, 0);
+    self._mcOder(acc, leaf, self._konst(1));
+    self._mcOder(acc, n + leaf, v);
     return leaf + 1;
+  }
+
+  // Zeilenbit `bit` := Zeilenbit | v (v ist 0 oder 1).
+  fn _mcOder(acc: int64, bit: int64, v: int64) {
+    var slot: int64 := peek64(acc + bit / 64 * 8);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, slot, -1, 0);
+    a := self._t1Rechnung(IRO_OR, a, self._t1Rechnung(IRO_MUL, v, self._konst(1 << (bit % 64))));
+    self.irAddInstrDirect(IRO_STORE_LOCAL, slot, a, -1, 0);
   }
 
   fn _mcZeile(e: int64, acc: int64, ergebnis: int64) {
     var n: int64 := peek64(e + 24);
-    var a: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_LOAD_LOCAL, a, acc, -1, 0);
-    if (ergebnis != 0) { a := self._t1Rechnung(IRO_OR, a, self._konst(1 << (2 * n))); }
-    self._mcRuf("__lyx_mcdc_rec"c, 14, self._konst(peek64(e + 16)), a, self._konst(n), 3);
+    var w: int64 := (2 * n + 64) / 64;
+    if (w == 1) {
+      var a: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, a, peek64(acc), -1, 0);
+      // Das Ergebnisbit haengt am Zweig: in eine Kopie, nicht in den Akkumulator.
+      if (ergebnis != 0) { a := self._t1Rechnung(IRO_OR, a, self._konst(1 << (2 * n))); }
+      self._mcRuf("__lyx_mcdc_rec"c, 14, self._konst(peek64(e + 16)), a, self._konst(n), 3);
+      return;
+    }
+    var i: int64 := 0;
+    while (i < w) {
+      var x: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, x, peek64(acc + i * 8), -1, 0);
+      if (ergebnis != 0 && i == 2 * n / 64) { x := self._t1Rechnung(IRO_OR, x, self._konst(1 << (2 * n % 64))); }
+      self._mcRuf("__lyx_mcdc_wort"c, 15, self._konst(i), x, 0, 2);
+      i += 1;
+    }
+    self._mcRuf("__lyx_mcdc_recw"c, 15, self._konst(peek64(e + 16)), self._konst(w), 0, 2);
   }
 
   fn _mcZaehl(off: int64) {
@@ -3262,19 +3424,30 @@ self.irAliasRuf := 0;
     var id: int64 := 0;
     var acc: int64 := 0 - 1;
     var res: int64 := self.allocTemp();
-    if (n <= 31) {
+    // arm-cm: der Speicher ist knapp -- nur Bitmaps (n <= 8).
+    var mcMax: int64 := 255;
+    if (self.target == LYX_TC_ARM_CM4) { mcMax := 8; }
+    if (n <= mcMax) {   // CG_MCDC_MAX_BED
       e := self._mcBlock(stmt, n);
       id := peek64(e + 8);
       self._mcZaehl(id * 16);
-      acc := self.allocTemp();
-      self.irAddInstrDirect(IRO_STORE_LOCAL, acc, self._konst(0), -1, 0);
+      var mcW: int64 := (2 * n + 64) / 64;
+      acc := alloc(8 * 8);
+      var mcI: int64 := 0;
+      while (mcI < mcW) {
+        var mcS: int64 := self.allocTemp();
+        poke64(acc + mcI * 8, mcS);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, mcS, self._konst(0), -1, 0);
+        mcI += 1;
+      }
       self._mcVal(cond, acc, res, 0, n);
     } else {
       // #3529: wie x86 (cg_genIf) zaehlt die Entscheidung mit eigener Nummer, nur ohne
       // Paarabdeckung (Zeilenbits 2n+1 <= 63). Die Nummer MUSS verbraucht werden, sonst
       // verschieben sich McdcAuswertungen/McdcWahr aller folgenden Entscheidungen gegen x86.
       id := self._mcNummerOhneBlock(stmt);
-      EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 31 Bedingungen: nur der Zaehler, keine Paarabdeckung"c);
+      if (mcMax == 8) { EPrintStrLn("warning: --mcdc-laufzeit auf arm-cm: if-Entscheidung mit mehr als 8 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
+      else { EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 255 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
       self._mcZaehl(id * 16);
       self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerExpr(cond), -1, 0);
     }
@@ -3299,6 +3472,15 @@ self.irAliasRuf := 0;
   // Nach dem gesamten Lowering: Arena als Zeichenkette ablegen und in die Laufzeit einsetzen.
   fn mcdcAbschluss() {
     if (self._mcOn == 0 || self._mcBlobRef < 0) { return; }
+    // #4028: feste Aufteilung auf arm-cm (siehe mcdcLaufzeitQuelleCM in lyxc.lyx):
+    // Arena 0x20001000..0x200015EF, Zaehler ab 0x20001600 (16 Byte je Entscheidung),
+    // darunter die Modulvariablen, darueber der Stapel.
+    if (self.target == LYX_TC_ARM_CM4) {
+      if (self._mcLen + 4 > 1520 || self._mcMapN > 32 || (self.globalNameCnt - SpBasisPlaetzeUnter(self.globalNameCnt)) * 8 > 4096) {
+        EPrintStrLn("error: --mcdc-laufzeit auf arm-cm: Platz reicht nicht (Arena 1520 Byte, 32 Entscheidungen)"c);
+        exit(1);
+      }
+    }
     poke64(self._mcBlob, self._mcLen);
     var off: int64 := self.irAddString(self._mcBlob as pchar, 8 + self._mcLen);
     poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + self._mcBlobRef * 80 + IR_INSTR_OFF_IMMINT, off);
@@ -3315,6 +3497,43 @@ self.irAliasRuf := 0;
     self._mcMap := alloc(8192 * 32);
   }
 
+  // #4044: vor einem Schreibzugriff auf eine @redundant-Modulvariable eine gekippte Kopie
+  // aus der Mehrheit ersetzen -- dieselbe Rechnung wie cg_emitTmrVorheilen in
+  // codegen_x86.lyx. Ohne Mehrheit bleibt alles stehen.
+  fn _redVorheilen(sa: int64, sb: int64, sc: int64) {
+    var a: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_GLOBAL, a, sa, -1, 0));
+    var b: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_GLOBAL, b, sb, -1, 0));
+    var c: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_GLOBAL, c, sc, -1, 0));
+    var lEnd: int64 := self.genLabel();
+    var lAB: int64 := self.genLabel();
+    var lBC: int64 := self.genLabel();
+    var lAC: int64 := self.genLabel();
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_EQ, a, b), lAB);
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_NEQ, a, c), lEnd);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_GLOBAL, sc, a, -1, 0));
+    self.irEmitJmp(lEnd);
+    self.irEmitLabel(lAB);
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_EQ, b, c), lBC);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_GLOBAL, sa, b, -1, 0));
+    self.irEmitJmp(lEnd);
+    self.irEmitLabel(lBC);
+    self.irEmitBrFalse(self._t1Rechnung(IRO_CMP_EQ, a, c), lEnd);
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_GLOBAL, sb, a, -1, 0));
+    self.irEmitLabel(lEnd);
+  }
+
+  // #4044: Schreib-Marke im Platz hinter Kopie A (wie cg_emitTmrMarke in codegen_x86).
+  // Laden/Rechnen/Schreiben sind hier mehrere Befehle; ein Behandler dazwischen stellt den
+  // alten Stand wieder her, die Zaehlung bleibt richtig.
+  fn _redMarke(slot: int64, op: int64) {
+    var m: int64 := self.allocTemp();
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_LOAD_GLOBAL, m, slot + 1, -1, 0));
+    self._markVolatileInstr(self.irAddInstrDirect(IRO_STORE_GLOBAL, slot + 1, self._t1Rechnung(op, m, self._konst(1)), -1, 0));
+  }
+
   fn _redStore(slot: int64, val: int64): int64 {
     var sb: int64 := slot + IR_TMR_ABSTAND;
     var sc: int64 := slot + 2 * IR_TMR_ABSTAND;
@@ -3326,10 +3545,12 @@ self.irAliasRuf := 0;
       opS := IRO_STORE_LOCAL;
     }
     self._redBypass := 1;
+    if (self._redG != 0) { self._redVorheilen(slot, sb, sc); self._redMarke(slot, IRO_ADD); }   // #4044
     self._markVolatileInstr(self.irAddInstrDirect(opS, slot, val, -1, 0));
     self._markVolatileInstr(self.irAddInstrDirect(opS, sb, val, -1, 0));
     var last: int64 := self.irAddInstrDirect(opS, sc, val, -1, 0);
     self._markVolatileInstr(last);
+    if (self._redG != 0) { self._redMarke(slot, IRO_SUB); }
     self._redBypass := 0;
     return last;
   }
@@ -4278,10 +4499,167 @@ self.irAliasRuf := 0;
     }
   }
 
+  // #4038: Gleitkomma-Maske der Parameter eines fn-/method-Typknotens; Aliase auch
+  // importierter Units. Dieselbe Frage wie cg_fnTypKnoten/cg_fnAliasKnoten (x86).
+  fn _glMaske(t: int64): int64 {
+    if t < 0 { return 0; }
+    if self.nodeKind(t) == NK_TYPE_NAME {
+      var np: pchar := self.nodeSVal(t);
+      var nl: int64 := self.nodeSLen(t);
+      var d: int64 := self._findTypeDecl(np, nl);
+      if d >= 0 { t := self.nodeC0(d); }
+      else { return self._glMaskeImport(np, nl); }
+    }
+    if t < 0 || (self.nodeKind(t) != NK_FN_PTR && self.nodeKind(t) != NK_METHOD_PTR) { return 0; }
+    return self._glMaskeKette(self.nodeC0(t), 0);
+  }
+
+  // deklParams = die Kette sind Parameterknoten (Typ in c0), sonst Typknoten.
+  fn _glMaskeKette(p: int64, deklParams: int64): int64 {
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while p >= 0 && i < 63 {
+      var t: int64 := p;
+      if deklParams != 0 { t := self.nodeC0(p); }
+      if t >= 0 && self.nodeKind(t) == NK_TYPE_NAME && self._istGleitTypName(self.nodeSVal(t), self.nodeSLen(t)) != 0 {
+        m := m | (1 << i);
+      }
+      i := i + 1;
+      p := self.nodeNext(p);
+    }
+    return m;
+  }
+
+  fn _glMaskeImport(np: pchar, nl: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var r: int64 := 0;
+    var m: int64 := 1;
+    while m < self.impLstN {
+      self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + m * 8);
+      self.nodeCount := peek64(self.impLstCnt + m * 8);
+      var d: int64 := peek64(self.impLstHead + m * 8);
+      while d >= 0 {
+        if self.nodeKind(d) == NK_TYPE_DECL && self.nodeSLen(d) == nl && self.seq(self.nodeSVal(d), nl, np, nl) != 0 {
+          var body: int64 := self.nodeC0(d);
+          if body >= 0 && (self.nodeKind(body) == NK_FN_PTR || self.nodeKind(body) == NK_METHOD_PTR) {
+            r := self._glMaskeKette(self.nodeC0(body), 0);
+          }
+        }
+        d := self.nodeNext(d);
+      }
+      m := m + 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return r;
+  }
+
+  // Maske des Locals `name` ohne Typangabe (aus seinem Startwert), sonst 0.
+  fn _glLocal(np: pchar, nl: int64): int64 {
+    var slot: int64 := self._localIdx(np, nl);
+    if slot < 0 { return 0; }
+    var i: int64 := self.irGlN - 1;
+    while i >= 0 {
+      var e: int64 := self.irGlBuf + i * 24;
+      if peek64(e) == self.curFunc && peek64(e + 8) == slot { return peek64(e + 16); }
+      i := i - 1;
+    }
+    return 0;
+  }
+
+  // Maske des Werts hinter einem Namen: deklarierter Typ, sonst Startwert.
+  fn _glName(np: pchar, nl: int64): int64 {
+    var t: int64 := self._localTypeNode(np, nl);
+    if t >= 0 { return self._glMaske(t); }
+    return self._glLocal(np, nl);
+  }
+
+  // #4038: `var u := o.M` / `var z := f` / `var fd := d` -- Maske am Slot merken.
+  fn _glVarMerken(init: int64, slot: int64) {
+    var m: int64 := 0;
+    var ik: int64 := self.nodeKind(init);
+    if ik == NK_FIELD && self._istMethodenwert(init) != 0 {
+      self.irGlTmp := 0;
+      var zahl: int64 := _irMethodenZahl(self, init);
+      if zahl >= 0 { m := self.irGlTmp; }
+    } else if ik == NK_IDENT {
+      var np: pchar := self.nodeSVal(init);
+      var nl: int64 := self.nodeSLen(init);
+      m := self._glName(np, nl);
+      if m == 0 && self._localIdx(np, nl) < 0 {
+        var d: int64 := self.irModHead;   // Funktionsname als Wert
+        while d >= 0 {
+          if self.nodeKind(d) == NK_FUNC_DECL && self.nodeSLen(d) == nl && self.seq(self.nodeSVal(d), nl, np, nl) != 0 {
+            m := self._glMaskeKette(self.nodeC0(d), 1);
+          }
+          d := self.nodeNext(d);
+        }
+      }
+    } else if ik == NK_CALL || ik == NK_INDEX {
+      m := self._glMaske(self._exprTypeNode(init));
+    }
+    // Auch die Maske 0 eintragen: der Local-Index wird wiederverwendet, der neueste Eintrag gilt.
+    if self.irGlN >= self.irGlCap {
+      var nc: int64 := self.irGlCap * 2 + 16;
+      var nb: int64 := alloc(nc * 24);
+      if self.irGlN > 0 { memcpy(nb, self.irGlBuf, self.irGlN * 24); }
+      self.irGlBuf := nb; self.irGlCap := nc;
+    }
+    var e: int64 := self.irGlBuf + self.irGlN * 24;
+    poke64(e, self.curFunc); poke64(e + 8, slot); poke64(e + 16, m);
+    self.irGlN := self.irGlN + 1;
+  }
+
+  // #4042: fn(..)-Knoten eines Aufrufs ueber Feld oder berechneten Zeiger, sonst -1
+  // (Rueckgabetyp).
+  fn _rufFnTyp(nd: int64): int64 {
+    var k: int64 := self.nodeKind(nd);
+    var t: int64 := 0 - 1;
+    if k == NK_CALL_PTR { t := self._exprTypeNode(self.nodeC0(nd)); }
+    else if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
+      var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
+      if cd >= 0 { t := self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd)); }
+    }
+    if t >= 0 && self.nodeKind(t) == NK_TYPE_NAME {
+      var d: int64 := self._findTypeDecl(self.nodeSVal(t), self.nodeSLen(t));
+      if d >= 0 { t := self.nodeC0(d); }
+    }
+    if t >= 0 && (self.nodeKind(t) == NK_FN_PTR || self.nodeKind(t) == NK_METHOD_PTR) { return t; }   // #4038
+    return 0 - 1;
+  }
+
+  // #4042: Gleitkomma-Maske eines Aufrufs ueber einen Funktionswert, sonst 0.
+  // Dieselbe Frage wie cg_rufFnTyp (x86) -- die beiden muessen uebereinstimmen.
+  fn _rufGlMaske(nd: int64): int64 {
+    var k: int64 := self.nodeKind(nd);
+    if k == NK_CALL_PTR { return self._glMaske(self._exprTypeNode(self.nodeC0(nd))); }
+    if k == NK_CALL && self.nodeIVal(nd) == 0 { return self._glName(self.nodeSVal(nd), self.nodeSLen(nd)); }
+    if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
+      var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
+      if cd >= 0 { return self._glMaske(self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd))); }
+    }
+    return 0;
+  }
+
   fn lowerExpr(expr: int64): int64 {
     // Invalid node
     if (expr < 0) { 
       return self.allocTemp();  // Allocate temp anyway for safety
+    }
+    // #4042: fuer die Dauer des indirekten Aufrufs die Parametertypen merken.
+    if (self.nodeKind(expr) == NK_CALL || self.nodeKind(expr) == NK_CALL_PTR) && self.irRufIn != expr + 1 {
+      var rft: int64 := self._rufGlMaske(expr);
+      if rft != 0 {
+        var rIn: int64 := self.irRufIn; var rA: int64 := self.irRufArg0; var rT: int64 := self.irRufTyp;
+        self.irRufIn := expr + 1;
+        var a0: int64 := self.nodeC1(expr);
+        if self.nodeKind(expr) == NK_CALL && self.nodeIVal(expr) == 0 { a0 := self.nodeC0(expr); }
+        self.irRufArg0 := a0 + 1;
+        self.irRufTyp := rft;
+        var rr: int64 := self.lowerExpr(expr);
+        self.irRufIn := rIn; self.irRufArg0 := rA; self.irRufTyp := rT;
+        return rr;
+      }
     }
     if self.nodeKind(expr) == NK_FIELD && (self.nodeIVal(expr) & 4) != 0 && self.irMapFeldNi != expr + 1 {
       var mfAlt: int64 := self.irMapFeldNi;
@@ -4875,7 +5253,7 @@ self.irAliasRuf := 0;
     // (9223372036854775807), ebenso `f() + f()`, `k.Get() + 1.0` ging nur,
     // weil der RECHTE Operand ein Literal war. Die Herkuenfte zaehlt
     // _f64Herkunft auf.
-    if k == NK_CALL || k == NK_FIELD { return self._f64Herkunft(expr); }
+    if k == NK_CALL || k == NK_FIELD || k == NK_CALL_PTR { return self._f64Herkunft(expr); }
     // WP-SIMD: Element einer parallel-Array<f32> wird als f64 geladen (cvtss2sd) → f64-Ausdruck.
     //
     // #2247: ABER nur bei einer Gleitkomma-Ablage. Ein Element aus
@@ -4914,7 +5292,31 @@ self.irAliasRuf := 0;
     exit(1);
   }
 
+  // #4042: `type K2 = Km` -- der Alias IST die Einheit.
   fn _utFind(p: pchar, l: int64): int64 {
+    var tiefe: int64 := 0;
+    while tiefe < 16 {
+      var u: int64 := self._utFindDirekt(p, l);
+      if u >= 0 || self.utN == 0 { return u; }
+      var g: int64 := self._tregFind(p, l);
+      if g < 0 { break; }
+      var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+      self.src := peek64(self._tregSrc + g * 8) as pchar;
+      self.nodes := peek64(self._tregNodes + g * 8);
+      self.nodeCount := peek64(self._tregCnt + g * 8);
+      var td: int64 := peek64(self._tregIdx + g * 8);
+      var z: int64 := 0 - 1;
+      if (self.nodeIVal(td) & 2) != 0 { z := self.nodeC0(td); }
+      var alias: bool := z >= 0 && self.nodeKind(z) == NK_TYPE_NAME;
+      if alias { p := self.nodeSVal(z); l := self.nodeSLen(z); }
+      self.src := sS; self.nodes := sN; self.nodeCount := sC;
+      if !alias { break; }
+      tiefe += 1;
+    }
+    return 0 - 1;
+  }
+
+  fn _utFindDirekt(p: pchar, l: int64): int64 {
     var i: int64 := 0;
     while i < self.utN {
       var e: int64 := self.utTab + i * 56;
@@ -4942,7 +5344,7 @@ self.irAliasRuf := 0;
     while k < self.nodeCount {
       var kk: int64 := self.nodeKind(k);
       if kk == NK_TYPE_DECL || kk == NK_TYPE_PARAM {
-        var u: int64 := self._utFind(self.nodeSVal(k), self.nodeSLen(k));
+        var u: int64 := self._utFindDirekt(self.nodeSVal(k), self.nodeSLen(k));
         if u >= 0 {
           if self.utVerdN >= 1024 { self._utFehler("mehr als 1024 verdeckte utype-Namen"c); }
           if self.utVerd == 0 { self.utVerd := alloc(1024 * 16); }
@@ -5058,7 +5460,10 @@ self.irAliasRuf := 0;
       var z: int64 := 0 - 1;
       if kk == NK_VAR_DECL || kk == NK_CON_DECL || kk == NK_FIELD_DECL { z := self.nodeC0(k); }
       else if kk == NK_CAST { z := self.nodeC1(k); }
+      else if kk == NK_TYPE_DECL && (self.nodeIVal(k) & 2) != 0 { z := self.nodeC0(k); }   // #4042: Alias
       if z >= 0 && z < self.nodeCount { poke8(erlaubt + z, 1); }
+      // #4042: Ziel eines `^T`, wie cg_utStellenPruefen.
+      if kk == NK_TYPE_NAME && self.nodeSLen(k) == 1 && peek8(self.nodeSVal(k) as int64) == 94 && self.nodeC0(k) >= 0 { poke8(erlaubt + self.nodeC0(k), 1); }
       k += 1;
     }
     k := 0;
@@ -5152,6 +5557,12 @@ self.irAliasRuf := 0;
       var u: int64 := self._utFindTn(self._fieldTypeNodeIn(peek64(self._tregIdx + g * 8), fp, fl));
       self.src := sS; self.nodes := sN; self.nodeCount := sC;
       return u;
+    }
+    // #4042: wie cg_utHaeltEinheit (x86).
+    if k == NK_CALL && self.nodeIVal(nd) == 0 && self.nodeC0(nd) >= 0 {
+      var cp: pchar := self.nodeSVal(nd); var cl: int64 := self.nodeSLen(nd);
+      if (self.seq(cp, cl, "fAbs", 4) || self.seq(cp, cl, "fFloor", 6) || self.seq(cp, cl, "fCeil", 5) || self.seq(cp, cl, "fRound", 6))
+         && self._istBenutzerFunktion(cp, cl) == 0 { return self._utVon(self.nodeC0(nd)); }
     }
     return 0 - 1;   // Aufrufe: utype-Rueckgaben weist _utStellenPruefen ab
   }
@@ -6650,47 +7061,6 @@ self.irAliasRuf := 0;
     return 0 - 1;
   }
 
-  // #2219: Ein ganzzahliges Literal an einem Gleitkomma-Parameter muss
-  // gewandelt werden — sonst geht es als Bitmuster durch, und `eins(5)`
-  // liefert 0.00 statt 5.00. Auf dem Schnellweg sitzt die Entsprechung in
-  // cg_orderCallArgs; hier wird `_nachGleit` benutzt, dieselbe Stelle, die
-  // Zuweisung und Rueckgabe schon verwenden (#2160, #2004).
-  //
-  // Der IR-Weg braucht die Wandlung GETRENNT: er hat seine eigene
-  // Argumentuebergabe, und ohne diese Stelle lieferte dasselbe Programm je
-  // Ziel verschiedene Werte — x86 5.00, arm64 0.000000. Nachgemessen genau
-  // so, bevor es hier stand.
-  fn _argNachGleit(decl: int64, idx: int64, argNi: int64, temp: int64): int64 {
-    if argNi < 0 { return temp; }
-    // Bei einem BENANNTEN Argument sagt die Position nichts: `benannt(y: 1,
-    // x: 10)` steht in anderer Reihenfolge als die Parameter. Der Parameter
-    // wird deshalb ueber den NAMEN gesucht, und `_nachGleit` bekommt den
-    // WERT (c0) — es prueft auf NK_LIT_INT, und der Knoten darueber ist
-    // keins. Mit der Position und dem Huellknoten blieb die Wandlung aus:
-    // arm64 lieferte 0.00 statt 9.00, waehrend x86 stimmte (dort kommt der
-    // Index aus cg_orderCallArgs).
-    var wert: int64 := argNi;
-    var pidx: int64 := idx;
-    if self.nodeKind(argNi) == 108 {
-      wert := self.nodeC0(argNi);
-      pidx := 0 - 1;
-      if decl >= 0 {
-        var an: pchar := self.nodeSVal(argNi);
-        var al: int64 := self.nodeSLen(argNi);
-        var q: int64 := self.nodeC0(decl);
-        var qi: int64 := 0;
-        while q >= 0 {
-          if _irNameGleich(self.nodeSVal(q), self.nodeSLen(q), an, al) != 0 { pidx := qi; }
-          qi := qi + 1;
-          q := self.nodeNext(q);
-        }
-      }
-    }
-    var tn: int64 := self._paramTypNode(decl, pidx);
-    if tn < 0 { return temp; }
-    return self._nachGleit(temp, wert, self._tnGleit(tn));
-  }
-
   // #2555: Ein Argument auswerten. Ein Array-Literal nimmt die Elementbreite
   // des Parametertyps (decl/pi), damit Aufrufer und Callee dieselbe
   // Schrittweite rechnen; alle anderen Argumente unveraendert.
@@ -6704,33 +7074,176 @@ self.irAliasRuf := 0;
     return t;
   }
 
-  fn _irArgsLegen(arg0: int64, base: int64, start: int64, decl: int64): int64 {
-    var i: int64 := start;
-    var a: int64 := arg0;
-    var pi: int64 := 0;
+  // #4039: die EINE Argumentuebergabe des IR-Wegs. `decl` ist die Deklaration des
+  // Gerufenen (m >= 0: in der Tabelle der importierten Unit m, sonst in der
+  // laufenden), -1 = unbekannt. Benannte Argumente werden nach Parameternamen
+  // geordnet, ausgelassene Vorgabewerte eingesetzt -- sema tut beides nicht in
+  // Unit-Ruempfen. Liefert start + Anzahl; der Block muss die Parameter fassen.
+  fn irFuncParamZahl(idx: int64): int64 {
+    return peek64(peek64(self.ir + IR_MOD_OFF_FUNCBUF) + idx * IR_FUNC_SIZE + IR_FUNC_OFF_PARAMCOUNT);
+  }
+
+  fn _irArgsLegen(arg0: int64, base: int64, start: int64, decl: int64, m: int64, np: pchar, nl: int64): int64 {
     // #3552: nur der Aufruf, der die Maske gesetzt hat, liest sie -- verschachtelte Aufrufe in den Argumenten sehen 0.
     var fnm: int64 := self.irExFnMask;
     self.irExFnMask := 0;
     var gm: int64 := self.irExGleitMask;
     self.irExGleitMask := 0;
-    while a >= 0 {
-      // #2555: ein Array-Literal als Argument nimmt die Elementbreite des
-      // Parametertyps, damit Aufrufer und Callee dieselbe Schrittweite rechnen.
-      var t: int64 := 0 - 1;
-      if pi < 8 && ((fnm >> pi) & 1) != 0 {
-        if ((gm >> pi) & 1) != 0 { self._irCbPruefeWert(a); }
-        t := self._irCbHuelle(a);
-      }
-      if t < 0 {
-        t := self._lowerArg(decl, pi, a);
-        t := self._argNachGleit(decl, pi, a, t);   // #2219
-      }
-      self.irAddInstrDirect(IRO_STORE_LOCAL, base + i, t, -1, 0);
+    // #4042: Ruf ueber einen Funktionswert -- Ganzzahl an f64-Parameter wandeln.
+    var pt: int64 := 0;   // Gleitkomma-Maske
+    if decl < 0 && arg0 >= 0 && self.irRufArg0 == arg0 + 1 { pt := self.irRufTyp; }
+    var argc: int64 := 0;
+    var a: int64 := arg0;
+    while a >= 0 { argc := argc + 1; a := self.nodeNext(a); }
+    var pc: int64 := 0;
+    if decl >= 0 { pc := self._irParamZahl(decl, m); }
+    var cap: int64 := pc + argc + 1;
+    // je Platz: Argument, Vorgabeknoten, Parametername, Namenslaenge, Gleitkommaklasse
+    var tab: int64 := alloc(cap * 40);
+    var i: int64 := 0;
+    while i < cap {
+      poke64(tab + i * 40, 0 - 1); poke64(tab + i * 40 + 8, 0 - 1);
+      poke64(tab + i * 40 + 16, 0); poke64(tab + i * 40 + 24, 0); poke64(tab + i * 40 + 32, 0);
       i := i + 1;
-      pi := pi + 1;
+    }
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    if decl >= 0 {
+      if m >= 0 { self._irTabelle(m); }
+      var p: int64 := self.nodeC0(decl);
+      i := 0;
+      while p >= 0 {
+        poke64(tab + i * 40 + 8, self.nodeC1(p));
+        poke64(tab + i * 40 + 16, self.nodeSVal(p) as int64);
+        poke64(tab + i * 40 + 24, self.nodeSLen(p));
+        if self.nodeC0(p) >= 0 { poke64(tab + i * 40 + 32, self._tnGleit(self.nodeC0(p))); }
+        p := self.nodeNext(p);
+        i := i + 1;
+      }
+      self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    }
+    var n: int64 := 0;
+    var pos: int64 := 0;
+    a := arg0;
+    while a >= 0 {
+      var slot: int64 := pos;
+      if self.nodeKind(a) == 108 {
+        slot := 0 - 1;
+        i := 0;
+        while i < pc {
+          if _irNameGleich(peek64(tab + i * 40 + 16) as pchar, peek64(tab + i * 40 + 24), self.nodeSVal(a), self.nodeSLen(a)) != 0 { slot := i; }
+          i := i + 1;
+        }
+      } else {
+        pos := pos + 1;
+      }
+      if slot < 0 || peek64(tab + slot * 40) >= 0 { self._irArgFehler("benanntes Argument nicht zuordenbar (unbekannter Name, doppelt oder Deklaration unbekannt)", np, nl); }
+      poke64(tab + slot * 40, a);
+      if slot + 1 > n { n := slot + 1; }
       a := self.nodeNext(a);
     }
-    return i;
+    i := 0;
+    while i < pc {
+      if peek64(tab + i * 40) < 0 && peek64(tab + i * 40 + 8) >= 0 && i + 1 > n { n := i + 1; }
+      i := i + 1;
+    }
+    i := 0;
+    while i < n {
+      a := peek64(tab + i * 40);
+      var gl: int64 := peek64(tab + i * 40 + 32);
+      var t: int64 := 0 - 1;
+      if a >= 0 {
+        if self.nodeKind(a) == 108 { a := self.nodeC0(a); }
+        if i < 8 && ((fnm >> i) & 1) != 0 {
+          if ((gm >> i) & 1) != 0 { self._irCbPruefeWert(a); }
+          t := self._irCbHuelle(a);
+        }
+        if t < 0 {
+          if m >= 0 && i < pc && _irImportParamClosure(self, decl, m, i) != 0 {
+            t := self._clAlsSatz(a);   // #3171
+          } else {
+            var ld: int64 := decl;
+            if m >= 0 { ld := 0 - 1; }
+            // #2555: ein Array-Literal nimmt die Elementbreite des Parametertyps.
+            t := self._lowerArg(ld, i, a);
+            t := self._nachGleit(t, a, gl);   // #2219
+          }
+        }
+      } else {
+        var dx: int64 := peek64(tab + i * 40 + 8);
+        if dx < 0 { self._irArgFehler("Parameter ohne Argument", np, nl); }
+        if m < 0 {
+          t := self.lowerExpr(dx);
+          t := self._nachGleit(t, dx, gl);
+        } else {
+          t := self._irImportVorgabe(dx, m, gl, np, nl);
+        }
+      }
+      if i < 63 && ((pt >> i) & 1) != 0 && a >= 0 && self._istGanzzahlAusdruck(a) != 0 {
+        // #4038: Konstante wandeln, andere Ganzzahlausdruecke abweisen -- wie x86. Positiv geprueft:
+        // _isF64Expr kennt das Ergebnis eines Aufrufs ueber importierte Aliase nicht.
+        if self._constFaltbar(a) == 0 {
+          EPrintStrLn("codegen error: Argument: f64 erwartet, int64 gegeben (Aufruf ueber einen Funktionswert)"c);
+          exit(1);
+        }
+        var gw: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_ITOF, gw, t, -1, 0);
+        t := gw;
+      }
+      self.irAddInstrDirect(IRO_STORE_LOCAL, base + start + i, t, -1, 0);
+      i := i + 1;
+    }
+    free(tab, cap * 40);
+    return start + n;
+  }
+
+  fn _irArgFehler(was: pchar, np: pchar, nl: int64) {
+    EPrintStr("lyxc: IR-Weg: "c);
+    EPrintStr(was);
+    EPrintStr(" im Aufruf von '"c);
+    sys_write(2, np as int64, nl);
+    EPrintStrLn("' (#4039)."c);
+    exit(1);
+  }
+
+  // Die Knotentabelle der importierten Unit m einsetzen; der Aufrufer sichert
+  // src/nodes/nodeCount und setzt sie zurueck.
+  fn _irTabelle(m: int64) {
+    self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+    self.nodes     := peek64(self.impLstNodes + m * 8);
+    self.nodeCount := peek64(self.impLstCnt + m * 8);
+  }
+
+  fn _irParamZahl(d: int64, m: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    if m >= 0 { self._irTabelle(m); }
+    var n: int64 := 0;
+    var p: int64 := self.nodeC0(d);
+    while p >= 0 { n := n + 1; p := self.nodeNext(p); }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return n;
+  }
+
+  // #4039: Deklaration der gerufenen Methode. `lokal` ist der Fund in der
+  // laufenden Tabelle; sonst wird die importierte Klasse der Kette gesucht
+  // (#4019). irArgM nennt ihr Modul.
+  fn _irMethodenDekl(lokal: int64, cp: pchar, cl: int64, mp: pchar, ml: int64): int64 {
+    self.irArgM := 0 - 1;
+    if lokal >= 0 { return lokal; }
+    if cl <= 0 { return 0 - 1; }
+    var t: int64 := 0;
+    while t < 32 {
+      var ld: int64 := self._findTypeDecl(cp, cl);
+      if ld < 0 || self.nodeC2(ld) < 0 { break; }
+      var pn: int64 := self.nodeC2(ld);
+      cp := self.nodeSVal(pn); cl := self.nodeSLen(pn);
+      t += 1;
+    }
+    self.tsDecl := 0 - 1;
+    var sM: int64 := self.tsMod; var sR: int64 := self.tsRt;
+    self._tupelSuche(cp, cl, mp, ml);
+    self.tsMod := sM; self.tsRt := sR;
+    if self.tsDecl >= 0 { self.irArgM := self.tsDeclMod; }
+    return self.tsDecl;
   }
 
   // #3552: Funktionsname an einem fn(...)-Parameter eines extern-Aufrufs. Ist
@@ -6911,7 +7424,7 @@ self.irAliasRuf := 0;
   }
 
   // Klasse eines Callback-Typs fuer die Huelle: 0 Ganzzahl oder Zeiger, 1 f64,
-  // 2 f32. Gleitkomma erkennt _tnGleit wie _argNachGleit (#2219). Ein Alias auf
+  // 2 f32. Gleitkomma erkennt _tnGleit wie _irArgsLegen (#2219). Ein Alias auf
   // Gleitkomma wird laut abgewiesen, weil seine Breite hier nicht bestimmt wird.
   // Ein Wert-Struct ist #3553 und wird ebenfalls laut abgewiesen.
   fn _irCbKlasse(tn: int64, np: pchar, nl: int64): int64 {
@@ -7063,54 +7576,17 @@ self.irAliasRuf := 0;
     // (Argumentblock) und Vorgabewerte kommen von dort. Bis 1.2.16C sah
     // _callDeclNi nur die eigene Unit; `Skal(6)` mit `f: int64 = 3` aus einer
     // anderen Unit rief mit einem unbeschriebenen Slot (arm64: 25198368).
-    var fbImpBox: int64 := alloc(8);
-    poke64(fbImpBox, 0 - 1);
-    var fbImpDecl: int64 := 0 - 1;
+    var fbDecl: int64 := fbVorDecl;
+    var fbM: int64 := 0 - 1;
     if fbVorDecl < 0 && (self.nodeIVal(expr) == 0 || fbRuf != 0) {
-      fbImpDecl := self._importFnDecl(self.nodeSVal(expr), self.nodeSLen(expr), fbRuf - 1, fbImpBox);
-      if fbImpDecl >= 0 { fbVorN := self._importParamZahl(fbImpDecl, peek64(fbImpBox)); }
+      var fbImpBox: int64 := alloc(8);
+      poke64(fbImpBox, 0 - 1);
+      fbDecl := self._importFnDecl(self.nodeSVal(expr), self.nodeSLen(expr), fbRuf - 1, fbImpBox);
+      if fbDecl >= 0 { fbM := peek64(fbImpBox); fbVorN := self._irParamZahl(fbDecl, fbM); }
+      free(fbImpBox, 8);
     }
     var fbArgBase: int64 := self._irArgBlock(arg0, fbVorN);
-    var fbArgCnt: int64 := 0;
-    var fbArg: int64 := arg0;
-    while fbArg >= 0 {
-      var fbATemp: int64 := 0;
-      if fbImpDecl >= 0 && _irImportParamClosure(self, fbImpDecl, peek64(fbImpBox), fbArgCnt) != 0 {
-        fbATemp := self._clAlsSatz(fbArg);   // #3171
-      } else {
-        fbATemp := self._lowerArg(fbVorDecl, fbArgCnt, fbArg);   // #2555
-      }
-      // #2219: Gleitkomma-Parameter, ganzzahliges Argument -> wandeln.
-      fbATemp := self._argNachGleit(fbVorDecl, fbArgCnt, fbArg, fbATemp);
-      self.irAddInstrDirect(IRO_STORE_LOCAL, fbArgBase + fbArgCnt, fbATemp, -1, 0);
-      fbArgCnt += 1;
-      fbArg := self.nodeNext(fbArg);
-    }
-    // WP-MEM-05: fill trailing default params not covered by explicit args
-    // #2074: die Deklaration, die der Aufruf meint (_callDeclNi) — nicht die
-    // erste gleichnamige irgendwo im Modul.
-    var fbDefNi: int64 := 0 - 1;
-    if fbRuf == 0 { fbDefNi := self._callDeclNi(expr); }
-    if fbDefNi >= 0 {
-      var fbDP: int64 := self.nodeC0(fbDefNi);
-      var fbDSkip: int64 := 0;
-      while fbDSkip < fbArgCnt && fbDP >= 0 {
-        fbDP := self.nodeNext(fbDP);
-        fbDSkip += 1;
-      }
-      while fbDP >= 0 {
-        var fbDExpr: int64 := self.nodeC1(fbDP);
-        if fbDExpr >= 0 {
-          var fbDTemp: int64 := self.lowerExpr(fbDExpr);
-          self.irAddInstrDirect(IRO_STORE_LOCAL, fbArgBase + fbArgCnt, fbDTemp, -1, 0);
-          fbArgCnt += 1;
-        }
-        fbDP := self.nodeNext(fbDP);
-      }
-    } else if fbImpDecl >= 0 {
-      fbArgCnt := self._importVorgaben(fbImpDecl, peek64(fbImpBox), fbArgBase, fbArgCnt, expr);
-    }
-    free(fbImpBox, 8);
+    var fbArgCnt: int64 := self._irArgsLegen(arg0, fbArgBase, 0, fbDecl, fbM, self.nodeSVal(expr), self.nodeSLen(expr));
     // src2 = argBase (Slot-Basis des Arg-Blocks) für emitCall
     // #1727: dieser Aufruf braucht die Funktion — Index vormerken. Die
     // Markierung entscheidet spaeter, ob ihr Rumpf ueberhaupt entsteht.
@@ -7150,60 +7626,34 @@ self.irAliasRuf := 0;
     return gef;
   }
 
-  // #2147: Parameterzahl einer Deklaration aus Unit `m`.
-  fn _importParamZahl(d: int64, m: int64): int64 {
+  // #2147: Vorgabewert eines importierten Parameters. Ausgerechnet wird er im
+  // Kontext SEINER Unit (dort stehen Knoten und Konstanten); erlaubt ist, was
+  // sich dort zur Uebersetzungszeit falten laesst — Ganzzahl/bool/char
+  // (_constFaltbar), Gleitkomma (_f64Faltbar) und ein Zeichenkettenliteral.
+  // Alles andere ist laut: es liefe sonst im falschen Namensraum.
+  fn _irImportVorgabe(dx: int64, m: int64, gl: int64, np: pchar, nl: int64): int64 {
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
-    self.src       := peek64(self.impLstSrc + m * 8) as pchar;
-    self.nodes     := peek64(self.impLstNodes + m * 8);
-    self.nodeCount := peek64(self.impLstCnt + m * 8);
-    var n: int64 := 0;
-    var p: int64 := self.nodeC0(d);
-    while p >= 0 { n := n + 1; p := self.nodeNext(p); }
-    self.src := svS; self.nodes := svN; self.nodeCount := svC;
-    return n;
-  }
-
-  // #2147: Vorgabewerte einer importierten Funktion in den Argumentblock.
-  // Ausgerechnet werden sie im Kontext IHRER Unit (dort stehen Knoten und
-  // Konstanten); erlaubt ist, was sich dort zur Uebersetzungszeit falten
-  // laesst — Ganzzahl/bool/char (_constFaltbar), Gleitkomma (_f64Faltbar)
-  // und ein Zeichenkettenliteral. Alles andere ist laut: es liefe sonst im
-  // falschen Namensraum.
-  fn _importVorgaben(d: int64, m: int64, argBase: int64, argCnt: int64, ruf: int64): int64 {
-    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
-    self.src       := peek64(self.impLstSrc + m * 8) as pchar;
-    self.nodes     := peek64(self.impLstNodes + m * 8);
-    self.nodeCount := peek64(self.impLstCnt + m * 8);
-    var n: int64 := argCnt;
-    var p: int64 := self.nodeC0(d);
-    var skip: int64 := 0;
-    while skip < argCnt && p >= 0 { p := self.nodeNext(p); skip := skip + 1; }
-    while p >= 0 {
-      var dx: int64 := self.nodeC1(p);
-      if dx >= 0 {
-        var t: int64 := self.allocTemp();
-        if self._f64Faltbar(dx) != 0 {
-          self.irAddInstrDirect(IRO_CONST_INT, t, -1, -1, self._f64Wert(dx));
-        } else if self._constFaltbar(dx) != 0 {
-          self.irAddInstrDirect(IRO_CONST_INT, t, -1, -1, self._constWert(dx));
-        } else if self.nodeKind(dx) == NK_LIT_STR {
-          self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, self._strLitInternieren(dx));
-        } else {
-          self.src := svS; self.nodes := svN; self.nodeCount := svC;
-          EPrintStr("lyxc: IR-Weg: Vorgabewert eines Parameters von '"c);
-          sys_write(2, self.nodeSVal(ruf) as int64, self.nodeSLen(ruf));
-          EPrintStrLn("' aus einer anderen Unit laesst sich nicht zur Uebersetzungszeit ausrechnen (#2147)."c);
-          EPrintStrLn("  Erlaubt sind Literale und Konstanten; sonst das Argument ausschreiben."c);
-          exit(1);
-        }
-        self.irAddInstrDirect(IRO_STORE_LOCAL, argBase + n, t, -1, 0);
-        n := n + 1;
-      }
-      p := self.nodeNext(p);
+    self._irTabelle(m);
+    var t: int64 := self.allocTemp();
+    if self._f64Faltbar(dx) != 0 {
+      self.irAddInstrDirect(IRO_CONST_INT, t, -1, -1, self._f64Wert(dx));
+    } else if self._constFaltbar(dx) != 0 {
+      self.irAddInstrDirect(IRO_CONST_INT, t, -1, -1, self._constWert(dx));
+      t := self._nachGleit(t, dx, gl);
+    } else if self.nodeKind(dx) == NK_LIT_STR {
+      self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, self._strLitInternieren(dx));
+    } else {
+      self.src := svS; self.nodes := svN; self.nodeCount := svC;
+      EPrintStr("lyxc: IR-Weg: Vorgabewert eines Parameters von '"c);
+      sys_write(2, np as int64, nl);
+      EPrintStrLn("' aus einer anderen Unit laesst sich nicht zur Uebersetzungszeit ausrechnen (#2147)."c);
+      EPrintStrLn("  Erlaubt sind Literale und Konstanten; sonst das Argument ausschreiben."c);
+      exit(1);
     }
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
-    return n;
+    return t;
   }
+
 
   // #1388: Ist der Name im Modul als Funktion definiert? Dann hat die
   // Definition Vorrang vor jedem gleichnamigen Builtin.
@@ -7550,9 +8000,9 @@ self.irAliasRuf := 0;
   // Dieselbe Folge wie cg_genAufrufMitFeldKopie (x86).
   fn lowerCall(expr: int64): int64 {
     var art: int64 := self.nodeIVal(expr) & 255;
-    if art > 1 { return self.lowerCallKern(expr); }
+    if art > 3 { return self.lowerCallKern(expr); }
     var kopf: int64 := self.nodeC0(expr);   // #4032: bei `o.M(..)` ist c0 der Empfaenger
-    if art == 1 { kopf := self.nodeC1(expr); }
+    if art == 1 || art == 3 { kopf := self.nodeC1(expr); }
     // #3875: --validate-ir braucht je Builtin-Aufruf die Zahl der Argumentslots.
     // Geschachtelte Aufrufe sind hier schon gestempelt (Feld != 0).
     var bltVon: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
@@ -7676,6 +8126,20 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_CONST_STR, pd, -1, -1, self.irAddString(pp, StrLen(pp)));
       return pd;
     }
+    // #4028: arm-cm hat keinen Allokator -- die Arena liegt an fester SRAM-Adresse (CM_MCDC_ARENA).
+    if (self._mcOn != 0 && self.target == LYX_TC_ARM_CM4 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_mem", 14)) {
+      return self._konst(0x20001000);
+    }
+    if (self._mcOn != 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_semi", 15)) {
+      var shB: int64 := self.tempCount;
+      self.allocTemp(); self.allocTemp();
+      var shA: int64 := self.nodeC0(expr);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, shB, self.lowerExpr(shA), -1, 0);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, shB + 1, self.lowerExpr(self.nodeNext(shA)), -1, 0);
+      var shD: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, shD, shB, -1, 872);
+      return shD;
+    }
     if (self._mcOn != 0 && self.seq(self.nodeSVal(expr), self.nodeSLen(expr), "__lyx_mcdc_mem", 14)) {
       var sz: int64 := self.lowerExpr(self.nodeC0(expr));
       var md: int64 := self.allocTemp();
@@ -7730,21 +8194,16 @@ self.irAliasRuf := 0;
       }
       // Arg-Block: self @ argBase, dann die expliziten Args — dieselbe
       // Konvention wie beim Methodenaufruf darunter.
-      var spArgBase: int64 := self._irArgBlock(self.nodeC1(expr), 1);   // #2132
+      var spD: int64 := _irMethodenKnoten(self, spBase, spNameP, spNameL);   // #3171
+      spD := self._irMethodenDekl(spD, self.nodeSVal(spPn), self.nodeSLen(spPn), spNameP, spNameL);
+      var spM: int64 := self.irArgM;
+      var spPc: int64 := 0;
+      if spD >= 0 { spPc := self._irParamZahl(spD, spM); }
+      var spArgBase: int64 := self._irArgBlock(self.nodeC1(expr), 1 + spPc);   // #2132
       var spSelf: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_LOCAL, spSelf, IR_BARG_SLOTS, -1, 0);
       self.irAddInstrDirect(IRO_STORE_LOCAL, spArgBase, spSelf, -1, 0);
-      var spCnt: int64 := 1;
-      var spArg: int64 := self.nodeC1(expr);
-      var spD: int64 := _irMethodenKnoten(self, spBase, spNameP, spNameL);   // #3171
-      while spArg >= 0 {
-        var spAT: int64 := self._lowerArg(spD, spCnt - 1, spArg);
-        spAT := self._argNachGleit(spD, spCnt - 1, spArg, spAT);   // #3894, wie _irArgsLegen
-        if spD < 0 { spAT := self._fremdArgNachGleit(self.nodeSVal(spPn), self.nodeSLen(spPn), spNameP, spNameL, spCnt - 1, spArg, spAT); }   // #4019
-        self.irAddInstrDirect(IRO_STORE_LOCAL, spArgBase + spCnt, spAT, -1, 0);
-        spCnt += 1;
-        spArg := self.nodeNext(spArg);
-      }
+      var spCnt: int64 := self._irArgsLegen(self.nodeC1(expr), spArgBase, 1, spD, spM, spNameP, spNameL);
       self.irAddInstrDirect(IRO_CALL, spDest, spIdx, spArgBase, spCnt);
       return spDest;
     }
@@ -7765,7 +8224,8 @@ self.irAliasRuf := 0;
         var amT2: int64 := self._localTypeNode(self.nodeSVal(amNN), self.nodeSLen(amNN));
         if amT2 >= 0 && self.nodeKind(amT2) == NK_TYPE_ARRAY { mcBaseNode := self._pruefeUndOhneNN(mcBaseNode); }
       }
-      if (self.nodeKind(mcBaseNode) == NK_IDENT || self.nodeKind(mcBaseNode) == NK_FIELD) {   // #3522
+      if (self.nodeKind(mcBaseNode) == NK_IDENT || self.nodeKind(mcBaseNode) == NK_FIELD
+          || self.nodeKind(mcBaseNode) == NK_INDEX) {   // #3522, #4040
         var amTn: int64 := self._pushZielTyp(mcBaseNode);
         var amDyn: int64 := self._istDynArrayTn(amTn);
         if self._fremdDynFeld(mcBaseNode) != 0 { amDyn := 1; }
@@ -7859,7 +8319,7 @@ self.irAliasRuf := 0;
         var fpFn: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_LOAD_FIELD, fpFn, fpBase, fpOff, 0);
         var fpB: int64 := self._irArgBlock(self.nodeC1(expr), 0);   // #2132
-        var fpI: int64 := self._irArgsLegen(self.nodeC1(expr), fpB, 0, 0 - 1);
+        var fpI: int64 := self._irArgsLegen(self.nodeC1(expr), fpB, 0, 0 - 1, 0 - 1, "?"c, 1);
         self.irAddInstrDirect(IRO_CALL_INDIRECT, mcDest, fpFn, fpB, fpI);
         return mcDest;
       }
@@ -7926,18 +8386,13 @@ self.irAliasRuf := 0;
             EPrintStr("\n"c);
             exit(1);
           }
-          var stArgs: int64 := self._irArgBlock(self.nodeC1(expr), 0);
-          var stCnt: int64 := 0;
-          var stA: int64 := self.nodeC1(expr);
           var stD: int64 := _irMethodenKnoten(self, stDecl, stMNameP, stMNameL);   // #3171
-          while stA >= 0 {
-            var stAT: int64 := self._lowerArg(stD, stCnt, stA);
-            stAT := self._argNachGleit(stD, stCnt, stA, stAT);   // #3894
-            if stD < 0 { stAT := self._fremdArgNachGleit(stN, stL, stMNameP, stMNameL, stCnt, stA, stAT); }   // #4019
-            self.irAddInstrDirect(IRO_STORE_LOCAL, stArgs + stCnt, stAT, -1, 0);
-            stCnt += 1;
-            stA := self.nodeNext(stA);
-          }
+          stD := self._irMethodenDekl(stD, stN, stL, stMNameP, stMNameL);
+          var stM: int64 := self.irArgM;
+          var stPc: int64 := 0;
+          if stD >= 0 { stPc := self._irParamZahl(stD, stM); }
+          var stArgs: int64 := self._irArgBlock(self.nodeC1(expr), stPc);
+          var stCnt: int64 := self._irArgsLegen(self.nodeC1(expr), stArgs, 0, stD, stM, stMNameP, stMNameL);
           self.irAddInstrDirect(IRO_CALL, mcDest, stIdx, stArgs, stCnt);
           return mcDest;
         }
@@ -8006,7 +8461,12 @@ self.irAliasRuf := 0;
           return mcDest;
         }
         // Arg-Block: self @ argBase, dann explizite Args.
-        var mcArgBase: int64 := self._irArgBlock(self.nodeC1(expr), 1);   // #2132
+        var mcD: int64 := _irMethodenKnoten(self, mcLocal, mNameP, mNameL);   // #3171: closure(...)-Parameter wandeln
+        mcD := self._irMethodenDekl(mcD, mcCName, mcCNameL, mNameP, mNameL);
+        var mcM: int64 := self.irArgM;
+        var mcPc: int64 := 0;
+        if mcD >= 0 { mcPc := self._irParamZahl(mcD, mcM); }
+        var mcArgBase: int64 := self._irArgBlock(self.nodeC1(expr), 1 + mcPc);   // #2132
         // Statischer Aufruf: die Methode hat IMMER den self-Slot (x86: "self = 0",
         // cg_genCall); der Klassenname selbst liefert keinen Wert.
         var mcSelf: int64 := 0;
@@ -8015,17 +8475,7 @@ self.irAliasRuf := 0;
           self.irAddInstrDirect(IRO_CONST_INT, mcSelf, -1, -1, 0);
         } else { mcSelf := self.lowerExpr(mcBaseNode); }
         self.irAddInstrDirect(IRO_STORE_LOCAL, mcArgBase, mcSelf, -1, 0);
-        var mcCnt: int64 := 1;
-        var mcArg: int64 := self.nodeC1(expr);
-        var mcD: int64 := _irMethodenKnoten(self, mcLocal, mNameP, mNameL);   // #3171: closure(...)-Parameter wandeln
-        while mcArg >= 0 {
-          var mcAT: int64 := self._lowerArg(mcD, mcCnt - 1, mcArg);
-          mcAT := self._argNachGleit(mcD, mcCnt - 1, mcArg, mcAT);   // #2219/#3894, wie _irArgsLegen
-          if mcD < 0 && mcCNameL > 0 { mcAT := self._fremdArgNachGleit(mcCName, mcCNameL, mNameP, mNameL, mcCnt - 1, mcArg, mcAT); }   // #4019
-          self.irAddInstrDirect(IRO_STORE_LOCAL, mcArgBase + mcCnt, mcAT, -1, 0);
-          mcCnt += 1;
-          mcArg := self.nodeNext(mcArg);
-        }
+        var mcCnt: int64 := self._irArgsLegen(self.nodeC1(expr), mcArgBase, 1, mcD, mcM, mNameP, mNameL);
         _irMethodVerteilen(self, mcCName, mcCNameL, mcLocal, mcStatisch, mcSelf,
                            self.nodeSVal(expr), self.nodeSLen(expr), mcArgBase, mcCnt, mcDest);
         return mcDest;
@@ -8810,6 +9260,10 @@ self.irAliasRuf := 0;
         var exM: int64 := peek64(self.exImpList + exE * 16);
         var exS2: int64 := peek64(self.exImpList + exE * 16 + 8);
         exE += 1;
+        // #4043: Eintrag 0 ist das Hauptmodul. Seine extern-Deklarationen gelten
+        // nicht in importierten Units -- sonst landete `free(p, n)` aus std.rt
+        // beim `extern fn free` des Programms ("free(): invalid size").
+        if exM == 0 && exSaveN != peek64(self.impLstNodes) { continue; }
         self.src       := peek64(self.impLstSrc + exM * 8) as pchar;
         self.nodes     := peek64(self.impLstNodes + exM * 8);
         self.nodeCount := peek64(self.impLstCnt + exM * 8);
@@ -8890,7 +9344,7 @@ self.irAliasRuf := 0;
       var exB: int64 := self._irArgBlock(arg0, 0);
       self.irExFnMask := (exSig >> 1) & 0x7F;   // #3552: Bit 1+i der extern-Signatur, i < 7 (parser.lyx)
       self.irExGleitMask := exGleit;
-      var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr));
+      var exArgCnt: int64 := self._irArgsLegen(arg0, exB, 0, self._callDeclNi(expr), 0 - 1, self.nodeSVal(expr), self.nodeSLen(expr));
       // #3551: Hat der Aufruf Structs nach Wert, bekommt der Befehl den Satz-Blob
       // (STROFF, siehe _irExternSaetze). Eine Rueckgabe als Struct bekommt ihren
       // Speicher schon hier: dest traegt den Zeiger darauf, der Befehl fuellt ihn.
@@ -8903,6 +9357,11 @@ self.irAliasRuf := 0;
           var exRetBuf: int64 := self._objAlloc((exRetSz + 15) / 16 * 16);
           self.irAddInstrDirect(IRO_STORE_LOCAL, dest, exRetBuf, -1, 0);
         }
+      }
+      // #4043: wie cg_addExternDecl (codegen_x86) -- bionic kennt nur "libc.so".
+      if self.target == LYX_TC_ANDROID_ARM64 || self.target == LYX_TC_ANDROID_X86_64 {
+        var exLp: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF) + exLibStrOff;
+        if StrCmp(exLp as pchar, "libc.so.6"c) == 0 { exLibStrOff := self.irAddString("libc.so"c, 7); }
       }
       var exIdx: int64 := self.irAddInstrDirect(IRO_CALL_EXTERN, dest, exArgCnt, exLibStrOff, exNameStrOff);
       poke64(peek64(self.ir + IR_MOD_OFF_INSTRBUF) + exIdx * IR_INSTR_SIZE + IR_INSTR_OFF_SRC3, exB);
@@ -13436,7 +13895,7 @@ self.irAliasRuf := 0;
           self.irAddInstrDirect(IRO_LOAD_GLOBAL, gvFn, gvIdx, -1, 0);
           if _irIstMethodenName(self, fname as pchar, fnlen) != 0 { return _irMethodenRuf(self, gvFn, arg0, dest); }
           var gvB: int64 := self._irArgBlock(arg0, 0);   // #2132
-          var gvN: int64 := self._irArgsLegen(arg0, gvB, 0, 0 - 1);
+          var gvN: int64 := self._irArgsLegen(arg0, gvB, 0, 0 - 1, 0 - 1, "?"c, 1);
           self.irAddInstrDirect(IRO_CALL_INDIRECT, dest, gvFn, gvB, gvN);
           return dest;
         }
@@ -14380,7 +14839,7 @@ self.irAliasRuf := 0;
   // #3879: Speicherregionen auf den IR-Zielen. Nur diese Backends sind gemessen.
   fn _regionZielPruefen() {
     if (IrRegionZiel(self.target) == 0) {
-      EPrintStrLn("error: `region` und `move` sind auf diesem Ziel nicht umgesetzt -- nur x86-64, arm64, riscv64, lyxos und wasm32 (#2908, #3879)"c);
+      EPrintStrLn("error: `region` und `move` sind auf diesem Ziel nicht umgesetzt -- nur x86-64, arm64, riscv64, lyxos, wasm32, arm-cm und xtensa (#2908, #3879)"c);
       exit(1);
     }
   }
@@ -14428,6 +14887,13 @@ self.irAliasRuf := 0;
   // #3879: Platz in Region ri, EIN Block je Region fuer das ganze Programm (auch ueber
   // Units), ab einer Seitengrenze, wie cg_regionPlatz auf x86. Liefert den Index der Zelle A.
   fn _regionPlatz(ri: int64, tmr: bool): int64 {
+    var bytes: int64 := SP_SLOT_BYTES;
+    if tmr { bytes := SP_TMR_BYTES; }
+    return self._regionBytes(ri, bytes);
+  }
+
+  // #4021: `bytes` (auf 8 gerundet) in Region ri; liefert den Index der ersten Zelle.
+  fn _regionBytes(ri: int64, bytes: int64): int64 {
     var r: int64 := self._regTab + ri * 16;   // [Basisindex + 1, belegte Byte]
     if peek64(r) == 0 {
       if SpGroesse(ri) > IR_REGION_MAX {
@@ -14439,10 +14905,10 @@ self.irAliasRuf := 0;
       if self.target == LYX_TC_WASM32 { basis := 1024; }
       self._leerePlaetze(((4096 - (basis + self.globalNameCnt * 8) % 4096) % 4096) / 8);
       poke64(r, self.globalNameCnt + 1);
+      SpSetBase(ri, self.globalNameCnt);   // #4021: fuer SpSlotAdresse im Backend
       self._leerePlaetze((SpGroesse(ri) + 7) / 8);
     }
-    var bytes: int64 := SP_SLOT_BYTES;
-    if tmr { bytes := SP_TMR_BYTES; }
+    bytes := (bytes + 7) / 8 * 8;
     var off: int64 := peek64(r + 8);
     if off + bytes > SpGroesse(ri) {
       EPrintStrLn("error: region: kein Platz mehr in der Region (#2908)"c);
@@ -14465,15 +14931,32 @@ self.irAliasRuf := 0;
 
   fn _redGRegister(gi: int64) {
     if self._redGN >= 64 {
-      EPrintStrLn("error: zu viele @redundant-Variablen in Regionen (Obergrenze 64)"c);
+      EPrintStrLn("error: zu viele @redundant-Variablen in Regionen und auf Modulebene (Obergrenze 64)"c);
       exit(1);
     }
-    if self._tmrPer != 0 {
-      EPrintStrLn("error: --tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen (#3879)"c);
+    if self._redGGesweept != 0 {
+      EPrintStrLn("error: --tmr-sweep=schleife: @redundant-Modulvariable erst nach der ersten Schleife bekannt, der Sweep pruefte sie nicht (#4028)"c);
       exit(1);
     }
     poke64(self._redGList + self._redGN * 8, gi);
     self._redGN += 1;
+  }
+
+  // #4042: Zelle A einer @redundant-Modulvariablen ohne Region; B und C liegen wie dort
+  // IR_TMR_ABSTAND Plaetze weiter. Ein Block je Programm, fuer die 64 aus _redGRegister.
+  fn _redGPlatz(al: int64): int64 {
+    if self._redGBasis == 0 {
+      self._redGBasis := self.globalNameCnt + 1;
+      self._leerePlaetze(3 * IR_TMR_ABSTAND);
+    }
+    while al > 8 && ((self._redGBasis - 1 + self._redGFrei) * 8) % al != 0 { self._redGFrei += 1; }   // #3823
+    if self._redGFrei >= IR_TMR_ABSTAND {
+      EPrintStrLn("error: zu viele bzw. zu grob ausgerichtete @redundant-Modulvariablen"c);
+      exit(1);
+    }
+    var i: int64 := self._redGBasis - 1 + self._redGFrei;
+    self._redGFrei += 1;
+    return i;
   }
 
   // Platz fuer EINEN weiteren Namenssatz. Die Vorzaehlung der Deklarationen
@@ -14489,6 +14972,18 @@ self.irAliasRuf := 0;
 
   // #2157: Eine verborgene Modulvariable anlegen (Anfangswert 0) — dieselbe
   // Bauart wie __lyx_restab_g im Vorpass. Liefert ihren Index.
+  fn _alMerke(platz: int64, al: int64) {
+    if self.irAlN >= IR_AL_CAP {
+      // shortcut: feste Obergrenze; wachsen lassen, wenn je erreicht.
+      EPrintStrLn("error: mehr als 1024 ausgerichtete Modulvariablen"c);
+      exit(1);
+    }
+    poke64(self.irAlTab + self.irAlN * 16, platz);
+    poke64(self.irAlTab + self.irAlN * 16 + 8, al);
+    self.irAlN += 1;
+    if al > self.irAlMax { self.irAlMax := al; }
+  }
+
   fn _versteckteGlobale(np: pchar, nl: int64): int64 {
     var schon: int64 := _irGlobalNamensIdx(self.ir, self.globalNameBuf, self.globalNameCnt, np as int64, nl);
     if schon >= 0 { return schon; }
@@ -14876,7 +15371,11 @@ self.irAliasRuf := 0;
   // Objekte liegen in EINEM zusammenhaengenden, genullten Block (Arena bzw.
   // mmap), die Slots werden in einer Laufzeitschleife gesetzt. p = Kopfzeiger.
   fn _arrFrischeObjekte(p: int64, n: int64, sz: int64) {
-    var blk: int64 := self._arenaAlloc(n * sz);
+    self._arrObjekteIn(p, n, sz, self._arenaAlloc(n * sz));
+  }
+
+  // Die n Objekte liegen in blk; Slot i von p zeigt auf Objekt i.
+  fn _arrObjekteIn(p: int64, n: int64, sz: int64, blk: int64) {
     var b16: int64 := self._t1Rechnung(IRO_ADD, p, self._konst(16));
     var iS: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_STORE_LOCAL, iS, self._konst(0), -1, 0);
@@ -15425,6 +15924,39 @@ self.irAliasRuf := 0;
     return 0;
   }
 
+  fn _varNameHash(p: int64, l: int64): int64 {
+    var h: int64 := l; var j: int64 := 0;
+    while j < l { h := (h * 131 + peek8(p + j)) & 1048575; j := j + 1; }
+    return (h ^ (self.nodes >> 4)) & 1048575;
+  }
+
+  // 0 = die aktuelle Knotentabelle deklariert sicher keine Variable dieses
+  // Namens. Ohne den Filter lief die Suche unten je `poke64(..)` durch alle Knoten.
+  fn _varDeklMoeglich(idp: int64, idl: int64): int64 {
+    if self.irVnBits == 0 { self.irVnBits := alloc(1048576); memset(self.irVnBits, 0, 1048576); self.irVnSeen := alloc(1024 * 24); }
+    var i: int64 := self.irVnN - 1;
+    while i >= 0 {
+      var e: int64 := self.irVnSeen + i * 24;
+      if peek64(e) == self.nodes && peek64(e + 8) == self.nodeCount && peek64(e + 16) == (self.src) as int64 {
+        return peek8(self.irVnBits + self._varNameHash(idp, idl));
+      }
+      i := i - 1;
+    }
+    if self.irVnN >= 1024 { return 1; }   // Liste voll: wie bisher suchen
+    var n: int64 := 0;
+    while n < self.nodeCount {
+      var k: int64 := self.nodeKind(n);
+      if k == NK_VAR_DECL || k == NK_CON_DECL {
+        poke8(self.irVnBits + self._varNameHash((self.nodeSVal(n)) as int64, self.nodeSLen(n)), 1);
+      }
+      n := n + 1;
+    }
+    var e2: int64 := self.irVnSeen + self.irVnN * 24;
+    poke64(e2, self.nodes); poke64(e2 + 8, self.nodeCount); poke64(e2 + 16, (self.src) as int64);
+    self.irVnN := self.irVnN + 1;
+    return peek8(self.irVnBits + self._varNameHash(idp, idl));
+  }
+
   fn _localTypeNode(idp: pchar, idl: int64): int64 {
     var idPtrL: int64 := (idp) as int64;
     var liT: int64 := self._localIdx(idp, idl);
@@ -15464,6 +15996,7 @@ self.irAliasRuf := 0;
     // Speicherart kennen, sonst faellt genau die eine durch, an die niemand
     // gedacht hat.
     var gi: int64 := 0;
+    if self._varDeklMoeglich(idPtrL, idl) == 0 { gi := self.nodeCount; }
     while gi < self.nodeCount {
       var gk: int64 := self.nodeKind(gi);
       if gk == NK_VAR_DECL || gk == NK_CON_DECL {
@@ -16094,7 +16627,9 @@ self.irAliasRuf := 0;
   // _irTypUmbAnwenden (der Rumpfdurchgang parst die Unit ein zweites Mal).
   fn _irTypUmbMerke(d: int64, unitP: int64, unitL: int64) {
     if unitP == 0 || self.irTypUmbN >= 256 { return; }
-    if self.nodeIsPub(d) != 0 || self.nodeC1(d) < 0 { return; }
+    // #4041: auch ohne eigene Methoden, wenn sie erbt -- sonst verteilte die
+    // Basis in den Rumpf der gleichnamigen Klasse des Programms.
+    if self.nodeIsPub(d) != 0 || (self.nodeC1(d) < 0 && self.nodeC2(d) < 0) { return; }
     if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
     var nl: int64 := self.nodeSLen(d);
     if self._tregFind(self.nodeSVal(d), nl) < 0 { return; }
@@ -16104,9 +16639,11 @@ self.irAliasRuf := 0;
   // #3607 (Rest): wie _irTypUmbMerke, aber OHNE Kollisionspruefung -- eine private
   // Klasse mit Methoden einer .lyu (beim Uebersetzen und als Deklaration beim
   // Einbinden) traegt die Marke immer, weil ihre Marken im Abbild fest sind.
+  // #4041: auch eine ohne eigene Methoden, wenn sie erbt -- sie steht in den
+  // Deklarationen und darf keine gleichnamige des Programms verdecken.
   fn _irTypUmbMerkeAlles(d: int64, unitP: int64, unitL: int64) {
     if unitP == 0 || self.irTypUmbN >= 256 { return; }
-    if self.nodeIsPub(d) != 0 || self.nodeC1(d) < 0 { return; }
+    if self.nodeIsPub(d) != 0 || (self.nodeC1(d) < 0 && self.nodeC2(d) < 0) { return; }
     if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
     self._irTypUmbEintragen(d, unitP, unitL);
   }
@@ -16329,7 +16866,8 @@ self.irAliasRuf := 0;
     var n: int64 := r.LyrTypN();
     var i: int64 := 0;
     while i < n {
-      if r.LyrTypInfo(i, nb, nlb, szb, vmb, nfb) {
+      // #4041: Groesse 0xFFFFFFFF = private Klasse, ihr Layout benutzt nur ihre Unit.
+      if r.LyrTypInfo(i, nb, nlb, szb, vmb, nfb) && peek64(szb) != 0xFFFFFFFF {
         var np: pchar := peek64(nb) as pchar;
         var nl: int64 := peek64(nlb);
         var g: int64 := self._tregFind(np, nl);
@@ -16670,6 +17208,8 @@ self.irAliasRuf := 0;
       if utD >= 0 && self._utVon(self.nodeC0(expr)) >= 0 {
         return self._utBereich(self._utUmrechnen(src, utD, self.nodeC0(expr)), utD);
       }
+      // #4042: `p^ := v` prueft wie eine Zuweisung (CAST_SPEICHERN).
+      if utD >= 0 && self.nodeIVal(expr) == 4 { return self._utBereich(self._utUmrechnen(src, utD, self.nodeC0(expr)), utD); }
       if utD >= 0 && self._utOhne(self.nodeC0(expr)) == 0 { return self._utUmrechnen(src, utD, self.nodeC0(expr)); }
       // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
       var tnG: int64 := self._genSubst(tt);
@@ -16806,22 +17346,18 @@ self.irAliasRuf := 0;
     // #4018: geerbter Konstruktor (auch aus einem Import), wie jede Methode.
     if ctorIdx < 0 && g >= 0 { ctorIdx := self._tregResolveMethodIdxG(g, ccName, 6); }
     if ctorIdx >= 0 {
-      var cArgBase: int64 := self._irArgBlock(self.nodeC0(expr), 1);   // #2132
-      self.irAddInstrDirect(IRO_STORE_LOCAL, cArgBase, dest, -1, 0);   // self = neues Objekt
-      var cCnt: int64 := 1;
-      var cArg: int64 := self.nodeC0(expr);
       var cDecl: int64 := self._findTypeDecl(self.nodeSVal(expr), self.nodeSLen(expr));
       var cKn: int64 := 0 - 1;
       if cDecl >= 0 { cKn := _irMethodenKnoten(self, cDecl, "Create"c, 6); }
-      while cArg >= 0 {
-        var cT: int64 := self.lowerExpr(cArg);
-        cT := self._argNachGleit(cKn, cCnt - 1, cArg, cT);   // #3894
-        // #4018: Konstruktor nicht in dieser Knotentabelle (importiert/geerbt).
-        if cKn < 0 && g >= 0 { cT := self._nachGleit(cT, cArg, self._tnGleit(self._importParamTyp(g, ccName, 6, cCnt - 1))); }
-        self.irAddInstrDirect(IRO_STORE_LOCAL, cArgBase + cCnt, cT, -1, 0);
-        cCnt += 1;
-        cArg := self.nodeNext(cArg);
-      }
+      // #4018: Konstruktor nicht in dieser Knotentabelle (importiert/geerbt).
+      cKn := self._irMethodenDekl(cKn, self.nodeSVal(expr), self.nodeSLen(expr), "Create"c, 6);
+      var cM: int64 := self.irArgM;
+      var cPc: int64 := 0;
+      if cKn >= 0 { cPc := self._irParamZahl(cKn, cM); }
+      var cArgBase: int64 := self._irArgBlock(self.nodeC0(expr), 1 + cPc);   // #2132
+      self.irAddInstrDirect(IRO_STORE_LOCAL, cArgBase, dest, -1, 0);   // self = neues Objekt
+      var cCnt: int64 := self._irArgsLegen(self.nodeC0(expr), cArgBase, 1, cKn, cM, "Create"c, 6);
+      _irVorgabeFehlt(self, ctorIdx, cCnt, "Create"c, 6);
       var ctorRes: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_CALL, ctorRes, ctorIdx, cArgBase, cCnt);
     }
@@ -18535,36 +19071,6 @@ self.irAliasRuf := 0;
     return 0;
   }
 
-  // #4019: Gleitkomma-Parameter `idx` der Methode mp der Klasse cp, deren
-  // Deklaration in einer importierten Unit steht -> Ganzzahlargument wandeln
-  // (x86: cg_mthParamF64). Lokale Klassen der Kette werden uebersprungen.
-  fn _fremdArgNachGleit(cp: pchar, cl: int64, mp: pchar, ml: int64, idx: int64, argNi: int64, temp: int64): int64 {
-    var t: int64 := 0;
-    while t < 32 {
-      var ld: int64 := self._findTypeDecl(cp, cl);
-      if ld < 0 || self.nodeC2(ld) < 0 { break; }
-      if self._classOwnMethodNode(ld, mp, ml) >= 0 { return temp; }
-      var pn: int64 := self.nodeC2(ld);
-      cp := self.nodeSVal(pn); cl := self.nodeSLen(pn);
-      t += 1;
-    }
-    self.tsDecl := 0 - 1;
-    var sM: int64 := self.tsMod; var sR: int64 := self.tsRt;
-    self._tupelSuche(cp, cl, mp, ml);
-    self.tsMod := sM; self.tsRt := sR;
-    if self.tsDecl < 0 { return temp; }
-    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
-    self.src       := peek64(self.impLstSrc + self.tsDeclMod * 8) as pchar;
-    self.nodes     := peek64(self.impLstNodes + self.tsDeclMod * 8);
-    self.nodeCount := peek64(self.impLstCnt + self.tsDeclMod * 8);
-    var tn: int64 := self._paramTypNode(self.tsDecl, idx);
-    var gl: int64 := 0;
-    if tn >= 0 { gl := self._tnGleit(tn); }
-    self.src := svS; self.nodes := svN; self.nodeCount := svC;
-    if self.nodeKind(argNi) == 108 { argNi := self.nodeC0(argNi); }   // benanntes Argument: sein Wert
-    return self._nachGleit(temp, argNi, gl);
-  }
-
   // #3894: Element `pos` des Tupeltyps (tsMod, tsRt) als Typknoten der EIGENEN
   // Tabelle. Nur einfache Typnamen (`int64`, `P`); alles andere bleibt typlos.
   fn _fremdTupelElem(pos: int64): int64 {
@@ -18678,32 +19184,6 @@ self.irAliasRuf := 0;
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
     if treffer != 1 { poke64(fe, np as int64); poke64(fe + 8, nl); poke64(fe + 16, art + 2 * self.impLstN); return 0 - 1; }
     return self._importTypKopie(peek64(self.impLstSrc + tm * 8), peek64(self.impLstNodes + tm * 8), peek64(self.impLstCnt + tm * 8), tn);
-  }
-
-  // #4018: Typ des Parameters `idx` der Methode (mp,ml) der Klasse g oder ihrer
-  // Vorfahren -- als Kopie in der laufenden Tabelle, sonst -1.
-  fn _importParamTyp(g: int64, mp: pchar, ml: int64, idx: int64): int64 {
-    while g >= 0 {
-      var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
-      self.src       := peek64(self._tregSrc + g * 8) as pchar;
-      self.nodes     := peek64(self._tregNodes + g * 8);
-      self.nodeCount := peek64(self._tregCnt + g * 8);
-      var d: int64 := peek64(self._tregIdx + g * 8);
-      var m: int64 := self._classOwnMethodNode(d, mp, ml);
-      var tn: int64 := 0 - 1;
-      if m >= 0 { tn := self._paramTypNode(m, idx); }
-      var pn: int64 := self.nodeC2(d);
-      var bp: pchar := 0 as pchar; var bl: int64 := 0;
-      if pn >= 0 { bp := self.nodeSVal(pn); bl := self.nodeSLen(pn); }
-      self.src := svS; self.nodes := svN; self.nodeCount := svC;
-      if m >= 0 {
-        if tn < 0 { return 0 - 1; }
-        return self._importTypKopie(peek64(self._tregSrc + g * 8), peek64(self._tregNodes + g * 8), peek64(self._tregCnt + g * 8), tn);
-      }
-      if pn < 0 { return 0 - 1; }
-      g := self._tregFind(bp, bl);
-    }
-    return 0 - 1;
   }
 
   // #4018: Typ des Feldes (fp,fl) einer IMPORTIERTEN Struktur/Klasse, deren Name
@@ -20637,11 +21117,8 @@ self.irAliasRuf := 0;
   // uebereinstimmen. Dynamisch = eine Bindung wird ausserhalb einer _lyxNurDyn-
   // Funktion benutzt, oder das Erzeugnis ist eine Bibliothek. Sonst werden die
   // Bindungen der _lyxNurDyn-Funktionen zu "0" und das Erzeugnis bleibt statisch.
-  // Android (bionic, kein libc.so.6) bleibt beim clone-Weg.
   pub fn dynEntscheiden(istShared: int64) {
     if (self.irOsCode != 1) { return; }
-    var android: int64 := 0;
-    if (self.target == LYX_TC_ANDROID_ARM64 || self.target == LYX_TC_ANDROID_X86_64) { android := 1; }
     var funcBuf: int64 := peek64(self.ir + IR_MOD_OFF_FUNCBUF);
     var funcLen: int64 := peek64(self.ir + IR_MOD_OFF_FUNCLEN);
     var strBuf: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
@@ -20661,7 +21138,7 @@ self.irAliasRuf := 0;
           if (peek64(ins) == IRO_CALL_EXTERN) {
             if (durchgang == 0) {
               if (nurDyn == 0) { echt := 1; }
-            } else if (nurDyn != 0 && ((echt == 0 && istShared == 0) || android != 0)) {
+            } else if (nurDyn != 0 && echt == 0 && istShared == 0) {
               poke64(ins, IRO_CONST_INT);
               poke64(ins + IR_INSTR_OFF_SRC1, -1);
               poke64(ins + IR_INSTR_OFF_SRC2, -1);
@@ -20679,7 +21156,7 @@ self.irAliasRuf := 0;
     }
     if (echt != 0 || istShared != 0) {
       self._irGlobalEins("_apoolThreads"c, 13);
-      if (android == 0) { self._irGlobalEins("_thrDyn"c, 7); }
+      self._irGlobalEins("_thrDyn"c, 7);
     }
   }
 
@@ -21250,14 +21727,16 @@ self.irAliasRuf := 0;
       // Stelle ist fuer die Deklaration nichts zu tun, der Durchfall ist
       // gewollt.
       if ggKind == NK_VAR_DECL || ggKind == NK_CON_DECL {
-        // IR-Voter: globale @redundant gibt es auf den IR-Zielen noch nicht (nur Locals) --
-        // laut abbrechen statt eine einzelne Zelle still zu verwenden.
-        // #2914 (Rest): der Ereigniszaehler wird auf IR-Zielen nicht erhoeht (Globale
-        // ueber Modulgrenzen fehlen im IR). Statt still 0 zu melden: laut abbrechen.
-        // #3879: in einer Region (Speicherprofil) gibt es sie -- dort liegen die drei Zellen.
+        // #4042: globale @redundant ohne Region laufen ueber denselben Voter wie die in Regionen
+        // (#3879) -- also nur auf den Zielen, die dort gemessen sind.
         var ggReg: int64 := self._regionNr(ggCur);
-        if ggKind == NK_VAR_DECL && (self.nodeIVal(ggCur) & 4) != 0 && ggReg >= spAnz {
-          EPrintStrLn("error: globale @redundant ist auf arm64/riscv noch nicht umgesetzt -- nur --target=linux (x86-64), Locals auch auf arm64/riscv"c);
+        var ggTmr: bool := ggKind == NK_VAR_DECL && (self.nodeIVal(ggCur) & 4) != 0;
+        if ggTmr && ggReg >= spAnz && (IrRegionZiel(self.target) == 0 || self.irInitModus == 2) {
+          EPrintStrLn("error: globale @redundant ist in einer .lyu oder auf diesem Ziel nicht umgesetzt -- nur x86-64, arm64, riscv64"c);
+          exit(1);
+        }
+        if ggTmr && ggReg >= spAnz && self._inspAggregat(self.nodeC0(ggCur)) != 0 {
+          EPrintStrLn("error: @redundant ist fuer Aggregate nicht umgesetzt (#1256)"c);
           exit(1);
         }
         if self.globalNameCnt >= self.globalNameCap {
@@ -21394,7 +21873,7 @@ self.irAliasRuf := 0;
         // anderen, und der Anfangswert lief fuer beide.
         var ggSchon: int64 := _irGlobalNamensIdx(self.ir, self.globalNameBuf, self.globalNameCnt,
                                                  ggNamePtr as int64, ggNameLen);
-        if ggSchon >= 0 && (self.irLyuSeenN > 0 || ggReg < spAnz) {
+        if ggSchon >= 0 && (self.irLyuSeenN > 0 || ggReg < spAnz || ggTmr) {
           var ggSb: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALBUF);
           poke64(ggSb + ggSchon * 8, ggInit);
         } else {
@@ -21402,19 +21881,29 @@ self.irAliasRuf := 0;
         // Seitengrenze; mit Fuellplaetzen bis zum Vielfachen von N auffuellen.
         if ggKind == NK_VAR_DECL {
           var ggAl: int64 := (self.nodeIVal(ggCur) >> 8) & 0xFFFFFF;
-          // Beim Anhaengen einer .lyu verschieben sich die Plaetze: laut abweisen.
-          if ggAl > 8 && self.irInitModus == 2 {
-            EPrintStrLn("error: @align an einer Modulvariablen ist in einer .lyu auf diesem Ziel nicht umgesetzt (#3823); die Unit als Quelle einbinden."c);
-            exit(1);
-          }
           while ggAl > 8 && (self.globalNameCnt * 8) % ggAl != 0 {
             var ggFn: pchar := StrConcat("__lyx_align_"c, IntToStr(self.globalNameCnt));
             self._versteckteGlobale(ggFn, StrLen(ggFn));
           }
+          if ggAl > 8 { self._alMerke(self.globalNameCnt, ggAl); }
         }
         // #3879: Platz in der Region VOR dem Namenssatz (kann den Block anhaengen).
         var ggZelle: int64 := 0 - 1;
-        if ggReg < spAnz { ggZelle := self._regionPlatz(ggReg, (self.nodeIVal(ggCur) & 4) != 0); }
+        if ggReg < spAnz && self._regionAgg(ggCur) == 0 {
+          var ggRt: int64 := self.nodeC0(ggCur);
+          if ggRt < 0 || self.nodeKind(ggRt) != NK_TYPE_NAME || SpSkalarName(self.nodeSVal(ggRt), self.nodeSLen(ggRt)) == 0 {
+            EPrintStr("lyxc: region: nur ganzzahlige Typen, bool, f64, f32, feste Arrays und Structs, Variable '"c);
+            sys_write(2, self.nodeSVal(ggCur) as int64, self.nodeSLen(ggCur));
+            EPrintStrLn("' (#4021)"c);
+            exit(1);
+          }
+        }
+        // #4021: ein Aggregat behaelt seinen Zeigerplatz; die Bytes legt _modInitEinheit
+        // in die Region.
+        if ggReg < spAnz {
+          if self._regionAgg(ggCur) == 0 { ggZelle := self._regionPlatz(ggReg, (self.nodeIVal(ggCur) & 4) != 0); }
+        }
+        else if ggTmr && ggSchon < 0 { ggZelle := self._redGPlatz((self.nodeIVal(ggCur) >> 8) & 0xFFFFFF); }
         var ggStrOff:  int64 := self.irAddString(ggNamePtr, ggNameLen);
         self._globalNamePlatz();
         var ggRec: int64 := self.globalNameBuf + self.globalNameCnt * 32;
@@ -21946,6 +22435,7 @@ self.irAliasRuf := 0;
       if self._istMapName(ty) != 0 { return 3; }
     }
     if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED {
+      if self.nodeC2(d) >= 0 && self._regionFeldZahl(ty) > 0 { return 2; }   // #4021
       var szN: int64 := self.nodeC1(ty);
       if szN >= 0 && self.nodeKind(szN) == NK_LIT_INT {
         if self.nodeIVal(szN) > 0 { return 2; }
@@ -22028,6 +22518,48 @@ self.irAliasRuf := 0;
   // Deklarationsreihenfolge. Gerufen am Ende von lowerModule — mit den
   // Knotentabellen, der Unit-Kennung und dem Privatverzeichnis DIESER Unit,
   // die Namen loesen also auf wie in einer ihrer Funktionen.
+  // #4021: 1 = festes Array, 2 = Struct, 0 = einzelner Wert. Alles andere mit
+  // `region` wird laut abgewiesen (Referenztyp: nur der Zeiger laege in der Region).
+  fn _regionAgg(d: int64): int64 {
+    var ty: int64 := self.nodeC0(d);
+    if ty < 0 { return 0; }
+    if self.nodeKind(ty) == NK_TYPE_ARRAY_FIXED { return 1; }
+    if self.nodeKind(ty) != NK_TYPE_NAME { return 0; }
+    var sd: int64 := self._typeNodeToDecl(ty);
+    if sd >= 0 {
+      if (self.nodeIVal(sd) & 16) != 0 || self.nodeKind(sd) == NK_STRUCT_DECL { return 2; }
+    } else if self._strukGroesseVonTyp(ty) > 0 { return 2; }
+    return 0;
+  }
+
+  // #4021: Adresse eines neuen Blocks von `bytes` Byte in der Region von d.
+  fn _regionAdr(d: int64, bytes: int64): int64 {
+    // #4021: ohne base= hat eine Zelle auf arm-cm/xtensa 4 Byte, gerechnet ist mit 8 -- ein
+    // Block liefe still in die folgende Variable (gemessen).
+    if ((self.target == LYX_TC_ARM_CM4 || self.target == LYX_TC_XTENSA) && SpAdresse(self._regionNr(d)) < 0) {
+      EPrintStrLn("error: region: Arrays und Structs brauchen auf arm-cm und xtensa eine Region mit base= (#4021)"c);
+      exit(1);
+    }
+    var z: int64 := self._regionBytes(self._regionNr(d), bytes);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, a, z, -1, 0);
+    return a;
+  }
+
+  // #4021: Elementzahl eines festen Arrays `[N]T` / `[N][M]T` (Groessen als
+  // Konstantenausdruck); -1 = nicht bestimmbar.
+  fn _regionFeldZahl(ty: int64): int64 {
+    var n: int64 := 1;
+    var t: int64 := ty;
+    while t >= 0 && self.nodeKind(t) == NK_TYPE_ARRAY_FIXED {
+      var z: int64 := self.nodeC1(t);
+      if z < 0 || self._constFaltbar(z) == 0 || self._constWert(z) <= 0 { return 0 - 1; }
+      n := n * self._constWert(z);
+      t := self.nodeC0(t);
+    }
+    return n;
+  }
+
   fn _modInitEinheit(decls: int64) {
     var hat: int64 := 0;
     var d: int64 := decls;
@@ -22126,6 +22658,19 @@ self.irAliasRuf := 0;
           exit(1);
         }
         var wert: int64 := 0 - 1;
+        var reg: int64 := 0;
+        // Elementzahl vorab: auch eine `con`-Groesse, sonst bliebe der Zeiger 0.
+        var rN: int64 := 0 - 1;
+        if self.nodeC2(d) >= 0 && self.nodeKind(d) == NK_VAR_DECL { reg := self._regionAgg(d); }
+        if reg == 1 { rN := self._regionFeldZahl(self.nodeC0(d)); }
+        var rStr: int64 := 0;
+        if reg == 1 { rStr := self._wertStructBytes(self._inlLeafTyp(self.nodeC0(d))); }
+        if reg != 0 && art != 2 && (art != 1 || reg != 1 || self.nodeKind(self.nodeC1(d)) != NK_ARRAY_LIT || rN < 0 || rStr > 0) {
+          EPrintStr("lyxc: region: ein Aggregat in einer Region braucht keinen Anfangswert oder ein Array-Literal, Variable '"c);
+          sys_write(2, self.nodeSVal(d) as int64, self.nodeSLen(d));
+          EPrintStrLn("' (#4021)"c);
+          exit(1);
+        }
         if art == 3 {
           wert := self._mapNeu(16);
         } else if art == 1 {
@@ -22134,6 +22679,14 @@ self.irAliasRuf := 0;
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.
           wert := self._schmalKuerzen(wert, self.nodeC0(d));
           wert := self._utAblage(wert, self.nodeC1(d), self._tnGleit(self.nodeC0(d)), self._utFindTn(self.nodeC0(d)));   // #2160/#3894
+          if reg != 0 {
+            // Das Literal entsteht wie ohne Region und wird in den Block kopiert.
+            var lty: int64 := self.nodeC0(d);
+            var lb: int64 := 16 + (rN * self._elemSchritt(self._inlLeafTyp(lty)) + 7) / 8 * 8;
+            var ziel: int64 := self._regionAdr(d, lb);
+            self._structKopieNach(ziel, wert, lb);
+            wert := ziel;
+          }
         } else {
           var ty: int64 := self.nodeC0(d);
           var gr: int64 := 0;
@@ -22145,6 +22698,7 @@ self.irAliasRuf := 0;
             if gEt >= 0 && self.nodeKind(gEt) == NK_TYPE_ARRAY_FIXED {   // #3530: flach, N*M
               gN := gN * self.nodeIVal(self.nodeC1(gEt));
             }
+            if reg != 0 { gN := rN; }
             var gLf: int64 := self._inlLeafTyp(ty);
             gr := gN * 8;
             if self._wertStructBytes(gLf) == 0 { gr := (gN * self._elemSchritt(gLf) + 7) / 8 * 8; }
@@ -22158,20 +22712,29 @@ self.irAliasRuf := 0;
             // eine Ausrichtung gilt den Elementen (p+16).
             var gRes: int64 := 16;
             if ausr > 16 { gRes := ausr; }
-            var grT: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_CONST_INT, grT, -1, -1, gRes + gr);
-            var gQ: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_ALLOC, gQ, grT, -1, ausr);
-            var gV: int64 := self.allocTemp();
-            self.irAddInstrDirect(IRO_CONST_INT, gV, -1, -1, gRes - 16);
-            wert := self.allocTemp();
-            self.irAddInstrDirect(IRO_ADD, wert, gQ, gV, 0);
+            if reg != 0 {
+              wert := self._regionAdr(d, 16 + gr);
+            } else {
+              var grT: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CONST_INT, grT, -1, -1, gRes + gr);
+              var gQ: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_ALLOC, gQ, grT, -1, ausr);
+              var gV: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CONST_INT, gV, -1, -1, gRes - 16);
+              wert := self.allocTemp();
+              self.irAddInstrDirect(IRO_ADD, wert, gQ, gV, 0);
+            }
             self._arrKopfSchreiben(wert, gN);
             // #3355: Struct-Elemente -- je Slot ein Objekt, wie beim Local (#3272).
             var gEt2: int64 := self.nodeC0(ty);
             if gEt2 >= 0 && self.nodeKind(gEt2) == NK_TYPE_ARRAY_FIXED { gEt2 := self.nodeC0(gEt2); }
             var gEs: int64 := self._wertStructBytes(gEt2);
-            if gEs > 0 { self._arrFrischeObjekte(wert, gN, gEs); }
+            if gEs > 0 {
+              if reg != 0 { self._arrObjekteIn(wert, gN, gEs, self._regionAdr(d, gN * gEs)); }   // #4021
+              else { self._arrFrischeObjekte(wert, gN, gEs); }
+            }
+          } else if reg != 0 {
+            wert := self._regionAdr(d, gr);
           } else {
             var grT2: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, grT2, -1, -1, gr);
@@ -22338,6 +22901,40 @@ self.irAliasRuf := 0;
 
     var ok: int64 := 0;
     var fnVor: int64 := peek64(self.ir + IR_MOD_OFF_FUNCLEN);
+    // #4034: die Plaetze der .lyu haengen als Block an. Ihre Ausrichtung gilt
+    // relativ zum Blockanfang -- also den auf das groesste N legen.
+    var alb: int64 := alloc(8);
+    var alOff: int64 := LyuAnhang(d, sz, LYU_ANH_ALIGN, alb);
+    var alAnz: int64 := 0;
+    if alOff >= 0 && peek64(alb) >= 4 {
+      alAnz := LyuU32(d, alOff);
+      if alAnz < 0 || 4 + alAnz * 8 > peek64(alb) { alAnz := 0; }
+    }
+    free(alb, 8);
+    var alMax: int64 := 0;
+    var ai: int64 := 0;
+    while ai < alAnz {
+      var av: int64 := LyuU32(d, alOff + 8 + ai * 8);
+      if av > alMax { alMax := av; }
+      ai := ai + 1;
+    }
+    if alMax > 8 {
+      // Zuerst das Verzeichnis namenlos bis zur Puffergrenze: _versteckteGlobale
+      // setzte sonst vorhandene Anfangswerte auf 0.
+      while self.globalNameCnt < peek64(self.ir + IR_MOD_OFF_GLOBALLEN) {
+        self._globalNamePlatz();
+        var alGr: int64 := self.globalNameBuf + self.globalNameCnt * 32;
+        poke64(alGr + 0, 0);
+        poke64(alGr + GLOBAL_REC_OFF_NAMELEN, 0);
+        poke64(alGr + GLOBAL_REC_OFF_IDX, self.globalNameCnt);
+        poke64(alGr + GLOBAL_REC_OFF_INIT, 0);
+        self.globalNameCnt += 1;
+      }
+      while (self.globalNameCnt * 8) % alMax != 0 {
+        var alFn: pchar := StrConcat("__lyx_align_"c, IntToStr(self.globalNameCnt));
+        self._versteckteGlobale(alFn, StrLen(alFn));
+      }
+    }
     var globBase: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var instrBase: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
     var belegt: int64 := _irUebernehmeLyu(self.ir, d, sz, self.labelCount, _irLyuArchFuerZiel(self.target));
@@ -22400,6 +22997,22 @@ self.irAliasRuf := 0;
         } else {
           poke64(gr + 0, 0);
           poke64(gr + GLOBAL_REC_OFF_NAMELEN, 0);           // kein Name: findet niemand
+        }
+        var kAl: int64 := 0;
+        var aj: int64 := 0;
+        while aj < alAnz {
+          if LyuU32(d, alOff + 4 + aj * 8) == k { kAl := LyuU32(d, alOff + 8 + aj * 8); }
+          aj := aj + 1;
+        }
+        if kAl > 8 {
+          // Geteilte Variable: ihr frueherer Platz muss die Zusage auch halten.
+          if ziel >= 0 && (ziel * 8) % kAl != 0 {
+            EPrintStr("error: @align einer .lyu-Modulvariablen nicht einhaltbar, sie ist schon unausgerichtet angelegt: "c);
+            sys_write(2, np, nl);
+            EPrintStrLn(""c);
+            exit(1);
+          }
+          if ziel < 0 { self._alMerke(self.globalNameCnt, kAl); }
         }
         if ziel >= 0 && k >= 0 {
           // Zugriffe der .lyu auf diesen Platz umbiegen.
@@ -23523,7 +24136,7 @@ self.irAliasRuf := 0;
 
   // Typknoten des push/pop-Ziels: Variable oder Feld (#3522).
   fn _pushZielTyp(arrNode: int64): int64 {
-    if self.nodeKind(arrNode) == NK_FIELD { return self._exprTypeNode(arrNode); }
+    if self.nodeKind(arrNode) == NK_FIELD || self.nodeKind(arrNode) == NK_INDEX { return self._exprTypeNode(arrNode); }
     return self._localTypeNode(self.nodeSVal(arrNode), self.nodeSLen(arrNode));
   }
 
@@ -23542,6 +24155,7 @@ self.irAliasRuf := 0;
     // #3522: auch ein Feld `obj.arr`; das Objekt wird EINMAL ausgewertet.
     var pvFeld: int64 := 0;
     if self.nodeKind(arrNode) == NK_FIELD { pvFeld := 1; }
+    else if self.nodeKind(arrNode) == NK_INDEX { pvFeld := 2; }   // #4040: `push(g[i], x)`
     else if self.nodeKind(arrNode) != NK_IDENT {
       EPrintStrLn("lyxc: push/pop braucht ein lokales oder globales dynamisches Array als ersten Operanden (#2838)."c);
       exit(1);
@@ -23580,7 +24194,15 @@ self.irAliasRuf := 0;
     var pvP0: int64 := self.allocTemp();
     var pvObj: int64 := 0 - 1;
     var pvOff: int64 := 0 - 1;
-    if pvFeld != 0 {
+    if pvFeld == 2 {
+      // Aeusseres Array und Index je EINMAL; pvOff = Wortplatz i+2 hinter {cap,len}.
+      pvObj := self.lowerExpr(self.nodeC0(arrNode));
+      var pvI: int64 := self.lowerExpr(self.nodeC1(arrNode));
+      _irGrenzPruefe(self, self.nodeC0(arrNode), pvObj, pvI);
+      pvOff := self._t1Rechnung(IRO_ADD, pvI, self._konst(2));
+      self.irAddInstrDirect(IRO_LOAD_IDX, pvP0, pvObj, pvOff, 0);
+    }
+    else if pvFeld != 0 {
       pvObj := self.lowerExpr(self.nodeC0(arrNode));
       pvOff := self._instanceFieldOffset(self.nodeC0(arrNode), self.nodeSVal(arrNode), self.nodeSLen(arrNode));
       if pvOff < 0 { self._feldOffen(arrNode, 0 - 1); }
@@ -23693,7 +24315,8 @@ self.irAliasRuf := 0;
     var pvNl: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNl, pvLen, c1, 0);
     self.irAddInstrDirect(IRO_STORE_IDX, c1, pvNl, pvP, 0);
-    if pvFeld != 0 { self.irAddInstrDirect(IRO_STORE_FIELD, pvOff, pvP, pvObj, 0); }
+    if pvFeld == 2 { self.irAddInstrDirect(IRO_STORE_IDX, pvOff, pvP, pvObj, 0); }
+    else if pvFeld != 0 { self.irAddInstrDirect(IRO_STORE_FIELD, pvOff, pvP, pvObj, 0); }
     else if pvSlot >= 0 { self.irAddInstrDirect(IRO_STORE_LOCAL, pvSlot, pvP, -1, 0); }
     else { self.irAddInstrDirect(IRO_STORE_GLOBAL, pvG, pvP, -1, 0); }
     self.irAddInstrDirect(IRO_CONST_INT, pvDest, -1, -1, 0);
@@ -23708,6 +24331,7 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_STORE_LOCAL, poDest, self._konst(0), -1, 0);
     var poFeld: int64 := 0;   // #3522
     if self.nodeKind(arrNode) == NK_FIELD { poFeld := 1; }
+    else if self.nodeKind(arrNode) == NK_INDEX { poFeld := 2; }   // #4040
     else if self.nodeKind(arrNode) != NK_IDENT {
       EPrintStrLn("lyxc: push/pop braucht ein lokales oder globales dynamisches Array als ersten Operanden (#2838)."c);
       exit(1);
@@ -23742,7 +24366,13 @@ self.irAliasRuf := 0;
       }
     }
     var poP: int64 := self.allocTemp();
-    if poFeld != 0 {
+    if poFeld == 2 {
+      var poA: int64 := self.lowerExpr(self.nodeC0(arrNode));
+      var poI: int64 := self.lowerExpr(self.nodeC1(arrNode));
+      _irGrenzPruefe(self, self.nodeC0(arrNode), poA, poI);
+      self.irAddInstrDirect(IRO_LOAD_IDX, poP, poA, self._t1Rechnung(IRO_ADD, poI, self._konst(2)), 0);
+    }
+    else if poFeld != 0 {
       var poObj: int64 := self.lowerExpr(self.nodeC0(arrNode));
       var poF: int64 := self._instanceFieldOffset(self.nodeC0(arrNode), self.nodeSVal(arrNode), self.nodeSLen(arrNode));
       if poF < 0 { self._feldOffen(arrNode, 0 - 1); }
@@ -25769,6 +26399,8 @@ self.irAliasRuf := 0;
                    && BuiltinLiefertGanzzahl(self.nodeSVal(pnL), self.nodeSLen(pnL)) != 0) { pnArt := 0; }
           // #2555: Feldelement und Feld als linkes Blatt (`h.q[1] - 2`, `h.tag + x`): dieselbe
           // Herkunft wie am Blatt oben (_exprTypeNode), nur der Ganzzahlfall zaehlt.
+          // #4042: `p^ + 1` und `(x as int64) + 1` -- das Blatt ist ein CAST und nennt seinen Typ.
+          else if (pnLk == NK_CAST) { if self._printArt(pnL) == 0 { pnArt := 0; } }
           else if (pnLk == NK_FIELD && self._lenFeldArray(pnL) != 0) { pnArt := 0; }   // #3361
           else if (self._istElemVonArrayOhneTyp(pnL) != 0) { pnArt := 0; }   // #3516
           else if (pnLk == NK_INDEX || pnLk == NK_FIELD) {
@@ -26923,7 +27555,32 @@ self.irAliasRuf := 0;
     if (self.seq(tp, tl, "f64", 3) || self.seq(tp, tl, "f32", 3)) { return 2; }
     if self.utN != 0 && self.irArchCode != 4 && self.irArchCode != 5 && self._utFind(tp, tl) >= 0 { return 2; }   // #3894
     if self.irEnumCnt > 0 && self._irEnumFind(tp as int64, tl, 0, 0) >= 0 { return 0; }   // #4018: Ordnungszahl
-    return self._artVonTypname(tp, tl);
+    var pa: int64 := self._artVonTypname(tp, tl);
+    if pa >= 0 { return pa; }
+    return self._printArtAlias(tp, tl, 0);
+  }
+
+  // #4042: `type V = int64` -- der Alias druckt wie sein Ziel.
+  fn _printArtAlias(tp: pchar, tl: int64, tiefe: int64): int64 {
+    if tp == 0 as pchar || tl <= 0 || tiefe >= 16 { return 0 - 1; }
+    var g: int64 := self._tregFind(tp, tl);
+    if g < 0 { return 0 - 1; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + g * 8) as pchar;
+    self.nodes := peek64(self._tregNodes + g * 8);
+    self.nodeCount := peek64(self._tregCnt + g * 8);
+    var td: int64 := peek64(self._tregIdx + g * 8);
+    var zp: pchar := 0 as pchar; var zl: int64 := 0;
+    if (self.nodeIVal(td) & 2) != 0 {
+      var z: int64 := self.nodeC0(td);
+      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { zp := self.nodeSVal(z); zl := self.nodeSLen(z); }
+    }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    if zp == 0 as pchar { return 0 - 1; }
+    if self.seq(zp, zl, "f64", 3) || self.seq(zp, zl, "f32", 3) { return 2; }
+    var r: int64 := self._artVonTypname(zp, zl);
+    if r >= 0 { return r; }
+    return self._printArtAlias(zp, zl, tiefe + 1);
   }
 
   fn _artVonTypname(tp: pchar, tl: int64): int64 {
@@ -28113,6 +28770,12 @@ self.irAliasRuf := 0;
       return 0 - 1;
     }
 
+    // #4042: Ruf ueber einen Funktionswert (Feld, berechneter Zeiger).
+    if k == NK_CALL_PTR || (k == NK_CALL && self.nodeIVal(nd) == 1) {
+      var vt: int64 := self._rufFnTyp(nd);
+      if vt >= 0 { return self.nodeC1(vt); }
+    }
+
     // Aufruf: Methodenaufruf (iVal == 1) oder freie Funktion.
     if k == NK_CALL {
       // #3546: `super.M()` -- der Rueckgabetyp steht bei M in der Elternklasse
@@ -28960,6 +29623,7 @@ self.irAliasRuf := 0;
     if init < 0 { return; }
     var typ: int64 := self.nodeC0(stmt);
     var ik: int64 := self.nodeKind(init);
+    if typ < 0 { self._glVarMerken(init, self._localIdx(self.nodeSVal(stmt), self.nodeSLen(stmt))); }   // #4038
     // #4027: `var f := obj.Methode` (oder die Kopie eines solchen Namens) haelt wie
     // auf x86 einen Methodenzeiger, keinen closure-Satz.
     if typ < 0 && ((ik == NK_FIELD && self._istMethodenwert(init) != 0)
@@ -28971,6 +29635,16 @@ self.irAliasRuf := 0;
       if mz < 0 { mz := 0; }
       if li >= 0 { poke64(self.localTypeBuf + li * 8, IR_METHODEN_TYP - mz); }
       return;
+    }
+    // #4038: `var z := gib(b)` mit inline `method(..)` als Rueckgabe (ein Alias geht
+    // ueber den Typnamen).
+    if typ < 0 && ik == NK_CALL {
+      var rt: int64 := self._exprTypeNode(init);
+      if rt >= 0 && self.nodeKind(rt) == NK_METHOD_PTR {
+        var ri: int64 := self._localIdx(self.nodeSVal(stmt), self.nodeSLen(stmt));
+        if ri >= 0 { poke64(self.localTypeBuf + ri * 8, IR_METHODEN_TYP - _irMethodTypZahl(self, rt)); }
+        return;
+      }
     }
     var n: int64 := 0;
     if ik == NK_CLOSURE {
@@ -29159,7 +29833,7 @@ self.irAliasRuf := 0;
   // und kann die schon abgelegten nicht ueberschreiben (`h(1, plus(2, 3))`).
   fn _clRufDuenn(code: int64, arg0: int64, dest: int64): int64 {
     var b: int64 := self._irArgBlock(arg0, 0);
-    var n: int64 := self._irArgsLegen(arg0, b, 0, 0 - 1);
+    var n: int64 := self._irArgsLegen(arg0, b, 0, 0 - 1, 0 - 1, "?"c, 1);
     self.irAddInstrDirect(IRO_CALL_INDIRECT, dest, code, b, n);
     return dest;
   }
@@ -29169,7 +29843,7 @@ self.irAliasRuf := 0;
   // selben hohen Block (#2132) — mehr als 8 Argumente gehen ueber den Stapel.
   fn _clRufSatz(satz: int64, arg0: int64, dest: int64): int64 {
     var b: int64 := self._irArgBlock(arg0, 1);
-    var n: int64 := self._irArgsLegen(arg0, b, 0, 0 - 1);
+    var n: int64 := self._irArgsLegen(arg0, b, 0, 0 - 1, 0 - 1, "?"c, 1);
     var code: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_FIELD, code, satz, 0, 0);
     var env: int64 := self.allocTemp();
@@ -29551,7 +30225,6 @@ self.irAliasRuf := 0;
     if self.nodeKind(expr) == NK_IDENT {
       var mz: int64 := _irMethodenNameZahl(self, self.nodeSVal(expr), self.nodeSLen(expr));
       if mz >= 0 {
-        if self.target == LYX_TC_LYXOS { self._clMethodeAbweisen("LyxOS"c); }
         var m: int64 := self.lowerExpr(expr);
         var mc: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_LOAD_FIELD, mc, m, 0, 0);
@@ -29581,8 +30254,6 @@ self.irAliasRuf := 0;
   // #3895: `obj.Methode` als closure-Wert: Satz {Weiterleiter, -> {Code, self}};
   // Code ist der Vermittler von _lowerMethodRef (#4027).
   fn _clMethodenSatz(expr: int64): int64 {
-    // LyxOS: der Weg ist ohne Geraet nicht messbar.
-    if self.target == LYX_TC_LYXOS { self._clMethodeAbweisen("LyxOS"c); }
     var ziel: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_FUNC_ADDR, ziel, _irVermittler(self, expr), -1, 0);
     var obj: int64 := self.lowerExpr(self.nodeC0(expr));

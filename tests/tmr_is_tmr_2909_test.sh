@@ -2,7 +2,7 @@
 # tests/tmr_is_tmr_2909_test.sh -- is_tmr(x) (#2909, LF-06/LF-07): Ergebnis 1 fuer eine
 # @redundant-Variable, 0 fuer eine gewoehnliche, zur Uebersetzungszeit konstant. Ein
 # Ausdruck statt Bezeichner bricht laut ab. Geprueft am Lauf auf x86 (lokal und global)
-# und auf arm64 (nur Locals, weil globale @redundant dort noch abgelehnt werden).
+# und auf arm64 (Locals).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"

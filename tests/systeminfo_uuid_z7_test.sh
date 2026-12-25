@@ -283,5 +283,31 @@ LYXEOF
   fi
 fi
 
+# #4053: std.uuid unter win64 -- keine rohen Linux-Syscalls im PE, und unter
+# wine verschiedene V4-Werte.
+cat > "$TMP/uw.lyx" <<'LYXEOF'
+import std.io;
+import std.alloc;
+import std.uuid;
+fn main(): int64 {
+  var a: int64 := alloc(40); var b: int64 := alloc(40);
+  GenerateV4String(a as pchar); GenerateV4String(b as pchar);
+  var gleich: int64 := 1; var i: int64 := 0;
+  while (i < 36) { if (peek8(a + i) != peek8(b + i)) { gleich := 0; } i := i + 1; }
+  PrintStr("gleich="c); PrintInt(gleich); PrintStr(" v="c); PrintInt(peek8(a + 14)); PrintStr("\n"c);
+  return 0;
+}
+LYXEOF
+aus="$(timeout 300 "$LYXC" --std-path="$ROOT" --target=win64 "$TMP/uw.lyx" -o "$TMP/uw.exe" 2>&1)"
+[ -f "$TMP/uw.exe" ] && ! printf '%s' "$aus" | grep -q "rohe Linux-Syscalls" \
+  && ok "#4053: std.uuid baut auf win64 ohne rohe Syscalls" \
+  || no "#4053: std.uuid baut auf win64 ohne rohe Syscalls" "$(printf '%s' "$aus" | grep -i error | head -1)"
+if command -v wine >/dev/null 2>&1; then
+  aus="$(cd "$TMP" && WINEDEBUG=-all timeout 120 wine ./uw.exe 2>/dev/null | tr -d '\r')"
+  [ "$aus" = "gleich=0 v=52" ] && ok "#4053: std.uuid unter wine" || no "#4053: std.uuid unter wine" "$aus"
+else
+  echo "SKIP wine fehlt"
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

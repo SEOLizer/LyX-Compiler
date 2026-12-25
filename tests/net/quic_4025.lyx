@@ -1,0 +1,439 @@
+// Lyx-Seite zu tests/quic_transport_4025_test.sh (#4025).
+// Aufruf: p <s|c> <port> <verzeichnis> <unix-zeit> <modus>. Ausgabe: "name=wert".
+
+import std.fs;
+import std.string;
+import std.time;
+import std.net.quic;
+import std.net.dns;
+import std.net.tls_config;
+import std.crypto.der;
+
+fn zeile(name: pchar, wert: int64) { Print(name); Print("="); PrintInt(wert); Print("\n"); }
+
+fn lade(dir: pchar, name: pchar, label: pchar, derOut: int64): int64 {
+  var pem: int64 := alloc(16384);
+  var n: int64 := ReadFile(StrConcat(dir, name), pem as pchar, 16383);
+  if (n <= 0) { return -1; }
+  return PemDekodiere(pem, n, label as int64, StrLen(label), derOut, 8192);
+}
+
+fn alles(s: QUICStream, buf: int64, cap: int64): int64 {
+  var n: int64 := 0;
+  var bis: int64 := NowMs() + 30000;
+  while (NowMs() < bis) {
+    var r: int64 := QUICStreamRead(s, buf + n, cap - n);
+    if (r == 0 - 2) { return n; }
+    if (r < 0) { return 0 - 1; }
+    n += r;
+  }
+  return 0 - 1;
+}
+
+// Bis die Gegenseite schliesst (Bestaetigungen und Wiederholungen bedienen).
+fn nachlauf(c: QUICConn, ms: int64) {
+  var ende: int64 := NowMs() + ms;
+  while (QUICPeerFehler(c) < 0 && NowMs() < ende) { QUICPump(c, 20); }
+}
+
+fn echo(c: QUICConn, buf: int64, cap: int64): int64 {
+  var a: QUICStream := QUICAcceptStream(c, 15000);
+  var n: int64 := alles(a, buf, cap);
+  if (n > 0) { QUICStreamWrite(a, buf, n); }
+  QUICCloseStream(a);
+  return n;
+}
+
+// Drei Verbindungen gleichzeitig: erst alle annehmen, dann in UMGEKEHRTER
+// Reihenfolge bedienen -- sonst waere Nacheinander auch bestanden.
+fn mehrfach(port: int64, cfg: int64, buf: int64): int64 {
+  var l: QUICListener := QUICListen(0, port, cfg);
+  zeile("listen", l.rc);
+  if (l.h == 0) { return 1; }
+  PrintLn("bereit");
+  var c1: QUICConn := QUICListenerAccept(l, 15000);
+  var c2: QUICConn := QUICListenerAccept(l, 15000);
+  var c3: QUICConn := QUICListenerAccept(l, 15000);
+  zeile("angenommen", c1.connected + c2.connected + c3.connected);
+  QUICListenerClose(l);
+  zeile("echo3", echo(c3, buf, 400000));
+  zeile("echo2", echo(c2, buf, 400000));
+  zeile("echo1", echo(c1, buf, 400000));
+  nachlauf(c1, 5000); nachlauf(c2, 5000); nachlauf(c3, 5000);
+  zeile("peer", QUICPeerFehler(c1) + QUICPeerFehler(c2) + QUICPeerFehler(c3));
+  QUICDisconnect(c1); QUICDisconnect(c2); QUICDisconnect(c3);
+  return 0;
+}
+
+// Echo auf dem naechsten Strom der Gegenseite; 1 = gelungen.
+fn echoServer(c: QUICConn, buf: int64): int64 {
+  if (echo(c, buf, 400000) > 0) { return 1; }
+  return 0;
+}
+
+// Client: 100000 Byte hin, bitgleich zurueck.
+fn hinUndHer(c: QUICConn, k: int64): int64 {
+  var s: QUICStream := QUICOpenStream(c);
+  if (s.state == 0) { return 0; }
+  var aus: int64 := alloc(100000);
+  var ein: int64 := alloc(100001);
+  var i: int64 := 0;
+  while (i < 100000) { poke8(aus + i, (i * 7 + k) & 255); i += 1; }
+  var gut: int64 := 0;
+  if (QUICStreamWrite(s, aus, 100000) == 100000) {
+    QUICCloseStream(s);
+    if (alles(s, ein, 100001) == 100000) {
+      gut := 1;
+      i := 0;
+      while (i < 100000) { if (peek8(ein + i) != peek8(aus + i)) { gut := 0; } i += 1; }
+    }
+  }
+  free(aus, 100000); free(ein, 100001);
+  return gut;
+}
+
+// Lyx <-> Lyx: der Client wandert zweimal -- das geht nur, wenn der Server
+// eigene IDs ausgibt.
+fn wandernServer(port: int64, cfg: int64, buf: int64): int64 {
+  PrintLn("bereit");
+  var c: QUICConn := QUICAccept(0, port, cfg, 15000);
+  zeile("rc", c.rc);
+  var n: int64 := echoServer(c, buf) + echoServer(c, buf) + echoServer(c, buf);
+  zeile("echos", n);
+  nachlauf(c, 5000);
+  zeile("peer", QUICPeerFehler(c));
+  QUICDisconnect(c);
+  return 0;
+}
+
+// Jeden Strom der Gegenseite echoen, bis sie schliesst.
+fn dauerEcho(port: int64, cfg: int64, buf: int64): int64 {
+  PrintLn("bereit");
+  var c: QUICConn := QUICAccept(0, port, cfg, 15000);
+  zeile("rc", c.rc);
+  var n: int64 := 0;
+  var uni: int64 := 0;
+  var ende: int64 := NowMs() + 40000;
+  while (QUICPeerFehler(c) < 0 && NowMs() < ende) {
+    var a: QUICStream := QUICAcceptStream(c, 20);
+    if (a.state == 1) {
+      var m: int64 := alles(a, buf, 400000);
+      if (m > 0) {
+        if ((a.streamId & 2) == 0) { QUICStreamWrite(a, buf, m); n += 1; }
+        else { uni += 1; }
+      }
+      QUICCloseStream(a);
+    }
+  }
+  zeile("stroeme", n);
+  zeile("uni", uni);
+  zeile("peer", QUICPeerFehler(c));
+  zeile("rc_ende", c.rc);
+  QUICDisconnect(c);
+  return 0;
+}
+
+// Versionen: ein Echo, dann nennen beide Seiten die Version.
+fn versionServer(port: int64, cfg: int64, buf: int64, vorliebe: int64): int64 {
+  var l: QUICListener := QUICListen(0, port, cfg);
+  if (l.h == 0) { return 1; }
+  if (vorliebe != 0 && !QUICListenerVersion(l, vorliebe)) { return 1; }
+  PrintLn("bereit");
+  var c: QUICConn := QUICListenerAccept(l, 15000);
+  zeile("rc", c.rc);
+  zeile("echo", echoServer(c, buf));
+  zeile("echo_ku", echoServer(c, buf));
+  zeile("version", QUICVersion(c));
+  nachlauf(c, 5000);
+  zeile("peer", QUICPeerFehler(c));
+  QUICDisconnect(c);
+  QUICListenerClose(l);
+  return 0;
+}
+
+fn versionClient(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64): int64 {
+  var c: QUICConn := QUICConnectVersion(ip, port, cfg, erste, wunsch, 10000);
+  zeile("rc", c.rc);
+  zeile("version", QUICVersion(c));
+  if (c.connected == 1) {
+    zeile("echo", hinUndHer(c, 5));
+    zeile("ecn", QUICEcn(c));
+    if (QUICKeyUpdate(c)) { zeile("ku", hinUndHer(c, 6)); }
+  }
+  QUICDisconnect(c);
+  return 0;
+}
+
+// Retry: zwei Verbindungen nacheinander ueber denselben Socket.
+fn retryServer(port: int64, cfg: int64, buf: int64): int64 {
+  var l: QUICListener := QUICListen(0, port, cfg);
+  if (l.h == 0 || !QUICListenerRetry(l, true)) { return 1; }
+  PrintLn("bereit");
+  var c: QUICConn := QUICListenerAccept(l, 8000);
+  zeile("rc", c.rc);
+  zeile("angenommen", c.connected);
+  if (c.connected == 1) {
+    zeile("echo", echoServer(c, buf));
+    nachlauf(c, 3000);
+    zeile("peer", QUICPeerFehler(c));
+  }
+  QUICDisconnect(c);
+  QUICListenerClose(l);
+  return 0;
+}
+
+// 0-RTT: drei Verbindungen -- Ticket holen, fruehe Daten, dieselbe Sitzung noch
+// einmal (Wiederholung: darf NICHT als fruehe Daten ankommen).
+fn fruehServer(port: int64, cfg: int64, buf: int64, retry: bool): int64 {
+  var key: int64 := alloc(32);
+  var i: int64 := 0;
+  while (i < 32) { poke8(key + i, 7 + i); i += 1; }
+  if (!TlsConfigTicketSchluessel(cfg, 1, key, 3600)) { return 1; }
+  TlsConfigFrueheDaten(cfg, 16384);
+  TlsConfigWiederholungsschutz(cfg, alloc(64 * TlsArSlotGroesse()), 64, 10);
+  var l: QUICListener := QUICListen(0, port, cfg);
+  if (l.h == 0 || !QUICListenerRetry(l, retry)) { return 1; }
+  PrintLn("bereit");
+  var k: int64 := 1;
+  while (k <= 3) {
+    var c: QUICConn := QUICListenerAccept(l, 8000);
+    if (c.connected == 0) { zeile("abbruch", c.rc); break; }
+    var a: QUICStream := QUICAcceptStream(c, 5000);
+    var n: int64 := alles(a, buf, 400000);
+    var f: int64 := 0;
+    if (QUICStreamFrueh(a)) { f := 1; }
+    Print("verbindung"); PrintInt(k); Print(" frueh="); PrintInt(f); Print(" byte="); PrintInt(n); Print("\n");
+    if (n > 0) { QUICStreamWrite(a, buf, n); }
+    QUICCloseStream(a);
+    nachlauf(c, 2000);
+    QUICDisconnect(c);
+    k += 1;
+  }
+  QUICListenerClose(l);
+  return 0;
+}
+
+fn fruehEcho(s: QUICStream, aus: int64, n: int64): int64 {
+  var ein: int64 := alloc(n + 1);
+  QUICCloseStream(s);
+  if (alles(s, ein, n + 1) != n) { return 0; }
+  var i: int64 := 0;
+  while (i < n) { if (peek8(ein + i) != peek8(aus + i)) { return 0; } i += 1; }
+  return 1;
+}
+
+fn fruehClient(ip: int64, port: int64, cfg: int64): int64 {
+  var aus: int64 := alloc(5000);
+  var i: int64 := 0;
+  while (i < 5000) { poke8(aus + i, (i * 3) & 255); i += 1; }
+  var sitzung: int64 := alloc(400);
+  var c1: QUICConn := QUICConnectTls(ip, port, cfg, 5000);
+  zeile("rc1", c1.rc);
+  var s1: QUICStream := QUICOpenStream(c1);
+  QUICStreamWrite(s1, aus, 5000);
+  zeile("echo1", fruehEcho(s1, aus, 5000));
+  QUICPump(c1, 300);
+  var sl: int64 := QUICSitzungExport(c1, sitzung, 400);
+  zeile("sitzung", sl);
+  QUICDisconnect(c1);
+  var k: int64 := 2;
+  while (k <= 3) {
+    var c: QUICConn := QUICConnectFrueh(ip, port, cfg, sitzung, sl, aus, 5000, 5000);
+    zeile("rc", c.rc);
+    Print("zustand"); PrintInt(k); Print("="); PrintInt(QUICFruehZustand(c)); Print("\n");
+    var s: QUICStream := QUICFruehStream(c);
+    Print("echo"); PrintInt(k); Print("="); PrintInt(fruehEcho(s, aus, 5000)); Print("\n");
+    QUICDisconnect(c);
+    k += 1;
+  }
+  return 0;
+}
+
+// ECN: 800000 Byte Richtung Server, dann nennen beide Seiten den Stand.
+fn ecnServer(port: int64, cfg: int64, buf: int64): int64 {
+  PrintLn("bereit");
+  var c: QUICConn := QUICAccept(0, port, cfg, 15000);
+  var a: QUICStream := QUICAcceptStream(c, 15000);
+  var summe: int64 := 0;
+  var bis: int64 := NowMs() + 30000;
+  while (NowMs() < bis) {
+    var r: int64 := QUICStreamRead(a, buf, 16384);
+    if (r < 0) { break; }
+    summe += r;
+  }
+  zeile("byte", summe);
+  QUICStreamWrite(a, buf, 100);
+  QUICCloseStream(a);
+  nachlauf(c, 5000);
+  zeile("ecn", QUICEcn(c));
+  QUICDisconnect(c);
+  return 0;
+}
+
+fn ecnClient(ip: int64, port: int64, cfg: int64): int64 {
+  var c: QUICConn := QUICConnectTls(ip, port, cfg, 10000);
+  zeile("rc", c.rc);
+  var buf: int64 := alloc(100000);
+  var i: int64 := 0;
+  while (i < 100000) { poke8(buf + i, i & 255); i += 1; }
+  var s: QUICStream := QUICOpenStream(c);
+  i := 0;
+  while (i < 8) { if (QUICStreamWrite(s, buf, 100000) != 100000) { break; } i += 1; }
+  QUICCloseStream(s);
+  zeile("antwort", alles(s, buf, 1000));
+  zeile("ecn", QUICEcn(c));
+  zeile("ce", QUICEcnCe(c));
+  zeile("fenster", QUICStauFenster(c));
+  QUICDisconnect(c);
+  return 0;
+}
+
+fn server(port: int64, cfg: int64, modus: pchar): int64 {
+  var buf: int64 := alloc(400000);
+  if (StrEquals(modus, "ecn"c)) { return ecnServer(port, cfg, buf); }
+  if (StrEquals(modus, "frueh"c)) { return fruehServer(port, cfg, buf, false); }
+  if (StrEquals(modus, "fruehretry"c)) { return fruehServer(port, cfg, buf, true); }
+  if (StrEquals(modus, "retry"c)) { return retryServer(port, cfg, buf); }
+  if (StrEquals(modus, "vsrv0"c)) { return versionServer(port, cfg, buf, 0); }
+  if (StrEquals(modus, "vsrv2"c)) { return versionServer(port, cfg, buf, QUIC_VERSION_2); }
+  if (StrEquals(modus, "wandern"c)) { return wandernServer(port, cfg, buf); }
+  if (StrEquals(modus, "klein"c)) { return dauerEcho(port, cfg, buf); }
+  if (StrEquals(modus, "stroeme"c)) { return dauerEcho(port, cfg, buf); }
+  if (StrEquals(modus, "cids"c)) { return dauerEcho(port, cfg, buf); }
+  if (StrEquals(modus, "mehrfach"c)) { return mehrfach(port, cfg, buf); }
+  PrintLn("UNBEKANNTER MODUS");
+  return 1;
+}
+
+// 30 unidirektionale Streams nacheinander (Grenze 4): Zahl der geschriebenen.
+fn einweg(c: QUICConn): int64 {
+  var buf: int64 := alloc(100);
+  var n: int64 := 0;
+  while (n < 30) {
+    var s: QUICStream := QUICOpenUniStream(c);
+    var bis: int64 := NowMs() + 5000;
+    while (s.state == 0 && NowMs() < bis) { QUICPump(c, 10); s := QUICOpenUniStream(c); }
+    if (s.state == 0 || QUICStreamWrite(s, buf, 100) != 100) { break; }
+    QUICCloseStream(s);
+    n += 1;
+  }
+  free(buf, 100);
+  return n;
+}
+
+fn client(port: int64, cfg: int64, modus: pchar): int64 {
+  var ip: int64 := GetHostByName("127.0.0.1" as pchar);
+  if (StrEquals(modus, "v11"c)) { return versionClient(ip, port, cfg, QUIC_VERSION_1, QUIC_VERSION_1); }
+  if (StrEquals(modus, "v12"c)) { return versionClient(ip, port, cfg, QUIC_VERSION_1, QUIC_VERSION_2); }
+  if (StrEquals(modus, "v22"c)) { return versionClient(ip, port, cfg, QUIC_VERSION_2, QUIC_VERSION_2); }
+  if (StrEquals(modus, "vn"c)) { return versionClient(ip, port, cfg, $1A2A3A4A, QUIC_VERSION_1); }
+  if (StrEquals(modus, "ecn"c)) { return ecnClient(ip, port, cfg); }
+  if (StrEquals(modus, "frueh"c)) { return fruehClient(ip, port, cfg); }
+  if (StrEquals(modus, "einmal"c)) {
+    var ce: QUICConn := QUICConnectTls(ip, port, cfg, 5000);
+    zeile("rc", ce.rc);
+    zeile("peer", QUICPeerFehler(ce));
+    if (ce.connected == 1) { zeile("echo", hinUndHer(ce, 9)); }
+    QUICDisconnect(ce);
+    return 0;
+  }
+  if (StrEquals(modus, "klein"c)) {
+    var ck: QUICConn := QUICConnectTls(ip, port, cfg, 10000);
+    zeile("rc", ck.rc);
+    var k: int64 := 0;
+    var gut: int64 := 0;
+    while (k < 2) {
+      var s: QUICStream := QUICOpenStream(ck);
+      var aus: int64 := alloc(20);
+      poke8(aus, 'a' + k);
+      QUICStreamWrite(s, aus, 20);
+      QUICCloseStream(s);
+      if (alles(s, aus, 20) == 20) { gut += 1; }
+      // Ruhe auf dem Draht, dann geht es mit kleinen Paketen weiter.
+      var ende: int64 := NowMs() + 800;
+      while (NowMs() < ende) { QUICPump(ck, 20); }
+      k += 1;
+    }
+    zeile("gut", gut);
+    QUICDisconnect(ck);
+    return 0;
+  }
+  if (StrEquals(modus, "stroeme"c)) {
+    var cs: QUICConn := QUICConnectTls(ip, port, cfg, 10000);
+    zeile("rc", cs.rc);
+    var gut: int64 := 0;
+    var aus: int64 := alloc(3000);
+    var ein: int64 := alloc(3001);
+    var k: int64 := 0;
+    while (k < 100) {
+      var s: QUICStream := QUICOpenStream(cs);
+      var bis: int64 := NowMs() + 5000;
+      while (s.state == 0 && NowMs() < bis) { QUICPump(cs, 10); s := QUICOpenStream(cs); }
+      if (s.state == 0) { break; }
+      var i: int64 := 0;
+      while (i < 3000) { poke8(aus + i, (i + k) & 255); i += 1; }
+      if (QUICStreamWrite(s, aus, 3000) != 3000) { break; }
+      QUICCloseStream(s);
+      if (alles(s, ein, 3001) != 3000) { break; }
+      var eq: int64 := 1;
+      i := 0;
+      while (i < 3000) { if (peek8(ein + i) != peek8(aus + i)) { eq := 0; } i += 1; }
+      // Der alte Griff zeigt jetzt auf einen freien oder neu belegten Platz.
+      if (QUICStreamRead(s, ein, 1) != 0 - 2) { eq := 0; }
+      gut += eq;
+      k += 1;
+    }
+    zeile("stroeme_gut", gut);
+    zeile("uni_gut", einweg(cs));
+    // Disconnect verwirft Unbestaetigtes: erst leer laufen lassen.
+    var leer: int64 := NowMs() + 5000;
+    while (QUICImFlug(cs) > 0 && NowMs() < leer) { QUICPump(cs, 20); }
+    zeile("rc_ende", QUICPeerFehler(cs));
+    QUICDisconnect(cs);
+    return 0;
+  }
+  if (StrEquals(modus, "wandern"c)) {
+    var c: QUICConn := QUICConnectTls(ip, port, cfg, 10000);
+    zeile("rc", c.rc);
+    zeile("echo0", hinUndHer(c, 0));
+    var m1: int64 := 0;
+    if (QUICMigrate(c, 3000)) { m1 := 1; }
+    zeile("mig1", m1);
+    zeile("echo1", hinUndHer(c, 1));
+    m1 := 0;
+    if (QUICMigrate(c, 3000)) { m1 := 1; }
+    zeile("mig2", m1);
+    zeile("echo2", hinUndHer(c, 2));
+    QUICDisconnect(c);
+    return 0;
+  }
+  PrintLn("UNBEKANNTER MODUS");
+  return 1;
+}
+
+fn main(): int64 {
+  var istServer: bool := peek8(GetArg(1)) == 's';
+  var port: int64 := StrToInt(GetArg(2) as pchar);
+  var dir: pchar := GetArg(3) as pchar;
+  var modus: pchar := GetArg(5) as pchar;
+  var dCa: int64 := alloc(8192); var lCa: int64 := lade(dir, "/ca.pem"c, "CERTIFICATE"c, dCa);
+  var dLf: int64 := alloc(8192); var lLf: int64 := lade(dir, "/leaf.pem"c, "CERTIFICATE"c, dLf);
+  var dSk: int64 := alloc(8192); var lSk: int64 := lade(dir, "/leafkey.pem"c, "PRIVATE KEY"c, dSk);
+  if (lCa <= 0 || lLf <= 0 || lSk <= 0) { PrintLn("LADEFEHLER"); return 1; }
+  var kette: int64 := alloc(16); poke64(kette, dLf); poke64(kette + 8, lLf);
+  var trust: int64 := alloc(16); poke64(trust, dCa); poke64(trust + 8, lCa);
+  var cfg: int64 := alloc(TlsConfigGroesse());
+  var alpn: pchar := "hq-interop"c;
+  if (istServer) {
+    TlsConfigNeu(cfg, 1);
+    TlsConfigKette(cfg, kette, 1, dSk, lSk);
+  } else {
+    TlsConfigNeu(cfg, 2);
+    TlsConfigTrust(cfg, trust, 1);
+    TlsConfigHost(cfg, "localhost"c as int64, 9);
+  }
+  TlsConfigAlpn(cfg, alpn as int64, StrLen(alpn));
+  TlsConfigZeit(cfg, StrToInt(GetArg(4) as pchar));
+  if (istServer) { return server(port, cfg, modus); }
+  return client(port, cfg, modus);
+}

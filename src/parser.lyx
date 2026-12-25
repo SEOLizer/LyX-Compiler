@@ -157,6 +157,7 @@ pub con NK_LFD_SIGNAL:   int64 := 99;
 pub con NK_ARRAY_LIT:    int64 := 100; // WP-BC-51: [e1, e2, ...] array literal
 pub con NK_TYPE_ARRAY_FIXED: int64 := 101; // WP-BC-51: T[N] fixed-size array type
 pub con NK_FOR_C:        int64 := 102; // C-style for: c0=init(NK_VAR_DECL), c1=cond, c2=step, c3=body
+con NUM_IM_IF: int64 := 1099511627776;   // #4034: numTab-Eintrag aus einem @if-Block
 pub con NK_AT_IF:        int64 := 103; // WP-CS-01: @if/@else bedingte Kompilierung; c0=ConstExpr, c1=then(NK_BLOCK), c2=else(NK_BLOCK)|0
 // #3403: groesster Linter-Code, den `@allow(Wnnn)` und die Schalter -W/-A/-D
 // annehmen. EINE Stelle fuer Parser, lyxc und Linter.
@@ -216,6 +217,8 @@ pub con PARAM_FLAG_REF: int64 := 2;
 // ein Format im Sinne von StrFormat (%s %d %x %0Nx %%). sema prueft Literal-
 // Formate am Aufruf wie bei StrFormat (#3175).
 pub con PARAM_FLAG_FORMAT: int64 := 4;
+pub con FELDARG_LESEN: int64 := 1048576;      // #4046: s. sema._feldParamMarken
+pub con FELDARG_SCHREIBEN: int64 := 2097152;
 
 // WP-AS-01: NK_AT_DIRECTIVE kind-Konstanten (iv-Wert in AT_DIRECTIVE-Knoten)
 pub con AT_DIR_IO_CHECK:     int64 := 0; // @io_check(bool)
@@ -866,6 +869,7 @@ pub type Parser = class {
   // weist jeden Eintrag ab. NUM-03 gibt dort den ersten frei.
   numTab:       int64;
   numCount:     int64;
+  numIfTiefe:   int64;   // #4034
   numCap:       int64;
   numProf:      int64;   // vorgemerktes @numeric der folgenden Funktion
   numProfLine:  int64;
@@ -894,8 +898,13 @@ pub type Parser = class {
   klasse:     int64;   // #3838: Deklaration, in deren Rumpf gelesen wird (-1 = keine)
   dekl:       int64;
   deklN:      int64;
+  // #4036: je Baum (0 = dieser, sonst rv) die Deklarationsknoten fuer _qDekl.
+  qdTab:      int64;   // {rv, Liste} je 16 Byte, 64 Plaetze verdoppelnd
+  qdN:        int64;
+  qdCap:      int64;
   deklCap:    int64;
   mapopsNoetig: int64;   // synthetisches `import std.mapops`
+  enumEqNoetig: int64;   // synthetisches `import std.enumeq` (#4015)
 
   // #2837: sichtbare Deklarationen (Name, Typknoten) -- nur damit `p^` schon
   // beim Parsen zum Zugriff der richtigen Breite wird. So wirkt `^` auch in
@@ -906,6 +915,7 @@ pub type Parser = class {
   pzGlobal: int64;   // Saetze der Modulebene (Untergrenze beim Zuruecksetzen)
   pub zeigerOffenOk: int64;   // #3878: nur im Parser der Hauptuebersetzung (sema sieht den Baum)
   atOhneAs: int64;   // #2813: ParsePostfix hinter `@` nimmt kein `as`
+  spaetDeref: int64; // #4042: zuletzt angelegte `p^` mit fremdem Zielnamen (Zeiger ist sichtbar)
   elseIfDepth: int64;
   // #3201: Verschachtelung fuer break/continue im `exhausted`-Block und
   // laufende Nummer der erzeugten Zaehler.
@@ -1878,6 +1888,7 @@ pub type Parser = class {
       self.numCap := nc;
     }
     var base: int64 := self.numTab + self.numCount * 32;
+    if (self.numIfTiefe > 0) { ni := ni | NUM_IM_IF; }   // #4034
     poke64(base, ni);
     poke64(base + 8, prof);
     poke64(base + 16, profLine);
@@ -1910,6 +1921,65 @@ pub type Parser = class {
     return 0;
   }
 
+  // Ein Eintrag aus numTab; 1 = gemeldet.
+  fn _numEintrag(i: int64, eigen: int64, spaet: int64): int64 {
+    var base: int64 := self.numTab + i * 32;
+    var ni: int64 := peek64(base) & (NUM_IM_IF - 1);
+    var prof: int64 := peek64(base + 8);
+    var zeile: int64 := peek64(base + 16);
+    var accLine: int64 := peek64(base + 24);
+    var woher: pchar := "Funktion"c;
+    if (zeile == 0) { prof := self.numUnitProf; zeile := self.numUnitLine; woher := "Unit"c; }
+    // Eintrag nur aus `num`-Nutzung eines eigenen Typs: nichts zu pruefen.
+    var nurTyp: int64 := 0;
+    if (accLine == 0 && peek64(base + 16) == 0) { nurTyp := 1; }
+    if (spaet != 0 && nurTyp != 0) {
+      if (self.numSpaetZeile == 0) {
+        self.numSpaetZeile := self.TokLine(self.NTokIdx(ni));
+        self.numSpaetMsg := "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c;
+      }
+    } else if (!(eigen != 0 && nurTyp != 0)) {
+      var fnZeile: int64 := self.TokLine(self.NTokIdx(ni));
+      if (zeile == 0) {
+        self._numMeld(fnZeile, "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c);
+        return 1;
+      }
+      self._numMeld(fnZeile, "NUM005: der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
+      EPrintStr("  Profil: "c);
+      var m: int64 := prof & 255;
+      if (m == 1) { EPrintStr("precision bits="c); EPrintInt((prof >> 8) & 255); }
+      if (m == 2) { EPrintStr("adaptive bits="c); EPrintInt((prof >> 8) & 255); EPrintStr(" max_bits="c); EPrintInt(prof >> 16); }
+      if (m == 3) { EPrintStr("fixed width="c); EPrintInt((prof >> 8) & 255); EPrintStr(" frac="c); EPrintInt(prof >> 16); }
+      EPrintStr(" ("c); EPrintStr(woher); EPrintStr(", Zeile "c); EPrintInt(zeile); EPrintStr(")\n"c);
+      return 1;
+    }
+    return 0;
+  }
+
+  // #4034: sema ruft dies nach dem Aufloesen der @if -- eine Funktion im toten
+  // Zweig ist dann kein NK_FUNC_DECL mehr und wird nicht gemeldet.
+  pub fn NumIfEnde() {
+    var eigen: int64 := self._numEigenerTyp();
+    // #3814: wie _numEnde -- `num` aus einem Import entscheidet sema.
+    var spaet: int64 := 0;
+    if (eigen == 0 && self.numUnitLine == 0 && self._numHatImport() != 0) { spaet := 1; }
+    var i: int64 := 0;
+    var wirksam: int64 := 0;
+    while (i < self.numCount) {
+      var ni: int64 := peek64(self.numTab + i * 32);
+      if ((ni & NUM_IM_IF) == 0) { wirksam := 1; }
+      else if (self.NKind(ni - NUM_IM_IF) == NK_FUNC_DECL) {
+        wirksam := 1;
+        if (self._numEintrag(i, eigen, spaet) != 0) { return; }
+      }
+      i := i + 1;
+    }
+    // Die Unit-Direktive darf nicht verschwinden, nur weil alle Funktionen tot sind.
+    if (self.numUnitLine != 0 && self.numCount != 0 && wirksam == 0) {
+      self._numMeld(self.numUnitLine, "NUM005: @numeric wird auf keinem Zielpfad unterstuetzt"c);
+    }
+  }
+
   // Rangfolge Funktion > Unit; ohne Profil NUM001, sonst NUM005.
   fn _numEnde() {
     if (self.numCount == 0 && self.numOutLine == 0 && self.numUnitLine == 0) { return; }
@@ -1927,36 +1997,8 @@ pub type Parser = class {
     }
     var i: int64 := 0;
     while (i < self.numCount) {
-      var base: int64 := self.numTab + i * 32;
-      var ni: int64 := peek64(base);
-      var prof: int64 := peek64(base + 8);
-      var zeile: int64 := peek64(base + 16);
-      var accLine: int64 := peek64(base + 24);
-      var woher: pchar := "Funktion"c;
-      if (zeile == 0) { prof := self.numUnitProf; zeile := self.numUnitLine; woher := "Unit"c; }
-      // Eintrag nur aus `num`-Nutzung eines eigenen Typs: nichts zu pruefen.
-      var nurTyp: int64 := 0;
-      if (accLine == 0 && peek64(base + 16) == 0) { nurTyp := 1; }
-      if (spaet != 0 && nurTyp != 0) {
-        if (self.numSpaetZeile == 0) {
-          self.numSpaetZeile := self.TokLine(self.NTokIdx(ni));
-          self.numSpaetMsg := "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c;
-        }
-      } else if (!(eigen != 0 && nurTyp != 0)) {
-        var fnZeile: int64 := self.TokLine(self.NTokIdx(ni));
-        if (zeile == 0) {
-          self._numMeld(fnZeile, "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c);
-          return;
-        }
-        self._numMeld(fnZeile, "NUM005: der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
-        EPrintStr("  Profil: "c);
-        var m: int64 := prof & 255;
-        if (m == 1) { EPrintStr("precision bits="c); EPrintInt((prof >> 8) & 255); }
-        if (m == 2) { EPrintStr("adaptive bits="c); EPrintInt((prof >> 8) & 255); EPrintStr(" max_bits="c); EPrintInt(prof >> 16); }
-        if (m == 3) { EPrintStr("fixed width="c); EPrintInt((prof >> 8) & 255); EPrintStr(" frac="c); EPrintInt(prof >> 16); }
-        EPrintStr(" ("c); EPrintStr(woher); EPrintStr(", Zeile "c); EPrintInt(zeile); EPrintStr(")\n"c);
-        return;
-      }
+      // #4034: Eintraege aus @if-Bloecken erst nach dem Stilllegen (NumIfEnde).
+      if ((peek64(self.numTab + i * 32) & NUM_IM_IF) == 0 && self._numEintrag(i, eigen, spaet) != 0) { return; }
       i := i + 1;
     }
     if (self.numUnitLine != 0 && self.numCount == 0) {
@@ -2556,7 +2598,7 @@ pub type Parser = class {
     self.cur      := 0;
     self.hadError := 0;
     self.lyuDekl  := 0;   // #2014
-    self.klasse := 0 - 1; self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0;
+    self.qdTab := 0; self.qdN := 0; self.qdCap := 0; self.klasse := 0 - 1; self.deklCap := 64; self.deklN := 0; self.dekl := alloc(64 * 8); self.mapopsNoetig := 0; self.enumEqNoetig := 0;
     self.allowBuf := 0; self.allowCount := 0; self.allowCap := 0;   // #3403
     self.qualBuf := 0; self.qualCount := 0;   // #2833
     self.ifdBuf := 0; self.ifdN := 0; self.ifdCap := 0;   // #2834
@@ -2611,12 +2653,13 @@ pub type Parser = class {
     self.muTab   := alloc(self.muCap * 8);
     self.muCount := 0;
     self.numTab := 0; self.numCount := 0; self.numCap := 0;   // #3648
+    self.numIfTiefe := 0;
     self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
     self.numUnitProf := 0; self.numUnitLine := 0; self.numFnCount := 0;
     self.numInBody := 0; self.numUses := 0; self.numOutLine := 0; self.numSpaetZeile := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
-    self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0; self.atOhneAs := 0;   // #2837
+    self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0; self.atOhneAs := 0; self.spaetDeref := -1;   // #2837
     self.grBuf := 0; self.grN := 0; self.grCap := 0;
     self.giBuf := 0; self.giN := 0; self.giCap := 0;
     self.gtHead := 0 - 1;   // #2143
@@ -3897,7 +3940,7 @@ pub type Parser = class {
       self.atOhneAs := 1;   // `@x as T` bleibt wie bisher ein Fehler: `(@x) as T`
       var x: int64 := self.ParsePostfix();
       // `@p^` ist p selbst: die Dereferenzierung wird wieder abgestreift.
-      if (x >= 0 && self.NKind(x) == NK_CAST && self.NIVal(x) == CAST_DEREF
+      if (x >= 0 && self.NKind(x) == NK_CAST && (self.NIVal(x) == CAST_DEREF || x == self.spaetDeref)
           && self.NKind(self.NChild0(x)) == NK_CALL) { return self.NChild0(self.NChild0(x)); }
       self._sc0(n, x);
       return n;
@@ -3924,14 +3967,19 @@ pub type Parser = class {
       // #2837: `p^`. Nur hinter einem Zeiger -- sonst bleibt `^` das XOR.
       if (self.Check(TK_BITXOR) != 0) {
         var pzT: int64 := self._zeigerTypVon(base);
-        if (pzT >= 0) {
+        // #4042: `^Km` -- ob ein fremder Zielname ein utype (skalar) ist, weiss erst sema.
+        var pzSpaet: int64 := 0;
+        // In einer importierten Unit loest sema den Namen nach deren Importen auf.
+        if (pzT >= 0 && self.TokKind(self.cur + 1) != TK_DOT
+            && self.NKind(self.NChild0(pzT)) != NK_TYPE_ARRAY_FIXED && self._zeigerBreite(self.NChild0(pzT)) == 0) { pzSpaet := 1; }
+        if (pzT >= 0 && pzSpaet == 0) {
           var dt: int64 := self.cur;
           self.Advance();
           base := self._derefAusdruck(base, pzT, dt);
           continue;
         }
         var nx: int64 := self.TokKind(self.cur + 1);
-        if (nx == TK_BITXOR) {   // #4032: `^^` ohne bekannten Typ (z.B. ^^T aus anderer Unit)
+        if (nx == TK_BITXOR && self.zeigerOffenOk == 0) {   // #4032: `^^` ohne bekannten Typ
           self._err("p^^: hier ist kein Zeiger sichtbar -- erst an eine ^^T-Variable binden (`var q: ^^T := f();`)"c);
           self.Advance(); self.Advance();
           continue;
@@ -3941,11 +3989,11 @@ pub type Parser = class {
         var offenFolgt: int64 := 0;
         if (self.zeigerOffenOk != 0 && (nx == TK_PLUS || nx == TK_STAR || nx == TK_SLASH || nx == TK_PERCENT || nx == TK_EQ2
             || nx == TK_NEQ || nx == TK_LT || nx == TK_LE || nx == TK_GT || nx == TK_GE || nx == TK_AND || nx == TK_OR
-            || nx == TK_RBRACK)) { offenFolgt := 1; }
+            || nx == TK_RBRACK || nx == TK_BITXOR)) { offenFolgt := 1; }   // #4046: `get()^^`
         // #4032: `^[` ist immer die Dereferenz eines ^T[N] -- XOR mit einem Array-Literal
         // hat keine Bedeutung, uebersetzte aber still zu Muell.
-        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT || nx == TK_LBRACK || offenFolgt != 0) {
-          if (self.zeigerOffenOk != 0) {
+        if (nx == TK_SEMI || nx == TK_RPAREN || nx == TK_COMMA || nx == TK_ASSIGN || nx == TK_DOT || nx == TK_LBRACK || offenFolgt != 0 || pzSpaet != 0) {
+          if (self.zeigerOffenOk != 0 || pzSpaet != 0) {
             var ot: int64 := self.cur;
             self.Advance();
             var pk: int64 := self._alloc(NK_CALL, ot);
@@ -3954,6 +4002,11 @@ pub type Parser = class {
             var zt: int64 := self._alloc(NK_TYPE_NAME, ot);
             self._pzSynth(zt, "?"c);
             if (self.Check(TK_DOT) == 0) { self._siv(zt, 2); }   // Struct-Ziel ginge nur vor `.`
+            if (pzSpaet != 0 && self.zeigerOffenOk == 0) {   // #4042: der Zielname steht fest
+              var zn: int64 := self.NChild0(pzT);
+              self._ssv(zt, (self.NSVal(zn) as int64) - (self.src as int64), self.NSLen(zn));
+              self._siv(zt, 0);
+            }
             if (self.Check(TK_LBRACK) != 0) {   // #4032: ^T[N], Name und Laenge fuellt sema
               self._siv(zt, 0);
               var zg: int64 := self._alloc(NK_LIT_INT, ot);
@@ -3966,6 +4019,7 @@ pub type Parser = class {
             self._sc0(base, pk);
             self._sc1(base, zt);
             self._siv(base, CAST_DEREF_OFFEN);
+            if (pzSpaet != 0) { self.spaetDeref := base; }
             continue;
           }
           self._err("p^: hier ist kein Zeiger sichtbar (Variable, Parameter, Feld oder freie Funktion vom Typ ^T aus dieser Unit, oder `x as ^T`; sonst erst an eine ^T-Variable binden)"c);
@@ -5914,69 +5968,355 @@ pub type Parser = class {
     return t;
   }
 
-  // Name, dessen Typ nur eine importierte Unit kennen kann: nirgends hier
-  // deklariert, oder mit einem Typnamen, den diese Datei nicht deklariert.
-  fn _fremdName(nameTok: int64): int64 {
-    var i: int64 := 0;
-    var hatImport: int64 := 0;
-    while (i < self.cur && hatImport == 0) {
-      if (self.TokKind(i) == TK_IMPORT) { hatImport := 1; }
-      i += 1;
-    }
-    if (hatImport == 0) { return 0 - 1; }
-    var n: int64 := self._synIdent(self.cur, nameTok);
-    i := self.deklN - 1;
-    while (i >= 0) {
-      var d: int64 := peek64(self.dekl + i * 8);
-      if (self._gtSeq(self.NSVal(d), self.NSLen(d), self.NSVal(n), self.NSLen(n)) != 0) {
-        var t: int64 := self.NChild0(d);
-        // eingebaute Grundtypen sind nie fremd: `for i in x` mit x: int64 meldet
-        if (t >= 0 && self.NKind(t) == NK_TYPE_NAME && self.NChild0(t) < 0 && self._typDekl(t) < 0
-            && _irEingebautId(self.NSVal(t), self.NSLen(t)) == 0) { return t; }
-        return 0 - 1;
+  // #4016: Typweg zum Ausdruck e, wenn sein Typ erst nach dem Parsen feststeht
+  // (importierte Typen, Ergebnisse importierter Funktionen, generische Klassen):
+  // die Kette aus Feld / Methode / Element, an der Wurzel ein bekannter
+  // Typknoten, ein fremdes Global oder eine fremde Funktion. -1 = keiner.
+  fn _pfad(e: int64): int64 {
+    var t: int64 := self._sammlTyp(e);
+    if (t >= 0) {
+      if (self.NKind(t) == NK_TYPE_NAME && self.NSLen(t) > 0 && StrCharAt(self.NSVal(t), 0) == 63) {
+        var teil: int64 := StrCharAt(self.NSVal(t), 1);
+        if (teil == 97) { return self.NIVal(t); }   // `?arr`
+        var ix: int64 := self._alloc(NK_INDEX, self.cur);
+        self._sc0(ix, self.NIVal(t));
+        return ix;
       }
-      i := i - 1;
+      if (self.NKind(t) == NK_TYPE_DECL || self.NKind(t) == NK_STRUCT_DECL) { return 0 - 1; }
+      // Offen ist nur ein fremder oder generischer Typname; Array, Map, Set,
+      // eingebaute und hier deklarierte Typen sind bekannt (`for x in i` meldet).
+      if (self.NKind(t) != NK_TYPE_NAME || self._istTyp(t, "Map"c, 3) != 0 || self._istTyp(t, "Set"c, 3) != 0) { return 0 - 1; }
+      if (self.NChild1(t) < 0 && (self._typDekl(t) >= 0 || _irEingebautId(self.NSVal(t), self.NSLen(t)) != 0)) { return 0 - 1; }
+      return t;
     }
+    var k: int64 := self.NKind(e);
+    if (k == NK_IDENT) {
+      if (self._hatImport() != 0 && self._deklDa(e) == 0) { return e; }
+      return 0 - 1;
+    }
+    if (k == NK_CALL && self.NIVal(e) == 0) {
+      if (self._hatImport() != 0 && self._pzSuche(self.NSVal(e), self.NSLen(e), 1) < 0) { return e; }
+      return 0 - 1;
+    }
+    if (k != NK_INDEX && k != NK_FIELD && !(k == NK_CALL && self.NIVal(e) == 1)) { return 0 - 1; }
+    var c: int64 := self._pfad(self.NChild0(e));
+    if (c < 0) { return 0 - 1; }
+    // Ohne Import kann nur eine generische Klasse den Typ verbergen.
+    if (self._hatImport() == 0 && self.NKind(c) == NK_TYPE_NAME && self.NChild1(c) < 0) { return 0 - 1; }
+    var n: int64 := self._alloc(k, self.cur);
+    memcpy(self._noff(n), self._noff(e), PARSER_NODE_SIZE);
+    poke64(self._noff(n) + NODE_OFF_NEXT, 0 - 1);
+    self._sc0(n, c);
     return n;
   }
 
-  // Platzhalter aus der Unit `rv` fuellen (Modulvariable bzw. Array-Alias).
+  fn _hatImport(): int64 {
+    var i: int64 := 0;
+    while (i < self.cur) {
+      if (self.TokKind(i) == TK_IMPORT) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  fn _deklDa(name: int64): int64 {
+    var i: int64 := self.deklN - 1;
+    while (i >= 0) {
+      var d: int64 := peek64(self.dekl + i * 8);
+      if (self._gtSeq(self.NSVal(d), self.NSLen(d), self.NSVal(name), self.NSLen(name)) != 0) { return 1; }
+      i := i - 1;
+    }
+    return 0;
+  }
+
+  // Knoten im Baum q: 0 = dieser, sonst die Unit rv.
+  fn _qAddr(rv: int64, q: int64, n: int64): int64 {
+    if (q == 0) { return self._noff(n); }
+    return peek64(rv + 16) + n * PARSER_NODE_SIZE;
+  }
+
+  fn _qName(rv: int64, q: int64, n: int64): pchar {
+    var o: int64 := peek64(self._qAddr(rv, q, n) + NODE_OFF_SVAL);
+    if (q == 0) { return (self.src as int64 + o) as pchar; }
+    return (peek64(rv + 24) + o) as pchar;
+  }
+
+  fn _qHeisst(rv: int64, q: int64, n: int64, p: pchar, l: int64): int64 {
+    return self._gtSeq(self._qName(rv, q, n), peek64(self._qAddr(rv, q, n) + NODE_OFF_SLEN), p, l);
+  }
+
+  // #4036: Liste {Anzahl, Plaetze, gesichtet, Indizes} der Deklarationsknoten
+  // eines Baums, fortgeschrieben um die seither angehaengten Knoten. _qDekl lief
+  // je Anfrage ueber alle Knoten (10 % des Selbstbaus). Die Art wird beim
+  // Nachschlagen erneut gelesen, ein umgeschriebener Knoten faellt also heraus.
+  fn _qListe(rv: int64, anz: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.qdN && peek64(self.qdTab + i * 16) != rv) { i += 1; }
+    if (i == self.qdN) {
+      if (self.qdN >= self.qdCap) {
+        var nc: int64 := self.qdCap * 2 + 64;
+        var nb: int64 := alloc(nc * 16);
+        if (self.qdN > 0) { memcpy(nb, self.qdTab, self.qdN * 16); }
+        self.qdTab := nb; self.qdCap := nc;
+      }
+      var neu: int64 := alloc(24 + 64 * 8);
+      poke64(neu, 0); poke64(neu + 8, 64); poke64(neu + 16, 0);
+      poke64(self.qdTab + i * 16, rv);
+      poke64(self.qdTab + i * 16 + 8, neu);
+      self.qdN += 1;
+    }
+    var li: int64 := peek64(self.qdTab + i * 16 + 8);
+    var d: int64 := peek64(li + 16);
+    if (d >= anz) { return li; }
+    var q: int64 := 0;
+    if (rv != 0) { q := 1; }
+    var a: int64 := self._qAddr(rv, q, d);
+    while (d < anz) {
+      var k: int64 := peek64(a);
+      if (k == NK_FUNC_DECL || k == NK_TYPE_DECL || k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_STRUCT_DECL) {
+        var n: int64 := peek64(li);
+        if (n >= peek64(li + 8)) {
+          var nl: int64 := alloc(24 + n * 2 * 8);
+          memcpy(nl, li, 24 + n * 8);
+          poke64(nl + 8, n * 2);
+          li := nl;
+          poke64(self.qdTab + i * 16 + 8, li);
+        }
+        poke64(li + 24 + n * 8, d);
+        poke64(li, n + 1);
+      }
+      d += 1;
+      a += PARSER_NODE_SIZE;
+    }
+    poke64(li + 16, anz);
+    return li;
+  }
+
+  // Deklaration (k1 oder k2) namens (p,l): erst hier, dann `pub` in der Unit rv.
+  // Liefert Knoten*2+Baum, -1 = keine.
+  fn _qDekl(rv: int64, p: pchar, l: int64, k1: int64, k2: int64): int64 {
+    var q: int64 := 0;
+    while (q < 2) {
+      var baum: int64 := 0;
+      var anz: int64 := self.nodeCount;
+      if (q == 1) { if (rv == 0) { return 0 - 1; } baum := rv; anz := peek64(rv + 80); }
+      var li: int64 := self._qListe(baum, anz);
+      var i: int64 := 0;
+      while (i < peek64(li)) {
+        var d: int64 := peek64(li + 24 + i * 8);
+        var a: int64 := self._qAddr(rv, q, d);
+        var k: int64 := peek64(a);
+        if ((k == k1 || k == k2) && (q == 0 || peek64(a + NODE_OFF_ISPUB) != 0) && self._qHeisst(rv, q, d, p, l) != 0) { return d * 2 + q; }
+        i += 1;
+      }
+      q += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Typ-Alias auf Array / Map bis zum Ziel verfolgen. t = Knoten*2+Baum.
+  fn _qEntalias(rv: int64, t: int64): int64 {
+    var tiefe: int64 := 0;
+    while (t >= 0 && tiefe < 16) {
+      var n: int64 := t / 2;
+      var q: int64 := t & 1;
+      var a: int64 := self._qAddr(rv, q, n);
+      if (peek64(a) != NK_TYPE_NAME || peek64(a + NODE_OFF_C0) >= 0) { return t; }
+      var d: int64 := self._qDekl(rv, self._qName(rv, q, n), peek64(a + NODE_OFF_SLEN), NK_TYPE_DECL, NK_TYPE_DECL);
+      if (d < 0) { return t; }
+      var z: int64 := peek64(self._qAddr(rv, d & 1, d / 2) + NODE_OFF_C0);
+      if (z < 0) { return t; }
+      var za: int64 := self._qAddr(rv, d & 1, z);
+      var zk: int64 := peek64(za);
+      if (zk != NK_TYPE_ARRAY && zk != NK_TYPE_ARRAY_FIXED && !(zk == NK_TYPE_NAME && self._qHeisst(rv, d & 1, z, "Map"c, 3) != 0)) { return t; }
+      t := z * 2 + (d & 1);
+      tiefe += 1;
+    }
+    return t;
+  }
+
+  // Typ eines Typwegs (Knoten dieses Baums) als Knoten*2+Baum, -1 = unbekannt.
+  fn _qTyp(rv: int64, p: int64): int64 {
+    var k: int64 := self.NKind(p);
+    if (k == NK_TYPE_NAME || k == NK_TYPE_ARRAY || k == NK_TYPE_ARRAY_FIXED) { return self._qEntalias(rv, p * 2); }
+    if (k == NK_IDENT || (k == NK_CALL && self.NIVal(p) == 0)) {
+      var d: int64 := 0 - 1;
+      if (k == NK_IDENT) { d := self._qDekl(rv, self.NSVal(p), self.NSLen(p), NK_VAR_DECL, NK_CON_DECL); }
+      else { d := self._qDekl(rv, self.NSVal(p), self.NSLen(p), NK_FUNC_DECL, NK_FUNC_DECL); }
+      if (d < 0) { return 0 - 1; }
+      var f: int64 := NODE_OFF_C0;
+      if (k == NK_CALL) { f := NODE_OFF_C1; }
+      var z: int64 := peek64(self._qAddr(rv, d & 1, d / 2) + f);
+      if (z < 0) { return 0 - 1; }
+      return self._qEntalias(rv, z * 2 + (d & 1));
+    }
+    var b: int64 := self._qTyp(rv, self.NChild0(p));
+    if (b < 0) { return 0 - 1; }
+    var bq: int64 := b & 1;
+    var ba: int64 := self._qAddr(rv, bq, b / 2);
+    if (k == NK_INDEX) {
+      var z2: int64 := 0 - 1;
+      if (peek64(ba) == NK_TYPE_ARRAY || peek64(ba) == NK_TYPE_ARRAY_FIXED) { z2 := peek64(ba + NODE_OFF_C0); }
+      else if (peek64(ba) == NK_TYPE_NAME && self._qHeisst(rv, bq, b / 2, "Map"c, 3) != 0) { z2 := peek64(ba + NODE_OFF_C1); }
+      if (z2 < 0) { return 0 - 1; }
+      return self._qEntalias(rv, z2 * 2 + bq);
+    }
+    if (peek64(ba) != NK_TYPE_NAME) { return 0 - 1; }
+    var d2: int64 := self._qDekl(rv, self._qName(rv, bq, b / 2), peek64(ba + NODE_OFF_SLEN), NK_TYPE_DECL, NK_STRUCT_DECL);
+    var tiefe: int64 := 0;
+    while (d2 >= 0 && tiefe < 32) {
+      var dq: int64 := d2 & 1;
+      var da: int64 := self._qAddr(rv, dq, d2 / 2);
+      var kette: int64 := NODE_OFF_C0;
+      if (k == NK_CALL) { kette := NODE_OFF_C1; }
+      var g: int64 := peek64(da + kette);
+      while (g >= 0) {
+        if (self._qHeisst(rv, dq, g, self.NSVal(p), self.NSLen(p)) != 0) {
+          var mt: int64 := peek64(self._qAddr(rv, dq, g) + kette);
+          if (mt < 0) { return 0 - 1; }
+          return self._qEntalias(rv, mt * 2 + dq);
+        }
+        g := peek64(self._qAddr(rv, dq, g) + NODE_OFF_NEXT);
+      }
+      var el: int64 := peek64(da + NODE_OFF_C2);   // `extends`
+      d2 := 0 - 1;
+      if (el >= 0 && peek64(da) == NK_TYPE_DECL && peek64(self._qAddr(rv, dq, el)) == NK_TYPE_NAME) {
+        d2 := self._qDekl(rv, self._qName(rv, dq, el), peek64(self._qAddr(rv, dq, el) + NODE_OFF_SLEN), NK_TYPE_DECL, NK_STRUCT_DECL);
+      }
+      tiefe += 1;
+    }
+    return 0 - 1;
+  }
+
+  // Laenge eines festen Arrays, zu dem der Typweg p fuehrt (in dieser Arena
+  // oder der Unit rv), sonst -1. poke: 1 = das Element ist selbst [M]T.
+  pub fn GtFestN(rv: int64, p: int64, innen: int64): int64 {
+    var t: int64 := self._qTyp(rv, p);
+    if (t < 0) { return 0 - 1; }
+    var q: int64 := t & 1;
+    var a: int64 := self._qAddr(rv, q, t / 2);
+    if (peek64(a) != NK_TYPE_ARRAY_FIXED) { return 0 - 1; }
+    var el: int64 := peek64(a + NODE_OFF_C0);
+    poke64(innen, 0);
+    if (el >= 0 && peek64(self._qAddr(rv, q, el)) == NK_TYPE_ARRAY_FIXED) { poke64(innen, 1); }
+    var sz: int64 := peek64(a + NODE_OFF_C1);
+    if (sz < 0) { return 0 - 1; }
+    var sa: int64 := self._qAddr(rv, q, sz);
+    if (peek64(sa) == NK_IDENT) {   // `con N` der Unit
+      var d: int64 := self._qDekl(rv, self._qName(rv, q, sz), peek64(sa + NODE_OFF_SLEN), NK_CON_DECL, NK_CON_DECL);
+      if (d < 0) { return 0 - 1; }
+      var w: int64 := peek64(self._qAddr(rv, d & 1, d / 2) + NODE_OFF_C1);
+      if (w < 0) { return 0 - 1; }
+      sa := self._qAddr(rv, d & 1, w);
+    }
+    if (peek64(sa) != NK_LIT_INT) { return 0 - 1; }
+    return peek64(sa + NODE_OFF_IVAL);
+  }
+
+  // #4015: Typname, zu dem der Typweg p fuehrt, sonst 0. idx >= 0: das
+  // idx-te Element eines Tupeltyps.
+  pub fn GtTypName(rv: int64, p: int64, idx: int64, len: int64): int64 {
+    var t: int64 := self._qTyp(rv, p);
+    if (t < 0) { return 0; }
+    var q: int64 := t & 1;
+    var n: int64 := t / 2;
+    if (idx >= 0) {
+      if (peek64(self._qAddr(rv, q, n)) != NK_TYPE_TUPLE) { return 0; }
+      n := peek64(self._qAddr(rv, q, n) + NODE_OFF_C0);
+      if (idx > 0 && n >= 0) { n := peek64(self._qAddr(rv, q, n) + NODE_OFF_NEXT); }
+      if (n < 0) { return 0; }
+    }
+    var a: int64 := self._qAddr(rv, q, n);
+    if (peek64(a) != NK_TYPE_NAME) { return 0; }
+    poke64(len, peek64(a + NODE_OFF_SLEN));
+    return self._qName(rv, q, n) as int64;
+  }
+
+  // Wie _aliasKlon fuer einen Teilbaum DIESER Arena (die beim Anlegen umziehen kann).
+  fn _selbstKlon(idx: int64): int64 {
+    if (idx < 0) { return 0 - 1; }
+    var ni: int64 := self._alloc(NK_INVALID, 0);
+    memcpy(self._noff(ni), self._noff(idx), PARSER_NODE_SIZE);
+    poke64(self._noff(ni) + NODE_OFF_NEXT, 0 - 1);
+    var f: int64 := NODE_OFF_C0;
+    while (f <= NODE_OFF_C3) {
+      var c: int64 := self._selbstKlon(peek64(self._noff(idx) + f));
+      poke64(self._noff(ni) + f, c);
+      f += 8;
+    }
+    return ni;
+  }
+
+  // Eine Zeile [M]T erst hier bekannt: `var x: [M]T := E[i]` wird zur
+  // elementweisen Kopie (wie _synKopie) -- sema kann den Typ einer Zeile aus
+  // einer anderen Unit nicht bestimmen und kopierte sonst nicht.
+  fn _offeneZeile(typ: int64) {
+    var n: int64 := 0;
+    var nmax: int64 := self.nodeCount;
+    while (n < nmax) {
+      if (self.NKind(n) == NK_VAR_DECL && self.NChild0(n) == typ && self.NChild1(n) >= 0) {
+        var ti: int64 := self.NTokIdx(n);
+        var name: int64 := self._alloc(NK_IDENT, ti);
+        self._ssv(name, peek64(self._noff(n) + NODE_OFF_SVAL), self.NSLen(n));
+        var kopie: int64 := self._zeilenKopie(ti, name, self.NChild1(n), typ, 0);
+        self._sc1(n, 0 - 1);
+        self._sn(kopie, self.NNext(n));
+        self._sn(n, kopie);
+        return;
+      }
+      n += 1;
+    }
+  }
+
+  fn _zeilenKopie(ti: int64, ziel: int64, quelle: int64, typ: int64, tiefe: int64): int64 {
+    if (self.NKind(typ) != NK_TYPE_ARRAY_FIXED) {
+      var zu: int64 := self._alloc(NK_ASSIGN, ti);
+      self._sc0(zu, ziel);
+      self._sc1(zu, quelle);
+      return zu;
+    }
+    var nm: pchar := "zeile 0"c;   // mit Leerzeichen: nie ein Programmname
+    if (tiefe == 1) { nm := "zeile 1"c; }
+    if (tiefe == 2) { nm := "zeile 2"c; }
+    if (tiefe > 2) { self._err("for ... in: mehr als vier Dimensionen -- erst in eine Variable legen (#4016)"c); }
+    var za: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(za, self._selbstKlon(ziel));
+    self._sc1(za, self._synKnotenName(NK_IDENT, ti, nm));
+    var qa: int64 := self._alloc(NK_INDEX, ti);
+    self._sc0(qa, self._selbstKlon(quelle));
+    self._sc1(qa, self._synKnotenName(NK_IDENT, ti, nm));
+    var body: int64 := self._alloc(NK_BLOCK, ti);
+    if (tiefe <= 2) { self._sc0(body, self._zeilenKopie(ti, za, qa, self.NChild0(typ), tiefe + 1)); }
+    return self._synSchleife(ti, self._synKnotenName(NK_IDENT, ti, nm), self._selbstKlon(self.NChild1(typ)), body);
+  }
+
+  // Platzhalter `?elem`/`?arr`/`?key`/`?val` fuellen (iVal = Typweg), aus der
+  // Unit rv bzw. (rv == 0) aus diesem Baum.
   fn GtElemEinhaengen(rv: int64): int64 {
-    var sN: int64 := peek64(rv + 16);
-    var sS: int64 := peek64(rv + 24);
-    var sNc: int64 := peek64(rv + 80);
     var cnt: int64 := 0;
     var nmax: int64 := self.nodeCount;
     var n: int64 := 0;
     while (n < nmax) {
       if (self.NKind(n) == NK_TYPE_NAME && self.NSLen(n) >= 4 && StrCharAt(self.NSVal(n), 0) == 63) {
-        var teil: int64 := StrCharAt(self.NSVal(n), 1);   // 'e' Element, 'k' Schluessel, 'v' Wert
-        var nm: int64 := self.NIVal(n);
-        var d: int64 := 0;
-        while (d < sNc) {
-          var sd: int64 := sN + d * PARSER_NODE_SIZE;
-          var k: int64 := peek64(sd);
-          var sz: int64 := peek64(sd + NODE_OFF_C0);
-          if (sz >= 0 && peek64(sd + NODE_OFF_ISPUB) != 0
-              && (k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_TYPE_DECL)
-              && self._gtSeq((sS + peek64(sd + NODE_OFF_SVAL)) as pchar, peek64(sd + NODE_OFF_SLEN), self.NSVal(nm), self.NSLen(nm)) != 0) {
-            var zs: int64 := sN + sz * PARSER_NODE_SIZE;
-            var zk: int64 := peek64(zs);
-            var q: int64 := 0 - 1;
-            if (teil == 101 && (zk == NK_TYPE_ARRAY || zk == NK_TYPE_ARRAY_FIXED)) { q := peek64(zs + NODE_OFF_C0); }
-            else if (teil != 101 && zk == NK_TYPE_NAME && peek64(zs + NODE_OFF_SLEN) == 3
-                     && self._gtSeq((sS + peek64(zs + NODE_OFF_SVAL)) as pchar, 3, "Map"c, 3) != 0) {
-              if (teil == 107) { q := peek64(zs + NODE_OFF_C0); } else { q := peek64(zs + NODE_OFF_C1); }
-            }
-            // eine Zeile [M]T braucht die elementweise Kopie, die der Parser nicht gebaut hat
-            if (q >= 0 && peek64(sN + q * PARSER_NODE_SIZE) != NK_TYPE_ARRAY_FIXED) {
-              var neu: int64 := self._aliasKlon(sN, sS, q);
-              memcpy(self._noff(n), self._noff(neu), PARSER_NODE_SIZE);
-              cnt += 1;
-            }
-            d := sNc;
+        var teil: int64 := StrCharAt(self.NSVal(n), 1);   // 'e' Element, 'a' ganzer Typ, 'k'/'v' Map
+        var t: int64 := self._qTyp(rv, self.NIVal(n));
+        if (t >= 0) {
+          var q: int64 := t & 1;
+          var a: int64 := self._qAddr(rv, q, t / 2);
+          var z: int64 := 0 - 1;
+          if (teil == 97) { z := t / 2; }
+          else if (teil == 101 && (peek64(a) == NK_TYPE_ARRAY || peek64(a) == NK_TYPE_ARRAY_FIXED)) { z := peek64(a + NODE_OFF_C0); }
+          else if (teil != 101 && peek64(a) == NK_TYPE_NAME && self._qHeisst(rv, q, t / 2, "Map"c, 3) != 0) {
+            if (teil == 107) { z := peek64(a + NODE_OFF_C0); } else { z := peek64(a + NODE_OFF_C1); }
           }
-          d += 1;
+          if (z >= 0) {
+            var neu: int64 := 0 - 1;
+            if (q == 0) { neu := self._selbstKlon(z); }
+            else { neu := self._aliasKlon(peek64(rv + 16), peek64(rv + 24), z); }
+            memcpy(self._noff(n), self._noff(neu), PARSER_NODE_SIZE);
+            cnt += 1;
+            if (teil == 101 && self.NKind(n) == NK_TYPE_ARRAY_FIXED) { self._offeneZeile(n); }
+          }
         }
       }
       n += 1;
@@ -6327,19 +6667,25 @@ pub type Parser = class {
       groesse := self.NChild1(tn);
     } else if (self._istTyp(tn, "Ansicht"c, 7) != 0) {
       et := self.NChild1(tn);
-    } else if (einName != 0) {
-      var fremd: int64 := self._fremdName(sTok);
-      if (fremd >= 0) { et := self._offenTyp("?elem"c, fremd); }
-    }
-    if (et < 0) {
-      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder ein Array vom Typ T[N] oder array<T> (auch [N]T), dessen Typ diese Datei vor der Schleife nennt -- sonst erst in eine Variable mit ausgeschriebenem Typ legen (#3172, #3838)"c);
-      return self._alloc(NK_BLOCK, ti);
     }
     var hatRuf: int64 := 0;
     var t: int64 := eStart;
     while (t < eEnd) {
       if (self.TokKind(t) == TK_LPAREN) { hatRuf := 1; }
       t += 1;
+    }
+    var offen: int64 := 0;   // #4016: Typ erst nach dem Parsen bekannt
+    if (et < 0) {
+      var weg: int64 := self._pfad(ausdruck);
+      if (weg >= 0) {
+        offen := 1;
+        et := self._offenTyp("?elem"c, weg);
+        if (hatRuf != 0) { tn := self._offenTyp("?arr"c, weg); }
+      }
+    }
+    if (et < 0) {
+      self._err("for ... in erwartet einen Bereich a..b, `a downto b`, range(...) oder ein Array vom Typ T[N] oder array<T> (auch [N]T), dessen Typ diese Datei vor der Schleife nennt -- sonst erst in eine Variable mit ausgeschriebenem Typ legen (#3172, #3838)"c);
+      return self._alloc(NK_BLOCK, ti);
     }
     self.Match(TK_DO);
     var von: int64 := self.cur;
@@ -6358,17 +6704,16 @@ pub type Parser = class {
       self._kettePruefen(von, bis, eStart, basisEnde, 0 - 1);
     } else {
       self._kettePruefen(von, bis, eStart, eEnd, 0 - 1);
-      if (fest != 0) { self._namenPruefen(von, bis, eStart, eEnd); }
+      if (fest != 0 || offen != 0) { self._namenPruefen(von, bis, eStart, eEnd); }
     }
     // Dynamische Arrays aus Feld, Element oder Aufruf einmal in eine
     // Hilfsvariable (ein Verweis): der Ausdruck laeuft genau einmal. Ein festes
     // [N]T darf nicht kopiert werden (die Kopie liefert heute Muell).
     var vor: int64 := 0 - 1;
     var basisTok: int64 := 0 - 1;   // >= 0: Basis ist die Hilfsvariable
-    if (einName == 0 && (fest == 0 || hatRuf != 0)) {
-      if (fest != 0) {
-        self._err("for ... in: ein Aufruf mit Ergebnis [N]T geht hier nicht -- erst in eine Variable legen (#3838)"c);
-      }
+    // Ein offener Typ ohne Aufruf wird direkt indiziert: er kann ein festes
+    // [N][M]T sein, das sich nicht als Ganzes kopieren laesst.
+    if (einName == 0 && (hatRuf != 0 || (fest == 0 && offen == 0))) {
       // bei `a[lo..hi]` ist die Basis alles vor der `[`
       var nameEnde: int64 := eEnd;
       if (lo >= 0) { nameEnde := eEnd + 1; }
@@ -6410,8 +6755,9 @@ pub type Parser = class {
     }
     var d: int64 := 0 - 1;
     var kopf: int64 := 0 - 1;
-    if (self.NKind(et) == NK_TYPE_ARRAY_FIXED) {
-      if (hatRuf != 0 || lo >= 0) {
+    // Zeilen aus Aufrufergebnis: `var x: [M]T := <hilf>[i]` kopiert seit #4017.
+    if (self.NKind(et) == NK_TYPE_ARRAY_FIXED && hatRuf == 0) {
+      if (lo >= 0) {
         self._err("for ... in: Zeilen eines mehrdimensionalen Arrays nur aus Variable, Feld oder Element (#3838)"c);
         return self._alloc(NK_BLOCK, ti);
       }
@@ -6455,12 +6801,12 @@ pub type Parser = class {
     var einName: int64 := 0;
     if (mEnd == mTok + 1) { einName := 1; ausdruck := self._synIdent(ti, mTok); }
     var tn: int64 := self._sammlTyp(ausdruck);
-    if (einName != 0 && self._istTyp(tn, "Map"c, 3) == 0) {
-      var fremd: int64 := self._fremdName(mTok);
-      if (fremd >= 0) {
+    if (self._istTyp(tn, "Map"c, 3) == 0 && ausdruck >= 0) {
+      var weg: int64 := self._pfad(ausdruck);
+      if (weg >= 0) {
         var m: int64 := self._synKnotenName(NK_TYPE_NAME, ti, "Map"c);
-        self._sc0(m, self._offenTyp("?key"c, fremd));
-        self._sc1(m, self._offenTyp("?val"c, fremd));
+        self._sc0(m, self._offenTyp("?key"c, weg));
+        self._sc1(m, self._offenTyp("?val"c, weg));
         tn := m;
       }
     }
@@ -7696,11 +8042,14 @@ pub type Parser = class {
     // #3311: `@formatstring` markiert den Formatparameter. Das Attribut steht
     // NUR hier; an einer Funktion ist es weiterhin ein unbekanntes Attribut.
     var isFormat: int64 := 0;
-    while (self.Check(TK_AT) != 0 && self.TokKind(self.cur + 1) == TK_IDENT
-           && self._tokTextEq(self.cur + 1, "formatstring"c) != 0) {
+    var feldArg: int64 := 0;   // #4046: nur aus .lyu-Deklarationstext wirksam (Rumpf geht vor)
+    while (self.Check(TK_AT) != 0 && self.TokKind(self.cur + 1) == TK_IDENT) {
+      if (self._tokTextEq(self.cur + 1, "formatstring"c) != 0) { isFormat := 1; }
+      else if (self._tokTextEq(self.cur + 1, "feldarg"c) != 0) { feldArg := feldArg | FELDARG_LESEN; }
+      else if (self._tokTextEq(self.cur + 1, "feldarg_w"c) != 0) { feldArg := FELDARG_LESEN | FELDARG_SCHREIBEN; }
+      else { break; }
       self.Advance();
       self.Advance();
-      isFormat := 1;
     }
     // WP-AS-12: optional "con" qualifier before parameter name
     var isCon: int64 := 0;
@@ -7735,6 +8084,7 @@ pub type Parser = class {
     if (isCon != 0) { pflags := pflags | PARAM_FLAG_CON; }
     if (isRef != 0) { pflags := pflags | PARAM_FLAG_REF; }   // #1528
     if (isFormat != 0) { pflags := pflags | PARAM_FLAG_FORMAT; }   // #3311
+    pflags := pflags | feldArg;
     if (pflags != 0) { self._siv(n, pflags); }
     // WP-MEM-05: optional default value: param: Type = expr
     if (self.Check(TK_EQ1) != 0) {
@@ -7989,6 +8339,11 @@ pub type Parser = class {
     var n: int64 := self._alloc(NK_ENUM_DECL, ti);
     self._ssv(n, self._tokOff(nameTok), self._tokLen(nameTok));
     self._spub(n, isPub);
+    // #4015: `enum Name<T, U>` -- dieselbe Vorlage wie bei `type Box<T>`: je
+    // Typargumentliste entsteht eine Kopie der Deklaration (_gtExpand).
+    var gtRec: int64 := 0 - 1;
+    if (self.Check(TK_LT) != 0) { gtRec := self._gtParseParams(n); }
+    var nutzlast: int64 := 0;
     self.Expect(TK_LBRACE);
     var head: int64 := -1;
     var tail: int64 := -1;
@@ -7999,6 +8354,8 @@ pub type Parser = class {
       self._ssv(mn, self._tokOff(mTok), self._tokLen(mTok));
       // #3164: Nutzlast `Ok(int64, f64)` -- Typknoten als Kette an c1.
       if (self.Match(TK_LPAREN) != 0) {
+        nutzlast := 1;
+        self.enumEqNoetig := 1;
         var tHead: int64 := self.ParseType();
         var tTail: int64 := tHead;
         self._sc1(mn, tHead);
@@ -8017,6 +8374,11 @@ pub type Parser = class {
     self.Expect(TK_RBRACE);
     self.Match(TK_SEMI);
     self._sc0(n, head);
+    if (gtRec >= 0) {
+      if (nutzlast == 0) { self._err("#4015: ein generisches Enum braucht mindestens eine Variante mit Nutzlast"c); }
+      poke64(self.gtBuf + gtRec * GT_REC_SZ + GT_REC_OFF_END, self.nodeCount);
+      poke64(self.gtBuf + gtRec * GT_REC_SZ + GT_REC_OFF_TXTEND, self.TokStart(self.cur - 1) + self.TokLen(self.cur - 1));
+    }
     return n;
   }
 
@@ -9379,8 +9741,10 @@ pub type Parser = class {
     var head: int64 := -1;
     var tail: int64 := -1;
     var decl: int64 := -1;
+    self.numIfTiefe := self.numIfTiefe + 1;   // #4034
     while (self.Peek() != TK_RBRACE && self.Peek() != TK_EOF) {
       if (self.hadError != 0) {
+        self.numIfTiefe := self.numIfTiefe - 1;
         self._sc0(n, head);
         return n;
       }
@@ -9432,6 +9796,7 @@ pub type Parser = class {
         while (self.NNext(tail) != -1) { tail := self.NNext(tail); }
       }
     }
+    self.numIfTiefe := self.numIfTiefe - 1;
     self._sc0(n, head);
     return n;
   }
@@ -11862,8 +12227,10 @@ pub type Parser = class {
       var isWcet: int64 := 0;         // #1139
       var isIntegrity: int64 := 0;    // #1878
       if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
-        if (blockZusatz != 0) { self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c); return -1; }
-        self._parseNumAttr(0);   // #3648
+        // #4034: im @if-Block nur an der Funktion, nicht fuer die Unit (';').
+        var nip: int64 := 0;
+        if (blockZusatz != 0) { nip := 1; }
+        self._parseNumAttr(nip);   // #3648
         continue;
       }
       if (self.Check(TK_IDENT) != 0) {
@@ -11962,7 +12329,6 @@ pub type Parser = class {
       var isEnergy2: int64 := 0;
       var isIntegrity2: int64 := 0;   // #1878
       if (self.Check(TK_IDENT) != 0 && self._istNumAttr(self.cur) != 0) {
-        if (blockZusatz != 0) { self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c); return -1; }
         self._parseNumAttr(1);   // #3648
         continue;
       }
@@ -12217,7 +12583,181 @@ pub type Parser = class {
     return decl;
   }
 
+  // ---- #4021: `var x: T region R := e;` in einem Funktionsrumpf ----
+  // Die Variable wird zu einer privaten Modulvariablen in der Region, die Deklaration zur
+  // Zuweisung an derselben Stelle; Codegen und sema sehen nur diese Form. Das ist nur dann
+  // dasselbe wie eine lokale Variable, wenn die Funktion nie zweimal zugleich laeuft. Darum:
+  // main, oder eine private freie Funktion, deren Aufrufer alle direkt, frei und
+  // rekursionsfrei bis main sind. Der Name ist ausserhalb des eigenen Blocks frei.
+  // Was nicht in eine freie Funktion faellt (Methode, verschachtelt), weist sema ab.
+
+  // Nennungen (IDENT/CALL) von nm unter n samt Geschwistern. art 0 = beide, 1 = nur Werte
+  // (IDENT), 2 = nur Aufrufe.
+  fn _rlZaehle(n: int64, nm: pchar, nl: int64, art: int64): int64 {
+    var c: int64 := n;
+    var z: int64 := 0;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE) { c := self.NNext(c); continue; }   // c0 ist ein Wert
+      if (((k == NK_IDENT && art != 2) || (k == NK_CALL && art != 1)) && self._rlName(c, nm, nl) != 0) { z += 1; }
+      z += self._rlZaehle(self.NChild0(c), nm, nl, art) + self._rlZaehle(self.NChild1(c), nm, nl, art);
+      z += self._rlZaehle(self.NChild2(c), nm, nl, art) + self._rlZaehle(self.NChild3(c), nm, nl, art);
+      c := self.NNext(c);
+    }
+    return z;
+  }
+
+  fn _rlName(n: int64, nm: pchar, nl: int64): int64 {
+    if (self.NSLen(n) != nl) { return 0; }
+    var i: int64 := 0;
+    while (i < nl) {
+      if (peek8(self.NSVal(n) + i) != peek8(nm + i)) { return 0; }
+      i += 1;
+    }
+    return 1;
+  }
+
+  // Kann f ein zweites Mal betreten werden? 0 = nein (belegt), 1 = nicht belegbar.
+  // weg haelt die Aufrufkette zur Zykluserkennung.
+  fn _rlWiedereintritt(head: int64, f: int64, weg: int64, tief: int64): int64 {
+    var nm: pchar := self.NSVal(f);
+    var nl: int64 := self.NSLen(f);
+    var istMain: int64 := 0;
+    if (nl == 4 && peek8(nm) == 109 && peek8(nm + 1) == 97 && peek8(nm + 2) == 105 && peek8(nm + 3) == 110) { istMain := 1; }
+    if (self._rlZaehle(head, nm, nl, 1) != 0) { return 1; }        // Funktion als Wert
+    var alle: int64 := self._rlZaehle(head, nm, nl, 2);
+    if (istMain != 0) { if (alle != 0) { return 1; } return 0; }
+    if (self.NIsPub(f) != 0 || alle == 0 || tief >= 32) { return 1; }
+    var i: int64 := 0;
+    while (i < tief) { if (peek64(weg + i * 8) == f) { return 1; } i += 1; }
+    poke64(weg + tief * 8, f);
+    var gesehen: int64 := 0;
+    var g: int64 := head;
+    while (g >= 0) {
+      if (self.NKind(g) == NK_FUNC_DECL) {
+        var hier: int64 := self._rlZaehle(self.NChild2(g), nm, nl, 2);
+        if (hier != 0) {
+          gesehen += hier;
+          if (self._rlEingebettet(self.NChild2(g)) != 0) { return 1; }
+          if (self._rlWiedereintritt(head, g, weg, tief + 1) != 0) { return 1; }
+        }
+      }
+      g := self.NNext(g);
+    }
+    if (gesehen != alle) { return 1; }   // Aufruf aus Methode oder Modulinitialisierung
+    return 0;
+  }
+
+  // Enthaelt der Rumpf Abschluesse oder verschachtelte Funktionen (spaeter gerufen)?
+  fn _rlEingebettet(n: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE) { c := self.NNext(c); continue; }
+      if (k == NK_CLOSURE || k == NK_FUNC_DECL) { return 1; }
+      if (self._rlEingebettet(self.NChild0(c)) != 0 || self._rlEingebettet(self.NChild1(c)) != 0
+          || self._rlEingebettet(self.NChild2(c)) != 0 || self._rlEingebettet(self.NChild3(c)) != 0) { return 1; }
+      c := self.NNext(c);
+    }
+    return 0;
+  }
+
+  fn _rlFehler(d: int64, warum: pchar) {
+    if (self.hadError != 0) { return; }
+    self.hadError := 1;
+    EPrintStr("Parse error at line "c);
+    EPrintInt(self.TokLine(self.NTokIdx(d)));
+    EPrintStr(": region an der lokalen Variablen '"c);
+    sys_write(2, self.NSVal(d) as int64, self.NSLen(d));
+    EPrintStr("': "c);
+    EPrintStr(warum);
+    EPrintStr(" (#4021)\n"c);
+  }
+
+  // Anweisungsketten unter n (Funktion f) absuchen. Liefert die neue Kopfkette des Programms.
+  fn _rlSuche(head: int64, f: int64, n: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.NKind(c);
+      if (k == NK_AT_DIRECTIVE || k == NK_FUNC_DECL || k == NK_CLOSURE) { c := self.NNext(c); continue; }
+      if (k == NK_VAR_DECL && self.NChild2(c) >= 0) { head := self._rlHeben(head, f, c); }
+      else {
+        head := self._rlSuche(head, f, self.NChild0(c));
+        head := self._rlSuche(head, f, self.NChild1(c));
+        head := self._rlSuche(head, f, self.NChild2(c));
+        head := self._rlSuche(head, f, self.NChild3(c));
+      }
+      c := self.NNext(c);
+    }
+    return head;
+  }
+
+  fn _rlHeben(head: int64, f: int64, d: int64): int64 {
+    var nm: pchar := self.NSVal(d);
+    var nl: int64 := self.NSLen(d);
+    var ty: int64 := self.NChild0(d);
+    var ini: int64 := self.NChild1(d);
+    if (ty < 0 || self.NKind(ty) != NK_TYPE_NAME || SpSkalarName(self.NSVal(ty), self.NSLen(ty)) == 0) {
+      self._rlFehler(d, "nur einzelne Werte (Ganzzahl, bool, f64, f32) mit ausdruecklichem Typ"c); return head;
+    }
+    if (ini < 0) { self._rlFehler(d, "braucht einen Anfangswert"c); return head; }
+    var weg: int64 := alloc(32 * 8);
+    var wieder: int64 := self._rlWiedereintritt(head, f, weg, 0);
+    free(weg, 32 * 8);
+    if (wieder != 0) {
+      self._rlFehler(d, "die Funktion kann ein zweites Mal betreten werden (Rekursion, Funktionszeiger, pub, Methode, ungerufen) -- erlaubt sind main und private Funktionen, die nur direkt von dort aus erreicht werden"c);
+      return head;
+    }
+    // Der Name gehoert allein diesem Block ab der Deklaration.
+    var innen: int64 := self._rlZaehle(self.NNext(d), nm, nl, 0);
+    var doppelt: int64 := 0;
+    var g: int64 := head;
+    var vorF: int64 := 0 - 1;
+    var v: int64 := 0 - 1;
+    while (g >= 0) {
+      if (self._rlName(g, nm, nl) != 0 && self.NKind(g) != NK_IMPORT) { doppelt := 1; }
+      if (g == f) { vorF := v; }
+      v := g;
+      g := self.NNext(g);
+    }
+    if (doppelt != 0 || self._rlZaehle(head, nm, nl, 0) != innen) {
+      self._rlFehler(d, "der Name muss in der Datei frei sein und darf nur hinter der Deklaration in ihrem Block stehen"c);
+      return head;
+    }
+    var m: int64 := self._alloc(NK_VAR_DECL, self.NTokIdx(d));
+    self._ssv(m, peek64(self._noff(d) + NODE_OFF_SVAL), nl);
+    self._sc0(m, ty);
+    self._sc2(m, self.NChild2(d));
+    self._siv(m, self.NIVal(d));
+    var id: int64 := self._alloc(NK_IDENT, self.NTokIdx(d));
+    self._ssv(id, peek64(self._noff(d) + NODE_OFF_SVAL), nl);
+    poke64(self._noff(d), NK_ASSIGN);
+    self._sc0(d, id);
+    self._sc1(d, ini);
+    self._sc2(d, 0 - 1);
+    self._siv(d, 0);
+    self._sn(m, f);
+    if (vorF < 0) { return m; }
+    self._sn(vorF, m);
+    return head;
+  }
+
+  fn _regionLokale(head: int64): int64 {
+    var f: int64 := head;
+    while (f >= 0 && self.hadError == 0) {
+      if (self.NKind(f) == NK_FUNC_DECL) { head := self._rlSuche(head, f, self.NChild2(f)); }
+      f := self.NNext(f);
+    }
+    return head;
+  }
+
   fn Parse(): int64 {
+    var h: int64 := self._parseDatei();
+    if (spAktiv != 0 && self.hadError == 0) { h := self._regionLokale(h); }
+    return h;
+  }
+
+  fn _parseDatei(): int64 {
     if (self.lyuDekl != 0) { pKetteOeffentlichAn(); }   // #3534
     _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
     self.gtId := _gtIdNext;
@@ -12334,11 +12874,17 @@ pub type Parser = class {
     self._arrayAliaseEinsetzen();   // #3512 -- vor _gtExpand: Vorlagen werden schon ersetzt geklont
     if (self.qualCount > 0 && self.hadError == 0) { self._qualAnhaengen(); }   // #2833
     var gtKopf: int64 := self._gtExpand(head);   // #2134
+    if (self.hadError == 0) { self.GtElemEinhaengen(0); }   // #4016: Typwege in generische Klassen dieser Datei
     // #2831: die Helfer fuer Map-Schleife und `delete` mitbringen.
     if (self.mapopsNoetig != 0 && gtKopf >= 0) {
       var im: int64 := self._synKnotenName(NK_IMPORT, 0, "std.mapops"c);
       self._sn(im, gtKopf);
       gtKopf := im;
+    }
+    if (self.enumEqNoetig != 0 && gtKopf >= 0) {   // #4015: Wertvergleich
+      var ie: int64 := self._synKnotenName(NK_IMPORT, 0, "std.enumeq"c);
+      self._sn(ie, gtKopf);
+      gtKopf := ie;
     }
     if (self.ifdN > 0 && self.hadError == 0) { self._ifdEinsetzen(gtKopf); }   // #2834
     self.rootHead := gtKopf;                      // #3160

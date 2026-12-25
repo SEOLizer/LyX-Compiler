@@ -120,7 +120,8 @@ for c in baseline avx2,fma; do
       grep -q "\"reason_code\":\"FP_REDUCTION_NOT_PERMITTED\",\"function\":\"$f\"" "$TMP/p.json" || bad "$c: $f ohne eigenen Grund"
       grep -qE "\"outcome\":\"applied\",\"reason_code\":\"[A-Z_]*\",\"function\":\"$f\"" "$TMP/p.json" && bad "$c: $f OHNE Freigabe vektorisiert"
     done
-    grep -q '"reason_code":"FMA_CONTRACT_NOT_PERMITTED","function":"maf_o"' "$TMP/p.json" && ok "$c: f32 a*b+c ohne Freigabe skalar, eigener Grund" || bad "$c: FMA_CONTRACT_NOT_PERMITTED fehlt"
+    # #4029: ohne Freigabe in f64 (zweimal gerundet waere ps), darum bitgleich und vektorisiert.
+    grep -qE "\"outcome\":\"applied\",\"reason_code\":\"[A-Z_]*\",\"function\":\"maf_o\"" "$TMP/p.json" && ok "$c: f32 a*b+c ohne Freigabe in f64 vektorisiert" || bad "$c: maf_o nicht vektorisiert"
     ok "$c: Vektorisierung je Form geprueft"
   else bad "$c: Uebersetzung"; head "$TMP/log"; fi
 done

@@ -82,7 +82,8 @@ chk srv_uni_schreiben -1 "uni: Schreiben auf dem Lesestrom abgewiesen"
 chk srv_bidi_id 1 "uni: bidirektionaler Stream der Gegenseite (ID 1) angenommen"
 chk srv_bidi_antwort 16 "uni: darauf geantwortet"
 srv "antwort True" "uni: Server liest die Antwort bitgleich"
-chk uni_weitere 3 "uni: danach genau 3 weitere (Grenze 4)"
+# Grenze 4 GLEICHZEITIG offene (#4025): der erste ist bestaetigt und sein Platz frei.
+chk uni_weitere 4 "uni: danach genau 4 gleichzeitig offene (Grenze 4)"
 chk uni_rc 0 "uni: keine Verletzung gemeldet"
 srv "^ende 0x0" "uni: fehlerfreies CONNECTION_CLOSE"
 

@@ -59,7 +59,7 @@
 //     fehlender Eintrag, denn das Fehlen meldet der Codegen laut.
 //
 //   Art 6 (f64-Konstante, #2488):
-//     str  Literal als QUELLTEXT ("3.141592653589793")
+//     str  Literal oder (#4041) Ausdruck als QUELLTEXT ("3.141592653589793")
 //     Der Text und nicht das Bitmuster: der lesende Compiler parst ihn mit
 //     SEINEM Parser, also genau so wie die Quelle selbst. Damit ist der Wert
 //     bitgleich, ohne dass hier ein Gleitkommawert formatiert werden muss —
@@ -198,6 +198,8 @@ con LYU_DK_PUBVAR: int64 := 8;   // pub var X: <Typ> [:= <Wert>]
 // Vorher blieb die Unit quellpflichtig, weil der Startwert (ein Feldliteral) nicht
 // beschreibbar war.
 con LYU_DK_KONSTFELD: int64 := 17;
+// #4034: `@align(N) pub var` -- u16 N, sonst wie Art 8.
+con LYU_DK_PUBVAR_AL: int64 := 18;
 // #2146 Stufe B: das ObjektABBILD der Unit (relozierbares ELF, wie
 // --emit=obj es schreibt). Art 9 und nicht 6 wie im Issue-Text von #2146
 // notiert: 6 ist seit #2488 die f64-Konstante.
@@ -454,6 +456,8 @@ pub type LyuWriter = class {
   glbList:    int64;
   glbCount:   int64;
   glbCap:     int64;
+  alList:     int64;   // #4034
+  alCount:    int64;
 
   // #2014 Stufe 1: Werte der Modulkonstanten.
   //
@@ -511,6 +515,8 @@ pub type LyuWriter = class {
   dkIr:     IRLower;   // Layoutquelle IR-Weg (dkHatIr != 0)
   dkHatCg:  int64;
   dkHatIr:  int64;
+  dkPriv:    int64;   // #4041: s. LywPrivKlassen
+  dkRoot:    int64;   // Wurzel der Deklarationskette
   dkBox:    int64;     // 4 x 8 Byte Rueckgabefelder der Layoutabfragen
   tb:       int64;     // Puffer fuer Typtexte
   tbLen:    int64;
@@ -563,6 +569,7 @@ pub type LyuWriter = class {
     self.enmCap       := 0;
     self.glbList      := 0;
     self.glbCount     := 0;
+    self.alCount      := 0;   // #4034
     self.glbCap       := 0;
   }
 
@@ -706,6 +713,12 @@ pub type LyuWriter = class {
   // #2142: Name und Index einer Modulvariablen (Anhang Art 2). Der Aufrufer
   // (lyxc) kennt das Verzeichnis des IR-Lowerings und entscheidet, welche
   // Namen von aussen ansprechbar sind.
+  // #4034: Paare (Platz, N) aus dem IR-Lowering (16 Byte je Eintrag).
+  pub fn LywSetAlign(tab: int64, n: int64) {
+    self.alList := tab;
+    self.alCount := n;
+  }
+
   pub fn LywAddGlobal(nm: pchar, nmLen: int64, idx: int64) {
     if (self.glbCount >= self.glbCap) {
       var nc: int64 := self.glbCap * 2;
@@ -1184,11 +1197,106 @@ pub type LyuWriter = class {
   }
 
   // gtBuf/gtN aus dem Parser (#2134), damit generische Typen erkannt werden.
+  // #4041: 1 = IR-Abbild, private Klassen mit Basis/Interface mitbeschreiben.
+  pub fn LywPrivKlassen(an: int64) { self.dkPriv := an; }
+
   // #3436: Tabelle der @must_use-Knoten des Parsers, vor LywSammleDeklarationen.
   pub fn LywSetMuTab(tab: int64, n: int64) { self.dkMuTab := tab; self.dkMuCount := n; }
 
+  // 1 = bool/char, 2 = Enum dieser Unit, 0 = sonst.
+  fn _conTypArt(astRoot: int64, tn: int64): int64 {
+    if (tn < 0 || self._nk(tn) != NK_TYPE_NAME) { return 0; }
+    if (self._nGleich(tn, "bool"c, 4) != 0 || self._nGleich(tn, "char"c, 4) != 0) { return 1; }
+    var cur: int64 := astRoot;
+    while (cur >= 0) {
+      if (self._nk(cur) == NK_ENUM_DECL && self._nGleich(cur, self._nsp(tn), self._nsl(tn)) != 0) { return 2; }
+      cur := self._nnx(cur);
+    }
+    return 0;
+  }
+
+  // Wert von `E.Member` (Enum dieser Unit, Typknoten tn), -1 = nicht bestimmbar.
+  fn _enumMemWert(tn: int64, init: int64): int64 {
+    var cur: int64 := self.dkRoot;
+    while (cur >= 0) {
+      if (self._nk(cur) == NK_ENUM_DECL && self._nGleich(cur, self._nsp(tn), self._nsl(tn)) != 0) {
+        var next: int64 := 0;
+        var m: int64 := self._nc(cur, 0);
+        while (m >= 0) {
+          var wert: int64 := next;
+          if (self._nc(m, 0) >= 0) {
+            var okb: int64 := alloc(8);
+            wert := self._konWert(self.dkNodes, self._nc(m, 0), okb);
+            var ok: int64 := peek64(okb);
+            free(okb, 8);
+            if (ok == 0) { return 0 - 1; }
+          }
+          if (self._nGleich(m, self._nsp(init), self._nsl(init)) != 0) { return wert; }
+          next := wert + 1;
+          m := self._nnx(m);
+        }
+      }
+      cur := self._nnx(cur);
+    }
+    return 0 - 1;
+  }
+
+  // Kommt die Methode in die Beschreibung der Klasse? An einer privaten Klasse
+  // nur, was verteilt wird (virtual/override/abstract, oder sie erfuellt ein
+  // Interface) -- ihre Helfer sieht niemand.
+  fn _methodeZaehlt(td: int64, m: int64): int64 {
+    if (self._nk(m) != NK_FUNC_DECL) { return 0; }
+    if (self._npub(td) != 0 || self._nc(td, 3) >= 0 || (self._niv(m) & 14) != 0) { return 1; }
+    return 0;
+  }
+
+  // #4041: auch PRIVATE Klassen mit Basis oder Interface beschreiben -- das
+  // Programm verteilt virtuelle Aufrufe (`__lyx_vd:`) nur an Klassen, die es
+  // kennt; ohne sie lief die Fassung der Basis. Nur im IR-Abbild: x86 bindet
+  // Objektcode und verteilt ueber die VMT. Beschrieben wird nur, wessen ganze
+  // Basiskette der Einbindende aufloesen kann; die privaten Basen kommen mit.
+  fn _dkPrivKlassen(astRoot: int64) {
+    var cur: int64 := astRoot;
+    while (cur >= 0) {
+      if (self._nk(cur) == NK_TYPE_DECL && self._npub(cur) == 0 && (self._nc(cur, 2) >= 0 || self._nc(cur, 3) >= 0)
+          && self._privKette(astRoot, cur, 0) != 0) { self._privKette(astRoot, cur, 1); }
+      cur := self._nnx(cur);
+    }
+  }
+  fn _typDeklNamens(astRoot: int64, nm: int64): int64 {
+    var cur: int64 := astRoot;
+    while (cur >= 0) {
+      if (self._nk(cur) == NK_TYPE_DECL && self._nGleich(cur, self._nsp(nm), self._nsl(nm)) != 0) { return cur; }
+      cur := self._nnx(cur);
+    }
+    return 0 - 1;
+  }
+  // nimm = 0: ist die Kette ab `n` beschreibbar? nimm = 1: sie eintragen (Basis zuerst).
+  fn _privKette(astRoot: int64, n: int64, nimm: int64): int64 {
+    if (self._npub(n) != 0) { return 1; }
+    if ((self._niv(n) & 50) != 0 || self._istGenerisch(n) != 0 || self._nameHatSpitze(n) != 0) { return 0; }
+    var ifc: int64 := self._nc(n, 3);
+    while (ifc >= 0) {
+      var id: int64 := self._typDeklNamens(astRoot, ifc);
+      if (id >= 0 && self._npub(id) == 0) { return 0; }
+      ifc := self._nnx(ifc);
+    }
+    var bn: int64 := self._nc(n, 2);
+    if (bn >= 0) {
+      var bd: int64 := self._typDeklNamens(astRoot, bn);
+      if (bd >= 0 && self._privKette(astRoot, bd, nimm) == 0) { return 0; }
+    }
+    if (nimm != 0) {
+      var i: int64 := 0;
+      while (i < self.dkCount) { if (peek64(self.dkList + i * 16 + 8) == n) { return 1; } i += 1; }
+      self._dkAdd(LYU_DK_KLASSE, n);
+    }
+    return 1;
+  }
+
   pub fn LywSammleDeklarationen(nodes: int64, astRoot: int64, src: pchar, gtBuf: int64, gtN: int64) {
     self.dkNodes := nodes;
+    self.dkRoot  := astRoot;
     self.dkSrc   := src;
     self.dkGtBuf := gtBuf;
     self.dkGtN   := gtN;
@@ -1255,14 +1363,19 @@ pub type LyuWriter = class {
         // #2488 Schritt 2: Modulvariable. Typ und Startwert muessen BEIDE
         // beschreibbar sein, sonst bleibt der Eintrag weg.
         if ((self._niv(cur) & 32) != 0) { self._dkAdd(LYU_DK_KONSTFELD, cur); }   // #3849: VAR_FLAG_KONSTFELD
+        else if ((self._niv(cur) >> 8) > 8) { self._dkAdd(LYU_DK_PUBVAR_AL, cur); }
         else { self._dkAdd(LYU_DK_PUBVAR, cur); }
       } else if (k == NK_CON_DECL && self._npub(cur) != 0) {
         // #2488: f64-Konstante. Der Konstantenabschnitt kennt nur int64 und
         // pchar; eine Gleitkommakonstante fiel deshalb durch und machte die
         // ganze Unit unbenutzbar (std/math/constants: "Nicht beschrieben: PI").
         var ci: int64 := self._nc(cur, 1);
-        if (ci >= 0) { if (self._nk(ci) == NK_LIT_FLOAT) { self._dkAdd(LYU_DK_CONF64, cur); }
-          else if (self._tnIstU64(self._nc(cur, 0)) != 0) { self._dkAdd(LYU_DK_CONU64, cur); } }   // #3610
+        // Berechnet nur ohne Typ oder mit f64/f32: eine Einheit ginge verloren.
+        if (ci >= 0) { if (self._f64Ausdr(ci, 0, 0) == 2 && (self._f64Lit(ci) != 0 || self._nc(cur, 0) < 0 || self._conZahlArt(self._nc(cur, 0)) == 2)) { self._dkAdd(LYU_DK_CONF64, cur); }
+          else if (self._tnIstU64(self._nc(cur, 0)) != 0) { self._dkAdd(LYU_DK_CONU64, cur); }   // #3610
+          // #4041: bool/char/Enum -- der Konstantenabschnitt nennt keinen Typ (und
+          // keinen Enumwert), ein Einbindender konnte sie nicht drucken.
+          else if (self._conTypArt(astRoot, self._nc(cur, 0)) != 0) { self._dkAdd(LYU_DK_KONSTFELD, cur); } }
       } else if (k == NK_DIM_DECL && self._npub(cur) != 0) {
         // #2514: Reihenfolge ist bedeutungstragend (Achsenvergabe), und
         // _dkAdd haengt in Durchlaufreihenfolge an -- also stimmt sie.
@@ -1276,6 +1389,103 @@ pub type LyuWriter = class {
       }
       cur := self._nnx(cur);
     }
+    if (self.dkPriv != 0) { self._dkPrivKlassen(astRoot); }
+  }
+
+  // #4041: f64-Konstantenausdruck aus Literalen, + - * /, Vorzeichen und Namen
+  // von Konstanten dieser Unit: 2 = enthaelt ein Gleitkommaliteral, 1 = nur
+  // ganze Zahlen, 0 = nicht beschreibbar. Mit `aus` != 0 wird der Text nach tb
+  // geschrieben; der Leser faltet ihn mit SEINEM Parser wie die Quelle, ein
+  // benannter Operand wird darum eingesetzt (er kann privat sein).
+  fn _f64Ausdr(v: int64, aus: int64, tiefe: int64): int64 {
+    if (v < 0 || tiefe > 16) { return 0; }
+    var k: int64 := self._nk(v);
+    if (k == NK_LIT_FLOAT) { if (aus != 0) { self._tbStr(self._nsp(v), self._nsl(v)); } return 2; }
+    if (k == NK_LIT_INT) { if (aus != 0) { self._tbWert(self._niv(v)); } return 1; }
+    if (k == NK_UNOP && self._niv(v) == 71) {
+      // geklammert: ein eingesetzter negativer Operand ergaebe sonst `--1.5`
+      var lit: int64 := 0;
+      var ck: int64 := self._nk(self._nc(v, 0));
+      if (ck == NK_LIT_FLOAT || ck == NK_LIT_INT) { lit := 1; }
+      if (aus != 0) { self._tbPut(45); if (lit == 0) { self._tbPut(40); } }
+      var u: int64 := self._f64Ausdr(self._nc(v, 0), aus, tiefe + 1);
+      if (aus != 0 && lit == 0) { self._tbPut(41); }
+      return u;
+    }
+    if (k == NK_BINOP) {
+      var op: int64 := self._niv(v);
+      if (op < 70 || op > 73) { return 0; }
+      if (aus != 0) { self._tbPut(40); }
+      var l: int64 := self._f64Ausdr(self._nc(v, 0), aus, tiefe + 1);
+      if (aus != 0) {
+        self._tbPut(32);
+        if (op == 70) { self._tbPut(43); } else if (op == 71) { self._tbPut(45); }
+        else if (op == 72) { self._tbPut(42); } else { self._tbPut(47); }
+        self._tbPut(32);
+      }
+      var r: int64 := self._f64Ausdr(self._nc(v, 1), aus, tiefe + 1);
+      if (aus != 0) { self._tbPut(41); }
+      if (l == 0 || r == 0) { return 0; }
+      if (l == 2 || r == 2) { return 2; }
+      return 1;
+    }
+    if (k == NK_IDENT) {
+      var c: int64 := self.dkRoot;
+      while (c >= 0) {
+        if (self._nk(c) == NK_CON_DECL && self._nsl(c) == self._nsl(v)
+) {
+          var i: int64 := 0;
+          while (i < self._nsl(v) && peek8((self._nsp(c) as int64) + i) == peek8((self._nsp(v) as int64) + i)) { i += 1; }
+          if (i == self._nsl(v)) {
+            var art: int64 := self._conZahlArt(self._nc(c, 0));
+            if (art < 0) { return 0; }   // utype u.ae.: die Umrechnung ginge verloren
+            var r2: int64 := self._f64Ausdr(self._nc(c, 1), 0, tiefe + 1);
+            // Der eingesetzte Text verliert den Typ: `con A: f64 := 3` muss `3.0`
+            // werden, sonst teilt `A / 2` ganzzahlig. Mehr als ein Literal
+            // bleibt unbeschrieben.
+            var f: int64 := 0;
+            if (art == 2 && r2 == 1) {
+              if (self._nk(self._nc(c, 1)) != NK_LIT_INT) { return 0; }
+              f := 1;
+            }
+            r2 := self._f64Ausdr(self._nc(c, 1), aus, tiefe + 1);
+            if (f == 0) { return r2; }
+            if (aus != 0) { self._tbStr(".0"c, 2); }
+            return 2;
+          }
+        }
+        c := self._nnx(c);
+      }
+    }
+    return 0;
+  }
+
+  // Reines Gleitkommaliteral, auch mit Minus (71).
+  fn _f64Lit(v: int64): int64 {
+    if (self._nk(v) == NK_LIT_FLOAT) { return 1; }
+    if (self._nk(v) == NK_UNOP && self._niv(v) == 71 && self._nk(self._nc(v, 0)) == NK_LIT_FLOAT) { return 1; }
+    return 0;
+  }
+
+  // Deklarierter Typ einer Konstante: 0 ohne/ganzzahlig, 2 f64/f32, -1 sonst.
+  fn _conZahlArt(tn: int64): int64 {
+    if (tn < 0 || self._nsl(tn) <= 0) { return 0; }
+    var p: int64 := self._nsp(tn) as int64;
+    var l: int64 := self._nsl(tn);
+    if (l == 3 && peek8(p) == 102 && (peek8(p + 1) == 54 || peek8(p + 1) == 51)) { return 2; }
+    // exakte Namen: int8..int64, uint8..uint32. uint64 nicht -- _tbWert
+    // schriebe den Wert mit Vorzeichen.
+    var i: int64 := 0;
+    if (l >= 4 && peek8(p) == 117) { i := 1; }   // 'u'
+    if (l - i >= 4 && l - i <= 5 && peek8(p + i) == 105 && peek8(p + i + 1) == 110 && peek8(p + i + 2) == 116) {
+      var a: int64 := peek8(p + i + 3);
+      var b: int64 := 0;
+      if (l - i == 5) { b := peek8(p + i + 4); }
+      if (a == 56 && b == 0) { return 0; }                                    // 8
+      if ((a == 49 && b == 54) || (a == 51 && b == 50)) { return 0; }          // 16 32
+      if (a == 54 && b == 52 && i == 0) { return 0; }                          // int64
+    }
+    return 0 - 1;
   }
 
   fn _feldMitAt(td: int64): int64 {
@@ -1324,6 +1534,18 @@ pub type LyuWriter = class {
     self._tbStr(" - 1)"c, 5);
   }
 
+  // #4041: Versatz hinter der Unit-Marke `b#P` (IR benennt private Typen um);
+  // der Einbindende benennt den Klartext selbst wieder um.
+  fn _ohneMarke(p: pchar, l: int64): int64 {
+    var i: int64 := l - 1;
+    while (i >= 0 && peek8((p as int64) + i) != 35) { i := i - 1; }
+    return i + 1;
+  }
+  fn _eName(n: int64) {
+    var v: int64 := self._ohneMarke(self._nsp(n), self._nsl(n));
+    self._eStr(((self._nsp(n) as int64) + v) as pchar, self._nsl(n) - v);
+  }
+
   // Typknoten als Quelltext in tb anhaengen. 0 = Form nicht beschreibbar.
   fn _typText(tn: int64): int64 {
     if (tn < 0) { return 0; }
@@ -1346,7 +1568,8 @@ pub type LyuWriter = class {
       }
       if (self._nc(tn, 0) >= 0) { return 0; }         // Map<K,V> u. a.
       var ta: int64 := self._nc(tn, 1);
-      self._tbStr(self._nsp(tn), self._nsl(tn));
+      var mv: int64 := self._ohneMarke(self._nsp(tn), self._nsl(tn));
+      self._tbStr(((self._nsp(tn) as int64) + mv) as pchar, self._nsl(tn) - mv);
       if (ta >= 0) {
         // Nur `Array<T>` — andere Typargumente benennen eine Instanz eines
         // generischen Typs, und die wird hier nicht beschrieben.
@@ -1357,6 +1580,20 @@ pub type LyuWriter = class {
         self._tbPut(62);
       }
       if ((self._niv(tn) & 1) != 0) { self._tbPut(63); }   // nullable `?`
+      return 1;
+    }
+    // #4041: Tupel-Rueckgabe `[T1, T2]` (c0, ueber next verkettet).
+    if (k == NK_TYPE_TUPLE) {
+      self._tbPut(91);
+      var te: int64 := self._nc(tn, 0);
+      var ter: int64 := 1;
+      while (te >= 0) {
+        if (ter == 0) { self._tbStr(", "c, 2); }
+        if (self._typText(te) == 0) { return 0; }
+        ter := 0;
+        te := self._nnx(te);
+      }
+      self._tbPut(93);
       return 1;
     }
     if (k == NK_FN_PTR) {
@@ -1482,6 +1719,8 @@ pub type LyuWriter = class {
         if ((self._niv(pn) & PARAM_FLAG_CON) != 0) { pf := pf | 2; }
         if ((self._niv(pn) & PARAM_FLAG_REF) != 0) { pf := pf | 4; }
         if ((self._niv(pn) & PARAM_FLAG_FORMAT) != 0) { pf := pf | 8; }   // #3478
+        if ((self._niv(pn) & FELDARG_LESEN) != 0) { pf := pf | 16; }      // #4046, additiv
+        if ((self._niv(pn) & FELDARG_SCHREIBEN) != 0) { pf := pf | 32; }
         self._e8(pf);
         if (dv >= 0) { if (self._eVorgabe(dv) == 0) { return 0; } }
       }
@@ -1625,7 +1864,7 @@ pub type LyuWriter = class {
     var lenPos: int64 := self.len;
     self._e32le(0);
     var rumpfStart: int64 := self.len;
-    self._eStr(self._nsp(n), self._nsl(n));
+    self._eName(n);
     if (art == LYU_DK_IMPORT) {
       self._e8(self._niv(n) & 1);
       var al: int64 := self._nc(n, 0);
@@ -1635,7 +1874,28 @@ pub type LyuWriter = class {
       // Instanz u. a.) geben 0 — der Aufrufer dreht den Eintrag zurueck,
       // und es bleibt beim bisherigen Verhalten fuer DIESE Unit.
       if (self._eTyp(self._nc(n, 0)) == 0) { return 0; }
-    } else if (art == LYU_DK_PUBVAR || art == LYU_DK_KONSTFELD) {
+    } else if (art == LYU_DK_KONSTFELD && self._nk(n) == NK_CON_DECL && self._conTypArt(self.dkRoot, self._nc(n, 0)) != 0) {
+      // #4041: char- und Enumwerte faltet _eVorgabe nicht.
+      var cArt: int64 := self._conTypArt(self.dkRoot, self._nc(n, 0));
+      var ci: int64 := self._nc(n, 1);
+      if (ci < 0) { return 0; }
+      if (cArt == 2) {
+        var ev: int64 := self._enumMemWert(self._nc(n, 0), ci);
+        if (ev < 0) { return 0; }
+        self._eStr("int64"c, 5);
+        self.tbLen := 0;
+        self._tbWert(ev);
+        self._eStr(self.tb as pchar, self.tbLen);
+      } else {
+        if (self._eTyp(self._nc(n, 0)) == 0) { return 0; }
+        if (self._nk(ci) == NK_LIT_CHAR) {
+          self.tbLen := 0;
+          self._tbWert(self._niv(ci));
+          self._eStr(self.tb as pchar, self.tbLen);
+        } else if (self._eVorgabe(ci) == 0) { return 0; }
+      }
+    } else if (art == LYU_DK_PUBVAR || art == LYU_DK_KONSTFELD || art == LYU_DK_PUBVAR_AL) {
+      if (art == LYU_DK_PUBVAR_AL) { self._e16le((self._niv(n) >> 8) & 0xFFFF); }
       if (self._eTyp(self._nc(n, 0)) == 0) { return 0; }
       var vi: int64 := self._nc(n, 1);
       if (vi < 0) { self._eStr(""c, 0); }
@@ -1652,10 +1912,11 @@ pub type LyuWriter = class {
       self._eStr(dbuf as pchar, dl);
       free(dbuf, 24);
     } else if (art == LYU_DK_CONF64) {
-      // #2488: das Literal, wie es im Quelltext steht.
-      var li: int64 := self._nc(n, 1);
-      if (li < 0) { return 0; }
-      self._eStr(self._nsp(li), self._nsl(li));
+      // #2488: das Literal bzw. (#4041) der Ausdruck als Quelltext.
+      var ci6: int64 := self._nc(n, 1);
+      self.tbLen := 0;
+      if (self._f64Ausdr(ci6, 1, 0) != 2) { return 0; }
+      self._eStr(self.tb as pchar, self.tbLen);
     } else if (art == LYU_DK_DIM) {
       // #2514: 0 = Basisdimension (eigene Achse), 1 = abgeleitet mit Ausdruck.
       var dex: int64 := self._nc(n, 0);
@@ -1769,7 +2030,7 @@ pub type LyuWriter = class {
       if (self._eFelder(n) == 0) { return 0; }
     } else if (art == LYU_DK_KLASSE) {
       var basis: int64 := self._nc(n, 2);
-      if (basis >= 0) { self._eStr(self._nsp(basis), self._nsl(basis)); } else { self._eStr(""c, 0); }
+      if (basis >= 0) { self._eName(basis); } else { self._eStr(""c, 0); }
       var ni: int64 := 0;
       var ifc: int64 := self._nc(n, 3);
       while (ifc >= 0) { ni := ni + 1; ifc := self._nnx(ifc); }
@@ -1777,25 +2038,30 @@ pub type LyuWriter = class {
       ifc := self._nc(n, 3);
       while (ifc >= 0) { self._eStr(self._nsp(ifc), self._nsl(ifc)); ifc := self._nnx(ifc); }
       if (self._layoutTyp(self._nsp(n), self._nsl(n)) == 0) { return 0; }
-      self._e32le(peek64(self.dkBox));
+      // #4041: private Klasse -- Groesse 0xFFFFFFFF, der Leser prueft ihr Layout nicht.
+      if (self._npub(n) == 0) { self._e32le(0xFFFFFFFF); }
+      else { self._e32le(peek64(self.dkBox)); }
       var kf: int64 := 0;
       if (peek64(self.dkBox + 8) != 0) { kf := kf | 1; }
       if ((self._niv(n) & 1) != 0)     { kf := kf | 2; }   // abstract class
+      if (self._npub(n) == 0)          { kf := kf | 8; }   // #4041: private Klasse (Bit 4 = property, #4056)
       // #4056: kf-Bit 2 = hinter den Methoden steht der property-Abschnitt.
       var npr: int64 := 0;
       var pr: int64 := self._nc(n, 1);
       while (pr >= 0) { if (self._nk(pr) == NK_PROPERTY_DECL) { npr := npr + 1; } pr := self._nnx(pr); }
       if (npr > 0) { kf := kf | 4; }
       self._e8(kf);
-      if (self._eFelder(n) == 0) { return 0; }
+      // Private Klasse: keine Felder (nie erreicht, ihre Typen waeren unbekannt).
+      if (self._npub(n) == 0) { self._e16le(0); }
+      else if (self._eFelder(n) == 0) { return 0; }
       var nm: int64 := 0;
       var m: int64 := self._nc(n, 1);
-      while (m >= 0) { if (self._nk(m) == NK_FUNC_DECL) { nm := nm + 1; } m := self._nnx(m); }
+      while (m >= 0) { if (self._methodeZaehlt(n, m) != 0) { nm := nm + 1; } m := self._nnx(m); }
       self._e16le(nm);
       var neuPlatz: int64 := 0;
       m := self._nc(n, 1);
       while (m >= 0) {
-        if (self._nk(m) == NK_FUNC_DECL) {
+        if (self._methodeZaehlt(n, m) != 0) {
           var tp: int64 := self._nc(m, 3);
           if (tp >= 0) { if (self._nk(tp) == NK_TYPE_PARAM) { return 0; } }   // generische Methode
           self._eStr(self._nsp(m), self._nsl(m));
@@ -1867,7 +2133,17 @@ pub type LyuWriter = class {
       var nd:  int64 := peek64(self.dkList + i * 16 + 8);
       var start: int64 := self.len;
       if (self._eDekl(art, nd) != 0) { n := n + 1; }
-      else { self.len := start; }
+      else {
+        self.len := start;
+        // #4041: still weglassen hiesse, dass das Programm die private
+        // Ueberschreibung nicht ruft (es liefe die Fassung der Basis).
+        if (art == LYU_DK_KLASSE && self._npub(nd) == 0) {
+          EPrintStr("error: .lyu: private Klasse nicht beschreibbar (Signatur einer virtuellen Methode): "c);
+          sys_write(2, self._nsp(nd) as int64, self._nsl(nd));
+          EPrintStrLn(""c);
+          exit(1);
+        }
+      }
       i := i + 1;
     }
     // #2146 Stufe B: das Objektabbild als letzter Eintrag. Es haengt an KEINEM
@@ -2545,6 +2821,20 @@ pub type LyuWriter = class {
       poke64(anhBuf + anhN * 24, LYU_ANH_GLOBALS);
       poke64(anhBuf + anhN * 24 + 8, glStart);
       poke64(anhBuf + anhN * 24 + 16, self.len - glStart);
+      anhN := anhN + 1;
+    }
+    if (self.alCount > 0 && self.irModulPtr != 0) {   // #4034
+      var alStart: int64 := self.len;
+      self._e32le(self.alCount);
+      var li: int64 := 0;
+      while (li < self.alCount) {
+        self._e32le(peek64(self.alList + li * 16));
+        self._e32le(peek64(self.alList + li * 16 + 8));
+        li := li + 1;
+      }
+      poke64(anhBuf + anhN * 24, LYU_ANH_ALIGN);
+      poke64(anhBuf + anhN * 24 + 8, alStart);
+      poke64(anhBuf + anhN * 24 + 16, self.len - alStart);
       anhN := anhN + 1;
     }
     if (anhN > 0) {

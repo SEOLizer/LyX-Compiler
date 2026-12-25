@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/tls13_sigs_3891_test.sh -- #3891: SLH-DSA-SHA2-128s in CertificateVerify
+# tests/tls13_sigs_3891_test.sh -- #3891/#4024: SLH-DSA-SHA2-128s/-256s in CertificateVerify
 # (0x0911) und die Rangfolge der Signaturverfahren
 # (TlsConfigSignaturVerfahren). Rangfolge gegen OpenSSL; SLH-DSA gegen
 # wolfSSL >= 5.9 (--enable-slhdsa), WOLFSSL_SRC = Quellbaum mit gebauten
@@ -185,6 +185,11 @@ srv_ssl() { # sigs (lyx) -> s_client-Protokoll in $d/cli.txt
 }
 
 # ── Rangfolge: RSA-Schluessel, drei PSS-Verfahren ────────────────────────
+# #4053: RSA-4096 signiert 512 Byte; die alte Schranke 480 brach den Handschlag ab.
+d="$TMP/rsa4096"; pki "$d" "rsa:4096" || { echo "FAIL openssl rsa4096"; exit 1; }
+srv_ssl ""
+pruefe "RSA-4096: Server signiert, Handschlag steht" "$([ "$(digest "$d/cli.txt")" = SHA256 ] && echo 1 || echo 0)"
+
 d="$TMP/rsa"; pki "$d" "rsa:2048" || { echo "FAIL openssl rsa"; exit 1; }
 srv_ssl ""
 pruefe "Vorgabe: Server signiert mit SHA256" "$([ "$(digest "$d/cli.txt")" = SHA256 ] && echo 1 || echo 0)"
@@ -245,6 +250,23 @@ warteAufPort "$p"
 run c "$p" "$d" "$now" x > "$d/lyxc.txt" 2>&1
 wait "$sp"
 pruefe "SLH-DSA mit falschem Serverschluessel: Client weist ab" "$([ "$(hat "$d/lyxc.txt" "FEHLER")" = 1 ] && [ "$(hat "$d/lyxc.txt" "fertig")" = 0 ] && echo 1 || echo 0)"
+
+# -256s (0x0915, #4024): nur mit eigener Liste; grosse Puffer.
+d="$TMP/slh256"; pki "$d" SLH-DSA-SHA2-256s || { echo "FAIL openssl slh256"; exit 1; }
+now=$(date +%s)
+freierPort; p=$PORT; PORT=$((PORT+1))
+run s "$p" "$d" "$now" mtls 2325 > "$d/srv.txt" 2>&1 & sp=$!
+warteAufPort "$p"
+run c "$p" "$d" "$now" mtls 2325 > "$d/lyxc.txt" 2>&1
+wait "$sp"
+pruefe "SLH-DSA-256s lyx<->lyx mit mTLS" "$(alle "$d/lyxc.txt" "fertig peer-schluesselart 12" "empfangen 14")"
+pruefe "SLH-DSA-256s Server sieht das Client-Zertifikat" "$(alle "$d/srv.txt" "fertig peer-schluesselart 12")"
+freierPort; p=$PORT; PORT=$((PORT+1))
+run s "$p" "$d" "$now" x > "$d/srv.txt" 2>&1 & sp=$!
+warteAufPort "$p"
+run c "$p" "$d" "$now" x > "$d/lyxc.txt" 2>&1
+wait "$sp"
+pruefe "SLH-DSA-256s ohne eigene Liste: kein Handschlag" "$([ "$(hat "$d/lyxc.txt" "fertig")" = 0 ] && [ "$(hat "$d/srv.txt" "FEHLER")" = 1 ] && echo 1 || echo 0)"
 
 WS="${WOLFSSL_SRC:-}"
 if [ -n "$WS" ] && [ -x "$WS/examples/server/server" ]; then

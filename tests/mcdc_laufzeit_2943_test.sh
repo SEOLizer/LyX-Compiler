@@ -60,9 +60,9 @@ printf 'fn main(): int64 {\n  var k: int64 := 0;\n  if k > 2 { k := 1; }\n  Prin
 "$LYXC" --std-path="$ROOT" --target=linux "$TMP/n.lyx" -o "$TMP/n.bin" >/dev/null 2>&1
 if python3 -c "import sys;b=open(sys.argv[1],'rb').read();sys.exit(0 if b.find(bytes([0x4c,0x8b,0x1d]))<0 else 1)" "$TMP/n.bin"; then ok "ohne-schalter-kein-zaehlercode"; else no "ohne-schalter-kein-zaehlercode" "Zaehlercode im Erzeugnis"; fi
 
-# Auf einem IR-Ziel laut abbrechen (der Zaehler ist nur im x86-64-Codegen)
-if "$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit "$TMP/n.lyx" -o "$TMP/n2.bin" >/dev/null 2>"$TMP/n2.err"; then no "lyxos-laut" "ohne Fehler"; else
-  grep -q "mcdc-laufzeit" "$TMP/n2.err" && ok "lyxos-laut" || no "lyxos-laut" "keine Meldung"; fi
+# Auf einem Ziel ohne MC/DC-Laufzeit laut abbrechen
+if "$LYXC" --std-path="$ROOT" --target=macos-arm64 --mcdc-laufzeit "$TMP/n.lyx" -o "$TMP/n2.bin" >/dev/null 2>"$TMP/n2.err"; then no "macos-laut" "ohne Fehler"; else
+  grep -q "mcdc-laufzeit" "$TMP/n2.err" && ok "macos-laut" || no "macos-laut" "keine Meldung"; fi
 
 echo "---"
 echo "$PASS PASS, $FAIL FAIL"

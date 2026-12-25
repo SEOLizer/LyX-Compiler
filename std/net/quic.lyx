@@ -8,12 +8,23 @@
 // (tests/quic_3417_test.sh).
 //
 // Retry (Client-Seite, #3826): Token, Integritaetstag, retry_source_connection_id.
-// Uni- und bidirektionale Streams beider Seiten, Staukontrolle (RFC 9002),
+// Eigene NEW_CONNECTION_ID; MAX_STREAMS; Uni- und bidirektionale Streams beider
+// Seiten, Staukontrolle (RFC 9002),
 // Migration (QUICMigrate; der Server folgt einer neuen Quelladresse).
 //
-// Nicht enthalten: mehrere Verbindungen je Server-Socket, Retry und 0-RTT als
-// Server, Versionsaushandlung, eigene NEW_CONNECTION_ID, MAX_STREAMS, ECN,
-// Pacing, HTTP/3.
+// Mehrere Verbindungen je Server-Socket: QUICListen, QUICListenerAccept,
+// QUICListenerClose; verteilt wird nach der Ziel-Verbindungs-ID.
+//
+// Versionen 1 und 2 (RFC 9369), Version Negotiation beider Seiten und
+// kompatible Aushandlung (RFC 9368): QUICConnectVersion, QUICListenerVersion.
+//
+// Retry als Server: QUICListenerRetry.
+//
+// 0-RTT als Server: siehe QUICListen und QUICStreamFrueh.
+//
+// ECN (RFC 9000 13.4, nur IPv4): QUICEcn, QUICEcnCe. Pacing (RFC 9002 7.7).
+//
+// Nicht enthalten: HTTP/3, IPv6.
 //
 // Verwendung:
 //   import std.net.quic;
@@ -44,8 +55,9 @@ import std.net.tls_config;
 // QUIC port (typically same as HTTPS)
 pub con QUIC_PORT: int64 := 443;
 
-// QUIC version
+// QUIC version (RFC 9000, RFC 9369)
 pub con QUIC_VERSION_1: int64 := $00000001;
+pub con QUIC_VERSION_2: int64 := $6B3343CF;
 
 // QUIC packet types (long header)
 pub con QUIC_PKT_INITIAL: int64 := 0;
@@ -100,6 +112,7 @@ pub con QUIC_ERR_CRYPTO_BUFFER_EXCEEDED: int64 := $0D;
 pub con QUIC_ERR_KEY_UPDATE_ERROR: int64 := $0E;
 pub con QUIC_ERR_AEAD_LIMIT_REACHED: int64 := $0F;
 pub con QUIC_ERR_NO_VIABLE_PATH: int64 := $10;
+pub con QUIC_ERR_VERSION_NEGOTIATION: int64 := $11;   // RFC 9368 10
 
 // Maximum packet sizes
 pub con QUIC_MAX_PACKET_SIZE: int64 := 1452;
@@ -513,11 +526,27 @@ fn _qGetInitSalt(out20: int64) {
   poke8(out20+16, 204); poke8(out20+17, 187); poke8(out20+18, 127); poke8(out20+19, 10);
 }
 
+// Initial-Salz der Version 2 (RFC 9369 3.3.1)
+fn _qGetInitSaltV2(out20: int64) {
+  var h: pchar := "0dede3def700a6db819381be6e269dcbf9bd2ed9"c;
+  _qHex(out20, h, 20);
+}
+
+fn _qHexWert(c: int64): int64 {
+  if (c >= '0' && c <= '9') { return c - '0'; }
+  return c - 'a' + 10;
+}
+fn _qHex(out: int64, hex: pchar, n: int64) {
+  var i: int64 := 0;
+  while (i < n) { poke8(out + i, _qHexWert(peek8(hex + 2 * i)) * 16 + _qHexWert(peek8(hex + 2 * i + 1))); i += 1; }
+}
+
 // Initial-Geheimnis einer Seite aus der Ziel-Verbindungs-ID des ersten Initial
-// (RFC 9001 5.2): client = 1 -> "client in", sonst "server in". Schreibt das
-// Geheimnis (32 Byte) und leitet daraus Schluessel, IV und HP-Schluessel ab.
-pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
-                         outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
+// (RFC 9001 5.2; Version 2: RFC 9369 3.3): client = 1 -> "client in", sonst
+// "server in". Schreibt das Geheimnis (32 Byte) und leitet daraus Schluessel,
+// IV und HP-Schluessel ab.
+pub fn QUICDeriveInitialVersion(version: int64, dcid: int64, dcidLen: int64, client: int64,
+                                outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
   var salt: int64 := alloc(20);
   var init: int64 := alloc(32);
   if (salt == 0 || init == 0) {
@@ -525,16 +554,28 @@ pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
     if (init != 0) { free(init, 32); }
     return;
   }
-  _qGetInitSalt(salt);
+  if (version == QUIC_VERSION_2) { _qGetInitSaltV2(salt); }
+  else { _qGetInitSalt(salt); }
   HkdfExtract(32, salt, 20, dcid, dcidLen, init);
   if (client == 1) {
     HkdfExpandLabel(32, init, 32, "client in"c as int64, 9, 0, 0, outSecret32, 32);
   } else {
     HkdfExpandLabel(32, init, 32, "server in"c as int64, 9, 0, 0, outSecret32, 32);
   }
-  QUICDeriveKeys(outSecret32, outKey16, outIV12, outHP16);
+  if (version == QUIC_VERSION_2) {
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 key"c as int64, 10, 0, 0, outKey16, 16);
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 iv"c as int64, 9, 0, 0, outIV12, 12);
+    HkdfExpandLabel(32, outSecret32, 32, "quicv2 hp"c as int64, 9, 0, 0, outHP16, 16);
+  } else {
+    QUICDeriveKeys(outSecret32, outKey16, outIV12, outHP16);
+  }
   free(salt, 20);
   free(init, 32);
+}
+
+pub fn QUICDeriveInitial(dcid: int64, dcidLen: int64, client: int64,
+                         outSecret32: int64, outKey16: int64, outIV12: int64, outHP16: int64) {
+  QUICDeriveInitialVersion(QUIC_VERSION_1, dcid, dcidLen, client, outSecret32, outKey16, outIV12, outHP16);
 }
 
 // Schluesselerneuerung (RFC 9001 6.1): naechstes Geheimnis = HKDF-Expand-Label(
@@ -700,20 +741,26 @@ pub fn QUICReplayCheck(w: int64, pn: int64): int64 {
 //
 // Staukontrolle nach RFC 9002 (NewReno: slow start, congestion avoidance,
 // persistent congestion) mit RTT-Schaetzung, Paket- und Zeitschwelle, PTO.
-// shortcut: kein Pacing und kein ECN -- bei Verlusten an flachen Puffern
-// Pacing (RFC 9002 7.7) nachziehen.
+// ECN (RFC 9000 13.4): ECT(0) auf allen Paketen, ACK_ECN, Pruefung der Zaehler,
+// CE zaehlt als Stauereignis; nur IPv4.
+// Pacing (7.7): Datenpakete werden ueber die Laufzeit verteilt.
+// shortcut: Zeitbasis Millisekunden (NowMs) -- unter 1 ms Laufzeit bremst es
+// praktisch nicht.
 //
 // Migration (RFC 9000 9): QUICMigrate wechselt Socket und Verbindungs-ID der
-// Gegenseite und prueft den Pfad. shortcut: wir geben selbst keine weiteren IDs
-// aus (NEW_CONNECTION_ID) -- die Gegenseite behaelt unsere erste, die Pfade
-// sind darueber verknuepfbar, und ein Lyx-Client kann gegen einen Lyx-Server
-// nicht aktiv migrieren (keine freie ID).
+// Gegenseite und prueft den Pfad. Eigene IDs gehen nach dem Handschlag als
+// NEW_CONNECTION_ID hinaus (bis zu vier, 5.1.1); zurueckgegebene werden ersetzt.
 
 con Q_PUFFER:     int64 := 65536;   // Sende- und Empfangsring je Stream
+// shortcut: hoechstens 64 Verbindungen je Server-Socket; weitere Initials
+// werden verworfen (der Client wiederholt).
+con Q_VERB:       int64 := 64;
+con Q_TOKEN_MS:   int64 := 30000;   // Gueltigkeit eines Retry-Tokens
+con Q_TOKEN_MAX:  int64 := 61;      // Nonce 12, Ablauf 8, Laenge 1, ID <= 20, Tag 16
 con Q_STREAMS:    int64 := 20;      // Tabelle: Q_EIGEN + Q_EIGENUNI + 2 * Q_PEER
-con Q_EIGEN:      int64 := 8;       // hoechstens eigene bidirektionale Streams
-con Q_EIGENUNI:   int64 := 4;       // hoechstens eigene unidirektionale
-con Q_PEER:       int64 := 4;       // Streams der Gegenseite je Richtung (TP 8/9)
+con Q_EIGEN:      int64 := 8;       // gleichzeitig offene eigene bidirektionale Streams
+con Q_EIGENUNI:   int64 := 4;       // gleichzeitig offene eigene unidirektionale
+con Q_PEER:       int64 := 4;       // gleichzeitig offene der Gegenseite je Richtung (TP 8/9)
 con Q_GESENDET:   int64 := 128;     // Eintraege der Tabelle unbestaetigter Pakete
 con Q_DATAGRAMM:  int64 := 1200;
 con Q_STUECK:     int64 := 1100;    // Nutzdaten je CRYPTO-/STREAM-Frame
@@ -726,6 +773,8 @@ con Q_FENSTER0:   int64 := 12000;   // 10 Datagramme (7.2)
 con Q_FENSTERMIN: int64 := 2400;
 con Q_CIDS:       int64 := 4;       // gemerkte IDs der Gegenseite
 con Q_CID:        int64 := 40;      // belegt, seq, Laenge, 16 bis 20 Byte ID
+con Q_EIGENCID:   int64 := 4;       // eigene ausgegebene IDs (RFC 9000 5.1.1)
+con Q_ECID:       int64 := 40;      // belegt, seq, 8 Byte ID, 16 Byte Reset-Token
 con Q_EINTRAG:    int64 := 80;      // Tabelle unbestaetigter Pakete
 // RFC 9001 6.6: AES-GCM hoechstens 2^23 Pakete je Schluessel. Erneuert wird bei
 // der Haelfte; gelingt das nicht, endet die Verbindung mit AEAD_LIMIT_REACHED.
@@ -739,6 +788,7 @@ type QSchluessel = class {
   iv: int64;         // 12
   hp: int64;         // 32
   hpRk: int64;       // 240: AES-Rundenschluessel des HP
+  version: int64;    // bestimmt die Ableitungsnamen (RFC 9369 3.3.2)
 };
 
 type QRaum = class {
@@ -747,6 +797,9 @@ type QRaum = class {
   replay: int64;
   ackOffen: int64;
   groessteBest: int64;   // groesste von der Gegenseite bestaetigte
+  // ECN (13.4): empfangene ECT(0)/ECT(1)/CE, zuletzt bestaetigte der Gegenseite
+  rxEct0: int64; rxEct1: int64; rxCe: int64;
+  ackEct0: int64; ackEct1: int64; ackCe: int64;
 };
 
 type QEbene = class {
@@ -764,9 +817,37 @@ type QS = class {
   rxBuf: int64; rxDa: int64; rxGelesen: int64; rxEnde: int64; rxMax: int64; rxFinal: int64;
   reset: int64;
   dir: int64;          // 0 bidirektional, 1 nur senden (eigen uni), 2 nur lesen
+  // id == -1: Platz frei. gemeldet: von QUICAcceptStream herausgegeben.
+  gemeldet: int64;
+  abbruch: int64;      // Code eines STOP_SENDING, -1 = keines; dann geht RESET_STREAM
+  abbruchBest: int64;
+  frueh: int64;        // Server: Daten dieses Streams kamen (auch) in 0-RTT
+};
+
+// Server-Socket mit seinen Verbindungen; der Verteiler ordnet Datagramme nach
+// der Ziel-Verbindungs-ID zu (RFC 9000 5.2).
+type QL = class {
+  fd: int64; cfg: int64;
+  verb: int64;         // Q_VERB * int64 (QV as int64, 0 = frei)
+  zu: int64;           // QUICListenerClose: keine neuen Verbindungen
+  zahl: int64;         // belegte Plaetze
+  tos: int64;          // am Socket eingestellte ECN-Marke
+  version: int64;      // bevorzugte Version (kompatible Aushandlung), 0 = die des Clients
+  retry: int64;        // Adresspruefung vor jedem Zustand (8.1.2)
+  tokenKey: int64;     // 16 Byte, je Socket zufaellig
 };
 
 type QV = class {
+  version: int64;      // Version der gesendeten Pakete
+  erstVersion: int64;  // die des ersten Initial (vor kompatiblem Wechsel)
+  wunsch: int64;       // Client: erste der angebotenen; Server: Vorliebe (0 = keine)
+  nachVn: int64;       // Client: dieser Versuch folgt einer Version Negotiation
+  vnVersion: int64;    // Client: mit dieser Version neu ansetzen (0 = nicht)
+  viDa: int64;         // Server: version_information des ClientHello ausgewertet
+  viPos: int64;        // Server: Lage der gewaehlten Version in tp
+  altLesen: QSchluessel;   // Server: Initial-Leseschluessel der ersten Version
+  l: int64;            // Serverrolle: QL als int64; 0 beim Client
+  abgeholt: int64;     // von QUICListenerAccept herausgegeben
   fd: int64; ip: int64; port: int64;
   tls: int64;
   rc: int64;
@@ -781,6 +862,11 @@ type QV = class {
   validiert: int64; rxByte: int64; txByte: int64; vonIp: int64; vonPort: int64;
   altIp: int64; altPort: int64;        // letzte gepruefte Adresse (9.3.2)
   frageUm: int64; frageZahl: int64;    // laufende PATH_CHALLENGE des Servers
+  // 0 keine, 1 Adresspruefung, 2 MTU-Nachpruefung; klein: ging unaufgefuellt
+  frageArt: int64; frageKlein: int64;
+  pfadCid: int64;      // eigene ID, an die die Pakete des aktuellen Pfads gingen
+  nichtProbe: int64;   // das laufende Paket hat mehr als pruefende Rahmen (9.1)
+  dgGroesse: int64;    // Groesse des laufenden Datagramms
   dcidFest: int64;     // Antwort-SCID uebernommen
   tp: int64; tpLen: int64;
   peerTp: int64; peerTpGelesen: int64;
@@ -803,7 +889,8 @@ type QV = class {
   rolle: int64;        // 0 Client, 1 Server (unteres Bit der Stream-ID)
   nBidi: int64; nUni: int64;   // eigene Streams
   peerN: int64; uniN: int64;   // Streams der Gegenseite: bidi, uni
-  angenommen: int64;   // Tabellenplatz, ab dem QUICAcceptStream sucht
+  maxBidiHier: int64; maxUniHier: int64;   // unsere Grenze fuer ihre Streams
+  maxBidiNeu: int64; maxUniNeu: int64;     // MAX_STREAMS steht aus
   rxSumme: int64; rxGelesen: int64; rxMaxData: int64; fensterNeu: int64;
   zuletzt: int64; idleMs: int64; empfangenUm: int64;
   // RFC 9002
@@ -811,8 +898,14 @@ type QV = class {
   srtt: int64; rttvar: int64; minRtt: int64; letzteRtt: int64;   // ms; srtt 0 = noch keine Probe
   ptoZahl: int64; ackExp: int64; maxAckMs: int64;
   voll: int64;         // das Fenster hat das Senden zuletzt gebremst
+  // Pacing (7.7): Guthaben in Byte, Zeitpunkt der letzten Gutschrift, und ob
+  // zuletzt das Guthaben (nicht das Fenster) gebremst hat.
+  paceKredit: int64; paceUm: int64; gebremst: int64;
   letzteBest: int64;   // Sendezeit des juengsten bestaetigten Pakets
   groesse: int64;      // Byte des zuletzt gesendeten Datagramms
+  // eigene IDs: Tabelle, naechste Nummer, Grenze der Gegenseite, und die Nummer,
+  // an die das laufende Paket ging.
+  eigen: int64; cidNaechste: int64; peerCidGrenze: int64; rxCid: int64;
   // Migration (RFC 9000 9)
   cids: int64; dcidSeq: int64; cidWeg: int64;   // Vorrat, aktuelle Nummer, retire_prior_to
   keinWandern: int64;  // disable_active_migration der Gegenseite
@@ -820,6 +913,9 @@ type QV = class {
   auffuellen: int64;   // naechstes Datagramm auf 1200 Byte (8.2)
   peerCode: int64; tlsAlert: int64;
   fruehZustand: int64; // 0 nicht angeboten, 1 laeuft, 2 angenommen, 3 abgelehnt
+  inFrueh: int64;      // das laufende Paket ist 0-RTT
+  // ECN: 0 aus (Pfad oder Gegenseite kann es nicht), 1 in Pruefung, 2 belegt
+  ecn: int64; tos: int64; rxEcn: int64; ceGesehen: int64;
   mAlt: int64; mStream: int64; mStreams: int64;   // gemerkte Grenzen (0-RTT)
   paket: int64; klar: int64; rahmen: int64;       // Kratzpuffer
   tlsAus: int64;                                   // Ausgabe von std.net.tls13
@@ -843,6 +939,7 @@ fn _qsNeu(suite: int64): QSchluessel {
   var k: QSchluessel := new QSchluessel();
   k.suite := suite;
   k.geheim := alloc(48); k.key := alloc(32); k.iv := alloc(12); k.hp := alloc(32); k.hpRk := alloc(240);
+  k.version := QUIC_VERSION_1;
   return k;
 }
 
@@ -858,10 +955,17 @@ fn _qsFrei(k: QSchluessel) {
 fn _qsAbleiten(k: QSchluessel, mitHp: bool): bool {
   var hl: int64 := _qHashLen(k.suite);
   var kl: int64 := _qKeyLen(k.suite);
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic key"c as int64, 8, 0, 0, k.key, kl)) { return false; }
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic iv"c as int64, 7, 0, 0, k.iv, 12)) { return false; }
-  if (!mitHp) { return true; }
-  if (!HkdfExpandLabel(hl, k.geheim, hl, "quic hp"c as int64, 7, 0, 0, k.hp, kl)) { return false; }
+  if (k.version == QUIC_VERSION_2) {
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 key"c as int64, 10, 0, 0, k.key, kl)) { return false; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 iv"c as int64, 9, 0, 0, k.iv, 12)) { return false; }
+    if (!mitHp) { return true; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quicv2 hp"c as int64, 9, 0, 0, k.hp, kl)) { return false; }
+  } else {
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic key"c as int64, 8, 0, 0, k.key, kl)) { return false; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic iv"c as int64, 7, 0, 0, k.iv, 12)) { return false; }
+    if (!mitHp) { return true; }
+    if (!HkdfExpandLabel(hl, k.geheim, hl, "quic hp"c as int64, 7, 0, 0, k.hp, kl)) { return false; }
+  }
   _qHpPlan(k.suite, k.hp, k.hpRk);
   return true;
 }
@@ -870,13 +974,45 @@ fn _qsAbleiten(k: QSchluessel, mitHp: bool): bool {
 fn _qsNaechste(alt: QSchluessel): QSchluessel {
   var k: QSchluessel := _qsNeu(alt.suite);
   var hl: int64 := _qHashLen(alt.suite);
-  HkdfExpandLabel(hl, alt.geheim, hl, "quic ku"c as int64, 7, 0, 0, k.geheim, hl);
+  k.version := alt.version;
+  if (alt.version == QUIC_VERSION_2) {
+    HkdfExpandLabel(hl, alt.geheim, hl, "quicv2 ku"c as int64, 9, 0, 0, k.geheim, hl);
+  } else {
+    HkdfExpandLabel(hl, alt.geheim, hl, "quic ku"c as int64, 7, 0, 0, k.geheim, hl);
+  }
   _qsAbleiten(k, false);
   var i: int64 := 0;
   while (i < 32) { poke8(k.hp + i, peek8(alt.hp + i)); i += 1; }
   i := 0;
   while (i < 240) { poke8(k.hpRk + i, peek8(alt.hpRk + i)); i += 1; }
   return k;
+}
+
+fn _qInitialSchluessel(version: int64, dcid: int64, len: int64, client: int64): QSchluessel {
+  var k: QSchluessel := _qsNeu(0x1301);
+  k.version := version;
+  QUICDeriveInitialVersion(version, dcid, len, client, k.geheim, k.key, k.iv, k.hp);
+  _qHpPlan(0x1301, k.hp, k.hpRk);
+  return k;
+}
+
+fn _qVersionBekannt(x: int64): bool { return x == QUIC_VERSION_1 || x == QUIC_VERSION_2; }
+
+// Typbits des langen Kopfs: Version 2 zaehlt um eins versetzt (RFC 9369 3.2).
+fn _qTypDraht(version: int64, typ: int64): int64 {
+  if (version == QUIC_VERSION_2) { return (typ + 1) & 3; }
+  return typ;
+}
+fn _qTypLesen(version: int64, bits: int64): int64 {
+  if (version == QUIC_VERSION_2) { return (bits + 3) & 3; }
+  return bits;
+}
+
+fn _qLies32(p: int64): int64 {
+  return (peek8(p) << 24) | (peek8(p + 1) << 16) | (peek8(p + 2) << 8) | peek8(p + 3);
+}
+fn _qSchreib32(p: int64, x: int64) {
+  poke8(p, (x >> 24) & 255); poke8(p + 1, (x >> 16) & 255); poke8(p + 2, (x >> 8) & 255); poke8(p + 3, x & 255);
 }
 
 fn _qNull(n: int64): int64 {
@@ -890,6 +1026,7 @@ fn _qNull(n: int64): int64 {
 fn _qRaumNeu(): QRaum {
   var r: QRaum := new QRaum();
   r.naechste := 0; r.groesste := 0 - 1; r.replay := QUICReplayNew(); r.ackOffen := 0; r.groessteBest := 0 - 1;
+  r.rxEct0 := 0; r.rxEct1 := 0; r.rxCe := 0; r.ackEct0 := 0; r.ackEct1 := 0; r.ackCe := 0;
   return r;
 }
 
@@ -943,8 +1080,31 @@ fn _qBudget(v: QV): bool {
 
 fn _qPlatzDa(v: QV): bool {
   if (!_qBudget(v)) { return false; }
-  if (v.imFlug + Q_DATAGRAMM <= v.cwnd) { return true; }
-  v.voll := 1;
+  if (v.imFlug + Q_DATAGRAMM > v.cwnd) {
+    v.voll := 1;
+    return false;
+  }
+  return _qTakt(v);
+}
+
+// Pacing (RFC 9002 7.7): das Fenster mit 5/4 je Laufzeit verteilen statt am
+// Stueck; der Schub ist auf das Anfangsfenster begrenzt, bei sehr kurzer
+// Laufzeit auf zwei Millisekunden Rate. ACKs und Proben laufen nicht hierueber.
+fn _qTakt(v: QV): bool {
+  if (v.srtt == 0) { return true; }
+  var jetzt: int64 := NowMs();
+  var schub: int64 := (v.cwnd * 2) / v.srtt;
+  if (schub < Q_FENSTER0) { schub := Q_FENSTER0; }
+  var zu: int64 := ((jetzt - v.paceUm) * v.cwnd * 5) / (4 * v.srtt);
+  if (zu > 0) {
+    v.paceKredit := v.paceKredit + zu;
+    v.paceUm := jetzt;
+    if (v.paceKredit > schub) { v.paceKredit := schub; }
+  }
+  if (v.paceKredit >= Q_DATAGRAMM) { return true; }
+  v.gebremst := 1;
+  // Bei halb gefuelltem Fenster zaehlt das als ausgelastet (Wachstum 7.8).
+  if (v.imFlug * 2 >= v.cwnd) { v.voll := 1; }
   return false;
 }
 
@@ -960,6 +1120,7 @@ fn _qMerke(v: QV, ebene: int64, pn: int64, art: int64, off: int64, len: int64, s
       v.zuletzt := NowMs();
       poke64(e + 64, v.zuletzt); poke64(e + 72, v.groesse);
       v.imFlug := v.imFlug + v.groesse;
+      v.paceKredit := v.paceKredit - v.groesse;
       return true;
     }
     i += 1;
@@ -1023,6 +1184,12 @@ fn _qAckBauen(r: QRaum, buf: int64): int64 {
     i += 1;
   }
   free(bereiche, 16 * 8);
+  if (r.rxEct0 + r.rxEct1 + r.rxCe > 0) {              // ACK_ECN (19.3.2)
+    poke8(buf, QUIC_FRAME_ACK_ECN);
+    p += QUICWriteVarint(buf, p, r.rxEct0);
+    p += QUICWriteVarint(buf, p, r.rxEct1);
+    p += QUICWriteVarint(buf, p, r.rxCe);
+  }
   return p;
 }
 
@@ -1071,8 +1238,8 @@ fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
     var typ: int64 := 0;
     if (ebene == 1) { typ := 2; }
     if (ebene == 3) { typ := 1; }
-    poke8(h, $C3 + typ * 16);
-    poke8(h + 1, 0); poke8(h + 2, 0); poke8(h + 3, 0); poke8(h + 4, 1);
+    poke8(h, $C3 + _qTypDraht(k.version, typ) * 16);
+    _qSchreib32(h + 1, k.version);
     poke8(h + 5, v.dcidLen);
     p := 6;
     _qKopie(h + p, v.dcid, v.dcidLen); p += v.dcidLen;
@@ -1115,6 +1282,7 @@ fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
   v.groesse := total;
   v.txByte := v.txByte + total;
   _qHpAnwenden(k.suite, k.hp, k.hpRk, h, p - 4, 4);
+  _qMarke(v);
   var sock: UDPSocket;
   sock.fd := v.fd;
   UDPSocketSendToAddr(sock, h, total, v.ip, v.port);
@@ -1123,6 +1291,59 @@ fn _qSende(v: QV, ebene: int64, frames: int64, len: int64): int64 {
   // (Server: erst beim ersten EMPFANGENEN, siehe _qPaket.)
   if (ebene == 1 && v.rolle == 0) { _qInitialAblegen(v); }
   return pn;
+}
+
+// ECN-Marke der eintreffenden Datagramme mitliefern lassen (IP_RECVTOS).
+fn _qSockOpt(fd: int64, opt: int64, wert: int64) {
+  var p: int64 := _qNull(8);
+  poke32(p, wert);
+  sys_setsockopt(fd, 0, opt, p, 4);                    // IPPROTO_IP
+  free(p, 8);
+}
+// Optionsnummern und msghdr-Lage sind die von Linux; anderswo kein ECN und
+// Empfang wie bisher ueber UDPSocketRecv.
+fn _qEcnEin(fd: int64) {
+  if TARGET_OS == OS_LINUX { _qSockOpt(fd, 13, 1); }    // IP_RECVTOS
+}
+
+// ECT(0) setzen, solange ECN nicht aufgegeben ist. Am Socket, darum je
+// Datagramm nachgefuehrt: Verbindungen eines Servers teilen ihn.
+fn _qMarke(v: QV) {
+  var soll: int64 := 0;
+  if (v.ecn != 0) { soll := 2; }
+  var ist: int64 := v.tos;
+  if (v.l != 0) { ist := (v.l as QL).tos; }
+  if (ist == soll) { return; }
+  if TARGET_OS != OS_LINUX { return; }
+  _qSockOpt(v.fd, 1, soll);                            // IP_TOS
+  v.tos := soll;
+  if (v.l != 0) { (v.l as QL).tos := soll; }
+}
+
+// Ein Datagramm samt Absender und ECN-Bits (recvmsg). Rueckgabe wie recv.
+fn _qEmpfang(fd: int64, buf: int64, cap: int64, ip: int64, port: int64, ecn: int64): int64 {
+  if TARGET_OS != OS_LINUX {
+    var sock: UDPSocket;
+    sock.fd := fd;
+    poke64(ecn, 0);
+    return UDPSocketRecv(sock, buf, cap, ip, port);
+  }
+  var m: int64 := _qNull(128);     // +0 msghdr(56), +56 iovec, +72 Name, +88 Steuerdaten(32)
+  poke64(m, m + 72); poke32(m + 8, 16);
+  poke64(m + 16, m + 56); poke64(m + 24, 1);
+  poke64(m + 32, m + 88); poke64(m + 40, 32);
+  poke64(m + 56, buf); poke64(m + 64, cap);
+  var n: int64 := sys_recvmsg(fd, m, 0);
+  if (n >= 0) {
+    poke64(ip, (peek8(m + 76) << 24) | (peek8(m + 77) << 16) | (peek8(m + 78) << 8) | peek8(m + 79));
+    poke64(port, (peek8(m + 74) << 8) | peek8(m + 75));
+    // cmsghdr: Laenge(8), Ebene(4), Art(4), Daten; IP_TOS = Ebene 0, Art 1.
+    var marke: int64 := 0;
+    if (peek64(m + 40) >= 17 && peek32(m + 96) == 0 && peek32(m + 100) == 1) { marke := peek8(m + 104) & 3; }
+    poke64(ecn, marke);
+  }
+  free(m, 128);
+  return n;
 }
 
 fn _qStream(v: QV, i: int64): QS { return peek64(v.s0 + i * 8) as QS; }
@@ -1168,8 +1389,68 @@ fn _qRetire(v: QV, seq: int64) {
 
 fn _qCid(v: QV, i: int64): int64 { return v.cids + i * Q_CID; }
 
-// Auf die gemerkte ID mit der kleinsten Nummer wechseln und die alte
-// zurueckgeben. false: kein Vorrat.
+fn _qEigen(v: QV, i: int64): int64 { return v.eigen + i * Q_ECID; }
+
+// Nummer der eigenen ID bei p, -1 = keine eigene.
+fn _qMeineCid(v: QV, p: int64): int64 {
+  var i: int64 := 0;
+  while (i < Q_EIGENCID) {
+    var e: int64 := _qEigen(v, i);
+    if (peek64(e) == 1 && CTMemEqual(p, e + 16, QUIC_CONN_ID_LEN) == -1) { return peek64(e + 8); }
+    i += 1;
+  }
+  return 0 - 1;
+}
+
+// NEW_CONNECTION_ID (19.15) fuer den Eintrag, bis zur Bestaetigung wiederholt.
+fn _qCidMelden(v: QV, e: int64) {
+  var f: int64 := v.rahmen;
+  poke8(f, QUIC_FRAME_NEW_CONNECTION_ID);
+  var p: int64 := 1 + QUICWriteVarint(f, 1, peek64(e + 8));
+  p += QUICWriteVarint(f, p, 0);                      // Retire Prior To
+  poke8(f + p, QUIC_CONN_ID_LEN); p += 1;
+  _qKopie(f + p, e + 16, 24); p += 24;                // ID und Reset-Token
+  var pn: int64 := _qSende(v, 2, f, p);
+  if (pn >= 0) { _qMerke(v, 2, pn, 6, peek64(e + 8), 0, 0, 0); }
+}
+
+// Nach dem Handschlag so viele IDs ausgeben, wie die Gegenseite aufnimmt: ohne
+// freie ID kann sie nicht wandern.
+fn _qCidsAusgeben(v: QV) {
+  if (v.bestaetigt == 0 || v.zu == 1) { return; }
+  var da: int64 := 0;
+  var i: int64 := 0;
+  while (i < Q_EIGENCID) { da += peek64(_qEigen(v, i)); i += 1; }
+  i := 0;
+  while (i < Q_EIGENCID && da < v.peerCidGrenze && _qFreiePlaetze(v) > 8) {
+    var e: int64 := _qEigen(v, i);
+    if (peek64(e) == 0) {
+      if (RandBytesExact(e + 16, 24) != 24) { return; }
+      poke64(e, 1); poke64(e + 8, v.cidNaechste);
+      v.cidNaechste := v.cidNaechste + 1;
+      da += 1;
+      _qCidMelden(v, e);
+    }
+    i += 1;
+  }
+}
+
+// RETIRE_CONNECTION_ID (19.16). Rueckgabe: 0 oder QUIC-Fehlercode.
+fn _qEigeneWeg(v: QV, seq: int64): int64 {
+  // nie ausgegeben, oder die ID, an die dieses Paket ging
+  if (seq >= v.cidNaechste || seq == v.rxCid) { return QUIC_ERR_PROTOCOL_VIOLATION; }
+  var i: int64 := 0;
+  while (i < Q_EIGENCID) {
+    var e: int64 := _qEigen(v, i);
+    if (peek64(e) == 1 && peek64(e + 8) == seq) { poke64(e, 0); }
+    i += 1;
+  }
+  return 0;
+}
+
+// Auf die gemerkte ID mit der kleinsten Nummer wechseln. false: kein Vorrat.
+// Die alte Nummer meldet der Aufrufer ab (_qRetire) -- RETIRE_CONNECTION_ID ist
+// kein pruefender Rahmen und darf einer Pfadprobe nicht vorausgehen.
 fn _qCidWechseln(v: QV): bool {
   var k: int64 := 0 - 1;
   var i: int64 := 0;
@@ -1179,12 +1460,10 @@ fn _qCidWechseln(v: QV): bool {
   }
   if (k < 0) { return false; }
   var e: int64 := _qCid(v, k);
-  var alt: int64 := v.dcidSeq;
   v.dcidSeq := peek64(e + 8);
   v.dcidLen := peek64(e + 16);
   _qKopie(v.dcid, e + 24, v.dcidLen);
   poke64(e, 0);
-  _qRetire(v, alt);
   return true;
 }
 
@@ -1210,7 +1489,11 @@ fn _qNeueCid(v: QV, seq: int64, ret: int64, cid: int64, len: int64): int64 {
       _qKopie(z + 24, cid, len);
     }
   }
-  if (v.dcidSeq < v.cidWeg && !_qCidWechseln(v)) { return QUIC_ERR_PROTOCOL_VIOLATION; }
+  if (v.dcidSeq < v.cidWeg) {
+    var alt: int64 := v.dcidSeq;
+    if (!_qCidWechseln(v)) { return QUIC_ERR_PROTOCOL_VIOLATION; }
+    _qRetire(v, alt);
+  }
   return 0;
 }
 
@@ -1226,7 +1509,7 @@ fn _qFenster(v: QV) {
   var i: int64 := 0;
   while (i < v.sN) {
     var s: QS := _qStream(v, i);
-    if (s.dir != 1) {
+    if (s.id >= 0 && s.dir != 1) {
       s.rxMax := s.rxGelesen + Q_PUFFER;
       poke8(f + p, QUIC_FRAME_MAX_STREAM_DATA); p += 1;
       p += QUICWriteVarint(f, p, s.id);
@@ -1243,6 +1526,7 @@ fn _qFenster(v: QV) {
 fn _qSpuelen(v: QV) {
   if (v.zu == 1) { return; }
   v.voll := 0;
+  v.gebremst := 0;
   // Verlorenes zuerst, soweit das Fenster reicht.
   var j: int64 := 0;
   while (j < Q_GESENDET) {
@@ -1293,6 +1577,8 @@ fn _qSpuelen(v: QV) {
       i += 1;
     }
   }
+  _qCidsAusgeben(v);
+  _qStroeme(v);
   _qFenster(v);
   l := 0;
   while (l < 3) {
@@ -1318,6 +1604,18 @@ fn _qNochmal(v: QV, i: int64) {
   if (art == 3) { v.fensterNeu := 1; return; }
   if (art == 4) { _qRetire(v, off); return; }
   if (art == 5) { _qFertigMelden(v); return; }
+  if (art == 6) {                                     // NEW_CONNECTION_ID
+    var k: int64 := 0;
+    while (k < Q_EIGENCID) {
+      var c: int64 := _qEigen(v, k);
+      if (peek64(c) == 1 && peek64(c + 8) == off) { _qCidMelden(v, c); }
+      k += 1;
+    }
+    return;
+  }
+  if (art == 7) { _qStreamGrenze(v, off); return; }
+  if (art == 8) { _qReset(v, si); return; }
+  if (art != 2) { panic("QUIC: unbekannte Wiederholungsart"); }
   if (art == 2) {
     var s: QS := _qStream(v, si);
     // Schon bestaetigte Daten sind aus dem Ring gewandert.
@@ -1334,6 +1632,14 @@ fn _qPtoBasis(v: QV): int64 {
   var s: int64 := 4 * v.rttvar;
   if (s < 1) { s := 1; }
   return v.srtt + s + v.maxAckMs;
+}
+
+// Stauereignis (7.3.2): Fenster halbieren, eine Erholung beginnt.
+fn _qStau(v: QV, jetzt: int64) {
+  v.erholungAb := jetzt;
+  v.ssthresh := v.cwnd / 2;
+  if (v.ssthresh < Q_FENSTERMIN) { v.ssthresh := Q_FENSTERMIN; }
+  v.cwnd := v.ssthresh;
 }
 
 // Verlusterkennung eines Nummernraums (RFC 9002 6.1) und Stauereignis (7.3):
@@ -1363,10 +1669,7 @@ fn _qVerluste(v: QV, raum: int64) {
     i += 1;
   }
   if (neu == 0 || neu <= v.erholungAb) { return; }
-  v.erholungAb := jetzt;
-  v.ssthresh := v.cwnd / 2;
-  if (v.ssthresh < Q_FENSTERMIN) { v.ssthresh := Q_FENSTERMIN; }
-  v.cwnd := v.ssthresh;
+  _qStau(v, jetzt);
   // Persistent congestion (7.6): drei PTO ohne eine Bestaetigung dazwischen.
   if (v.srtt > 0 && alt > v.letzteBest && neu - alt > 3 * _qPtoBasis(v)) {
     v.cwnd := Q_FENSTERMIN;
@@ -1383,9 +1686,9 @@ fn _qZeit(v: QV) {
   while (l < 3) { _qVerluste(v, l); l += 1; }
   // Offene Pfadpruefung wiederholen; nach sechs Versuchen zurueck zur letzten
   // geprueften Adresse (9.3.2).
-  if (v.rolle == 1 && v.validiert == 0 && v.bestaetigt == 1
+  if (v.rolle == 1 && v.frageArt != 0
       && jetzt - v.frageUm >= (_qPtoBasis(v) << (v.frageZahl / 2))) {
-    if (v.frageZahl >= 6) { v.ip := v.altIp; v.port := v.altPort; v.validiert := 1; }
+    if (v.frageZahl >= 6) { v.ip := v.altIp; v.port := v.altPort; v.validiert := 1; v.frageArt := 0; }
     else { _qPfadFragen(v); }
   }
   var pto: int64 := _qPtoBasis(v) << v.ptoZahl;
@@ -1411,6 +1714,8 @@ fn _qZeit(v: QV) {
   }
   v.zuletzt := jetzt;
   if ((n > 0 || v.bestaetigt == 0) && v.ptoZahl < 6) { v.ptoZahl := v.ptoZahl + 1; }
+  // Kommt vor jeder Bestaetigung nichts durch, liegt es vielleicht an ECT.
+  if (v.ecn == 1 && v.ptoZahl >= 3) { v.ecn := 0; }
 }
 
 // CONNECTION_CLOSE auf der hoechsten verfuegbaren Ebene (RFC 9000 10.2).
@@ -1440,8 +1745,11 @@ fn _qProtokoll(v: QV, code: int64) {
 
 fn _qSchluesselAusTls(v: QV, stufe: int64, senden: bool): QSchluessel {
   var suite: int64 := TlsSuite(v.tls);
-  if (stufe == 3) { suite := TlsTicketSuite(v.tls); }
+  if (stufe == 3 && v.rolle == 0) { suite := TlsTicketSuite(v.tls); }
   var k: QSchluessel := _qsNeu(suite);
+  // 0-RTT bleibt in der Version des ersten Initial (RFC 9369 4.1).
+  k.version := v.version;
+  if (stufe == 3) { k.version := v.erstVersion; }
   // TlsQuicSecret meint mit "senden" die Richtung des Clients.
   var cs: bool := senden;
   if (v.rolle == 1) { cs := !senden; }
@@ -1474,6 +1782,7 @@ fn _qTpLesen(v: QV): bool {
   var odcid: bool := false;
   var isc: bool := false;
   var rsc: bool := false;
+  var vi: bool := false;
   var maxData: int64 := 0;
   var maxSD: int64 := 0;
   var maxS: int64 := 0;
@@ -1523,6 +1832,15 @@ fn _qTpLesen(v: QV): bool {
       // initial_max_streams_uni: Wertebereich wie bidi (§4.6, §18.2)
       maxU := _qTpWert(b, p, n);
       if (maxU < 0 || maxU > $1000000000000000) { return false; }
+    } else if (id == $11) {             // version_information (RFC 9368 3)
+      if (n < 4 || (n & 3) != 0) { return false; }
+      if (v.rolle == 0) {
+        if (_qLies32(b + p) != v.version) { v.peerCode := 0 - 2; return false; }
+        // Nach einer Version Negotiation: aus der Liste des Servers muss
+        // dieselbe Wahl folgen, sonst wurde herabgestuft (4).
+        if (v.nachVn == 1 && _qWahl(v.wunsch, b + p + 4, n / 4 - 1) != v.version) { v.peerCode := 0 - 2; return false; }
+      }
+      vi := true;
     } else if (id == 2) {
       if (n != 16) { return false; }     // stateless_reset_token: genau 16 Byte
     } else if (id == 3) {
@@ -1542,14 +1860,20 @@ fn _qTpLesen(v: QV): bool {
     } else if (id == $0E) {
       var acl: int64 := _qTpWert(b, p, n);  // active_connection_id_limit >= 2
       if (acl < 2) { return false; }
+      v.peerCidGrenze := acl;
     }
     p += n;
   }
+  // Wer die Version gewechselt hat, muss es belegen.
+  if (v.rolle == 0 && !vi && (v.nachVn == 1 || v.version != v.erstVersion)) { v.peerCode := 0 - 2; return false; }
   if (v.retryDa == 1 && !rsc) { return false; }   // Retry ohne Bestaetigung (7.3)
   if (v.rolle == 1) { odcid := true; }
   if (!odcid || !isc || maxData < 0 || maxSD < 0 || maxS < 0 || maxSDL < 0 || maxSDU < 0) { return false; }
   // Angenommenes 0-RTT: die Gegenseite darf die Grenzen nicht senken (7.4.1).
   if (v.fruehZustand == 2 && (maxData < v.mAlt || maxSD < v.mStream || maxS < v.mStreams)) { return false; }
+  // Fuer die Sitzung zaehlen die Anfangswerte der Transportparameter, nicht
+  // die spaeter erhoehten Grenzen (7.4.1).
+  v.mAlt := maxData; v.mStream := maxSD; v.mStreams := maxS;
   v.maxDataPeer := maxData;
   v.maxStreamDataPeer := maxSD;
   v.maxStreamsPeer := maxS;
@@ -1576,6 +1900,72 @@ fn _qFruehVerworfen(v: QV) {
   v.datenGesendet := 0;
 }
 
+// Erste Version aus der eigenen Vorliebenfolge (wunsch, dann die andere), die
+// in der Liste steht; 0 = keine.
+fn _qWahl(wunsch: int64, liste: int64, zahl: int64): int64 {
+  var andere: int64 := QUIC_VERSION_1;
+  if (wunsch == QUIC_VERSION_1) { andere := QUIC_VERSION_2; }
+  var r: int64 := 0;
+  var i: int64 := 0;
+  while (i < zahl) {
+    var x: int64 := _qLies32(liste + i * 4);
+    if (x == wunsch) { return wunsch; }
+    if (x == andere) { r := andere; }
+    i += 1;
+  }
+  return r;
+}
+
+// version_information aus dem ClientHello (Erweiterung 57, Parameter 0x11);
+// bevorzugt der Server eine dort genannte Version, wechselt er (RFC 9368 2.3).
+fn _qVersionWaehlen(v: QV, ch: int64, len: int64) {
+  if (len < 40 || peek8(ch) != 1) { return; }
+  var p: int64 := 4 + 2 + 32;
+  p += 1 + peek8(ch + p);                               // session_id
+  if (p + 2 > len) { return; }
+  p += 2 + (peek8(ch + p) << 8) + peek8(ch + p + 1);    // cipher_suites
+  if (p + 1 > len) { return; }
+  p += 1 + peek8(ch + p);                               // compression
+  p += 2;                                               // Laenge der Erweiterungen
+  while (p + 4 <= len) {
+    var typ: int64 := (peek8(ch + p) << 8) | peek8(ch + p + 1);
+    var el: int64 := (peek8(ch + p + 2) << 8) | peek8(ch + p + 3);
+    p += 4;
+    if (el > len - p) { return; }
+    if (typ == 57) {
+      var q: int64 := p;
+      var ende: int64 := p + el;
+      while (q < ende) {
+        var id: int64 := _qLies(ch, ende, @q);
+        var n: int64 := _qLies(ch, ende, @q);
+        if (id < 0 || n < 0 || n > ende - q) { return; }
+        if (id == $11 && n >= 4 && (n & 3) == 0) {
+          // Chosen Version ist die des Pakets, sonst Aushandlungsfehler (4).
+          if (_qLies32(ch + q) != v.erstVersion) { _qProtokoll(v, QUIC_ERR_VERSION_NEGOTIATION); return; }
+          if (v.wunsch != 0 && v.wunsch != v.version && _qWahl(v.wunsch, ch + q + 4, n / 4 - 1) == v.wunsch) {
+            _qVersionSetzen(v, v.wunsch);
+          }
+        }
+        q += n;
+      }
+      return;
+    }
+    p += el;
+  }
+}
+
+// Kompatibler Wechsel auf dem Server: neue Initial-Schluessel; die alten zum
+// Lesen bleiben, bis der Client folgt.
+fn _qVersionSetzen(v: QV, version: int64) {
+  v.version := version;
+  TlsQuicVersion(v.tls, version);
+  _qSchreib32(v.tp + v.viPos, version);
+  v.altLesen := v.e0.lesen;
+  _qsFrei(v.e0.schreiben);
+  v.e0.lesen := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 1);
+  v.e0.schreiben := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 0);
+}
+
 // Handschlag vorantreiben: CRYPTO-Byte fuettern, Ausgabe einreihen, Schluessel ziehen.
 fn _qTls(v: QV) {
   if (v.zu == 1 || v.rc != 0) { return; }
@@ -1587,6 +1977,14 @@ fn _qTls(v: QV) {
     var n: int64 := 0;
     var o: int64 := e.rxGeliefert;
     while (o + n < Q_CRX && peek8(e.rxDa + o + n) != 0) { n += 1; }
+    if (stufe == 0 && v.rolle == 1 && v.viDa == 0) {
+      // Die Version steht fest, bevor EncryptedExtensions entsteht: erst das
+      // vollstaendige ClientHello ansehen.
+      var msg: int64 := 4;
+      if (n >= 4) { msg := 4 + (peek8(e.rxBuf + 1) << 16) + (peek8(e.rxBuf + 2) << 8) + peek8(e.rxBuf + 3); }
+      if (n >= msg && n >= 4) { v.viDa := 1; _qVersionWaehlen(v, e.rxBuf, msg); if (v.zu == 1) { return; } }
+      else { n := 0; }
+    }
     if (n > 0) {
       var rn: int64 := TlsQuicFuetter(v.tls, stufe, e.rxBuf + o, n);
       if (rn < 0) { _qTlsFehler(v); return; }
@@ -1617,6 +2015,10 @@ fn _qTls(v: QV) {
     }
     if (rc < 0) { _qTlsFehler(v); return; }
 
+    if (v.rolle == 1 && v.fruehZustand == 0 && v.tlsFertig == 0 && TlsFruehAngenommen(v.tls) == 1) {
+      v.e3.lesen := _qSchluesselAusTls(v, 3, false);
+      v.fruehZustand := 2;
+    }
     if ((v.e1.lesen as int64) == 0 && TlsQuicLeseStufe(v.tls) >= 1 && v.tlsFertig == 0) {
       v.e1.lesen := _qSchluesselAusTls(v, 1, false);
       v.e1.schreiben := _qSchluesselAusTls(v, 1, true);
@@ -1627,13 +2029,20 @@ fn _qTls(v: QV) {
       v.e2.lesen := _qSchluesselAusTls(v, 2, false);
       v.e2.schreiben := _qSchluesselAusTls(v, 2, true);
       _qsFrei(v.e3.schreiben); v.e3.schreiben := 0 as QSchluessel;
+      // shortcut: nachzuegelnde 0-RTT-Pakete werden verworfen statt 3 PTO lang
+      // gelesen; der Client wiederholt sie in 1-RTT.
+      _qsFrei(v.e3.lesen); v.e3.lesen := 0 as QSchluessel;
       if (v.fruehZustand == 1) {
         if (TlsFruehAngenommen(v.tls) == 1) { v.fruehZustand := 2; }
         else { v.fruehZustand := 3; _qFruehVerworfen(v); }
       }
       if (v.rc != 0) { return; }
       v.rxNaechste := _qsNaechste(v.e2.lesen);
-      if (!_qTpLesen(v)) { _qProtokoll(v, QUIC_ERR_TRANSPORT_PARAMETER_ERROR); return; }
+      if (!_qTpLesen(v)) {
+        var code: int64 := QUIC_ERR_TRANSPORT_PARAMETER_ERROR;
+        if (v.peerCode == 0 - 2) { code := QUIC_ERR_VERSION_NEGOTIATION; v.peerCode := 0 - 1; }
+        _qProtokoll(v, code); return;
+      }
       if (v.rolle == 1) {
         // Server: mit dem Finished des Clients bestaetigt (RFC 9001 4.1.2).
         if (v.r1.ackOffen == 1) { _qSende(v, 1, v.rahmen, 0); v.r1.ackOffen := 0; }
@@ -1686,6 +2095,7 @@ fn _qBestaetigt(v: QV, raum: int64, unten: int64, oben: int64) {
           if (v.cwnd < v.ssthresh) { v.cwnd := v.cwnd + by; }
           else { v.cwnd := v.cwnd + (Q_DATAGRAMM * by) / v.cwnd; }
         }
+        if (peek64(e + 24) == 8) { _qStream(v, peek64(e + 48)).abbruchBest := 1; }
         if (peek64(e + 24) == 2) {
           var s: QS := _qStream(v, peek64(e + 48));
           var o: int64 := peek64(e + 32);
@@ -1705,6 +2115,18 @@ fn _qBestaetigt(v: QV, raum: int64, unten: int64, oben: int64) {
     i += 1;
   }
   if (raum == 2 && oben >= v.phasePN) { v.phaseBest := 1; }
+}
+
+// Unbestaetigte Pakete eines Nummernraums in der Tabelle.
+fn _qOffen(v: QV, raum: int64): int64 {
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) != 0 && _qRaumVon(peek64(e + 8)) == raum) { n += 1; }
+    i += 1;
+  }
+  return n;
 }
 
 fn _qRttProbe(v: QV, rtt: int64, ackDelay: int64) {
@@ -1742,6 +2164,9 @@ fn _qAckLesen(v: QV, raum: int64, b: int64, ende: int64, pos: int64, ecn: bool):
     if (ad > v.maxAckMs && v.bestaetigt == 1) { ad := v.maxAckMs; }
     _qRttProbe(v, NowMs() - seit, ad);
   }
+  // Neu bestaetigte, markierte Pakete zaehlen (vor dem Austragen).
+  var neuMarkiert: int64 := 0;
+  var vorher: int64 := _qOffen(v, raum);
   _qBestaetigt(v, raum, largest - erst, largest);
   var unten: int64 := largest - erst;
   var i: int64 := 0;
@@ -1755,9 +2180,29 @@ fn _qAckLesen(v: QV, raum: int64, b: int64, ende: int64, pos: int64, ecn: bool):
     _qBestaetigt(v, raum, unten, oben);
     i += 1;
   }
+  neuMarkiert := vorher - _qOffen(v, raum);
+  var e0: int64 := 0; var e1: int64 := 0; var ce: int64 := 0;
   if (ecn) {
-    i := 0;
-    while (i < 3) { if (_qLies(b, ende, pos) < 0) { return false; } i += 1; }
+    e0 := _qLies(b, ende, pos); e1 := _qLies(b, ende, pos); ce := _qLies(b, ende, pos);
+    if (e0 < 0 || e1 < 0 || ce < 0) { return false; }
+  }
+  // Nur ein ACK, das die groesste Nummer vorschiebt, wird bewertet
+  // (umsortierte aeltere tragen kleinere Zaehler).
+  if (v.ecn != 0 && largest > r.groessteBest && neuMarkiert > 0) {
+    var d0: int64 := e0 - r.ackEct0;
+    var dce: int64 := ce - r.ackCe;
+    // Ohne Zaehler, zu wenige, rueckwaerts, ECT(1) (nie gesendet) oder mehr
+    // als gesendet: Pfad oder Gegenseite faelscht -- ECN aus.
+    if (!ecn || d0 < 0 || dce < 0 || d0 + dce < neuMarkiert || e1 > r.ackEct1
+        || e0 + ce > r.naechste) { v.ecn := 0; }
+    else {
+      v.ecn := 2;
+      r.ackEct0 := e0; r.ackEct1 := e1; r.ackCe := ce;
+      if (dce > 0) {
+        v.ceGesehen := v.ceGesehen + dce;
+        if (seit > v.erholungAb) { _qStau(v, NowMs()); }
+      }
+    }
   }
   if (largest > r.groessteBest) { r.groessteBest := largest; }
   _qVerluste(v, raum);
@@ -1786,15 +2231,24 @@ fn _qCryptoLesen(v: QV, ebene: int64, b: int64, ende: int64, pos: int64): bool {
 
 // Tabellenplatz zur Stream-ID. Streams der Gegenseite entstehen beim ersten
 // Rahmen, samt allen mit kleinerer Nummer (RFC 9000 3.2). -1: eigene ID, die
-// wir nie geoeffnet haben (STREAM_STATE_ERROR); -2: ueber unserer Grenze.
+// wir nie geoeffnet haben (STREAM_STATE_ERROR); -2: ueber unserer Grenze; -3:
+// schon abgeschlossen (verspaetete Wiederholung, der Rahmen wird ueberlesen).
 fn _qSuche(v: QV, id: int64): int64 {
   var i: int64 := 0;
   while (i < v.sN) { if (_qStream(v, i).id == id) { return i; } i += 1; }
-  if ((id & 1) == v.rolle) { return 0 - 1; }
   var uni: bool := (id & 2) != 0;
-  if ((id >> 2) >= Q_PEER) { return 0 - 2; }
+  if ((id & 1) == v.rolle) {
+    var eigene: int64 := v.nBidi;
+    if (uni) { eigene := v.nUni; }
+    if ((id >> 2) < eigene) { return 0 - 3; }
+    return 0 - 1;
+  }
+  var grenze: int64 := v.maxBidiHier;
+  if (uni) { grenze := v.maxUniHier; }
+  if ((id >> 2) >= grenze) { return 0 - 2; }
   var hat: int64 := v.peerN;
   if (uni) { hat := v.uniN; }
+  if ((id >> 2) < hat) { return 0 - 3; }
   var k: int64 := 0 - 1;
   var dir: int64 := 0;
   if (uni) { dir := 2; }
@@ -1819,6 +2273,7 @@ fn _qStreamLesen(v: QV, typ: int64, b: int64, ende: int64, pos: int64): int64 {
   poke64(pos, peek64(pos) + n);
   var i: int64 := _qSuche(v, id);
   if (i == 0 - 2) { return QUIC_ERR_STREAM_LIMIT_ERROR; }
+  if (i == 0 - 3) { return 0; }
   if (i < 0) { return QUIC_ERR_STREAM_STATE_ERROR; }
   var s: QS := _qStream(v, i);
   if (s.dir == 1) { return QUIC_ERR_STREAM_STATE_ERROR; }
@@ -1834,6 +2289,7 @@ fn _qStreamLesen(v: QV, typ: int64, b: int64, ende: int64, pos: int64): int64 {
     s.rxEnde := bis;
     if (v.rxSumme > v.rxMaxData) { return QUIC_ERR_FLOW_CONTROL_ERROR; }
   }
+  if (v.inFrueh == 1) { s.frueh := 1; }
   var k: int64 := 0;
   while (k < n) {
     if (off + k >= s.rxGelesen) {
@@ -1855,10 +2311,15 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
     var typ: int64 := _qLies(b, ende, @pos);
     var gut: bool := true;
     if (typ < 0) { _qProtokoll(v, QUIC_ERR_FRAME_ENCODING_ERROR); return; }
-    if (ebene != 2 && typ != 0 && typ != 1 && typ != 2 && typ != 3 && typ != 6 && typ != $1C) {
+    if (ebene == 3) {
+      if (typ == 2 || typ == 3 || typ == 6 || typ == 7 || typ == $19 || typ == $1B || typ == $1E) {
+        _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
+      }
+    } else if (ebene != 2 && typ != 0 && typ != 1 && typ != 2 && typ != 3 && typ != 6 && typ != $1C) {
       _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return;
     }
     if (typ != 0 && typ != 2 && typ != 3 && typ != $1C && typ != $1D) { elicit := true; }
+    if (typ != 0 && typ != $18 && typ != $1A && typ != $1B) { v.nichtProbe := 1; }
     if (typ == 0 || typ == 1) {
     } else if (typ == 2 || typ == 3) {
       gut := _qAckLesen(v, raum, b, ende, @pos, typ == 3);
@@ -1869,8 +2330,21 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id4 >= 0 && c4 >= 0 && f4 >= 0;
       if (gut) {
         var i4: int64 := _qSuche(v, id4);
-        if (i4 < 0 || _qStream(v, i4).dir == 1) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        _qStream(v, i4).reset := 1;
+        if (i4 != 0 - 3) {
+          if (i4 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i4 < 0 || _qStream(v, i4).dir == 1) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s4: QS := _qStream(v, i4);
+          if (f4 < s4.rxEnde || (s4.rxFinal >= 0 && f4 != s4.rxFinal)) { _qProtokoll(v, QUIC_ERR_FINAL_SIZE_ERROR); return; }
+          if (f4 > s4.rxMax) { _qProtokoll(v, QUIC_ERR_FLOW_CONTROL_ERROR); return; }
+          if (s4.reset == 0) {
+            // Die Endgroesse zaehlt zur Verbindungsgrenze; gelesen wird sie nie.
+            v.rxSumme := v.rxSumme + (f4 - s4.rxEnde);
+            v.rxGelesen := v.rxGelesen + (f4 - s4.rxGelesen);
+            v.fensterNeu := 1;
+            if (v.rxSumme > v.rxMaxData) { _qProtokoll(v, QUIC_ERR_FLOW_CONTROL_ERROR); return; }
+          }
+          s4.rxEnde := f4; s4.rxFinal := f4; s4.reset := 1;
+        }
       }
     } else if (typ == 5) {                       // STOP_SENDING
       var id5: int64 := _qLies(b, ende, @pos);
@@ -1878,9 +2352,15 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id5 >= 0 && c5 >= 0;
       if (gut) {
         var i5: int64 := _qSuche(v, id5);
-        if (i5 < 0 || _qStream(v, i5).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        var s5: QS := _qStream(v, i5);
-        s5.finSoll := 0; s5.txLen := s5.txSent;
+        if (i5 != 0 - 3) {
+          if (i5 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i5 < 0 || _qStream(v, i5).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s5: QS := _qStream(v, i5);
+          if (s5.abbruch < 0 && s5.finBest == 0) {
+            s5.finSoll := 0; s5.txLen := s5.txSent; s5.abbruch := c5;
+            _qReset(v, i5);
+          }
+        }
       }
     } else if (typ == 6) {
       if (!_qCryptoLesen(v, ebene, b, ende, @pos)) { _qProtokoll(v, QUIC_ERR_CRYPTO_BUFFER_EXCEEDED); return; }
@@ -1903,17 +2383,27 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
       gut := id11 >= 0 && m11 >= 0;
       if (gut) {
         var i11: int64 := _qSuche(v, id11);
-        if (i11 < 0 || _qStream(v, i11).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
-        var s11: QS := _qStream(v, i11);
-        if (m11 > s11.maxData) { s11.maxData := m11; }
+        if (i11 != 0 - 3) {
+          if (i11 == 0 - 2) { _qProtokoll(v, QUIC_ERR_STREAM_LIMIT_ERROR); return; }
+          if (i11 < 0 || _qStream(v, i11).dir == 2) { _qProtokoll(v, QUIC_ERR_STREAM_STATE_ERROR); return; }
+          var s11: QS := _qStream(v, i11);
+          if (m11 > s11.maxData) { s11.maxData := m11; }
+        }
       }
     } else if (typ == $12 || typ == $13) {
       var ms: int64 := _qLies(b, ende, @pos);
       gut := ms >= 0;
       if (typ == $12 && ms > v.maxStreamsPeer) { v.maxStreamsPeer := ms; }
       if (typ == $13 && ms > v.maxUniPeer) { v.maxUniPeer := ms; }
-    } else if (typ == $14 || typ == $16 || typ == $17 || typ == $19) {
+    } else if (typ == $14 || typ == $16 || typ == $17) {
       gut := _qLies(b, ende, @pos) >= 0;
+    } else if (typ == $19) {                     // RETIRE_CONNECTION_ID
+      var weg: int64 := _qLies(b, ende, @pos);
+      gut := weg >= 0;
+      if (gut) {
+        var we: int64 := _qEigeneWeg(v, weg);
+        if (we != 0) { _qProtokoll(v, we); return; }
+      }
     } else if (typ == $15) {
       gut := _qLies(b, ende, @pos) >= 0 && _qLies(b, ende, @pos) >= 0;
     } else if (typ == $18) {                     // NEW_CONNECTION_ID
@@ -1936,14 +2426,27 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
         poke8(f, QUIC_FRAME_PATH_RESPONSE);
         _qKopie(f + 1, b + pos, 8);
         // b ist der Puffer von _qPumpe, nicht v.klar, das _qSende beschreibt.
-        v.auffuellen := 1;
+        // Die Antwort geht an die Adresse der Frage (8.2.2), auch wenn der Pfad
+        // noch nicht gewechselt ist; aufgefuellt nur innerhalb der 3x-Grenze.
+        if (v.dgGroesse * 3 >= Q_DATAGRAMM) { v.auffuellen := 1; }
+        var zip: int64 := v.ip;
+        var zport: int64 := v.port;
+        if (v.rolle == 1) { v.ip := v.vonIp; v.port := v.vonPort; }
         _qSende(v, 2, f, 9);
+        v.ip := zip; v.port := zport;
         pos += 8;
       }
     } else if (typ == $1B) {                     // PATH_RESPONSE
       gut := pos + 8 <= ende;
       if (gut) {
-        if (CTMemEqual(b + pos, v.frage, 8) == -1) { v.pfadOk := 1; v.validiert := 1; }
+        if (CTMemEqual(b + pos, v.frage, 8) == -1) {
+          v.pfadOk := 1; v.validiert := 1;
+          // Unaufgefuellt gefragt: der Pfad muss noch 1200 Byte belegen (8.2.1).
+          if (v.frageArt == 1 && v.frageKlein == 1) {
+            v.frageArt := 2; v.frageZahl := 0;
+            _qPfadFragen(v);
+          } else { v.frageArt := 0; }
+        }
         pos += 8;
       }
     } else if (typ == $1C || typ == $1D) {
@@ -1964,73 +2467,70 @@ fn _qRahmen(v: QV, ebene: int64, b: int64, ende: int64) {
   if (elicit) { _qRaum(v, raum).ackOffen := 1; }
 }
 
-fn _qVnEcht(v: QV, b: int64, ende: int64): bool {
+// Version Negotiation (RFC 9000 17.2.1): nur mit beiden eigenen IDs ernst, und
+// nie, wenn die Liste unsere Version nennt. Rueckgabe: die naechste Version, 0 =
+// verwerfen, -1 = keine gemeinsame.
+fn _qVn(v: QV, b: int64, ende: int64): int64 {
   var p: int64 := 5;
-  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return false; }
-  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return false; }
+  if (peek8(b + p) != QUIC_CONN_ID_LEN || p + 1 + QUIC_CONN_ID_LEN >= ende) { return 0; }
+  if (CTMemEqual(b + p + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return 0; }
   p += 1 + QUIC_CONN_ID_LEN;
-  p += 1 + peek8(b + p);
-  while (p + 4 <= ende) {
-    if (peek8(b + p) == 0 && peek8(b + p + 1) == 0 && peek8(b + p + 2) == 0 && peek8(b + p + 3) == 1) { return false; }
-    p += 4;
+  if (peek8(b + p) != v.dcidLen || p + 1 + v.dcidLen > ende) { return 0; }
+  if (CTMemEqual(b + p + 1, v.dcid, v.dcidLen) != -1) { return 0; }
+  p += 1 + v.dcidLen;
+  var zahl: int64 := (ende - p) / 4;
+  var i: int64 := 0;
+  while (i < zahl) {
+    if (_qLies32(b + p + i * 4) == v.version) { return 0; }
+    i += 1;
   }
-  return true;
+  var w: int64 := _qWahl(v.wunsch, b + p, zahl);
+  if (w == 0) { return 0 - 1; }
+  return w;
 }
 
-// Retry-Paket (RFC 9000 17.2.5, 8.1.2; RFC 9001 5.8): Integritaetstag pruefen,
-// dann Token merken, an die neue Quell-ID der Gegenseite wenden, Initial-
-// Schluessel daraus neu ableiten und das ClientHello mit Token wiederholen.
-// Ein Retry gilt hoechstens einmal, nur vor der ersten Antwort, und nie mit
-// leerem Token oder falschem Tag -- solche Pakete werden STILL verworfen
-// (17.2.5.2: ein Angreifer koennte sie einstreuen).
+// Integritaetstag eines Retry (RFC 9001 5.8; Version 2: RFC 9369 3.3.3): AEAD
+// ueber das Pseudo-Paket aus der ersten Ziel-ID des Clients und dem Paket ohne
+// Tag. out16 bekommt das Tag.
+pub fn QUICRetryTag(version: int64, odcid: int64, olen: int64, paket: int64, len: int64, out16: int64): bool {
+  if (olen < 0 || olen > 255 || len < 0 || len > 4096) { return false; }
+  var n: int64 := 1 + olen + len;
+  var ps: int64 := alloc(n);
+  poke8(ps, olen);
+  _qKopie(ps + 1, odcid, olen);
+  _qKopie(ps + 1 + olen, paket, len);
+  var key: int64 := alloc(16);
+  var nonce: int64 := alloc(12);
+  var leer: int64 := alloc(16);
+  if (version == QUIC_VERSION_2) {
+    _qHex(key, "8fb4b01b56ac48e260fbcbcead7ccc92"c, 16);
+    _qHex(nonce, "d86969bc2d7c6d9990efb04a"c, 12);
+  } else {
+    _qHex(key, "be0c690b9f66575a1d766b54e368c84e"c, 16);
+    _qHex(nonce, "461599d35d632bf2239825bb"c, 12);
+  }
+  var ok: bool := AesGcmSeal(key, 16, nonce, 12, ps, n, leer, 0, leer, out16, 16);
+  free(ps, n); free(key, 16); free(nonce, 12); free(leer, 16);
+  return ok;
+}
+
+// Retry-Paket (RFC 9000 17.2.5, 8.1.2): Integritaetstag pruefen, dann Token
+// merken, an die neue Quell-ID der Gegenseite wenden, Initial-Schluessel daraus
+// neu ableiten und das ClientHello mit Token wiederholen. Ein Retry gilt
+// hoechstens einmal, nur vor der ersten Antwort, und nie mit leerem Token oder
+// falschem Tag -- solche Pakete werden STILL verworfen (17.2.5.2: ein Angreifer
+// koennte sie einstreuen).
 //
-// Mit 0-RTT in der Luft (fruehZustand != 0) ist ein Retry noch nicht
-// umgesetzt: laut abbrechen statt die fruehen Daten still zu verlieren.
+// Fruehe Daten gehen danach erneut hinaus, mit neuen Paketnummern (17.2.5.3).
 fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int64) {
   if (v.dcidFest == 1 || v.retryDa == 1) { return; }
   var tl: int64 := ende - p - 16;
   if (tl < 1 || tl > 1000 || scidLen < 1) { return; }
-  // Pseudo-Paket: Laenge der ersten Ziel-ID, diese ID, dann das Paket ohne Tag.
-  var ps: int64 := alloc(1 + 8 + ende);
-  poke8(ps, 8);
-  _qKopie(ps + 1, v.erstDcid, 8);
-  _qKopie(ps + 9, b, ende - 16);
-  var key: int64 := alloc(16);
-  var nonce: int64 := alloc(12);
-  // Festwerte aus RFC 9001 5.8 (QUIC v1).
-  poke8(key + 0, 190);
-  poke8(key + 1, 12);
-  poke8(key + 2, 105);
-  poke8(key + 3, 11);
-  poke8(key + 4, 159);
-  poke8(key + 5, 102);
-  poke8(key + 6, 87);
-  poke8(key + 7, 90);
-  poke8(key + 8, 29);
-  poke8(key + 9, 118);
-  poke8(key + 10, 107);
-  poke8(key + 11, 84);
-  poke8(key + 12, 227);
-  poke8(key + 13, 104);
-  poke8(key + 14, 200);
-  poke8(key + 15, 78);
-  poke8(nonce + 0, 70);
-  poke8(nonce + 1, 21);
-  poke8(nonce + 2, 153);
-  poke8(nonce + 3, 211);
-  poke8(nonce + 4, 93);
-  poke8(nonce + 5, 99);
-  poke8(nonce + 6, 43);
-  poke8(nonce + 7, 242);
-  poke8(nonce + 8, 35);
-  poke8(nonce + 9, 152);
-  poke8(nonce + 10, 37);
-  poke8(nonce + 11, 187);
-  var leer: int64 := alloc(16);
-  var ok: bool := AesGcmOpen(key, 16, nonce, 12, ps, 9 + ende - 16, leer, 0, b + ende - 16, 16, leer);
-  free(ps, 1 + 8 + ende); free(key, 16); free(nonce, 12); free(leer, 16);
+  var tag: int64 := alloc(16);
+  var ok: bool := QUICRetryTag(v.version, v.erstDcid, v.erstLen, b, ende - 16, tag)
+      && CTMemEqual(tag, b + ende - 16, 16) == -1;
+  free(tag, 16);
   if (!ok) { return; }
-  if (v.fruehZustand != 0) { _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return; }
   v.token := _qNull(1024);
   _qKopie(v.token, b + p, tl);
   v.tokenLen := tl;
@@ -2040,18 +2540,13 @@ fn _qRetry(v: QV, b: int64, ende: int64, p: int64, scidPos: int64, scidLen: int6
   v.retryDa := 1;
   _qKopie(v.dcid, scidPos, scidLen);
   v.dcidLen := scidLen;
-  var c: QSchluessel := _qsNeu(0x1301);
-  var s: QSchluessel := _qsNeu(0x1301);
-  QUICDeriveInitial(v.dcid, v.dcidLen, 1, c.geheim, c.key, c.iv, c.hp);
-  QUICDeriveInitial(v.dcid, v.dcidLen, 0, s.geheim, s.key, s.iv, s.hp);
-  _qHpPlan(0x1301, c.hp, c.hpRk);
-  _qHpPlan(0x1301, s.hp, s.hpRk);
   _qsFrei(v.e0.schreiben); _qsFrei(v.e0.lesen);
-  v.e0.schreiben := c;
-  v.e0.lesen := s;
+  v.e0.schreiben := _qInitialSchluessel(v.version, v.dcid, v.dcidLen, 1);
+  v.e0.lesen := _qInitialSchluessel(v.version, v.dcid, v.dcidLen, 0);
   // Das ClientHello geht von vorn hinaus; die alten Initial-Pakete sind erledigt.
   _qTabelleRaeumen(v, 0);
   v.e0.txGesendet := 0;
+  if (v.fruehZustand == 1) { _qFruehVerworfen(v); }
   _qSpuelen(v);
 }
 
@@ -2061,14 +2556,16 @@ fn _qPfadFragen(v: QV) {
   var f: int64 := v.rahmen;
   poke8(f, QUIC_FRAME_PATH_CHALLENGE);
   _qKopie(f + 1, v.frage, 8);
+  v.frageKlein := 0;
+  if (!_qBudget(v)) { v.frageKlein := 1; }
   v.auffuellen := 1;
   _qSende(v, 2, f, 9);
   v.frageUm := NowMs();
   v.frageZahl := v.frageZahl + 1;
 }
 
-// shortcut: es wird auf jedes neuere Paket umgeschaltet, nicht erst auf ein
-// nicht pruefendes (9.2); bei NAT-Umbindung ist das dasselbe.
+// Neuester, nicht nur pruefender Paket von anderer Adresse (9.3): dorthin
+// senden und den Pfad pruefen.
 fn _qPfadWechsel(v: QV, empfangen: int64) {
   if (v.validiert == 1) { v.altIp := v.ip; v.altPort := v.port; }
   v.frageZahl := 0;
@@ -2076,7 +2573,17 @@ fn _qPfadWechsel(v: QV, empfangen: int64) {
   v.validiert := 0; v.rxByte := empfangen; v.txByte := 0;
   v.cwnd := Q_FENSTER0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := NowMs();
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0; v.ptoZahl := 0;
+  if TARGET_OS == OS_LINUX { v.ecn := 1; }
+  // Die Gegenseite hat die ID gewechselt (aktive Migration): dann auch wir,
+  // sonst verknuepft unsere alte beide Pfade (9.5). Umbindung: ID bleibt.
+  var alt: int64 := 0 - 1;
+  if (v.rxCid != v.pfadCid) {
+    var seq: int64 := v.dcidSeq;
+    if (_qCidWechseln(v)) { alt := seq; }
+  }
+  v.frageArt := 1;
   _qPfadFragen(v);
+  if (alt >= 0) { _qRetire(v, alt); }
 }
 
 // Ein Paket ab b (ende = Datagrammende). Rueckgabe: Laenge des Pakets im
@@ -2089,19 +2596,26 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
   var total: int64 := ende;
   var scidPos: int64 := 0;
   var scidLen: int64 := 0;
+  var pver: int64 := 0;
+  var neuVersion: bool := false;   // Client: Kandidat fuer den kompatiblen Wechsel
   if ((erstes & 128) != 0) {
-    if (peek8(b + 1) == 0 && peek8(b + 2) == 0 && peek8(b + 3) == 0 && peek8(b + 4) == 0) {
-      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und
-      // ebenso, wenn die Liste unsere Version nennt. Nur mit unserer ID ernst.
-      if (v.dcidFest == 1 || !_qVnEcht(v, b, ende)) { return 0; }
+    pver := _qLies32(b + 1);
+    if (pver == 0) {
+      // RFC 9000 6.2: nach dem ersten verarbeiteten Paket verwerfen, und nur
+      // einmal reagieren.
+      if (v.rolle == 1 || v.dcidFest == 1 || v.nachVn == 1) { return 0; }
+      var w: int64 := _qVn(v, b, ende);
+      if (w == 0) { return 0; }
+      if (w > 0) { v.vnVersion := w; }
       _qFehler(v, QUIC_CONN_ERR_NICHT_UNTERSTUETZT); v.zu := 1; return 0;
     }
-    if (peek8(b + 1) != 0 || peek8(b + 2) != 0 || peek8(b + 3) != 0 || peek8(b + 4) != 1) { return 0; }
+    if (!_qVersionBekannt(pver)) { return 0; }
     var p: int64 := 5;
     var dl: int64 := peek8(b + p); p += 1;
-    var meine: bool := dl == QUIC_CONN_ID_LEN && p + dl < ende && CTMemEqual(b + p, v.scid, dl) == -1;
+    var meine: bool := dl == QUIC_CONN_ID_LEN && p + dl < ende && _qMeineCid(v, b + p) >= 0;
     // Server: bis der Client unsere ID kennt, traegt er seine erste (7.2).
-    if (!meine && v.rolle == 1 && ((erstes >> 4) & 3) == 0 && dl == v.erstLen && p + dl < ende) {
+    var typ: int64 := _qTypLesen(pver, (erstes >> 4) & 3);
+    if (!meine && v.rolle == 1 && typ <= 1 && dl == v.erstLen && p + dl < ende) {
       meine := CTMemEqual(b + p, v.erstDcid, dl) == -1;
     }
     if (!meine) { return 0; }
@@ -2110,14 +2624,25 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     if (scidLen > 20 || p + scidLen > ende) { return 0; }
     scidPos := b + p;
     p += scidLen;
-    var typ: int64 := (erstes >> 4) & 3;
+    if (pver != v.version) {
+      // Server: der Client sendet bis zum Wechsel in seiner ersten Version
+      // (0-RTT bleibt dabei). Client: nur ein Initial leitet den Wechsel ein.
+      if (v.rolle == 1) {
+        if (pver != v.erstVersion || typ > 1) { return 0; }
+      } else {
+        if (typ != 0 || v.version != v.erstVersion || v.tlsFertig == 1
+            || (v.e1.lesen as int64) != 0) { return 0; }
+        neuVersion := true;
+      }
+    }
     if (typ == 3) {
       if (v.rolle == 1) { return 0; }
       _qRetry(v, b, ende, p, scidPos, scidLen);
       return 0;
     }
-    if (typ == 1) { return 0; }                  // 0-RTT sendet nur der Client
+    if (typ == 1 && v.rolle == 0) { return 0; }  // 0-RTT sendet nur der Client
     ebene := 0;
+    if (typ == 1) { ebene := 3; }
     if (typ == 2) { ebene := 1; }
     if (ebene == 0) {
       var tl: int64 := _qLies(b, ende, @p);
@@ -2129,13 +2654,20 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     pnOff := p;
     total := p + lg;
   } else {
-    if ((erstes & 64) == 0 || CTMemEqual(b + 1, v.scid, QUIC_CONN_ID_LEN) != -1) { return 0; }
+    if ((erstes & 64) == 0 || _qMeineCid(v, b + 1) < 0) { return 0; }
+    v.rxCid := _qMeineCid(v, b + 1);
     pnOff := 1 + QUIC_CONN_ID_LEN;
   }
   var e: QEbene := _qEbene(v, ebene);
   if ((e.lesen as int64) == 0 || pnOff + 4 + 16 > total) { return total; }
   if (ebene == 2 && v.tlsFertig == 0) { return total; }
   var k: QSchluessel := e.lesen;
+  var kNeu: QSchluessel := 0 as QSchluessel;
+  if (ebene == 0 && pver != v.version) {
+    if (neuVersion) { kNeu := _qInitialSchluessel(pver, v.erstDcid, v.erstLen, 0); k := kNeu; }
+    else { k := v.altLesen; }
+    if ((k as int64) == 0) { return total; }
+  }
   var pnLen: int64 := _qHpEntfernen(k.suite, k.hp, k.hpRk, b, pnOff);
   var hdr: int64 := pnOff + pnLen;
   var ct: int64 := total - hdr - 16;
@@ -2152,7 +2684,14 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     if ((v.rxAlt as int64) != 0 && pn < v.phaseAb) { k := v.rxAlt; }
     else { k := v.rxNaechste; wechsel := true; }
   }
-  if (!_qOeffnen(k.suite, k.key, k.iv, pn, b, hdr, b + hdr, ct, klar)) { return total; }
+  if (!_qOeffnen(k.suite, k.key, k.iv, pn, b, hdr, b + hdr, ct, klar)) { _qsFrei(kNeu); return total; }
+  if (neuVersion) {
+    // Belegt durch den Tag: ab jetzt in der Version des Servers.
+    v.version := pver;
+    _qsFrei(v.e0.lesen); _qsFrei(v.e0.schreiben);
+    v.e0.lesen := kNeu;
+    v.e0.schreiben := _qInitialSchluessel(pver, v.erstDcid, v.erstLen, 1);
+  }
   var low: int64 := 24;
   if (ebene != 2) { low := 12; }
   if ((peek8(b) & low) != 0) { _qProtokoll(v, QUIC_ERR_PROTOCOL_VIOLATION); return 0; }
@@ -2175,29 +2714,41 @@ fn _qPaket(v: QV, b: int64, ende: int64, klar: int64): int64 {
     v.phaseAb := pn;
   }
   if (QUICReplayCheck(r.replay, pn) != 1) { return total; }
-  if (v.rolle == 1) {
-    if (ebene == 1) { v.validiert := 1; _qInitialAblegen(v); }
-    // Neue Quelladresse mit hoechster Paketnummer: dem Client folgen und den
-    // Pfad pruefen (9.3); bis zur Antwort gilt wieder die 3x-Grenze.
-    if (ebene == 2 && v.bestaetigt == 1 && pn > r.groesste
-        && (v.vonIp != v.ip || v.vonPort != v.port)) { _qPfadWechsel(v, total); }
-  }
-  if (pn > r.groesste) { r.groesste := pn; }
+  if (v.rxEcn == 2) { r.rxEct0 := r.rxEct0 + 1; }
+  else if (v.rxEcn == 1) { r.rxEct1 := r.rxEct1 + 1; }
+  else if (v.rxEcn == 3) { r.rxCe := r.rxCe + 1; }
+  if (v.rolle == 1 && ebene == 1) { v.validiert := 1; _qInitialAblegen(v); }
+  var neueste: bool := pn > r.groesste;
+  if (neueste) { r.groesste := pn; }
   v.empfangenUm := NowMs();
-  if (ebene != 2 && v.dcidFest == 0) {
+  if (ebene < 2 && v.dcidFest == 0) {
     _qKopie(v.dcid, scidPos, scidLen);
     v.dcidLen := scidLen;
     v.dcidFest := 1;
   }
+  v.nichtProbe := 0;
+  v.inFrueh := 0;
+  if (ebene == 3) { v.inFrueh := 1; }
   _qRahmen(v, ebene, klar, ct);
+  // Erst nach den Rahmen: ein nur pruefendes Paket wechselt den Pfad nicht (9.2).
+  if (v.rolle == 1 && ebene == 2 && neueste && v.nichtProbe == 1) {
+    if (v.bestaetigt == 1 && (v.vonIp != v.ip || v.vonPort != v.port)) { _qPfadWechsel(v, total); }
+    v.pfadCid := v.rxCid;
+  }
   return total;
 }
 
+fn _qIstInitial(dg: int64, n: int64): bool {
+  if (n < 7 || (peek8(dg) & $C0) != $C0) { return false; }
+  var x: int64 := _qLies32(dg + 1);
+  return _qVersionBekannt(x) && _qTypLesen(x, (peek8(dg) >> 4) & 3) == 0;
+}
+
 fn _qDatagramm(v: QV, dg: int64, n: int64, von: int64, vport: int64, klar: int64) {
-  v.vonIp := von; v.vonPort := vport;
+  v.vonIp := von; v.vonPort := vport; v.dgGroesse := n;
   if (v.rolle == 1) {
     // Initial-Datagramme unter 1200 Byte verwerfen (14.1).
-    if ((peek8(dg) & $F0) == $C0 && n < Q_DATAGRAMM) { return; }
+    if (n < Q_DATAGRAMM && _qIstInitial(dg, n)) { return; }
     if (v.validiert == 0) { v.rxByte := v.rxByte + n; }
   }
   var off: int64 := 0;
@@ -2210,25 +2761,8 @@ fn _qDatagramm(v: QV, dg: int64, n: int64, von: int64, vport: int64, klar: int64
 }
 
 // Ein Schritt: bis zu `warteMs` auf Datagramme warten, verarbeiten, senden.
-fn _qPumpe(v: QV, warteMs: int64) {
-  if (v.zu == 1) { return; }
-  var dg: int64 := alloc(2048);
-  var klar: int64 := alloc(2048);
-  var sock: UDPSocket;
-  sock.fd := v.fd;
-  var warte: int64 := warteMs;
-  var runden: int64 := 0;
-  while (v.zu == 0 && runden < 64 && SocketCanRead(v.fd, warte) > 0) {
-    var von: int64 := 0;
-    var vport: int64 := 0;
-    var n: int64 := UDPSocketRecv(sock, dg, 2048, @von, @vport);
-    if (n <= 0) { break; }
-    _qDatagramm(v, dg, n, von, vport, klar);
-    warte := 0;
-    runden += 1;
-  }
-  free(dg, 2048);
-  free(klar, 2048);
+// Alles, was nach dem Empfang je Verbindung faellig ist.
+fn _qBedienen(v: QV) {
   _qTls(v);
   _qSpuelen(v);
   if (v.zu == 0) { _qZeit(v); }
@@ -2238,20 +2772,342 @@ fn _qPumpe(v: QV, warteMs: int64) {
   }
 }
 
+fn _qPumpe(v: QV, warteMs: int64) {
+  if (v.zu == 1) { return; }
+  // Am Server-Socket liegen auch die Datagramme der anderen Verbindungen.
+  if (v.l != 0) { _qlPumpe(v.l as QL, warteMs); return; }
+  var dg: int64 := alloc(2048);
+  var klar: int64 := alloc(2048);
+  var sock: UDPSocket;
+  sock.fd := v.fd;
+  var warte: int64 := warteMs;
+  // Wartet nur das Guthaben, lohnt kein langes Warten auf den Draht.
+  if (v.gebremst == 1 && warte > 1) { warte := 1; }
+  var runden: int64 := 0;
+  while (v.zu == 0 && runden < 64 && SocketCanRead(v.fd, warte) > 0) {
+    var von: int64 := 0;
+    var vport: int64 := 0;
+    var marke: int64 := 0;
+    var n: int64 := _qEmpfang(v.fd, dg, 2048, @von, @vport, @marke);
+    if (n <= 0) { break; }
+    v.rxEcn := marke;
+    _qDatagramm(v, dg, n, von, vport, klar);
+    warte := 0;
+    runden += 1;
+  }
+  free(dg, 2048);
+  free(klar, 2048);
+  _qBedienen(v);
+}
+
+// ── Verteiler ──────────────────────────────────────────────────────────────
+
+fn _qlVerb(q: QL, i: int64): int64 { return peek64(q.verb + i * 8); }
+
+// Verbindung zum Datagramm: Ziel-ID gleich einer eigenen ID, bei Initial und
+// 0-RTT auch gleich der ersten Ziel-ID des Clients (7.2).
+fn _qlFinde(q: QL, dg: int64, n: int64): int64 {
+  var lang: bool := (peek8(dg) & 128) != 0;
+  var pos: int64 := 1;
+  var dl: int64 := QUIC_CONN_ID_LEN;
+  if (lang) {
+    if (n < 7) { return 0; }
+    dl := peek8(dg + 5);
+    pos := 6;
+  }
+  if (pos + dl > n) { return 0; }
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h: int64 := _qlVerb(q, i);
+    if (h != 0) {
+      var v: QV := _qvon(h);
+      if (dl == QUIC_CONN_ID_LEN && _qMeineCid(v, dg + pos) >= 0) { return h; }
+      if (lang && dl == v.erstLen && CTMemEqual(dg + pos, v.erstDcid, dl) == -1) { return h; }
+    }
+    i += 1;
+  }
+  return 0;
+}
+
+// Version Negotiation (RFC 9000 6.1, 17.2.1), zustandslos: beide IDs
+// vertauscht zurueck, dazu eine reservierte Version (15).
+fn _qlVn(q: QL, dg: int64, n: int64, von: int64, vport: int64) {
+  var dl: int64 := peek8(dg + 5);
+  if (6 + dl >= n) { return; }
+  var sl: int64 := peek8(dg + 6 + dl);
+  if (7 + dl + sl > n) { return; }
+  var a: int64 := alloc(7 + 255 + 255 + 12);
+  if (RandBytesExact(a, 1) != 1) { free(a, 529); return; }
+  poke8(a, peek8(a) | $C0);
+  _qSchreib32(a + 1, 0);
+  poke8(a + 5, sl);
+  _qKopie(a + 6, dg + 7 + dl, sl);
+  poke8(a + 6 + sl, dl);
+  _qKopie(a + 7 + sl, dg + 6, dl);
+  var p: int64 := 7 + sl + dl;
+  _qSchreib32(a + p, QUIC_VERSION_1);
+  _qSchreib32(a + p + 4, QUIC_VERSION_2);
+  // Reserviert (?a?a?a?a) und nie die Version, die gerade abgewiesen wird.
+  var grease: int64 := $1A2A3A4A;
+  if (_qLies32(dg + 1) == grease) { grease := $2A3A4A5A; }
+  _qSchreib32(a + p + 8, grease);
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  UDPSocketSendToAddr(sock, a, p + 12, von, vport);
+  free(a, 529);
+}
+
+// Gebunden an Adresse, Version und die Quell-ID des Retry (8.1.4): dieselben
+// 25 Byte sind beim Siegeln und Oeffnen die Zusatzdaten.
+fn _qTokenBindung(aad: int64, ver: int64, von: int64, vport: int64, rscid: int64) {
+  poke64(aad, von); poke64(aad + 8, vport); _qSchreib32(aad + 16, ver);
+  _qKopie(aad + 20, rscid, QUIC_CONN_ID_LEN);
+}
+
+// Retry (17.2.5) auf ein Initial ohne Token, ohne einen Zustand anzulegen.
+// dcid/dl: Ziel-ID des Initial, cscid/sl: Quell-ID des Clients.
+fn _qlRetry(q: QL, ver: int64, dcid: int64, dl: int64, cscid: int64, sl: int64, von: int64, vport: int64) {
+  var a: int64 := alloc(256);
+  var aad: int64 := alloc(32);
+  var klar: int64 := alloc(32);
+  var rnd: int64 := alloc(21);
+  if (RandBytesExact(rnd, 21) == 21) {                 // 1 Byte, ID, Nonce
+    poke8(a, $C0 + _qTypDraht(ver, 3) * 16 + (peek8(rnd) & 15));
+    _qSchreib32(a + 1, ver);
+    poke8(a + 5, sl);
+    _qKopie(a + 6, cscid, sl);
+    var p: int64 := 6 + sl;
+    poke8(a + p, QUIC_CONN_ID_LEN);
+    _qKopie(a + p + 1, rnd + 1, QUIC_CONN_ID_LEN);
+    p += 1 + QUIC_CONN_ID_LEN;
+    _qKopie(a + p, rnd + 9, 12);                       // Nonce
+    poke64(klar, NowMs() + Q_TOKEN_MS);
+    poke8(klar + 8, dl);
+    _qKopie(klar + 9, dcid, dl);
+    _qTokenBindung(aad, ver, von, vport, rnd + 1);
+    if (AesGcmSeal(q.tokenKey, 16, rnd + 9, 12, aad, 28, klar, 9 + dl, a + p + 12, a + p + 12 + 9 + dl, 16)) {
+      p += 12 + 9 + dl + 16;
+      if (QUICRetryTag(ver, dcid, dl, a, p, a + p)) {
+        var sock: UDPSocket;
+        sock.fd := q.fd;
+        UDPSocketSendToAddr(sock, a, p + 16, von, vport);
+      }
+    }
+  }
+  free(a, 256); free(aad, 32); free(klar, 32); free(rnd, 21);
+}
+
+// Token oeffnen: schreibt die urspruengliche Ziel-ID nach odcid und gibt ihre
+// Laenge zurueck, -1 = ungueltig (fremd, verfaelscht, andere Adresse, alt).
+fn _qlTokenOeffnen(q: QL, ver: int64, rscid: int64, token: int64, len: int64,
+                   von: int64, vport: int64, odcid: int64): int64 {
+  var n: int64 := len - 28;
+  if (n < 10 || len > Q_TOKEN_MAX) { return 0 - 1; }
+  var aad: int64 := alloc(32);
+  var klar: int64 := alloc(32);
+  _qTokenBindung(aad, ver, von, vport, rscid);
+  var r: int64 := 0 - 1;
+  if (AesGcmOpen(q.tokenKey, 16, token, 12, aad, 28, token + 12, n, token + 12 + n, 16, klar)) {
+    var ol: int64 := peek8(klar + 8);
+    if (ol == n - 9 && peek64(klar) >= NowMs()) {
+      _qKopie(odcid, klar + 9, ol);
+      r := ol;
+    }
+  }
+  free(aad, 32); free(klar, 32);
+  return r;
+}
+
+// Erstes Datagramm eines neuen Clients: ein Initial einer bekannten Version in
+// voller Groesse mit DCID ab 8 Byte.
+fn _qlNeu(q: QL, dg: int64, n: int64, von: int64, vport: int64, klar: int64, marke: int64) {
+  if (q.zu == 1 || n < Q_DATAGRAMM || (peek8(dg) & 128) == 0) { return; }
+  var ver: int64 := _qLies32(dg + 1);
+  if (ver == 0) { return; }                          // nie auf eine VN antworten
+  if (!_qVersionBekannt(ver)) { _qlVn(q, dg, n, von, vport); return; }
+  if (q.zahl >= Q_VERB || !_qIstInitial(dg, n)) { return; }
+  var olen: int64 := peek8(dg + 5);
+  if (olen < 8 || olen > 20) { return; }
+  var odcid: int64 := 0;
+  var odl: int64 := 0;
+  var falsch: bool := false;
+  if (q.retry == 1) {
+    var sl: int64 := peek8(dg + 6 + olen);
+    if (sl > 20) { return; }
+    var p: int64 := 7 + olen + sl;
+    var tl: int64 := _qLies(dg, n, @p);
+    if (tl < 0 || tl > n - p) { return; }
+    if (tl == 0) { _qlRetry(q, ver, dg + 6, olen, dg + 7 + olen, sl, von, vport); return; }
+    odcid := _qNull(20);
+    if (olen == QUIC_CONN_ID_LEN) { odl := _qlTokenOeffnen(q, ver, dg + 6, dg + p, tl, von, vport, odcid); }
+    else { odl := 0 - 1; }
+    if (odl < 0) { falsch := true; free(odcid, 20); odcid := 0; }
+  }
+  var v: QV := _qNeu(von, vport, q.cfg, 1, dg + 6, olen, q.fd, ver, q.version, odcid, odl);
+  if (odcid != 0) { free(odcid, 20); }
+  if (falsch) {                                       // 8.1.3: INVALID_TOKEN
+    // Noch nichts gelesen: die Quell-ID des Clients von Hand uebernehmen.
+    var cs: int64 := peek8(dg + 6 + olen);
+    if (cs <= 20) { _qKopie(v.dcid, dg + 7 + olen, cs); v.dcidLen := cs; }
+    v.rxByte := n;
+    _qSchliesse(v, QUIC_ERR_INVALID_TOKEN);
+    v.fd := 0 - 1;
+    _qFrei(v);
+    return;
+  }
+  v.l := q as int64;
+  v.rxEcn := marke;
+  if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
+  // Liess sich nichts oeffnen, war es Muell.
+  if (v.rc == 0 && v.r0.groesste < 0 && (v.e0.lesen as int64) != 0) {
+    v.l := 0; v.fd := 0 - 1;
+    _qFrei(v);
+    return;
+  }
+  var i: int64 := 0;
+  while (_qlVerb(q, i) != 0) { i += 1; }
+  poke64(q.verb + i * 8, v as int64);
+  q.zahl := q.zahl + 1;
+}
+
+// Ein Schritt am Server-Socket: empfangen, verteilen, alle Verbindungen bedienen.
+fn _qlPumpe(q: QL, warteMs: int64) {
+  var dg: int64 := alloc(2048);
+  var klar: int64 := alloc(2048);
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  var warte: int64 := warteMs;
+  var i0: int64 := 0;
+  while (i0 < Q_VERB) {
+    if (_qlVerb(q, i0) != 0 && _qvon(_qlVerb(q, i0)).gebremst == 1 && warte > 1) { warte := 1; }
+    i0 += 1;
+  }
+  var runden: int64 := 0;
+  while (runden < 64 && SocketCanRead(q.fd, warte) > 0) {
+    var von: int64 := 0;
+    var vport: int64 := 0;
+    var marke: int64 := 0;
+    var n: int64 := _qEmpfang(q.fd, dg, 2048, @von, @vport, @marke);
+    if (n <= 0) { break; }
+    var h: int64 := _qlFinde(q, dg, n);
+    if (h == 0) { _qlNeu(q, dg, n, von, vport, klar, marke); }
+    else if (_qvon(h).zu == 0) { _qvon(h).rxEcn := marke; _qDatagramm(_qvon(h), dg, n, von, vport, klar); }
+    warte := 0;
+    runden += 1;
+  }
+  free(dg, 2048);
+  free(klar, 2048);
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h2: int64 := _qlVerb(q, i);
+    if (h2 != 0 && _qvon(h2).zu == 0) { _qBedienen(_qvon(h2)); }
+    i += 1;
+  }
+}
+
+// Verbindung aus dem Verteiler nehmen; die letzte nach QUICListenerClose raeumt
+// den Socket.
+fn _qlAustragen(q: QL, v: QV) {
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    if (_qlVerb(q, i) == v as int64) { poke64(q.verb + i * 8, 0); q.zahl := q.zahl - 1; }
+    i += 1;
+  }
+  _qlRaeumen(q);
+}
+
+fn _qlRaeumen(q: QL) {
+  if (q.zu == 0 || q.zahl > 0) { return; }
+  var sock: UDPSocket;
+  sock.fd := q.fd;
+  UDPSocketClose(sock);
+  free(q.verb, Q_VERB * 8);
+  SecureZero(q.tokenKey, 16); free(q.tokenKey, 16);
+  dispose q;
+}
+
 // ── Aufbau und Abbau ───────────────────────────────────────────────────────
 
 fn _qStreamAnlegen(v: QV, id: int64, dir: int64): int64 {
-  if (v.sN >= Q_STREAMS) { return 0 - 1; }
-  var s: QS := new QS();
+  var k: int64 := 0;
+  while (k < v.sN && _qStream(v, k).id >= 0) { k += 1; }
+  var s: QS;
+  if (k < v.sN) { s := _qStream(v, k); }
+  else {
+    if (v.sN >= Q_STREAMS) { return 0 - 1; }
+    s := new QS();
+    s.txBuf := _qNull(Q_PUFFER); s.txBest := _qNull(Q_PUFFER);
+    s.rxBuf := _qNull(Q_PUFFER); s.rxDa := _qNull(Q_PUFFER);
+    poke64(v.s0 + v.sN * 8, s as int64);
+    v.sN := v.sN + 1;
+  }
   s.id := id; s.dir := dir;
-  s.txBuf := _qNull(Q_PUFFER); s.txBest := _qNull(Q_PUFFER); s.txAck := 0; s.txLen := 0; s.txSent := 0;
+  s.txAck := 0; s.txLen := 0; s.txSent := 0;
   s.finSoll := 0; s.finWeg := 0; s.finBest := 0;
   s.maxData := _qSendeGrenze(v, id);
-  s.rxBuf := _qNull(Q_PUFFER); s.rxDa := _qNull(Q_PUFFER); s.rxGelesen := 0; s.rxEnde := 0;
+  s.rxGelesen := 0; s.rxEnde := 0;
   s.rxMax := Q_PUFFER; s.rxFinal := 0 - 1; s.reset := 0;
-  poke64(v.s0 + v.sN * 8, s as int64);
-  v.sN := v.sN + 1;
-  return v.sN - 1;
+  s.gemeldet := 0; s.abbruch := 0 - 1; s.abbruchBest := 0; s.frueh := 0;
+  return k;
+}
+
+// Platz freigeben, sobald beide Richtungen erledigt sind: gesendet samt FIN
+// bestaetigt (bzw. RESET_STREAM bestaetigt), gelesen bis zum Ende oder
+// abgebrochen. Fuer Streams der Gegenseite steigt damit MAX_STREAMS (4.6).
+fn _qStreamFrei(v: QV, k: int64) {
+  var s: QS := _qStream(v, k);
+  if (s.id < 0) { return; }
+  var gesendet: bool := s.dir == 2 || (s.finBest == 1 && s.txAck == s.txLen) || s.abbruchBest == 1;
+  var gelesen: bool := s.dir == 1 || s.reset == 1 || (s.rxFinal >= 0 && s.rxGelesen == s.rxFinal);
+  if (!gesendet || !gelesen) { return; }
+  // Ein nie abgeholter Stream der Gegenseite wartet auf QUICAcceptStream.
+  if ((s.id & 1) != v.rolle && s.gemeldet == 0) { return; }
+  var i: int64 := 0;
+  while (i < Q_GESENDET) {
+    var e: int64 := _qEintrag(v, i);
+    if (peek64(e) != 0 && peek64(e + 48) == k && (peek64(e + 24) == 2 || peek64(e + 24) == 8)) { _qLoesen(v, e); }
+    i += 1;
+  }
+  i := 0;
+  while (i < Q_PUFFER) { poke8(s.rxDa + i, 0); poke8(s.txBest + i, 0); i += 1; }
+  if ((s.id & 1) != v.rolle) {
+    if ((s.id & 2) != 0) { v.maxUniHier := v.maxUniHier + 1; v.maxUniNeu := 1; }
+    else { v.maxBidiHier := v.maxBidiHier + 1; v.maxBidiNeu := 1; }
+  }
+  s.id := 0 - 1; s.dir := 0;
+  s.txLen := 0; s.txSent := 0; s.finSoll := 0;
+}
+
+// MAX_STREAMS (19.11), bis zur Bestaetigung wiederholt.
+fn _qStreamGrenze(v: QV, uni: int64) {
+  var f: int64 := v.rahmen;
+  var wert: int64 := v.maxBidiHier;
+  if (uni == 1) { wert := v.maxUniHier; }
+  poke8(f, QUIC_FRAME_MAX_STREAMS_BIDI + uni);
+  var p: int64 := 1 + QUICWriteVarint(f, 1, wert);
+  var pn: int64 := _qSende(v, 2, f, p);
+  if (pn >= 0) { _qMerke(v, 2, pn, 7, uni, 0, 0, 0); }
+}
+
+// RESET_STREAM als Antwort auf STOP_SENDING (3.5), Endgroesse = Gesendetes.
+fn _qReset(v: QV, k: int64) {
+  var s: QS := _qStream(v, k);
+  var f: int64 := v.rahmen;
+  poke8(f, QUIC_FRAME_RESET_STREAM);
+  var p: int64 := 1 + QUICWriteVarint(f, 1, s.id);
+  p += QUICWriteVarint(f, p, s.abbruch);
+  p += QUICWriteVarint(f, p, s.txSent);
+  var pn: int64 := _qSende(v, 2, f, p);
+  if (pn >= 0) { _qMerke(v, 2, pn, 8, 0, 0, k, 0); }
+}
+
+// Erledigte Plaetze raeumen und neue Grenzen melden.
+fn _qStroeme(v: QV) {
+  if (v.tlsFertig == 0 || v.zu == 1) { return; }
+  var i: int64 := 0;
+  while (i < v.sN) { _qStreamFrei(v, i); i += 1; }
+  if (v.maxBidiNeu == 1) { v.maxBidiNeu := 0; _qStreamGrenze(v, 0); }
+  if (v.maxUniNeu == 1) { v.maxUniNeu := 0; _qStreamGrenze(v, 1); }
 }
 
 // Eigener Stream; dir 0 bidirektional, 1 unidirektional.
@@ -2260,7 +3116,15 @@ fn _qStreamNeu(v: QV, dir: int64): int64 {
   var max: int64 := v.maxStreamsPeer;
   var grenze: int64 := Q_EIGEN;
   if (dir == 1) { n := v.nUni; max := v.maxUniPeer; grenze := Q_EIGENUNI; }
-  if (n >= grenze || n >= max) { return 0 - 1; }
+  _qStroeme(v);
+  var offen: int64 := 0;
+  var i: int64 := 0;
+  while (i < v.sN) {
+    var s: QS := _qStream(v, i);
+    if (s.id >= 0 && (s.id & 1) == v.rolle && ((s.id >> 1) & 1) == dir) { offen += 1; }
+    i += 1;
+  }
+  if (offen >= grenze || n >= max) { return 0 - 1; }
   var k: int64 := _qStreamAnlegen(v, n * 4 + v.rolle + dir * 2, dir);
   if (k < 0) { return k; }
   if (dir == 1) { v.nUni := n + 1; } else { v.nBidi := n + 1; }
@@ -2280,12 +3144,17 @@ fn _qTpSchreiben(t: int64, id: int64, wert: int64): int64 {
 
 // rolle 0: Client, `odcid` = 0. rolle 1: Server, `odcid`/`olen` = DCID des
 // ersten Initial; `fd` ist der gebundene Socket.
-fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64): QV {
+// version: die des ersten Initial; wunsch: siehe QV.wunsch.
+fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: int64, fd: int64,
+         version: int64, wunsch: int64, orig: int64, origLen: int64): QV {
   var v: QV := new QV();
+  v.l := 0; v.abgeholt := 0;
+  v.version := version; v.erstVersion := version; v.wunsch := wunsch; v.nachVn := 0; v.vnVersion := 0;
+  v.viDa := 0; v.viPos := 0; v.altLesen := 0 as QSchluessel;
   v.rc := 0; v.zu := 0; v.bestaetigt := 0; v.tlsFertig := 0; v.dcidFest := 0;
   v.ip := ip; v.port := port;
   v.dcid := _qNull(20); v.dcidLen := 8; v.scid := _qNull(8); v.erstDcid := _qNull(20); v.erstLen := 8;
-  v.tp := _qNull(128); v.peerTp := _qNull(1024);
+  v.tp := _qNull(256); v.peerTp := _qNull(1024);
   v.e0 := _qEbeneNeu(); v.e1 := _qEbeneNeu(); v.e2 := _qEbeneNeu(); v.e3 := _qEbeneNeu();
   v.r0 := _qRaumNeu(); v.r1 := _qRaumNeu(); v.r2 := _qRaumNeu();
   v.phase := 0; v.rxPhase := 0; v.rxNaechste := 0 as QSchluessel; v.rxAlt := 0 as QSchluessel;
@@ -2296,23 +3165,27 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   v.maxUniPeer := 0; v.maxSdUniPeer := 0; v.maxSdLokalPeer := 0;
   v.rolle := rolle;
   v.validiert := 1 - rolle; v.rxByte := 0; v.txByte := 0; v.vonIp := ip; v.vonPort := port;
-  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.angenommen := 0;
+  v.altIp := ip; v.altPort := port; v.frageUm := 0; v.frageZahl := 0; v.frageArt := 0; v.frageKlein := 0; v.pfadCid := 0; v.nichtProbe := 0; v.dgGroesse := 0; v.nBidi := 0; v.nUni := 0; v.peerN := 0; v.uniN := 0; v.maxBidiHier := Q_PEER; v.maxUniHier := Q_PEER; v.maxBidiNeu := 0; v.maxUniNeu := 0;
   v.rxSumme := 0; v.rxGelesen := 0; v.rxMaxData := Q_MAXDATEN; v.fensterNeu := 0;
   v.zuletzt := NowMs();
   v.cwnd := Q_FENSTER0; v.imFlug := 0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := 0;
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0;
+  v.paceKredit := Q_FENSTER0; v.paceUm := v.zuletzt; v.gebremst := 0;
   v.ptoZahl := 0; v.ackExp := 3; v.maxAckMs := 25; v.voll := 0; v.letzteBest := 0; v.groesse := 0;
+  v.eigen := _qNull(Q_EIGENCID * Q_ECID); v.cidNaechste := 1; v.peerCidGrenze := 2; v.rxCid := 0;
   v.cids := _qNull(Q_CIDS * Q_CID + 8); v.dcidSeq := 0; v.cidWeg := 0; v.keinWandern := 0;
   v.frage := _qNull(8); v.pfadOk := 0; v.auffuellen := 0; v.idleMs := 30000; v.empfangenUm := v.zuletzt;
-  v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0;
+  v.peerCode := 0 - 1; v.tlsAlert := 0 - 1; v.fruehZustand := 0; v.inFrueh := 0; v.ecn := 0; v.tos := 0; v.rxEcn := 0; v.ceGesehen := 0;
+  if TARGET_OS == OS_LINUX { v.ecn := 1; }
   v.mAlt := 0; v.mStream := 0; v.mStreams := 0;
   v.token := 0; v.tokenLen := 0; v.retryScid := 0; v.retryLen := 0; v.retryDa := 0;
   v.paket := _qNull(2048); v.klar := _qNull(2048); v.rahmen := _qNull(2048); v.tlsAus := _qNull(Q_TLSAUS);
   v.tls := TlsNeu(cfg);
-  if (rolle == 0) { var sock: UDPSocket := UDPSocketNew(); v.fd := sock.fd; }
+  if (rolle == 0) { var sock: UDPSocket := UDPSocketNew(); v.fd := sock.fd; if (sock.fd >= 0) { _qEcnEin(sock.fd); } }
   else { v.fd := fd; }
   if (v.tls == 0 || v.fd < 0) { _qFehler(v, QUIC_CONN_ERR_NETZ); return v; }
   if (RandBytesExact(v.scid, 8) != 8) { _qFehler(v, QUIC_CONN_ERR_NETZ); return v; }
+  poke64(v.eigen, 1); _qKopie(v.eigen + 16, v.scid, 8);   // Nummer 0
   if (rolle == 0) {
     if (RandBytesExact(v.erstDcid, 8) != 8) { _qFehler(v, QUIC_CONN_ERR_NETZ); return v; }
     _qKopie(v.dcid, v.erstDcid, 8);
@@ -2325,10 +3198,21 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   var t: int64 := v.tp;
   var p: int64 := 0;
   if (rolle == 1) {                      // original_destination_connection_id
+    // Nach einem Retry (orig != 0) ist erstDcid dessen Quell-ID: sie geht als
+    // retry_source_connection_id hinaus, und die Adresse ist geprueft.
+    var o: int64 := v.erstDcid;
+    var ol: int64 := v.erstLen;
+    if (orig != 0) { o := orig; ol := origLen; v.validiert := 1; }
     p := QUICWriteVarint(t, 0, 0);
-    p += QUICWriteVarint(t, p, v.erstLen);
-    _qKopie(t + p, v.erstDcid, v.erstLen);
-    p += v.erstLen;
+    p += QUICWriteVarint(t, p, ol);
+    _qKopie(t + p, o, ol);
+    p += ol;
+    if (orig != 0) {
+      p += QUICWriteVarint(t, p, $10);
+      p += QUICWriteVarint(t, p, v.erstLen);
+      _qKopie(t + p, v.erstDcid, v.erstLen);
+      p += v.erstLen;
+    }
   }
   p += _qTpSchreiben(t + p, 1, v.idleMs);
   p += _qTpSchreiben(t + p, 3, 1452);
@@ -2338,18 +3222,28 @@ fn _qNeu(ip: int64, port: int64, cfg: int64, rolle: int64, odcid: int64, olen: i
   p += _qTpSchreiben(t + p, 7, Q_PUFFER);
   p += _qTpSchreiben(t + p, 8, Q_PEER);
   p += _qTpSchreiben(t + p, 9, Q_PEER);
+  p += _qTpSchreiben(t + p, $0E, Q_CIDS);
   p += QUICWriteVarint(t, p, $0F);
   p += QUICWriteVarint(t, p, 8);
   _qKopie(t + p, v.scid, 8);
-  v.tpLen := p + 8;
+  p += 8;
+  // version_information: gewaehlt, dann die angebotenen in Vorliebenfolge.
+  p += QUICWriteVarint(t, p, $11);
+  p += QUICWriteVarint(t, p, 12);
+  v.viPos := p;
+  _qSchreib32(t + p, version);
+  var erste: int64 := wunsch;
+  if (erste == 0) { erste := version; }
+  var andere: int64 := QUIC_VERSION_1;
+  if (erste == QUIC_VERSION_1) { andere := QUIC_VERSION_2; }
+  _qSchreib32(t + p + 4, erste);
+  _qSchreib32(t + p + 8, andere);
+  v.tpLen := p + 12;
   if (!TlsQuicEin(v.tls, v.tp, v.tpLen, v.peerTp, 1024)) { _qFehler(v, QUIC_CONN_ERR_TLS); return v; }
+  TlsQuicVersion(v.tls, version);
 
-  var c: QSchluessel := _qsNeu(0x1301);
-  var s: QSchluessel := _qsNeu(0x1301);
-  QUICDeriveInitial(v.erstDcid, v.erstLen, 1, c.geheim, c.key, c.iv, c.hp);
-  QUICDeriveInitial(v.erstDcid, v.erstLen, 0, s.geheim, s.key, s.iv, s.hp);
-  _qHpPlan(0x1301, c.hp, c.hpRk);
-  _qHpPlan(0x1301, s.hp, s.hpRk);
+  var c: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 1);
+  var s: QSchluessel := _qInitialSchluessel(version, v.erstDcid, v.erstLen, 0);
   v.e0.schreiben := c;
   v.e0.lesen := s;
   if (rolle == 1) { v.e0.schreiben := s; v.e0.lesen := c; }
@@ -2366,15 +3260,16 @@ fn _qFrei(v: QV) {
     i += 1;
   }
   _qEbeneFrei(v.e0); _qEbeneFrei(v.e1); _qEbeneFrei(v.e2); _qEbeneFrei(v.e3);
-  _qsFrei(v.rxNaechste); _qsFrei(v.rxAlt);
+  _qsFrei(v.rxNaechste); _qsFrei(v.rxAlt); _qsFrei(v.altLesen);
   QUICReplayFree(v.r0.replay); QUICReplayFree(v.r1.replay); QUICReplayFree(v.r2.replay);
   dispose v.r0; dispose v.r1; dispose v.r2;
   if (v.tls != 0) { TlsFrei(v.tls); }
-  if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
-  free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 20); free(v.tp, 128); free(v.peerTp, 1024);
+  if (v.l != 0) { _qlAustragen(v.l as QL, v); }
+  else if (v.fd >= 0) { var sock: UDPSocket; sock.fd := v.fd; UDPSocketClose(sock); }
+  free(v.dcid, 20); free(v.scid, 8); free(v.erstDcid, 20); free(v.tp, 256); free(v.peerTp, 1024);
   free(v.gesendet, Q_GESENDET * Q_EINTRAG); free(v.s0, Q_STREAMS * 8);
   if (v.token != 0) { free(v.token, 1024); }
-  free(v.cids, Q_CIDS * Q_CID + 8); free(v.frage, 8);
+  free(v.cids, Q_CIDS * Q_CID + 8); free(v.eigen, Q_EIGENCID * Q_ECID); free(v.frage, 8);
   if (v.retryScid != 0) { free(v.retryScid, 20); }
   free(v.paket, 2048); free(v.klar, 2048); free(v.rahmen, 2048); free(v.tlsAus, Q_TLSAUS);
   dispose v;
@@ -2398,6 +3293,10 @@ pub fn QUICConnect(host: int64, port: int64): QUICConn {
 fn _qWarteAufbau(v: QV, zeitMs: int64): QUICConn {
   var bis: int64 := NowMs() + zeitMs;
   while (v.zu == 0 && v.rc == 0 && v.bestaetigt == 0 && NowMs() < bis) { _qPumpe(v, 20); }
+  return _qErgebnis(v);
+}
+
+fn _qErgebnis(v: QV): QUICConn {
   var conn: QUICConn := _qLeer(v.rc);
   if (v.rc == 0 && v.bestaetigt == 0) { conn.rc := QUIC_CONN_ERR_ZEIT; _qSchliesse(v, QUIC_ERR_NO_ERROR); }
   conn.h := v as int64;               // bleibt fuer die Fehlerauskunft bestehen
@@ -2413,53 +3312,156 @@ fn _qCfgTaugt(cfg: int64): bool {
 // Name, ALPN (Pflicht) und Uhrzeit. QUICDisconnect auch nach einem Fehler rufen.
 pub fn QUICConnectTls(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
   if (!_qCfgTaugt(cfg)) { return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE); }
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1);
-  if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
-  return _qWarteAufbau(v, zeitMs);
+  return _qVerbinde(ip, port, cfg, QUIC_VERSION_1, QUIC_VERSION_1, zeitMs);
 }
 
-// Server: auf ip:port genau EINE Verbindung annehmen. cfg: std.net.tls_config
-// (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit. `zeitMs` begrenzt
-// Warten und Handschlag. h == 0: kein Initial (rc). QUICDisconnect auch nach
-// einem Fehler rufen; es schliesst den Socket.
-// shortcut: eine Verbindung je Socket, kein Retry, keine Versionsaushandlung,
-// kein 0-RTT -- fuer mehrere Clients braucht es einen Verteiler nach DCID.
-pub fn QUICAccept(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
+// Wie QUICConnectTls mit Versionswahl (RFC 9368, 9369): das erste Initial geht
+// in `erste` hinaus, `wunsch` steht vorn in der angebotenen Liste -- ein Server
+// darf im Handschlag dorthin wechseln. Lehnt er `erste` ab (Version
+// Negotiation), folgt ein neuer Versuch.
+pub fn QUICConnectVersion(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, zeitMs: int64): QUICConn {
+  if (!_qCfgTaugt(cfg)) { return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE); }
+  // erste darf unbekannt sein (die Aushandlung pruefen), wunsch nicht.
+  if (!_qVersionBekannt(wunsch) || erste <= 0 || erste > $FFFFFFFF) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
+  return _qVerbinde(ip, port, cfg, erste, wunsch, zeitMs);
+}
+
+fn _qVerbinde(ip: int64, port: int64, cfg: int64, erste: int64, wunsch: int64, zeitMs: int64): QUICConn {
+  var bis: int64 := NowMs() + zeitMs;
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, erste, wunsch, 0, 0);
+  if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
+  var conn: QUICConn := _qWarteAufbau(v, zeitMs);
+  if (v.vnVersion != 0) {
+    var w: int64 := v.vnVersion;
+    _qFrei(v);
+    v := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, w, wunsch, 0, 0);
+    v.nachVn := 1;
+    if (v.rc == 0) { _qTls(v); _qSpuelen(v); }
+    conn := _qWarteAufbau(v, bis - NowMs());
+  }
+  return conn;
+}
+
+// Version der Verbindung (QUIC_VERSION_1 oder _2), 0 ohne Verbindung.
+pub fn QUICVersion(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).version;
+}
+
+// Server: jede neue Verbindung erst per Retry die Adresse belegen lassen
+// (8.1.2), bevor Zustand entsteht. Der Token gilt 30 Sekunden und nur fuer
+// Adresse, Version und Retry-ID; innerhalb der Frist ist er wiederholbar.
+pub fn QUICListenerRetry(l: QUICListener, an: bool): bool {
+  if (l.h == 0) { return false; }
+  var q: QL := l.h as QL;
+  if (an && q.retry == 0 && RandBytesExact(q.tokenKey, 16) != 16) { return false; }
+  q.retry := 0;
+  if (an) { q.retry := 1; }
+  return true;
+}
+
+// Server: diese Version waehlen, wenn der Client sie anbietet (kompatible
+// Aushandlung). Gilt fuer Verbindungen, die danach entstehen.
+pub fn QUICListenerVersion(l: QUICListener, version: int64): bool {
+  if (l.h == 0 || !_qVersionBekannt(version)) { return false; }
+  (l.h as QL).version := version;
+  return true;
+}
+
+// Server-Socket fuer mehrere Verbindungen. h == 0: siehe rc.
+pub type QUICListener = struct {
+  h: int64;
+  rc: int64;
+};
+
+fn _qlLeer(rc: int64): QUICListener {
+  var l: QUICListener;
+  l.h := 0; l.rc := rc;
+  return l;
+}
+
+// cfg: std.net.tls_config (Rolle Server) mit Kette, ALPN (Pflicht) und Uhrzeit;
+// die Vorgabe muss so lange gelten wie der Socket.
+// 0-RTT nimmt der Server an, wenn cfg Ticketschluessel, TlsConfigFrueheDaten
+// UND TlsConfigWiederholungsschutz traegt (nur Version 1 stellt dann nutzbare
+// Sitzungen aus); siehe QUICStreamFrueh.
+pub fn QUICListen(ip: int64, port: int64, cfg: int64): QUICListener {
   if (cfg == 0 || TlsCfgRolle(cfg) != 1 || TlsCfgAlpnLen(cfg) <= 0 || !TlsCfgErlaubt13(cfg)) {
-    return _qLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
+    return _qlLeer(QUIC_CONN_ERR_KEIN_HANDSHAKE);
   }
   var sock: UDPSocket := UDPSocketNew();
-  if (sock.fd < 0) { return _qLeer(QUIC_CONN_ERR_NETZ); }
-  if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qLeer(QUIC_CONN_ERR_NETZ); }
-  var dg: int64 := alloc(2048);
-  var klar: int64 := alloc(2048);
+  if (sock.fd < 0) { return _qlLeer(QUIC_CONN_ERR_NETZ); }
+  if (UDPSocketBindTo(sock, ip, port) != 0) { UDPSocketClose(sock); return _qlLeer(QUIC_CONN_ERR_NETZ); }
+  var q: QL := new QL();
+  q.fd := sock.fd; q.cfg := cfg; q.verb := _qNull(Q_VERB * 8); q.zu := 0; q.zahl := 0; q.tos := 0; _qEcnEin(q.fd); q.version := 0; q.retry := 0; q.tokenKey := _qNull(16);
+  var l: QUICListener := _qlLeer(0);
+  l.h := q as int64;
+  return l;
+}
+
+// Die naechste Verbindung mit abgeschlossenem (oder gescheitertem) Handschlag.
+// einzeln: nach Ablauf auch eine halb aufgebaute herausgeben (QUICAccept).
+fn _qlHole(q: QL, zeitMs: int64, einzeln: bool): QUICConn {
   var bis: int64 := NowMs() + zeitMs;
-  while (NowMs() < bis) {
-    if (SocketCanRead(sock.fd, 20) <= 0) { continue; }
-    var von: int64 := 0;
-    var vport: int64 := 0;
-    var n: int64 := UDPSocketRecv(sock, dg, 2048, @von, @vport);
-    // Nur ein Initial der Version 1 in voller Groesse mit DCID ab 8 Byte.
-    if (n < Q_DATAGRAMM || (peek8(dg) & $F0) != $C0) { continue; }
-    if (peek8(dg + 1) != 0 || peek8(dg + 2) != 0 || peek8(dg + 3) != 0 || peek8(dg + 4) != 1) { continue; }
-    var olen: int64 := peek8(dg + 5) & 255;
-    if (olen < 8 || olen > 20) { continue; }
-    var v: QV := _qNeu(von, vport, cfg, 1, dg + 6, olen, sock.fd);
-    if (v.rc == 0) { _qDatagramm(v, dg, n, von, vport, klar); }
-    // Liess sich nichts oeffnen, war es Muell: weiter warten.
-    if (v.rc == 0 && v.r0.groesste < 0 && (v.e0.lesen as int64) != 0) {
-      v.fd := 0 - 1;
-      _qFrei(v);
-      continue;
+  while (true) {
+    var ende: bool := NowMs() >= bis;
+    var i: int64 := 0;
+    while (i < Q_VERB) {
+      var h: int64 := _qlVerb(q, i);
+      if (h != 0 && _qvon(h).abgeholt == 0) {
+        var v: QV := _qvon(h);
+        if (v.bestaetigt == 1 || v.rc != 0 || v.zu == 1 || (ende && einzeln)) {
+          v.abgeholt := 1;
+          return _qErgebnis(v);
+        }
+      }
+      i += 1;
     }
-    free(dg, 2048); free(klar, 2048);
-    if (v.rc == 0) { _qSpuelen(v); }
-    var rest: int64 := bis - NowMs();
-    return _qWarteAufbau(v, rest);
+    if (ende) { break; }
+    _qlPumpe(q, 20);
   }
-  free(dg, 2048); free(klar, 2048);
-  UDPSocketClose(sock);
   return _qLeer(QUIC_CONN_ERR_ZEIT);
+}
+
+// Wartet hoechstens zeitMs. QUICDisconnect auch nach einem Fehler rufen. Jeder
+// Aufruf an einer Verbindung des Sockets bedient auch die uebrigen.
+pub fn QUICListenerAccept(l: QUICListener, zeitMs: int64): QUICConn {
+  if (l.h == 0) { return _qLeer(QUIC_CONN_ERR_NETZ); }
+  return _qlHole(l.h as QL, zeitMs, false);
+}
+
+// Nimmt nichts Neues mehr an und verwirft, was niemand abgeholt hat. Der Socket
+// bleibt, bis die letzte herausgegebene Verbindung getrennt ist.
+pub fn QUICListenerClose(ref l: QUICListener) {
+  if (l.h == 0) { return; }
+  var q: QL := l.h as QL;
+  l.h := 0;
+  var i: int64 := 0;
+  while (i < Q_VERB) {
+    var h: int64 := _qlVerb(q, i);
+    if (h != 0 && _qvon(h).abgeholt == 0) {
+      var v: QV := _qvon(h);
+      _qSchliesse(v, QUIC_ERR_CONNECTION_REFUSED);
+      v.l := 0; v.fd := 0 - 1;
+      _qFrei(v);
+      poke64(q.verb + i * 8, 0);
+      q.zahl := q.zahl - 1;
+    }
+    i += 1;
+  }
+  q.zu := 1;
+  _qlRaeumen(q);
+}
+
+// Server: auf ip:port genau EINE Verbindung annehmen. `zeitMs` begrenzt Warten
+// und Handschlag. h == 0: kein Initial (rc). QUICDisconnect auch nach einem
+// Fehler rufen; es schliesst den Socket.
+pub fn QUICAccept(ip: int64, port: int64, cfg: int64, zeitMs: int64): QUICConn {
+  var l: QUICListener := QUICListen(ip, port, cfg);
+  if (l.h == 0) { return _qLeer(l.rc); }
+  var conn: QUICConn := _qlHole(l.h as QL, zeitMs, true);
+  QUICListenerClose(l);
+  return conn;
 }
 
 // Sitzung fuer eine spaetere Verbindung: Ticket, PSK und die gemerkten Grenzen
@@ -2469,13 +3471,16 @@ pub fn QUICSitzungExport(conn: QUICConn, out: int64, cap: int64): int64 {
   if (conn.h == 0) { return 0; }
   var v: QV := _qvon(conn.h);
   if (v.tls == 0 || TlsTicketDa(v.tls) == 0 || cap < 400) { return 0; }
+  // QUICConnectFrueh setzt in Version 1 an; ein Ticket gilt nur in seiner
+  // Version (RFC 9369 6).
+  if (v.version != QUIC_VERSION_1) { return 0; }
   var tl: int64 := TlsTicketRoh(v.tls, out + 80, 128);
   var hl: int64 := TlsTicketPsk(v.tls, out + 208, 48);
   if (tl == 0 || hl == 0) { return 0; }
   poke64(out, tl); poke64(out + 8, hl); poke64(out + 16, TlsTicketSuite(v.tls));
   poke64(out + 24, TlsTicketAgeAdd(v.tls)); poke64(out + 32, TlsTicketZeit(v.tls));
   poke64(out + 40, TlsTicketFruehMax(v.tls));
-  poke64(out + 48, v.maxDataPeer); poke64(out + 56, v.maxStreamDataPeer); poke64(out + 64, v.maxStreamsPeer);
+  poke64(out + 48, v.mAlt); poke64(out + 56, v.mStream); poke64(out + 64, v.mStreams);
   poke64(out + 72, 1);                 // Fassung
   return 256;
 }
@@ -2491,7 +3496,7 @@ pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitz
   }
   if (len < 0 || len > Q_PUFFER) { return _qLeer(QUIC_CONN_ERR_NICHT_UNTERSTUETZT); }
   TlsConfigFrueheDaten(cfg, Q_MAXDATEN);
-  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1);
+  var v: QV := _qNeu(ip, port, cfg, 0, 0, 0, 0 - 1, QUIC_VERSION_1, QUIC_VERSION_1, 0, 0);
   if (v.rc != 0) { return _qWarteAufbau(v, 0); }
   if (!TlsTicketEinsetzen(v.tls, sitzung + 80, peek64(sitzung), sitzung + 208, peek64(sitzung + 8),
                           peek64(sitzung + 16), peek64(sitzung + 24), peek64(sitzung + 32))) {
@@ -2521,7 +3526,15 @@ pub fn QUICConnectFrueh(ip: int64, port: int64, cfg: int64, sitzung: int64, sitz
   return conn;
 }
 
-// 0 nicht angeboten, 2 angenommen, 3 abgelehnt.
+// Server: kamen Daten dieses Streams in 0-RTT? Solche Daten kann ein Angreifer
+// wiederholt haben (RFC 9001 9.2) -- nicht wiederholbare Anfragen ablehnen.
+pub fn QUICStreamFrueh(stream: QUICStream): bool {
+  if (stream.state == 0) { return false; }
+  var s: QS := _qStream(_qvon(stream.h), stream.index);
+  return s.id == stream.streamId && s.frueh == 1;
+}
+
+// 0 nicht angeboten, 2 angenommen, 3 abgelehnt (Server: 0 auch bei Ablehnung).
 pub fn QUICFruehZustand(conn: QUICConn): int64 {
   if (conn.h == 0) { return 0; }
   return _qvon(conn.h).fruehZustand;
@@ -2546,7 +3559,7 @@ fn _qStreamGriff(conn: QUICConn, si: int64): QUICStream {
   return stream;
 }
 
-// Neuer bidirektionaler Stream (hoechstens 8 eigene je Verbindung).
+// Neuer bidirektionaler Stream (hoechstens 8 eigene gleichzeitig).
 // state == 0: abgewiesen.
 pub fn QUICOpenStream(ref conn: QUICConn): QUICStream {
   if (conn.connected == 0) { return _qStreamLeer(); }
@@ -2564,18 +3577,25 @@ pub fn QUICOpenUniStream(ref conn: QUICConn): QUICStream {
 }
 
 // Naechster von der Gegenseite geoeffneter Stream (streamId & 2: nur Lesen).
-// Wartet hoechstens `ms`; state == 0: keiner da.
-// shortcut: je Richtung hoechstens 4 ueber die Lebensdauer (kein MAX_STREAMS);
-// wer HTTP/3-Anfragestroeme will, muss Plaetze freigeben und MAX_STREAMS senden.
+// Wartet hoechstens `ms`; state == 0: keiner da. Gleichzeitig offen sind je
+// Richtung hoechstens 4; fertig gelesene und beantwortete Streams geben ihren
+// Platz frei (MAX_STREAMS).
 pub fn QUICAcceptStream(conn: QUICConn, ms: int64): QUICStream {
   if (conn.connected == 0) { return _qStreamLeer(); }
   var v: QV := _qvon(conn.h);
   var bis: int64 := NowMs() + ms;
   while (true) {
-    while (v.angenommen < v.sN) {
-      var k: int64 := v.angenommen;
-      v.angenommen := k + 1;
-      if ((_qStream(v, k).id & 1) != v.rolle) { return _qStreamGriff(conn, k); }
+    var k: int64 := 0 - 1;
+    var i: int64 := 0;
+    while (i < v.sN) {
+      var s: QS := _qStream(v, i);
+      if (s.id >= 0 && s.gemeldet == 0 && (s.id & 1) != v.rolle
+          && (k < 0 || s.id < _qStream(v, k).id)) { k := i; }
+      i += 1;
+    }
+    if (k >= 0) {
+      _qStream(v, k).gemeldet := 1;
+      return _qStreamGriff(conn, k);
     }
     if (v.zu == 1 || NowMs() >= bis) { break; }
     _qPumpe(v, 10);
@@ -2585,7 +3605,7 @@ pub fn QUICAcceptStream(conn: QUICConn, ms: int64): QUICStream {
 
 // Griff auf Stream 0 einer mit QUICConnectFrueh aufgebauten Verbindung.
 pub fn QUICFruehStream(conn: QUICConn): QUICStream {
-  if (conn.connected == 0 || _qvon(conn.h).sN < 1) { return _qStreamLeer(); }
+  if (conn.connected == 0 || _qvon(conn.h).sN < 1 || _qStream(_qvon(conn.h), 0).id != 0) { return _qStreamLeer(); }
   return _qStreamGriff(conn, 0);
 }
 
@@ -2595,11 +3615,11 @@ pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
   if (stream.state == 0) { return 0 - 1; }
   var v: QV := _qvon(stream.h);
   var s: QS := _qStream(v, stream.index);
-  if (s.finSoll == 1 || s.dir == 2) { return 0 - 1; }
+  if (s.id != stream.streamId || s.finSoll == 1 || s.dir == 2 || s.abbruch >= 0) { return 0 - 1; }
   var pos: int64 := 0;
   var bis: int64 := NowMs() + v.idleMs;
   while (pos < len) {
-    if (v.zu == 1 || NowMs() > bis) { return 0 - 1; }
+    if (v.zu == 1 || NowMs() > bis || s.id != stream.streamId || s.abbruch >= 0) { return 0 - 1; }
     var n: int64 := Q_PUFFER - (s.txLen - s.txAck);
     if (n > len - pos) { n := len - pos; }
     if (n > 0) { _qPuffern(v, stream.index, data + pos, n); pos += n; _qSpuelen(v); }
@@ -2608,7 +3628,7 @@ pub fn QUICStreamWrite(ref stream: QUICStream, data: int64, len: int64): int64 {
   _qPumpe(v, 0);
   // Wie ohne Staukontrolle: bei Rueckkehr ist alles auf dem Draht, was die
   // Flusskontrolle erlaubt -- sonst verwirft ein sofortiges Disconnect den Rest.
-  while (s.txSent < s.txLen && v.voll == 1 && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
+  while (s.id == stream.streamId && s.txSent < s.txLen && (v.voll == 1 || v.gebremst == 1) && v.zu == 0 && NowMs() < bis) { _qPumpe(v, 10); }
   return len;
 }
 
@@ -2619,9 +3639,12 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
   if (stream.state == 0) { return 0 - 1; }
   var v: QV := _qvon(stream.h);
   var s: QS := _qStream(v, stream.index);
+  // Platz schon neu belegt oder frei: der Stream war zu Ende gelesen.
+  if (s.id != stream.streamId) { return 0 - 2; }
   if (s.dir == 1) { return 0 - 1; }
   var runde: int64 := 0;
   while (runde < 2) {
+    if (s.id != stream.streamId) { return 0 - 2; }
     var n: int64 := 0;
     while (n < bufsize && peek8(s.rxDa + ((s.rxGelesen + n) & (Q_PUFFER - 1))) != 0 && s.rxGelesen + n < s.rxEnde) {
       poke8(buf + n, peek8(s.rxBuf + ((s.rxGelesen + n) & (Q_PUFFER - 1))));
@@ -2631,6 +3654,7 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
     if (n > 0) {
       s.rxGelesen := s.rxGelesen + n;
       v.rxGelesen := v.rxGelesen + n;
+      if (s.rxGelesen == s.rxFinal) { _qStroeme(v); }
       if (s.rxMax - s.rxGelesen < Q_PUFFER / 2 || v.rxMaxData - v.rxGelesen < Q_MAXDATEN / 2) {
         v.fensterNeu := 1;
         _qSpuelen(v);
@@ -2650,7 +3674,7 @@ pub fn QUICStreamRead(stream: QUICStream, buf: int64, bufsize: int64): int64 {
 pub fn QUICCloseStream(stream: QUICStream) {
   if (stream.state == 0) { return; }
   var v: QV := _qvon(stream.h);
-  if (_qStream(v, stream.index).dir == 2) { return; }
+  if (_qStream(v, stream.index).id != stream.streamId || _qStream(v, stream.index).dir == 2) { return; }
   _qStream(v, stream.index).finSoll := 1;
   _qSpuelen(v);
 }
@@ -2667,7 +3691,9 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
   var sock: UDPSocket := UDPSocketNew();
   if (sock.fd < 0) { return false; }
   var alt: int64 := v.fd;
+  var altSeq: int64 := v.dcidSeq;
   v.fd := sock.fd;
+  _qEcnEin(sock.fd); v.tos := 0;
   if (!_qCidWechseln(v)) {
     v.fd := alt;
     UDPSocketClose(sock);
@@ -2676,6 +3702,7 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
   v.pfadOk := 0;
   var bis: int64 := NowMs() + zeitMs;
   var wieder: int64 := 0;
+  var proben: int64 := 0;
   while (v.pfadOk == 0 && v.zu == 0 && NowMs() < bis) {
     if (NowMs() >= wieder) {
       // Jede Probe mit neuen Daten (8.2.1).
@@ -2684,7 +3711,16 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
       poke8(f, QUIC_FRAME_PATH_CHALLENGE);
       _qKopie(f + 1, v.frage, 8);
       v.auffuellen := 1;
-      _qSende(v, 2, f, 9);
+      // Erst nur pruefen (9.1), ohne ACK. Bleibt die Antwort aus, mit PING
+      // wandern: manche Gegenstellen (aioquic) antworten erst auf ein nicht
+      // pruefendes Paket.
+      var ack: int64 := v.r2.ackOffen;
+      var fl: int64 := 9;
+      if (proben == 0) { v.r2.ackOffen := 0; }
+      else { poke8(f + 9, QUIC_FRAME_PING); fl := 10; }
+      _qSende(v, 2, f, fl);
+      if (proben == 0) { v.r2.ackOffen := ack; }
+      proben += 1;
       wieder := NowMs() + _qPtoBasis(v);
     }
     _qPumpe(v, 10);
@@ -2694,14 +3730,28 @@ pub fn QUICMigrate(conn: QUICConn, zeitMs: int64): bool {
     tot.fd := v.fd;
     v.fd := alt;
     UDPSocketClose(tot);
+    _qRetire(v, altSeq);
     return false;
   }
   tot.fd := alt;
   UDPSocketClose(tot);
+  _qRetire(v, altSeq);
   // Neuer Pfad: Fenster und Laufzeit von vorn (9.4).
   v.cwnd := Q_FENSTER0; v.ssthresh := $7FFFFFFFFFFF; v.erholungAb := NowMs();
   v.srtt := 0; v.rttvar := 0; v.minRtt := 0; v.letzteRtt := 0; v.ptoZahl := 0;
+  if TARGET_OS == OS_LINUX { v.ecn := 1; }
   return true;
+}
+
+// ECN (RFC 9000 13.4): 0 aufgegeben, 1 in Pruefung, 2 belegt.
+pub fn QUICEcn(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).ecn;
+}
+// Von der Gegenseite gemeldete CE-Marken auf unseren Paketen.
+pub fn QUICEcnCe(conn: QUICConn): int64 {
+  if (conn.h == 0) { return 0; }
+  return _qvon(conn.h).ceGesehen;
 }
 
 // Staufenster und unbestaetigte Byte (RFC 9002), 0 ohne Verbindung.
@@ -2778,7 +3828,7 @@ pub fn QUICFehlerText(rc: int64): pchar {
   if (rc == QUIC_CONN_ERR_TLS) { return "QUIC: TLS-Handschlag gescheitert"c; }
   if (rc == QUIC_CONN_ERR_PROTOKOLL) { return "QUIC: Protokollfehler der Gegenseite"c; }
   if (rc == QUIC_CONN_ERR_GEGENSTELLE) { return "QUIC: von der Gegenseite geschlossen"c; }
-  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (Retry mit 0-RTT, Versionsaushandlung)"c; }
+  if (rc == QUIC_CONN_ERR_NICHT_UNTERSTUETZT) { return "QUIC: verlangt Nicht-Umgesetztes (keine gemeinsame Version)"c; }
   if (rc == QUIC_CONN_ERR_NETZ) { return "QUIC: Socket oder Zufallsquelle"c; }
   return "QUIC: unbekannter Fehlerwert"c;
 }

@@ -14,12 +14,12 @@
 // (a*b + 2^(q-1)) >> q. Abschneiden erzeugt einen Gleichanteil von -1/2 LSB je
 // Multiplikation; wer es trotzdem will, nimmt FixMulTruncQ.
 //
-// Bis auf FixFromF64/FixToF64 rechnet nichts in Gleitkomma.
+// Nichts rechnet in Gleitkomma: FixFromF64/FixToF64 arbeiten ganzzahlig auf dem
+// IEEE-Bitmuster und laufen deshalb auch auf Zielen ohne FP-Backend (#4026).
 //
-// arm-cm4 und xtensa (int64 = 32 Bit): die festen Formate Q15/Q31/Q16.16
-// rechnen dort richtig, FixToInt ebenso auf arm-cm4 (xtensa lehnt es ab, weil
-// es panic nicht kennt, #1339). Freie Skala, FixToStr und FixFromF64/FixToF64
-// brechen auf beiden beim Uebersetzen ab, statt zu rechnen.
+// arm-cm4 und xtensa (int64 = Registerpaar, #4026) rechnen alles wie x86-64.
+// Sie haben keinen Allokator: statt FixToStr dort FixToStrIn mit eigenem
+// Puffer.
 
 @description("Binary fixed point (Q15, Q31, Q16.16, free Q) with rounding, saturation and 128 bit intermediates")
 @author("Andreas Röne")
@@ -45,35 +45,72 @@ fn _ult(a: int64, b: int64): bool {
   return (a ^ sb) < (b ^ sb);
 }
 
-// Drei 128-Bit-Kratzbereiche fuer die Division, einmal belegt.
-var _fxBuf: int64 := 0;
+// Bitmuster eines f64 und zurueck (dieselbe Lage wie std.fma.F64Bits, dort mit
+// Heap-Puffer; hier ohne, fuer Ziele ohne Allokator).
+fn _bits(x: f64): int64 {
+  var t: int64 := 0;
+  pokef64((@t) as int64, x);
+  return t;
+}
 
-fn _buf(): int64 {
-  if (_fxBuf == 0) { _fxBuf := alloc(48); }
-  return _fxBuf;
+fn _ausBits(b: int64): f64 {
+  var t: int64 := b;
+  return peekf64((@t) as int64);
 }
 
 // ── Konversion ───────────────────────────────────────────────────────────────
 
+// x * 2^q zur naechsten Stufe, die Haelfte nach +unendlich (bei negativen
+// Werten also zur Null), gesaettigt. Die Multiplikation mit 2^q ist nur eine
+// Verschiebung des Exponenten und damit exakt.
 pub fn FixFromF64(x: f64, q: int64): int64 {
   _pruefQ(q);
-  var eins: int64 := 1 << q;
-  var t: f64 := x * (eins as f64);
-  if (t != t) { panic("std.fixed: FixFromF64(NaN)"c); }
-  var grenze: f64 := 9223372036854775807.0;
-  if (t >= grenze) { return SatI64Max(); }
-  if (t <= 0.0 - grenze) { return SatI64Min(); }
-  var i: int64 := t as int64;
-  var rest: f64 := t - (i as f64);
-  if (rest >= 0.5) { return i + 1; }
-  if (rest < 0.0 - 0.5) { return i - 1; }
+  var b: int64 := _bits(x);
+  var ex: int64 := (b >> 52) & 2047;
+  var m: int64 := b & 4503599627370495;
+  if (ex == 2047 && m != 0) { panic("std.fixed: FixFromF64(NaN)"c); }
+  var e: int64 := ex - 1023 + q;                 // Exponent von x * 2^q
+  if (ex == 0 || e < 0 - 1) { return 0; }        // Betrag unter 1/2
+  if (e >= 63) {
+    if (b < 0) { return SatI64Min(); }
+    return SatI64Max();
+  }
+  m := m | (1 << 52);
+  var i: int64 := 0;
+  if (e >= 52) { i := m << (e - 52); }
+  else {
+    var sh: int64 := 52 - e;                     // 1..53
+    i := m >> sh;
+    var rest: int64 := m & ((1 << sh) - 1);
+    var halb: int64 := 1 << (sh - 1);
+    if (rest > halb || (rest == halb && b >= 0)) { i := i + 1; }
+  }
+  if (b < 0) { return 0 - i; }
   return i;
 }
 
+// v / 2^q als f64, gerundet zur naechsten geraden Stufe wie `v as f64`.
 pub fn FixToF64(v: int64, q: int64): f64 {
   _pruefQ(q);
-  var eins: int64 := 1 << q;
-  return (v as f64) / (eins as f64);
+  if (v == 0) { return _ausBits(0); }
+  var mag: int64 := v;
+  if (v < 0) { mag := 0 - v; }                   // INT64_MIN: vorzeichenlos 2^63
+  var p: int64 := 63;
+  while (p > 0 && (_shru(mag, p) & 1) == 0) { p := p - 1; }
+  var m: int64 := 0;
+  if (p > 52) {
+    var sh: int64 := p - 52;
+    m := _shru(mag, sh);
+    var rest: int64 := mag & ((1 << sh) - 1);
+    var halb: int64 := 1 << (sh - 1);
+    if (rest > halb || (rest == halb && (m & 1) != 0)) { m := m + 1; }
+    if (m == (1 << 53)) { m := m >> 1; p := p + 1; }
+  } else {
+    m := mag << (52 - p);
+  }
+  var bits: int64 := ((p - q + 1023) << 52) | (m & 4503599627370495);
+  if (v < 0) { bits := bits | (1 << 63); }
+  return _ausBits(bits);
 }
 
 pub fn FixFromInt(n: int64, q: int64): int64 {
@@ -136,19 +173,29 @@ pub fn FixDivQ(a: int64, b: int64, q: int64): int64 {
   var ub: int64 := b;
   if (a < 0) { ua := 0 - a; neg := true; }   // INT64_MIN bleibt: vorzeichenlos 2^63
   if (b < 0) { ub := 0 - b; neg := !neg; }
-  var num: int64 := _buf();
-  var den: int64 := num + 16;
-  var quo: int64 := num + 32;
+  // (hi:lo) = (ua << q) + ub/2, dann 128/64 ohne Vorzeichen: Schiebe- und
+  // Abziehverfahren, ohne Puffer (kein Allokator auf arm-cm4/xtensa, #4026).
   var hi: int64 := 0;
   if (q > 0) { hi := _shru(ua, 64 - q); }
   var lo: int64 := ua << q;
   var nl: int64 := lo + _shru(ub, 1);
   if (_ult(nl, lo)) { hi := hi + 1; }
-  I128Set(num, hi, nl);
-  I128Set(den, 0, ub);
-  I128DivRemU(num, den, quo, 0);
-  var w: int64 := I128Lo(quo);
-  if (I128Hi(quo) != 0 || w < 0) {
+  var w: int64 := 0 - 1;                         // Quotient >= 2^64: saettigen
+  if (_ult(hi, ub)) {
+    var r: int64 := hi;
+    w := 0;
+    var i: int64 := 63;
+    while (i >= 0) {
+      var ueber: bool := r < 0;                  // Bit 64 nach dem Schieben
+      r := (r << 1) | ((nl >> i) & 1);      // nicht _shru: i = 0
+      if (ueber || !_ult(r, ub)) {
+        r := r - ub;
+        w := w | (1 << i);
+      }
+      i := i - 1;
+    }
+  }
+  if (w < 0) {
     if (neg) { return SatI64Min(); }
     return SatI64Max();
   }
@@ -192,9 +239,8 @@ pub fn FixSqrtQ(v: int64, q: int64): int64 {
 // Die Operanden werden auf das Format geklemmt.
 //
 // Diese Funktionen rechnen nur mit Zwischenwerten, die in ein 32-Bit-Wort
-// passen (#3831): arm-cm4 und xtensa halten int64 als EIN solches Wort, ein
-// 62-Bit-Produkt oder eine uebergelaufene Summe waere dort still falsch. Alles
-// andere dieser Einheit (freie Skala, FixToStr, f64) braucht 64 Bit.
+// passen (#3831). Seit #4026 haben alle Ziele 64 Bit; die Form bleibt, weil
+// sie ohne 64-Bit-Multiplikation auskommt.
 
 // Die Pruefung steht VOR der Rechnung, die Summe selbst laeuft nie ueber.
 fn _addI32(a: int64, b: int64): int64 {
@@ -266,9 +312,14 @@ pub fn FixSatMulQ16_16(a: int64, b: int64): int64 { return FixQ16_16Mul(a, b); }
 // Dezimaldarstellung mit `stellen` Nachkommastellen, die Haelfte weg von der
 // Null. Der Aufrufer gibt den Puffer mit free(p, stellen + 40) zurueck.
 pub fn FixToStr(v: int64, q: int64, stellen: int64): pchar {
+  if (stellen < 0) { panic("std.fixed: FixToStr mit negativer Stellenzahl"c); }
+  return FixToStrIn(alloc(stellen + 40), v, q, stellen);
+}
+
+// Dasselbe in den Puffer `out` des Aufrufers (mindestens stellen + 40 Byte).
+pub fn FixToStrIn(out: int64, v: int64, q: int64, stellen: int64): pchar {
   _pruefQ(q);
   if (stellen < 0) { panic("std.fixed: FixToStr mit negativer Stellenzahl"c); }
-  var out: int64 := alloc(stellen + 40);
   var mag: int64 := v;
   if (v < 0) { mag := 0 - v; }               // INT64_MIN: vorzeichenlos 2^63
   var ganz: int64 := mag;

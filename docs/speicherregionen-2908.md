@@ -2,7 +2,7 @@
 
 Status: **Entwurf mit Teilumsetzung, Fachprüfung offen.** Regelquelle der
 Dokumentation ist KTD 0.2 (Arbeitsentwurf, keine Norm). Stand der Umsetzung:
-#2908 und #3879; Ziele x86-64, arm64, riscv64, lyxos und wasm32.
+#2908, #3879 und #4021; Ziele x86-64, arm64, riscv64, lyxos, wasm32, arm-cm und xtensa.
 
 Dieses Dokument beschreibt, was der Compiler heute tut, und begründet die
 Entscheidungen aus Abschnitt 6 des Issues. Was nicht gebaut ist, steht in
@@ -61,7 +61,7 @@ Aufruf: `lyxc --speicherprofil=DATEI ...`. Eine Textdatei, eine Anweisung je
 Zeile, `#` beginnt einen Kommentar:
 
 ```
-region NAME size=BYTES [rw|ro]
+region NAME size=BYTES [base=ADRESSE] [rw|ro]
 fault flag|hard
 handler=NAME
 ```
@@ -83,10 +83,23 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 |---|---|
 | `region` ohne Zielprofil | `region: ohne Zielprofil mit Speicherregionen` |
 | Region nicht im Profil | `region: unbekannte Region im Zielprofil` |
-| Region `ro` | `region: die Region ist schreibgeschuetzt (ro)` |
-| Typ kein Ganzzahltyp, `bool`, `f64`, `f32`; auch Array | `region: nur ganzzahlige Typen, bool, f64 und f32` |
+| Zuweisung an eine Variable in einer `ro`-Region | `region: die Region ist schreibgeschuetzt (ro), Zuweisung abgewiesen` |
+| `ro`-Variable ohne konstanten Anfangswert | `region: eine Variable in einer ro-Region braucht einen konstanten Anfangswert` |
+| `@redundant` in einer `ro`-Region | `region: @redundant in einer ro-Region geht nicht` |
+| `ro`-Variable bei `--shared`, `--emit=obj`, macOS, Windows, Kernel | `region: Variablen in ro-Regionen brauchen ein Linux-Programm` |
+| `move` in eine `ro`-Region | `move: die Region des Ziels ist schreibgeschuetzt (ro)` |
+| Typ weder Ganzzahltyp, `bool`, `f64`, `f32` noch festes Array oder Struct (Klasse, dynamisches Array, Map) | `region: nur ganzzahlige Typen, bool, f64, f32, feste Arrays und Structs` |
+| Aggregat in einer `ro`-Region | `region: eine ro-Region nimmt nur Skalare auf` |
+| Zuweisung an ein Aggregat als Ganzes | `region: ein Aggregat in einer Region wird nur feld- oder elementweise beschrieben` |
+| Aggregat mit `@redundant` | `region: @redundant ist fuer Aggregate nicht umgesetzt` |
+| `[N][M]T` oder Array aus Structs mit Startwert | `... keinen Anfangswert` |
+| Struct mit Laufzeit-Startwert | `... Anfangswert` |
+| `move` in ein Aggregat | `move: das Ziel muss ein einzelner Wert sein, kein Aggregat` |
 | Region voll | `region: kein Platz mehr in der Region` |
-| `region` an lokaler Variable | `region: nur an Modulvariablen zulaessig` |
+| `region` an lokaler Variable einer Funktion, die ein zweites Mal betreten werden kann | `... die Funktion kann ein zweites Mal betreten werden` |
+| lokale Variable mit `region`: Name anderswo in der Datei benutzt oder vergeben | `... der Name muss in der Datei frei sein` |
+| lokale Variable mit `region` ohne Anfangswert oder als Aggregat | `... braucht einen Anfangswert`, `... nur einzelne Werte` |
+| `region` an lokaler Variable einer Methode oder verschachtelten Funktion | `region: nur an Modulvariablen zulaessig` |
 | `move` in Ausdruck, match, try, repeat oder Abschluss | `move: nur als Anweisung in einem Block` |
 | Schleife zwischen Deklaration der Quelle und `move` | `move: in einer Schleife` |
 | Quelle in einer Schleife ohne Anfangswert deklariert | `... braucht dort einen Anfangswert` |
@@ -96,16 +109,19 @@ Alle Prüfungen laufen in sema (`_srPruefen`) und damit vor dem Codegen.
 | Typen verschieden oder nicht angegeben | `move: Quelle und Ziel brauchen denselben ausdruecklich angegebenen skalaren Typ` |
 | `@q` auf die Quelle | `move: die Quelle wird mit @ angesprochen` |
 | Quelle nach dem move oder in `defer`/Abschluss genannt | `move: die Quelle ist nach dem move ungueltig (moved-out)` |
-| anderes Ziel (arm-cm, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
-| `@redundant` in einer Region auf lyxos, wasm32 | `@redundant ist auf diesem Ziel nicht umgesetzt` |
-| `@redundant` ohne Region auf den IR-Zielen | `globale @redundant ist ... nicht umgesetzt` |
-| `--tmr-sweep=schleife` mit `@redundant` in einer Region, arm64 und riscv64 | `--tmr-sweep=schleife prueft auf diesem Ziel keine @redundant-Modulvariablen` |
-| mehr als 64 `@redundant`-Variablen in Regionen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen` |
+| anderes Ziel (macOS, Windows-ARM64 und weitere) | `region und move sind auf diesem Ziel nicht umgesetzt` |
+| mehr als 64 `@redundant`-Variablen in Regionen und auf Modulebene zusammen, arm64 und riscv64 | `zu viele @redundant-Variablen in Regionen und auf Modulebene` |
 
-Platzbedarf je Variable: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
+Platzbedarf je Skalar: 8 Byte; mit `@redundant` 8200 Byte (Zelle A plus zwei
 Zellen im Abstand `CG_TMR_STRIDE` = 4096). Die Zahl steht zweimal
 (`SP_TMR_BYTES` in `src/speicherprofil.lyx`, `cg_regionPlatz` im Codegen); die
 beiden müssen übereinstimmen.
+
+**Aggregate (#4021).** Feste Arrays `[N]T`, `[N][M]T` und Structs liegen mit ihren
+Bytes in der Region (Kopf und Elemente, bei `[N]Struct` auch die Objekte). Der
+8-Byte-Zeiger der Variablen liegt außerhalb. Was eine Referenz im Aggregat bezeichnet
+(Zeichenkette, Objekt, dynamisches Array), liegt nicht in der Region. Ein Überlauf
+fällt erst im Codegen auf.
 
 ## 5. Erzeugnis
 
@@ -114,14 +130,36 @@ nullgefüllten Block der Profilgröße im Datenbereich an, auf eine Seite
 ausgerichtet. Variablen belegen Platz in Deklarationsreihenfolge. Daher gilt
 `Adresse & 0xFFF == Offset in der Region`; der Test misst das (`g`: 0, `t`: 8).
 Eine Variable ohne `region` liegt außerhalb. Die Region wird **nicht** in einen
-eigenen Abschnitt gelegt und nicht mit `mprotect` geschützt: `ro` ist eine
-Prüfung des Compilers, kein MMU-Schutz.
+eigenen Abschnitt gelegt.
+
+**`ro` (#4021).** Eine `ro`-Region nimmt globale Skalare mit konstantem
+Anfangswert auf (Literal, `con`, Rechnung daraus). Der Wert steht im Abbild.
+Jede Zuweisung ist ein Compilerfehler, auch aus einer anderen Unit. Ein
+Linux-Programm für x86-64 schützt die Region beim Start zusätzlich mit
+`mprotect` (vor dem seccomp-Filter): Ein `poke64` über die Adresse bricht mit
+SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf den IR-Zielen ist `ro`
+nur die Prüfung des Compilers, kein MMU-Schutz.
+
+**Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
+Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
+entspricht einer lokalen Variablen nur, wenn die Funktion nie zweimal zugleich läuft.
+Zulässig sind deshalb `main` und private freie Funktionen, deren Aufrufer alle direkt
+und ohne Rekursion bis `main` führen. Der Parser prüft das je Datei
+(`tests/speicherregionen_lokal_4021_test.sh`).
+
+**Feste Adresse, `base=` (#4021).** Auf arm-cm und xtensa/esp32 legt
+`region NAME size=N base=0x...` die Region an diese Adresse (durch 8 teilbar). Jede Zelle
+hat 8 Byte Abstand und wird als `int64` in zwei 32-Bit-Zugriffen gelesen und geschrieben
+(#4026), auch das obere Wort. `main` setzt
+beim Start die Anfangswerte, auch die Nullen. Auf arm-cm ist das SRAM des Compilers
+(0x20000000 bis 0x20001FFF) als Basis verboten. Alle anderen Ziele weisen `base=` ab.
+(`tests/speicherregionen_base_4021_test.sh`, qemu.)
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
 Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
 über Units hinweg. Die Reihenfolge der Variablen verschiedener Units in der Region
 ist nicht zugesichert. Auf arm64 und riscv64 gibt es dort auch `@redundant`
-(drei Zellen im Abstand 4096, derselbe Voter wie bei lokalen Variablen). Die Grenze
+(drei Zellen im Abstand 4096, derselbe Voter wie bei lokalen Variablen), ebenso auf lyxos und wasm32 (#4021). Die Grenze
 je Region ist dort 1048576 Byte. Auf lyxos beginnt der Datenblock nicht auf einer
 Seite: Dort gelten nur die Abstände, nicht `Adresse & 0xFFF`. Eine Region in einer
 `.lyu` wird auf diesen Zielen abgewiesen.
@@ -178,8 +216,9 @@ zulässt.
 | Punkt | Stand |
 |---|---|
 | LF-01 Verschieben in Region | erledigt für Modulvariablen; x86-64, arm64, riscv64, lyxos, wasm32 |
+| `ro` | erledigt für globale Skalare mit konstantem Anfangswert (#4021) |
 | LF-02 `@redundant` nachträglich | bestand: `tmr_upgrade` (#2909) |
-| LF-03 kombiniert | erledigt auf x86-64, arm64, riscv64: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
+| LF-03 kombiniert | erledigt auf x86-64, arm64, riscv64, lyxos, wasm32: Ziel mit `region` und `@redundant`, `move` schreibt alle Kopien |
 | LF-04 Quelle ungültig | erledigt für Parameter, Lokale und zulässige Modulvariablen |
 | LF-05 Mismatch-Verhalten | erledigt für `move`: Zähler, Handler oder Trap |
 | LF-06 Typ-/Attributanpassung | teilweise: gleicher skalarer Typ wird verlangt; kein neues Typattribut |
@@ -189,55 +228,48 @@ zulässt.
 
 ## 8. Prüfung
 
-`tests/speicherregionen_2908_test.sh` (88 Fälle) misst am Erzeugnis: Offsets,
+`tests/speicherregionen_2908_test.sh` (91 Fälle); `tests/speicherregionen_agg_4021_test.sh` misst die Lage der Aggregate; `tests/speicherregionen_ro_4021_test.sh` misst `ro`. Die erste Suite misst am Erzeugnis: Offsets,
 Abstand, drei Zellen, Überstimmen einer verfälschten Kopie, Zähler und Handler mit
 und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyxos
 (lokaler LBF-Lader, nur Ganzzahl), jede Abweisung mit zulässiger Gegenform.
 
 ## 9. Benannter Rest
 
-- **Feste Hardware-Adressen** (`base=0x...`) und Linker-Abschnitte: Das Profil weist
-  `base=` laut ab. Die Adresse wäre am Erzeugnis belegbar; es fehlt die
-  Regionsablage in den 32-Bit-Backends. arm-cm adressiert jede Modulvariable als
-  4-Byte-Wort ab `CM_GLOBALS_BASE + Index * 4` (`src/backend/arm_cm_backend.lyx`,
-  Zeilen 746–764), xtensa über einen Literal-Pool. Lösungsweg: zuerst 4-Byte-Zellen
-  und `int64` in Paaren für die Regionsablage, dann eine Basis je Region in der
-  Adressrechnung. Auf Linux wäre `base=` nur mit `MAP_FIXED` ehrlich.
-- **`@redundant` in einer Region auf lyxos und wasm32:** Diese Ziele haben gar kein
-  `@redundant`, auch nicht für lokale Variablen (#1141).
-- **Lokale Variablen in einer Region:** Rekursion bräuchte je Region einen Stapel zur
-  Laufzeit und eine zweite Adressform für jeden Zugriff auf eine Lokale. Allein
-  `src/codegen_x86.lyx` hat 74 Aufrufe von `cg_findLocalIdx`.
-- **Aggregate** in Regionen: Arrays und Strukturen bekommen ihren Block im
-  Hauptdurchlauf; die Region verlegt heute nur den 8-Byte-Platz. `src/codegen_x86.lyx`
-  nennt `globalIsArray` an 29 Stellen, `src/ir_lower.lyx` braucht dieselbe
-  Verlegung.
-- **MMU-Schutz für `ro`:** In einer `ro`-Region liegt heute nie eine Variable; ein
-  Schutz hätte nichts zu schützen. **Offene Entscheidung:** Darf `ro` Variablen mit
-  festem Anfangswert aufnehmen? Dann folgen Schreibverbot in sema und `mprotect`
-  beim Start.
+- **`base=` auf 64-Bit-Zielen und Linker-Abschnitte:** Auf Linux wäre eine feste Adresse
+  nur mit `MAP_FIXED` ehrlich. Eigene ELF-Abschnitte je Region erzeugt kein Backend.
+- **`move` und ein schreibender Signalbehandler:** `move` liest das Ziel nach dem Schreiben
+  zurück. Schreibt ein Behandler dazwischen dasselbe Ziel, zählt das als Abweichung; mit
+  `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
+- **Structs auf arm-cm und xtensa ohne `base=`:** abgewiesen. Die Zelle hat dort 4 Byte, das
+  Layout rechnet mit 8. Lösungsweg: 8-Byte-Schritt auch ohne `base=`; dann belegt jede Region
+  ihre volle Größe im 8-KB-SRAM.
+- **Arrays auf arm-cm und xtensa:** Die Backends kennen keine Modul-Arrays, mit und ohne
+  Region (`Opcode 87`).
+- **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie
+  brauchen je Region einen Stapel zur Laufzeit (je Thread einen) und eine zweite
+  Adressform für jeden Zugriff. Das ist eine Sprachentscheidung: Was gilt bei
+  Rekursion, Threads und `throw`?
+- **MMU-Schutz für `ro` auf den IR-Zielen:** Dort fehlt ein `mprotect` beim Start.
 - **LNF-04, Unterbrechung (#4022):** Auf x86-64 überlebt der Schreibzugriff eines
   Signalbehandlers die Unterbrechung eines Schreibens, Lesens oder Sweeps derselben
   `@redundant`-Modulvariable. Ein Lesen schreibt nur die abweichende Zelle. Ein Sweep fasst
   nur abweichende Variablen an. `tests/tmr_unterbrechung_4022_test.sh` stellt das Signal mit
   gdb an jeder Befehlsgrenze zu, die den Stand der Zellen ändert.
-  Zwei Fälle mit verfälschten Kopien bleiben offen, dafür müsste der Compiler Signale
-  sperren:
-  - Eine Kopie ist gekippt, und der Behandler liest oder prüft mitten in einem
-    Schreibzugriff ohne `--tmr-pruefbits` (gemessen: Kopie B oder C vorab auf 9, `g := 2`).
-    Dann stehen drei verschiedene Werte im Speicher, und das Programm bricht mit
-    „TMR ohne Mehrheit“ ab.
-  - Mit `--tmr-pruefbits` sind zwei Kopien verschieden gekippt, und der Behandler schreibt,
-    während der Voter die beiden anderen Kopien aus der gültigen heilt. Dann geht der
-    Schreibzugriff des Behandlers verloren.
+  Seit #4044 gilt das auch bei verfälschten Kopien. Ein Schreibzugriff ersetzt eine
+  verfälschte Kopie vorab aus der Mehrheit, damit mitten im Schreiben nie drei Werte
+  stehen (alle Ziele). Heilt der Voter mit `--tmr-pruefbits` zwei Kopien, nutzt er
+  `cmpxchg` und lässt den Wert eines Behandlers stehen (x86-64). Der Test misst beide
+  Fälle.
 
-  Offen: Liest der Behandler mitten in einem Schreibzugriff, zählt er eine Heilung, obwohl
-  keine Zelle verfälscht war. `MoveFehler()` ist ein gemeinsamer Zähler: Zählt ein Unterbrecher
-  während eines `move` eine Abweichung, dann ruft auch der unterbrochene `move` seinen Handler.
-  Mehrere Threads, die dieselbe Variable gleichzeitig schreiben, sind nicht zugesichert.
-  Auf arm64 und riscv64 ist keine Unterbrechung gemessen. Unter qemu läuft ein mit
-  `std.signals` eingehängter Behandler auf riscv64 und bricht auf arm64 ab (SIGILL beim
-  Rücksprung). Der Voter auf beiden Zielen liest vor einem Abbruch neu, wie auf x86-64.
+  Während eines Schreibzugriffs steht hinter Kopie A eine Marke. Ein Behandler, der dann
+  liest oder `VerifyIntegrity()` ruft, heilt und zählt nicht
+  (`tests/tmr_zaehlung_unterbrechung_4044_test.sh`, x86-64).
+
+  Offen: `MoveFehler()` ist ein gemeinsamer Zähler; der Rückgabewert
+  eines `move` zählt nur seine eigenen Abweichungen. Mehrere Threads, die dieselbe
+  Variable gleichzeitig schreiben, sind nicht zugesichert. Auf arm64 und riscv64 ist
+  keine Unterbrechung gemessen. Behandler aus `std.signals` kehren auf beiden Zielen
+  zurück. Der Voter liest dort vor einem Abbruch neu, wie auf x86-64.
 - **LF-06 Typattribut:** Die Region hängt nur an der Deklaration (`c2`). Eine Prüfung
   über Funktionsaufrufe braucht Regionen als Teil des Typs. `src/sema.lyx` prüft
   Parametertypen über Typknoten; Parameter, Rückgabe und `^T` müssten die Region tragen.

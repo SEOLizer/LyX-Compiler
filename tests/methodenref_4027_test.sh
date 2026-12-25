@@ -112,10 +112,9 @@ for ziel in x86_64 arm64 riscv64; do
   done
 done
 
-# Ein fn(...)-Parameter traegt keinen Empfaenger: der IR-Weg weist ab (x86 bricht
-# bei `var u := o.M` zur Laufzeit ab, #2133).
+# Ein fn(...)-Parameter traegt keinen Empfaenger: alle Ziele weisen ab (#4038).
 printf 'type B = class { fn g(x: int64): int64 { return x; } };\nfn rf(m: fn(int64): int64): int64 { return m(1); }\nfn main(): int64 { var b: B := new B(); var u := b.g; return rf(u); }\n' > "$TMP/f.lyx"
-for t in arm64 riscv64; do
+for t in x86_64 arm64 riscv64; do
   if (cd "$TMP" && "$LYXC" f.lyx --std-path="$ROOT" --target=$t -o f_$t > f_$t.log 2>&1); then fail "$t: Methodenzeiger an fn(...) angenommen"
   elif ! grep -q "Methodenzeiger als Argument" "$TMP/f_$t.log"; then fail "$t: andere Meldung: $(head -3 "$TMP/f_$t.log")"; fi
 done

@@ -50,8 +50,6 @@ printf 'import pu;\nfn main(): int64 { var p: ^int64[4] := get(); PrintInt(p^[2]
 lauf fremd 33334111188
 printf 'import pu;\nfn main(): int64 { var p: ^int64[5] := get(); return 0; }\n' > laenge.lyx
 nein laenge 'Zeigertyp passt nicht'
-printf 'import pu;\nfn main(): int64 { PrintInt(zz()^^); return 0; }\n' > zweifach.lyx
-nein zweifach 'p^^: hier ist kein Zeiger sichtbar'
 printf 'unit ng;\npub var f: f64 := 1.0;\nfn g(): int64 { var p: ^int64 := @f; return p^; }\n' > ng.lyx
 printf 'import ng;\nfn main(): int64 { return 0; }\n' > ngm.lyx
 nein ngm 'Zeigertyp passt nicht'
@@ -63,6 +61,13 @@ nein xor 'kein Zeiger sichtbar'
 
 printf 'fn main(): int64 { var f: f32 := 1.5; var p: ^f32 := (@f) as ^f32; PrintFloat(p^ as f64); return 0; }\n' > f32.lyx
 nein f32 'haelt ihren Wert als f64'
+# #4046: ebenso f16/bf16 und als Modulvariable oder Parameter.
+for t in f32 f16 bf16; do
+  printf 'var g: %s := 1.5;\nfn main(): int64 { var p: ^%s := (@g) as ^%s; return 0; }\n' $t $t $t > f32g.lyx
+  nein f32g 'haelt ihren Wert als f64'
+  printf 'fn k(f: %s): int64 { var p: ^%s := (@f) as ^%s; return 0; }\nfn main(): int64 { return k(1.5); }\n' $t $t $t > f32p.lyx
+  nein f32p 'haelt ihren Wert als f64'
+done
 printf 'fn main(): int64 { var f: f64 := 1.5; var a: int64 := (@f) as int64; var p: ^f64 := (@f) as ^f64; PrintFloat(peekf64(a)); PrintFloat(p^); return 0; }\n' > adr.lyx
 lauf adr 1.5000001.500000
 

@@ -398,7 +398,8 @@ con JT_SPTR: int64 := 16;    // String-Wert
 con JT_SLEN: int64 := 24;
 con JT_FIRST: int64 := 32;   // erstes Kind, -1 keins
 con JT_NEXT: int64 := 40;    // naechstes Geschwister, -1 keins
-con JT_LAST: int64 := 48;    // letztes Kind (zum Anhaengen)
+con JT_LAST: int64 := 48;    // letztes Kind (zum Anhaengen); nach dem Parsen in
+                             // Containern das Indexfeld fuer JsonAt (0 = keins)
 con JT_COUNT: int64 := 56;
 con JT_KEY: int64 := 64;     // Schluessel, wenn Kind eines Objekts
 con JT_KLEN: int64 := 72;
@@ -849,26 +850,27 @@ fn jtHashPflege(d: int64, parent: int64): void {
   }
 }
 
-// Gleicher Schluessel wie ein bereits angehaengtes Geschwister?
-fn jtHasDup(d: int64, parent: int64, kp: int64, kl: int64): int64 {
+// Kind von parent mit dem Schluessel [kp, kp+kl), -1 wenn keins. #4049: dieselbe
+// Suche fuer die Doppelpruefung beim Parsen und fuer JsonGet.
+fn jtSuche(d: int64, parent: int64, kp: int64, kl: int64): int64 {
   var pn: int64 := jtNode(d, parent);
   var tab: int64 := peek64(pn + JT_SPTR);
   if (tab != 0) {
     var cap: int64 := peek64(pn + JT_SLEN);
     var s: int64 := jtKeyHash(kp, kl) & (cap - 1);
     while (peek64(tab + s * 8) != 0) {
-      if (jtKeyEq(jtNode(d, peek64(tab + s * 8) - 1), kp, kl) != 0) { return 1; }
+      if (jtKeyEq(jtNode(d, peek64(tab + s * 8) - 1), kp, kl) != 0) { return peek64(tab + s * 8) - 1; }
       s := (s + 1) & (cap - 1);
     }
-    return 0;
+    return 0 - 1;
   }
   var ch: int64 := peek64(pn + JT_FIRST);
   while (ch >= 0) {
     var cn: int64 := jtNode(d, ch);
-    if (jtKeyEq(cn, kp, kl) != 0) { return 1; }
+    if (jtKeyEq(cn, kp, kl) != 0) { return ch; }
     ch := peek64(cn + JT_NEXT);
   }
-  return 0;
+  return 0 - 1;
 }
 
 fn jtHashFrei(d: int64): void {
@@ -942,7 +944,7 @@ fn jtObject(d: int64, depth: int64): int64 {
     poke64(d + JD_POS, peek64(d + JD_POS) + 1);
     var ch: int64 := jtValue(d, depth);
     if (ch < 0) { return 0 - 1; }
-    if (jtHasDup(d, nd, kp, kl) != 0) { return jtFail(d, JSONT_ERR_DUP, kpos); }
+    if (jtSuche(d, nd, kp, kl) >= 0) { return jtFail(d, JSONT_ERR_DUP, kpos); }
     var cn: int64 := jtNode(d, ch);
     poke64(cn + JT_KEY, kp);
     poke64(cn + JT_KLEN, kl);
@@ -985,10 +987,12 @@ pub fn JsonParse(text: pchar, n: int64): int64 {
   if (peek64(d + JD_NODES) == 0 || peek64(d + JD_STR) == 0) { jtFail(d, JSONT_ERR_MEM, 0); return d; }
   jtSkipWs(d);
   var root: int64 := jtValue(d, 0);
-  jtHashFrei(d);
   if (root < 0) { return d; }
   jtSkipWs(d);
   if (jtCur(d) >= 0) { jtFail(d, JSONT_ERR_TRAIL, peek64(d + JD_POS)); return d; }
+  // #4049: JT_LAST der Container ist ab jetzt das Indexfeld von JsonAt.
+  var z: int64 := 0;
+  while (z < peek64(d + JD_NUSED)) { poke64(jtNode(d, z) + JT_LAST, 0); z := z + 1; }
   poke64(d + JD_OK, 1);
   return d;
 }
@@ -1044,6 +1048,22 @@ pub fn JsonNext(d: int64, nd: int64): int64 {
 pub fn JsonAt(d: int64, nd: int64, i: int64): int64 {
   if (jtValid(d, nd) == 0) { return 0 - 1; }
   if (i < 0 || i >= peek64(jtNode(d, nd) + JT_COUNT)) { return 0 - 1; }
+  // #4049: grosse Container bekommen beim ersten Zugriff ein Indexfeld.
+  var n: int64 := peek64(jtNode(d, nd) + JT_COUNT);
+  var feld: int64 := 0;
+  if (n >= JT_HASH_AB) {
+    feld := peek64(jtNode(d, nd) + JT_LAST);
+    if (feld == 0) {
+      feld := alloc(n * 8);
+      if (feld != 0) {
+        var c: int64 := peek64(jtNode(d, nd) + JT_FIRST);
+        var j: int64 := 0;
+        while (j < n) { poke64(feld + j * 8, c); c := peek64(jtNode(d, c) + JT_NEXT); j := j + 1; }
+        poke64(jtNode(d, nd) + JT_LAST, feld);
+      }
+    }
+    if (feld != 0) { return peek64(feld + i * 8); }
+  }
   var ch: int64 := peek64(jtNode(d, nd) + JT_FIRST);
   var k: int64 := 0;
   while (k < i) { ch := peek64(jtNode(d, ch) + JT_NEXT); k := k + 1; }
@@ -1055,22 +1075,7 @@ pub fn JsonAt(d: int64, nd: int64, i: int64): int64 {
 pub fn JsonGet(d: int64, nd: int64, key: pchar): int64 {
   if (jtValid(d, nd) == 0) { return 0 - 1; }
   if (peek64(jtNode(d, nd) + JT_KIND) != JSON_OBJECT) { return 0 - 1; }
-  var kl: int64 := StrLen(key);
-  var ch: int64 := peek64(jtNode(d, nd) + JT_FIRST);
-  while (ch >= 0) {
-    var cn: int64 := jtNode(d, ch);
-    if (peek64(cn + JT_KLEN) == kl) {
-      var same: int64 := 1;
-      var i: int64 := 0;
-      while (i < kl) {
-        if (peek8(peek64(cn + JT_KEY) + i) != (StrCharAt(key, i) & 255)) { same := 0; break; }
-        i := i + 1;
-      }
-      if (same != 0) { return ch; }
-    }
-    ch := peek64(cn + JT_NEXT);
-  }
-  return 0 - 1;
+  return jtSuche(d, nd, key as int64, StrLen(key));
 }
 
 // Schluessel eines Objektmitglieds (NUL-terminiert, Laenge: JsonKeyLen); 0 sonst.
@@ -1117,6 +1122,19 @@ pub fn JsonStrLen(d: int64, nd: int64): int64 {
 // Gibt das Dokument frei. Zeiger aus ihm (Strings, Schluessel) sind danach ungueltig.
 pub fn JsonFree(d: int64): void {
   if (d == 0) { return; }
+  // Indexfelder nur nach gueltigem Parsen: davor steht in JT_LAST ein Kind.
+  if (peek64(d + JD_OK) == 1) {
+    var i: int64 := 0;
+    while (i < peek64(d + JD_NUSED)) {
+      var nn: int64 := jtNode(d, i);
+      var art: int64 := peek64(nn + JT_KIND);
+      if ((art == JSON_OBJECT || art == JSON_ARRAY) && peek64(nn + JT_COUNT) >= JT_HASH_AB && peek64(nn + JT_LAST) != 0) {
+        free(peek64(nn + JT_LAST), peek64(nn + JT_COUNT) * 8);
+      }
+      i := i + 1;
+    }
+  }
+  jtHashFrei(d);
   free(peek64(d + JD_NODES), peek64(d + JD_NCAP) * JT_SIZE);
   free(peek64(d + JD_STR), peek64(d + JD_STRCAP));
   free(d, JD_SIZE);

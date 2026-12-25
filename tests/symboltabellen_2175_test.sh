@@ -100,6 +100,38 @@ if [ -x /usr/bin/time ]; then
   else nok "Skalierung 2000 -> 8000: Faktor $v (${t2}s -> ${t8}s)"; fi
 else echo "SKIP Skalierung: /usr/bin/time fehlt"; fi
 
+# #4036: ueber die Modulgrenze -- je Aufruf lief cg_findDefault 32-mal ueber die
+# ganze Vorgabentab der Importe (77 % des Selbstbaus). Die Unit bleibt gleich,
+# nur die Aufrufe wachsen (16-fach). Gemessen: Faktor 4,7 (vorher 13,1); Grenze 8.
+mkdir -p "$TMP/imp"
+python3 -I - "$TMP/imp" <<'PY'
+import sys
+d = sys.argv[1]
+with open(d + "/vl4036.lyx", "w") as u:
+    u.write("unit vl4036;\npub fn g0(a: int64): int64 { return a + 1; }\n")
+    for i in range(1500):
+        u.write(f"pub type K{i} = class {{ x: int64; fn m(a: int64, b: int64, c: int64): int64 {{ return a + b + c; }} }};\n")
+for n in (500, 8000):
+    with open(d + f"/h{n}.lyx", "w") as h:
+        h.write("import vl4036;\nfn main(): int64 {\n  var r: int64 := 0;\n" + "  r := g0(r);\n" * n + "  PrintInt(r); return 0;\n}\n")
+PY
+importiert() {  # n -> CPU-Sekunden (Median aus drei Laeufen)
+  local i t=()
+  for i in 1 2 3; do
+    rm -f "$TMP/imp/h"
+    t+=("$( { /usr/bin/time -f '%U %S' bash -c "ulimit -v 4000000; cd '$TMP/imp' && '$LYXCA' h$1.lyx -o h >/dev/null 2>&1"; } 2>&1 | awk 'NF==2 {print $1+$2}')")
+    [ -x "$TMP/imp/h" ] && [ "$("$TMP/imp/h")" = "$1" ] || { echo "abgebrochen"; return; }
+  done
+  printf '%s\n' "${t[@]}" | sort -g | sed -n 2p
+}
+if [ -x /usr/bin/time ]; then
+  t1="$(importiert 500)"; t4="$(importiert 8000)"
+  v="$(python3 -I -c "import sys; a,b=float(sys.argv[1]),float(sys.argv[2]); print(round(b/max(a,0.05),1))" "$t1" "$t4" 2>/dev/null || echo kaputt)"
+  if [ "$v" != kaputt ] && python3 -I -c "import sys; sys.exit(0 if float(sys.argv[1]) < 8 else 1)" "$v"; then
+    ok "500 -> 8000 Aufrufe in eine grosse Unit: Faktor $v (${t1}s -> ${t4}s)"
+  else nok "500 -> 8000 Aufrufe in eine grosse Unit: Faktor $v (${t1}s -> ${t4}s)"; fi
+else echo "SKIP Skalierung importiert: /usr/bin/time fehlt"; fi
+
 # --- Verschattung ueber Bloecke und Funktionen hinweg ---------------------------
 cat > "$TMP/schatten.lyx" <<'EOF'
 var x: int64 := 1;

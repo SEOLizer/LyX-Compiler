@@ -70,10 +70,10 @@ fn main(): int64 {
   return gen<int64>(k, k);
 }
 LYX
-# #3529: eine Entscheidung mit 33 Bedingungen zaehlt nur -- und verbraucht ihre Nummer wie auf
+# #3529: eine Entscheidung mit 256 Bedingungen (ueber der Grenze 255, #4028) zaehlt nur -- und verbraucht ihre Nummer wie auf
 # x86, sonst lieferte McdcAuswertungen(1) auf dem IR-Weg die der falschen Entscheidung.
 { printf 'fn main(): int64 {\n  var k: int64 := 0;\n  while (k < 3) {\n    if (k == 90'
-  for i in $(seq 1 32); do printf ' || k == %d' $((90+i)); done
+  for i in $(seq 1 255); do printf ' || k == %d' $((90+i)); done
   printf ') { }\n    if (k > 0) { }\n    k := k + 1;\n  }\n  return McdcAuswertungen(0) * 100 + McdcAuswertungen(1) * 10 + McdcWahr(1);\n}\n'; } > w.lyx
 
 for t in $ZIELE; do
@@ -124,7 +124,7 @@ for t in $ZIELE; do
 done
 
 # Ziele ohne Datei-Laufzeit bleiben laut abgewiesen
-for t in lyxos arm-cm4; do
+for t in macos-arm64; do
   if "$LYXC" --std-path="$ROOT" --target="$t" --mcdc-laufzeit p.lyx -o x.bin >x.log 2>&1; then no "$t-laut" "ohne Fehler"
   elif grep -q 'mcdc-laufzeit ist nur' x.log; then ok "$t-laut"; else no "$t-laut" "$(head -c 160 x.log)"; fi
 done

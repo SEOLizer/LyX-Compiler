@@ -1,0 +1,727 @@
+// ==================================================================
+// #4031: Entscheider fuer die Translation Validation (src/ir_tv.lyx)
+// ==================================================================
+// Fuer reine, schleifenfreie Funktionen (nur Rechnung auf Slots, nur Vorwaerts-
+// spruenge): beide Befehlsstroeme werden in einen gemeinsamen UND-Inverter-
+// Graphen (AIG) mit Strukturhashing uebersetzt, das Ergebnis "die Wirkung
+// unterscheidet sich" mit einem kleinen CDCL-Loeser auf Erfuellbarkeit geprueft.
+//   TVB_BEWIESEN     unerfuellbar: fuer alle Eingaben gleich
+//   TVB_MODELL       erfuellbar: Eingaben liegen in mS/mV; der Aufrufer MUSS sie
+//                    mit dem Interpreter nachfahren, erst das ist ein Gegenbeispiel
+//   TVB_OFFEN        Budget erschoepft oder Graph zu gross
+//   TVB_AUSSERHALB   Funktion nicht im Umfang (Speicher, Aufrufe, Schleifen)
+// Rechnungen, die sich nicht sinnvoll in Bits legen lassen (MUL zweier
+// Variablen, DIV, MOD, Gleitkomma), sind unbekannte Funktionen: gleiche
+// Operanden geben dasselbe Ergebnis. Das beweist nie zu viel; ein daraus
+// entstandenes Modell faellt beim Nachfahren auf und bleibt "offen".
+// Die Semantik je Opcode ist die von IrTv._lauf -- die beiden muessen
+// uebereinstimmen.
+
+import src.ir;
+import src.std.alloc;
+
+pub con TVB_BEWIESEN:   int64 := 0;
+pub con TVB_MODELL:     int64 := 1;
+pub con TVB_OFFEN:      int64 := 2;
+pub con TVB_AUSSERHALB: int64 := 3;
+
+con TVB_NODES:  int64 := 200000;   // AIG-Knoten
+con TVB_HASH:   int64 := 524288;   // Zweierpotenz > 2 * TVB_NODES
+con TVB_SLOTS:  int64 := 4096;
+con TVB_INSTR:  int64 := 400;
+con TVB_POOL:   int64 := 4194304;  // Worte fuer Bitvektoren (je 64)
+con TVB_CL:     int64 := 4194304;  // Worte fuer Klauseln
+con TVB_UF:     int64 := 256;      // unbekannte Funktionsanwendungen
+con TVB_EIN:    int64 := 64;
+
+pub type TvBeweis = class {
+  budget: int64;        // Konflikte je Vergleich
+  // AIG: Knoten v hat die Literale na[v], nb[v] (na = -1: freie Variable)
+  na: int64; nb: int64; nN: int64; htab: int64; voll: int64;
+  vpool: int64; pN: int64;
+  // Zustand der symbolischen Ausfuehrung
+  wert: int64; wst: int64; runde: int64;
+  lblEin: int64;        // je Label-Id: Bedingung, unter der es erreicht wird
+  lblPos: int64;
+  ufK: int64; ufN: int64;
+  // gemeinsame Eingaben
+  eS: int64; eV: int64; eN: int64;
+  // Modell
+  mS: int64; mV: int64; mN: int64;
+  // Loeser
+  cl: int64; clN: int64;
+  kopf: int64;          // je Literal: erste beobachtete Klausel (ref*2+w), -1
+  bel: int64;           // je Variable: 0 offen, 1 wahr, 2 falsch
+  lev: int64; grund: int64; akt: int64; ges: int64;
+  spur: int64; sN: int64; gelesen: int64; stufe: int64; marken: int64;
+  vars: int64; vN: int64; lern: int64;
+  k3: int64; ausA: int64; ausB: int64;
+
+  fn init() {
+    self.budget := 3000;
+    self.na := alloc(TVB_NODES * 8); self.nb := alloc(TVB_NODES * 8);
+    self.htab := alloc(TVB_HASH * 8);
+    self.vpool := alloc(TVB_POOL * 8);
+    self.wert := alloc(TVB_SLOTS * 8); self.wst := alloc(TVB_SLOTS * 8);
+    var i: int64 := 0;
+    while i < TVB_SLOTS { poke64(self.wst + i * 8, 0); i += 1; }
+    self.runde := 0;
+    self.lblEin := 0; self.lblPos := 0;
+    self.ufK := alloc(TVB_UF * 32);
+    self.eS := alloc(TVB_EIN * 8); self.eV := alloc(TVB_EIN * 8);
+    self.mS := alloc(TVB_EIN * 8); self.mV := alloc(TVB_EIN * 8);
+    self.cl := alloc(TVB_CL * 8);
+    self.kopf := alloc(2 * TVB_NODES * 8);
+    self.bel := alloc(TVB_NODES * 8); self.lev := alloc(TVB_NODES * 8);
+    self.grund := alloc(TVB_NODES * 8); self.akt := alloc(TVB_NODES * 8);
+    self.ges := alloc(TVB_NODES * 8);
+    self.spur := alloc(TVB_NODES * 8); self.marken := alloc(TVB_NODES * 8);
+    self.vars := alloc(TVB_NODES * 8); self.lern := alloc(TVB_NODES * 8);
+    self.k3 := alloc(24); self.ausA := alloc(32); self.ausB := alloc(32);
+    self.nN := 0; self.pN := 0; self.mN := 0;
+  }
+
+  // ------------------------------------------------------------------
+  // Umfang
+  // ------------------------------------------------------------------
+  fn _opDrin(op: int64): bool {
+    if op == IRO_CONST_INT { return true; }
+    if op >= IRO_ADD && op <= IRO_NEG { return true; }
+    if op == IRO_DIV_K || op == IRO_MOD_K { return true; }
+    if op >= IRO_FADD && op <= IRO_FNEG { return true; }
+    if op >= IRO_CMP_EQ && op <= IRO_CMP_GE { return true; }
+    if op >= IRO_CMP_ULT && op <= IRO_CMP_UGE { return true; }
+    if op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE { return true; }
+    if op == IRO_NOT || op == IRO_AND || op == IRO_OR || op == IRO_XOR { return true; }
+    if op == IRO_BITAND || op == IRO_BITNOT || op == IRO_SHL || op == IRO_SHR || op == IRO_SAR { return true; }
+    if op == IRO_LOAD_LOCAL || op == IRO_STORE_LOCAL || op == IRO_MOVE { return true; }
+    if op == IRO_FTOI || op == IRO_ITOF || op == IRO_THROW || op == IRO_PANIC { return true; }
+    if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE || op == IRO_LABEL { return true; }
+    if op == IRO_ASSERT_BOUNDS || op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE { return true; }
+    return false;
+  }
+
+  // Nur modellierte Befehle und jeder Sprung geht nach vorn; lbl: Label-Id -> Index.
+  fn imUmfang(buf: int64, n: int64, lbl: int64, cap: int64): bool {
+    if n > TVB_INSTR { return false; }
+    var i: int64 := 0;
+    while i < n {
+      var p: int64 := buf + i * IR_INSTR_SIZE;
+      var op: int64 := peek64(p);
+      if !self._opDrin(op) { return false; }
+      if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+        var id: int64 := peek64(p + 40);
+        if id < 0 || id >= cap { return false; }
+        if peek64(lbl + id * 8) <= i { return false; }
+      }
+      i += 1;
+    }
+    return true;
+  }
+
+  // ------------------------------------------------------------------
+  // AIG: Literal = 2 * Knoten + Negation; Literal 0 = falsch, 1 = wahr
+  // ------------------------------------------------------------------
+  fn _neu(a: int64, b: int64): int64 {
+    if self.nN >= TVB_NODES { self.voll := 1; return 0; }
+    poke64(self.na + self.nN * 8, a);
+    poke64(self.nb + self.nN * 8, b);
+    self.nN += 1;
+    return self.nN - 1;
+  }
+
+  fn _und(a0: int64, b0: int64): int64 {
+    var a: int64 := a0;
+    var b: int64 := b0;
+    if a > b { a := b0; b := a0; }
+    if a == 0 { return 0; }
+    if a == 1 { return b; }
+    if a == b { return a; }
+    if (a ^ b) == 1 { return 0; }
+    var h: int64 := ((a * 2654435761) ^ (b * 40503)) & (TVB_HASH - 1);
+    while peek64(self.htab + h * 8) != 0 {
+      var v: int64 := peek64(self.htab + h * 8);
+      if peek64(self.na + v * 8) == a && peek64(self.nb + v * 8) == b { return v * 2; }
+      h := (h + 1) & (TVB_HASH - 1);
+    }
+    var v2: int64 := self._neu(a, b);
+    if v2 == 0 { return 0; }
+    poke64(self.htab + h * 8, v2);
+    return v2 * 2;
+  }
+
+  fn _oder(a: int64, b: int64): int64 { return self._und(a ^ 1, b ^ 1) ^ 1; }
+  fn _xor(a: int64, b: int64): int64 { return self._oder(self._und(a, b ^ 1), self._und(a ^ 1, b)); }
+  fn _wahl(c: int64, a: int64, b: int64): int64 {
+    if a == b { return a; }
+    return self._oder(self._und(c, a), self._und(c ^ 1, b));
+  }
+
+  // ------------------------------------------------------------------
+  // Bitvektoren: Adresse von 64 Literalen (Bit 0 zuerst)
+  // ------------------------------------------------------------------
+  fn _vec(): int64 {
+    if self.pN + 64 > TVB_POOL { self.voll := 1; self.pN := 0; }
+    var p: int64 := self.vpool + self.pN * 8;
+    self.pN += 64;
+    return p;
+  }
+
+  fn _konst(k: int64): int64 {
+    var r: int64 := self._vec();
+    var i: int64 := 0;
+    while i < 64 { poke64(r + i * 8, (k >> i) & 1); i += 1; }
+    return r;
+  }
+
+  // Wert des Vektors, wenn alle Bits konstant sind; sonst ok = 0 im Poolzeiger-Ergebnis
+  fn _istKonst(a: int64): bool {
+    var i: int64 := 0;
+    while i < 64 { if peek64(a + i * 8) > 1 { return false; } i += 1; }
+    return true;
+  }
+
+  fn _zahl(a: int64): int64 {
+    var r: int64 := 0;
+    var i: int64 := 0;
+    while i < 64 { r := r | (peek64(a + i * 8) << i); i += 1; }
+    return r;
+  }
+
+  fn _frei(): int64 {
+    var r: int64 := self._vec();
+    var i: int64 := 0;
+    while i < 64 { poke64(r + i * 8, self._neu(0 - 1, 0 - 1) * 2); i += 1; }
+    return r;
+  }
+
+  fn _bit(c: int64): int64 {
+    var r: int64 := self._konst(0);
+    poke64(r, c);
+    return r;
+  }
+
+  fn _wahlV(c: int64, a: int64, b: int64): int64 {
+    if a == b || c == 1 { return a; }
+    if c == 0 { return b; }
+    var r: int64 := self._vec();
+    var i: int64 := 0;
+    while i < 64 { poke64(r + i * 8, self._wahl(c, peek64(a + i * 8), peek64(b + i * 8))); i += 1; }
+    return r;
+  }
+
+  // a + b + c (c: Literal); neg = 1 invertiert b (Subtraktion mit c = 1)
+  fn _summe(a: int64, b: int64, c0: int64, neg: int64): int64 {
+    var r: int64 := self._vec();
+    var c: int64 := c0;
+    var i: int64 := 0;
+    while i < 64 {
+      var x: int64 := peek64(a + i * 8);
+      var y: int64 := peek64(b + i * 8) ^ neg;
+      var t: int64 := self._xor(x, y);
+      poke64(r + i * 8, self._xor(t, c));
+      c := self._oder(self._und(x, y), self._und(t, c));
+      i += 1;
+    }
+    return r;
+  }
+
+  // Uebertrag von a + ~b + 1: 1 = a >= b (vorzeichenlos)
+  fn _groesserGleich(a: int64, b: int64, vz: int64): int64 {
+    var c: int64 := 1;
+    var i: int64 := 0;
+    while i < 64 {
+      var x: int64 := peek64(a + i * 8);
+      var y: int64 := peek64(b + i * 8) ^ 1;
+      if i == 63 { x := x ^ vz; y := y ^ vz; }   // vorzeichenbehaftet: Bit 63 kippen
+      c := self._oder(self._und(x, y), self._und(self._xor(x, y), c));
+      i += 1;
+    }
+    return c;
+  }
+
+  fn _gleichV(a: int64, b: int64): int64 {
+    var r: int64 := 1;
+    var i: int64 := 0;
+    while i < 64 { r := self._und(r, self._xor(peek64(a + i * 8), peek64(b + i * 8)) ^ 1); i += 1; }
+    return r;
+  }
+
+  fn _nichtNull(a: int64): int64 {
+    var r: int64 := 0;
+    var i: int64 := 0;
+    while i < 64 { r := self._oder(r, peek64(a + i * 8)); i += 1; }
+    return r;
+  }
+
+  fn _bitweise(op: int64, a: int64, b: int64): int64 {
+    var r: int64 := self._vec();
+    var i: int64 := 0;
+    while i < 64 {
+      var x: int64 := peek64(a + i * 8);
+      var y: int64 := peek64(b + i * 8);
+      if op == 0 { poke64(r + i * 8, self._und(x, y)); }
+      else if op == 1 { poke64(r + i * 8, self._oder(x, y)); }
+      else { poke64(r + i * 8, self._xor(x, y)); }
+      i += 1;
+    }
+    return r;
+  }
+
+  // Schieben um die unteren 6 Bit von n; art 0 links, 1 logisch, 2 arithmetisch
+  fn _schieb(a: int64, n: int64, art: int64): int64 {
+    var cur: int64 := a;
+    var s: int64 := 0;
+    while s < 6 {
+      var w: int64 := 1 << s;
+      var c: int64 := peek64(n + s * 8);
+      var r: int64 := self._vec();
+      var i: int64 := 0;
+      while i < 64 {
+        var j: int64 := i + w;
+        if art == 0 { j := i - w; }
+        var q: int64 := 0;
+        if j >= 0 && j < 64 { q := peek64(cur + j * 8); }
+        else if art == 2 { q := peek64(cur + 63 * 8); }
+        poke64(r + i * 8, self._wahl(c, q, peek64(cur + i * 8)));
+        i += 1;
+      }
+      cur := r;
+      s += 1;
+    }
+    return cur;
+  }
+
+  // unbekannte Funktion: gleiche Operation und gleiche Literale -> gleiches Ergebnis
+  fn _unbekannt(op: int64, a: int64, b: int64): int64 {
+    var i: int64 := 0;
+    while i < self.ufN {
+      var e: int64 := self.ufK + i * 32;
+      if peek64(e) == op && self._gleichL(peek64(e + 8), a) && self._gleichL(peek64(e + 16), b) { return peek64(e + 24); }
+      i += 1;
+    }
+    if self.ufN >= TVB_UF { self.voll := 1; return a; }
+    var r: int64 := self._frei();
+    var f: int64 := self.ufK + self.ufN * 32;
+    poke64(f, op); poke64(f + 8, a); poke64(f + 16, b); poke64(f + 24, r);
+    self.ufN += 1;
+    return r;
+  }
+
+  fn _gleichL(a: int64, b: int64): bool {
+    var i: int64 := 0;
+    while i < 64 { if peek64(a + i * 8) != peek64(b + i * 8) { return false; } i += 1; }
+    return true;
+  }
+
+  fn _mal(a: int64, b: int64): int64 {
+    var k: int64 := 0 - 1;
+    var x: int64 := a;
+    if self._istKonst(b) { k := self._zahl(b); }
+    else if self._istKonst(a) { k := self._zahl(a); x := b; }
+    else {
+      // vertauschbar: nach dem ersten unterschiedlichen Literal ordnen
+      var i: int64 := 0;
+      while i < 64 && peek64(a + i * 8) == peek64(b + i * 8) { i += 1; }
+      if i < 64 && peek64(a + i * 8) > peek64(b + i * 8) { return self._unbekannt(IRO_MUL, b, a); }
+      return self._unbekannt(IRO_MUL, a, b);
+    }
+    var r: int64 := self._konst(0);
+    var s: int64 := 0;
+    while s < 64 {
+      if ((k >> s) & 1) != 0 {
+        var t: int64 := self._vec();
+        var j: int64 := 0;
+        while j < 64 {
+          var q: int64 := 0;
+          if j >= s { q := peek64(x + (j - s) * 8); }
+          poke64(t + j * 8, q);
+          j += 1;
+        }
+        r := self._summe(r, t, 0, 0);
+      }
+      s += 1;
+    }
+    return r;
+  }
+
+  // ------------------------------------------------------------------
+  // Symbolische Ausfuehrung. Ausgabe aus[0..3]: Literal "Funktionsende
+  // erreicht", Abbruchart (Vektor), Rueckgabe (Vektor), throw-Wert (Vektor)
+  // ------------------------------------------------------------------
+  fn _eingabe(s: int64): int64 {
+    var i: int64 := 0;
+    while i < self.eN { if peek64(self.eS + i * 8) == s { return peek64(self.eV + i * 8); } i += 1; }
+    if self.eN >= TVB_EIN { self.voll := 1; return self._konst(0); }
+    var r: int64 := self._frei();
+    poke64(self.eS + self.eN * 8, s);
+    poke64(self.eV + self.eN * 8, r);
+    self.eN += 1;
+    return r;
+  }
+
+  fn _lies(s: int64): int64 {
+    if s < 0 || s >= TVB_SLOTS { self.voll := 1; return self._konst(0); }
+    if peek64(self.wst + s * 8) != self.runde {
+      poke64(self.wert + s * 8, self._eingabe(s));
+      poke64(self.wst + s * 8, self.runde);
+    }
+    return peek64(self.wert + s * 8);
+  }
+
+  fn _setze(s: int64, c: int64, v: int64) {
+    if s < 0 { return; }
+    if s >= TVB_SLOTS { self.voll := 1; return; }
+    var alt: int64 := self._lies(s);
+    poke64(self.wert + s * 8, self._wahlV(c, v, alt));
+  }
+
+  fn _sym(buf: int64, n: int64, lbl: int64, cap: int64, aus: int64) {
+    self.runde += 1;
+    var i: int64 := 0;
+    while i < cap { poke64(self.lblEin + i * 8, 0); i += 1; }
+    var cur: int64 := 1;           // Bedingung, unter der Befehl i laeuft
+    var art: int64 := self._konst(0);
+    var tw: int64 := self._konst(0);
+    var beruehrt0: int64 := 0;
+    var MIN: int64 := self._konst(1 << 63);
+    var m1: int64 := self._konst(0 - 1);
+    var pc: int64 := 0;
+    while pc < n && self.voll == 0 {
+      var p: int64 := buf + pc * IR_INSTR_SIZE;
+      var op: int64 := peek64(p);
+      var dest: int64 := peek64(p + 8);
+      var s1: int64 := peek64(p + 16);
+      var s2: int64 := peek64(p + 24);
+      var imm: int64 := peek64(p + 40);
+      var v: int64 := 0;           // Ergebnis fuer dest
+      var ab: int64 := 0;          // Abbruchbedingung
+      var abArt: int64 := 0;
+      var a: int64 := 0;
+      var b: int64 := 0;
+      // Operanden in der Reihenfolge von _lauf; Slot 0 gilt als beruehrt
+      var liest1: bool := op != IRO_CONST_INT && op != IRO_JMP && op != IRO_LABEL && op != IRO_PANIC && !(op == IRO_THROW && s1 < 0);
+      var liest2: bool := (op >= IRO_ADD && op <= IRO_MOD) || (op >= IRO_FADD && op <= IRO_FDIV)
+        || (op >= IRO_CMP_EQ && op <= IRO_CMP_GE) || (op >= IRO_CMP_ULT && op <= IRO_CMP_UGE) || (op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE)
+        || op == IRO_AND || op == IRO_OR || op == IRO_XOR || op == IRO_BITAND || op == IRO_SHL || op == IRO_SHR || op == IRO_SAR;
+      if op == IRO_LABEL {
+        if imm >= 0 && imm < cap { cur := self._oder(cur, peek64(self.lblEin + imm * 8)); }
+      }
+      if liest1 { a := self._lies(s1); if s1 == 0 { beruehrt0 := self._oder(beruehrt0, cur); } }
+      if liest2 { b := self._lies(s2); if s2 == 0 { beruehrt0 := self._oder(beruehrt0, cur); } }
+      if op == IRO_CONST_INT { v := self._konst(imm); }
+      else if op == IRO_LOAD_LOCAL || op == IRO_MOVE || op == IRO_STORE_LOCAL { v := a; }
+      else if op == IRO_ADD { v := self._summe(a, b, 0, 0); }
+      else if op == IRO_SUB { v := self._summe(a, b, 1, 1); }
+      else if op == IRO_NEG { v := self._summe(self._konst(0), a, 1, 1); }
+      else if op == IRO_MUL { v := self._mal(a, b); }
+      else if op == IRO_DIV || op == IRO_MOD || op == IRO_DIV_K || op == IRO_MOD_K {
+        var basis: int64 := IRO_DIV;
+        if op == IRO_MOD || op == IRO_MOD_K { basis := IRO_MOD; }
+        if op == IRO_DIV_K || op == IRO_MOD_K { b := self._konst(imm); }
+        ab := self._oder(self._nichtNull(b) ^ 1, self._und(self._gleichV(a, MIN), self._gleichV(b, m1)));
+        abArt := 1;
+        v := self._unbekannt(basis, a, b);
+      }
+      else if op == IRO_FNEG { v := self._bitweise(2, a, MIN); }
+      else if op >= IRO_FADD && op <= IRO_FDIV { v := self._unbekannt(op, a, b); }
+      else if op >= IRO_FCMP_EQ && op <= IRO_FCMP_GE { v := self._bit(peek64(self._unbekannt(op, a, b))); }
+      else if op == IRO_FTOI || op == IRO_ITOF { v := self._unbekannt(op, a, a); }
+      else if op == IRO_CMP_EQ { v := self._bit(self._gleichV(a, b)); }
+      else if op == IRO_CMP_NEQ { v := self._bit(self._gleichV(a, b) ^ 1); }
+      else if (op >= IRO_CMP_LT && op <= IRO_CMP_GE) || (op >= IRO_CMP_ULT && op <= IRO_CMP_UGE) {
+        var vz: int64 := 1;
+        var k: int64 := op - IRO_CMP_LT;
+        if op >= IRO_CMP_ULT { vz := 0; k := op - IRO_CMP_ULT; }
+        // k: 0 <, 1 <=, 2 >, 3 >=
+        var c: int64 := 0;
+        if k == 0 { c := self._groesserGleich(a, b, vz) ^ 1; }
+        else if k == 1 { c := self._groesserGleich(b, a, vz); }
+        else if k == 2 { c := self._groesserGleich(b, a, vz) ^ 1; }
+        else { c := self._groesserGleich(a, b, vz); }
+        v := self._bit(c);
+      }
+      else if op == IRO_NOT || op == IRO_BITNOT { v := self._bitweise(2, a, m1); }
+      else if op == IRO_AND || op == IRO_BITAND { v := self._bitweise(0, a, b); }
+      else if op == IRO_OR { v := self._bitweise(1, a, b); }
+      else if op == IRO_XOR { v := self._bitweise(2, a, b); }
+      else if op == IRO_SHL { v := self._schieb(a, b, 0); }
+      else if op == IRO_SHR { v := self._schieb(a, b, 1); }
+      else if op == IRO_SAR { v := self._schieb(a, b, 2); }
+      else if op == IRO_THROW {
+        ab := 1; abArt := 6;
+        if s1 >= 0 { tw := self._wahlV(cur, a, tw); }
+      }
+      else if op == IRO_PANIC { ab := 1; abArt := 3; }
+      else if op == IRO_ASSERT_BOUNDS {
+        // zi < 0 || zi >= imm
+        ab := self._oder(peek64(a + 63 * 8), self._groesserGleich(a, self._konst(imm), 1));
+        abArt := 4;
+      }
+      else if op == IRO_ASSERT_NOT_NULL || op == IRO_ASSERT_NOT_ZERO || op == IRO_ASSERT_TRUE {
+        ab := self._nichtNull(a) ^ 1; abArt := 5;
+      }
+      else if op == IRO_JMP || op == IRO_BR_TRUE || op == IRO_BR_FALSE {
+        var c2: int64 := cur;
+        if op == IRO_BR_TRUE { c2 := self._und(cur, self._nichtNull(a)); }
+        if op == IRO_BR_FALSE { c2 := self._und(cur, self._nichtNull(a) ^ 1); }
+        poke64(self.lblEin + imm * 8, self._oder(peek64(self.lblEin + imm * 8), c2));
+        if op == IRO_JMP { cur := 0; }
+        else { cur := self._und(cur, c2 ^ 1); }
+      }
+      if ab != 0 {
+        var trifft: int64 := self._und(cur, ab);
+        art := self._wahlV(trifft, self._konst(abArt), art);
+        cur := self._und(cur, ab ^ 1);
+      }
+      if v != 0 {
+        var d: int64 := dest;
+        if d == 0 { beruehrt0 := self._oder(beruehrt0, cur); }
+        self._setze(d, cur, v);
+      }
+      pc += 1;
+    }
+    var rv: int64 := self._konst(0);
+    if beruehrt0 != 0 { rv := self._wahlV(beruehrt0, self._lies(0), rv); }
+    poke64(aus, cur);
+    poke64(aus + 8, art);
+    poke64(aus + 16, rv);
+    poke64(aus + 24, tw);
+  }
+
+  // ------------------------------------------------------------------
+  // CDCL-Loeser ueber dem Kegel der Zielliterale
+  // ------------------------------------------------------------------
+  fn _litWert(l: int64): int64 {   // 0 offen, 1 wahr, 2 falsch
+    var v: int64 := peek64(self.bel + (l >> 1) * 8);
+    if v == 0 || (l & 1) == 0 { return v; }
+    return 3 - v;
+  }
+
+  fn _setzeLit(l: int64, g: int64) {
+    var x: int64 := l >> 1;
+    poke64(self.bel + x * 8, 1 + (l & 1));
+    poke64(self.lev + x * 8, self.stufe);
+    poke64(self.grund + x * 8, g);
+    poke64(self.spur + self.sN * 8, l);
+    self.sN += 1;
+  }
+
+  // Klausel: [Laenge, naechste0, naechste1, Literale..]; beobachtet werden die ersten zwei
+  fn _klausel(lits: int64, len: int64): int64 {
+    if self.clN + len + 3 > TVB_CL { self.voll := 1; return 0 - 1; }
+    var r: int64 := self.clN;
+    var p: int64 := self.cl + r * 8;
+    poke64(p, len);
+    var i: int64 := 0;
+    while i < len { poke64(p + 24 + i * 8, peek64(lits + i * 8)); i += 1; }
+    var w: int64 := 0;
+    while w < 2 && len > 1 {
+      var l: int64 := peek64(lits + w * 8);
+      poke64(p + 8 + w * 8, peek64(self.kopf + l * 8));
+      poke64(self.kopf + l * 8, r * 2 + w);
+      w += 1;
+    }
+    self.clN += len + 3;
+    return r;
+  }
+
+  // Liefert die Konfliktklausel oder -1
+  fn _ausbreiten(): int64 {
+    while self.gelesen < self.sN {
+      var falsch: int64 := peek64(self.spur + self.gelesen * 8) ^ 1;
+      self.gelesen += 1;
+      var zeiger: int64 := self.kopf + falsch * 8;   // Verweis auf den aktuellen Eintrag
+      while peek64(zeiger) >= 0 {
+        var e: int64 := peek64(zeiger);
+        var w: int64 := e & 1;
+        var p: int64 := self.cl + (e >> 1) * 8;
+        var andere: int64 := peek64(p + 24 + (1 - w) * 8);
+        if self._litWert(andere) == 1 { zeiger := p + 8 + w * 8; continue; }
+        var len: int64 := peek64(p);
+        var k: int64 := 2;
+        var neu: int64 := 0 - 1;
+        while k < len && neu < 0 {
+          if self._litWert(peek64(p + 24 + k * 8)) != 2 { neu := k; }
+          k += 1;
+        }
+        if neu >= 0 {
+          var l: int64 := peek64(p + 24 + neu * 8);
+          poke64(p + 24 + neu * 8, falsch);
+          poke64(p + 24 + w * 8, l);
+          poke64(zeiger, peek64(p + 8 + w * 8));          // aus dieser Liste loesen
+          poke64(p + 8 + w * 8, peek64(self.kopf + l * 8));
+          poke64(self.kopf + l * 8, e);
+          continue;
+        }
+        if self._litWert(andere) == 2 { return e >> 1; }
+        self._setzeLit(andere, e >> 1);
+        zeiger := p + 8 + w * 8;
+      }
+    }
+    return 0 - 1;
+  }
+
+  // Kegel sammeln (ges = 1) und Tseitin-Klauseln anlegen
+  fn _kegel(wurzel: int64) {
+    var stapelN: int64 := 0;
+    var x: int64 := wurzel >> 1;
+    if peek64(self.ges + x * 8) == 0 { poke64(self.ges + x * 8, 1); poke64(self.lern + stapelN * 8, x); stapelN += 1; }
+    var k3: int64 := self.k3;
+    while stapelN > 0 {
+      stapelN -= 1;
+      var v: int64 := peek64(self.lern + stapelN * 8);
+      poke64(self.vars + self.vN * 8, v);
+      self.vN += 1;
+      var a: int64 := peek64(self.na + v * 8);
+      var b: int64 := peek64(self.nb + v * 8);
+      if a >= 0 && v != 0 {
+        poke64(k3, v * 2 + 1); poke64(k3 + 8, a); self._klausel(k3, 2);
+        poke64(k3, v * 2 + 1); poke64(k3 + 8, b); self._klausel(k3, 2);
+        poke64(k3, v * 2); poke64(k3 + 8, a ^ 1); poke64(k3 + 16, b ^ 1); self._klausel(k3, 3);
+        var ca: int64 := a >> 1;
+        var cb: int64 := b >> 1;
+        if peek64(self.ges + ca * 8) == 0 { poke64(self.ges + ca * 8, 1); poke64(self.lern + stapelN * 8, ca); stapelN += 1; }
+        if peek64(self.ges + cb * 8) == 0 { poke64(self.ges + cb * 8, 1); poke64(self.lern + stapelN * 8, cb); stapelN += 1; }
+      }
+    }
+  }
+
+  fn _zurueck(ziel: int64) {
+    while self.sN > 0 && peek64(self.lev + (peek64(self.spur + (self.sN - 1) * 8) >> 1) * 8) > ziel {
+      self.sN -= 1;
+      poke64(self.bel + (peek64(self.spur + self.sN * 8) >> 1) * 8, 0);
+    }
+    self.gelesen := self.sN;
+    self.stufe := ziel;
+  }
+
+  // 1UIP; legt die gelernte Klausel an und setzt ihr Literal
+  fn _lerne(konflikt: int64): bool {
+    var n: int64 := 1;               // lern[0] wird das UIP-Literal
+    var offen: int64 := 0;
+    var k: int64 := konflikt;
+    var i: int64 := self.sN - 1;
+    var uip: int64 := 0 - 1;
+    while true {
+      var p: int64 := self.cl + k * 8;
+      var j: int64 := 0;
+      while j < peek64(p) {
+        var l: int64 := peek64(p + 24 + j * 8);
+        var x: int64 := l >> 1;
+        if (uip < 0 || x != (uip >> 1)) && peek64(self.ges + x * 8) == 1 && peek64(self.lev + x * 8) > 0 {
+          poke64(self.ges + x * 8, 2);
+          poke64(self.akt + x * 8, peek64(self.akt + x * 8) + 1);
+          if peek64(self.lev + x * 8) >= self.stufe { offen += 1; }
+          else { poke64(self.lern + n * 8, l); n += 1; }
+        }
+        j += 1;
+      }
+      while peek64(self.ges + (peek64(self.spur + i * 8) >> 1) * 8) != 2 { i -= 1; }
+      uip := peek64(self.spur + i * 8);
+      i -= 1;
+      poke64(self.ges + (uip >> 1) * 8, 1);
+      offen -= 1;
+      if offen <= 0 { break; }
+      k := peek64(self.grund + (uip >> 1) * 8);
+    }
+    poke64(self.lern, uip ^ 1);
+    var ziel: int64 := 0;
+    var m: int64 := 1;
+    while m < n {
+      var x2: int64 := peek64(self.lern + m * 8) >> 1;
+      poke64(self.ges + x2 * 8, 1);
+      if peek64(self.lev + x2 * 8) > ziel {
+        ziel := peek64(self.lev + x2 * 8);
+        var t: int64 := peek64(self.lern + 8);           // hoechste Stufe an Platz 1 (beobachtet)
+        poke64(self.lern + 8, peek64(self.lern + m * 8));
+        poke64(self.lern + m * 8, t);
+      }
+      m += 1;
+    }
+    self._zurueck(ziel);
+    var r: int64 := self._klausel(self.lern, n);
+    if r < 0 { return false; }
+    self._setzeLit(uip ^ 1, r);
+    return true;
+  }
+
+  // TVB_BEWIESEN (unerfuellbar), TVB_MODELL, TVB_OFFEN
+  fn _loese(ziel: int64): int64 {
+    if ziel == 0 { return TVB_BEWIESEN; }
+    var i: int64 := 0;
+    while i < self.nN {
+      poke64(self.bel + i * 8, 0); poke64(self.akt + i * 8, 0); poke64(self.ges + i * 8, 0);
+      poke64(self.kopf + 2 * i * 8, 0 - 1); poke64(self.kopf + (2 * i + 1) * 8, 0 - 1);
+      i += 1;
+    }
+    self.clN := 0; self.sN := 0; self.gelesen := 0; self.stufe := 0; self.vN := 0;
+    self._kegel(ziel);
+    if self.voll != 0 { return TVB_OFFEN; }
+    if ziel != 1 { self._setzeLit(ziel, 0 - 1); }
+    var konflikte: int64 := 0;
+    while true {
+      var k: int64 := self._ausbreiten();
+      if k >= 0 {
+        if self.stufe == 0 { return TVB_BEWIESEN; }
+        konflikte += 1;
+        if konflikte > self.budget { return TVB_OFFEN; }
+        if !self._lerne(k) { return TVB_OFFEN; }
+      } else {
+        var beste: int64 := 0 - 1;
+        var j: int64 := 0;
+        while j < self.vN {
+          var x: int64 := peek64(self.vars + j * 8);
+          if x != 0 && peek64(self.bel + x * 8) == 0 {
+            if beste < 0 || peek64(self.akt + x * 8) > peek64(self.akt + beste * 8) { beste := x; }
+          }
+          j += 1;
+        }
+        if beste < 0 { return TVB_MODELL; }
+        self.stufe += 1;
+        self._setzeLit(beste * 2 + 1, 0 - 1);
+      }
+    }
+    return TVB_OFFEN;
+  }
+
+  // ------------------------------------------------------------------
+  // lblA/lblB: Label-Id -> Befehlsindex (Kapazitaet cap), wie in IrTv.
+  fn entscheide(aBuf: int64, aN: int64, lblA: int64, bBuf: int64, bN: int64, lblB: int64, cap: int64): int64 {
+    self.mN := 0;
+    if !self.imUmfang(aBuf, aN, lblA, cap) || !self.imUmfang(bBuf, bN, lblB, cap) { return TVB_AUSSERHALB; }
+    var i: int64 := 0;
+    while i < TVB_HASH { poke64(self.htab + i * 8, 0); i += 1; }
+    self.nN := 0; self.pN := 0; self.voll := 0; self.eN := 0; self.ufN := 0;
+    self._neu(0 - 1, 0 - 1);   // Knoten 0 = Konstante falsch
+    if cap > self.lblPos { self.lblPos := cap; self.lblEin := alloc(cap * 8); }
+    var x: int64 := self.ausA;
+    var y: int64 := self.ausB;
+    self._sym(aBuf, aN, lblA, cap, x);
+    self._sym(bBuf, bN, lblB, cap, y);
+    if self.voll != 0 { return TVB_OFFEN; }
+    var anders: int64 := self._xor(peek64(x), peek64(y));
+    anders := self._oder(anders, self._gleichV(peek64(x + 8), peek64(y + 8)) ^ 1);
+    anders := self._oder(anders, self._und(peek64(x), self._gleichV(peek64(x + 16), peek64(y + 16)) ^ 1));
+    anders := self._oder(anders, self._gleichV(peek64(x + 24), peek64(y + 24)) ^ 1);
+    if self.voll != 0 { return TVB_OFFEN; }
+    var r: int64 := self._loese(anders);
+    if r == TVB_MODELL {
+      var e: int64 := 0;
+      while e < self.eN {
+        var vec: int64 := peek64(self.eV + e * 8);
+        var w: int64 := 0;
+        var b: int64 := 0;
+        while b < 64 {
+          if self._litWert(peek64(vec + b * 8)) == 1 { w := w | (1 << b); }
+          b += 1;
+        }
+        poke64(self.mS + e * 8, peek64(self.eS + e * 8));
+        poke64(self.mV + e * 8, w);
+        e += 1;
+      }
+      self.mN := self.eN;
+    }
+    return r;
+  }
+}

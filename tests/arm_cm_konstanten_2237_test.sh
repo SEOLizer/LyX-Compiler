@@ -2,17 +2,10 @@
 # tests/arm_cm_konstanten_2237_test.sh — arm-cm kuerzt 64-Bit-Konstanten nicht mehr still (#2237).
 #
 # cm_LI lud `imm & 0xFFFFFFFF` ohne Meldung: XXHash64 uebersetzte fuer
-# arm-cm4 und lieferte 98376185. Jetzt dieselbe Regel wie esp32 (xt_li,
-# #2149): eine Konstante im Code, die weder vorzeichenbehaftet noch
-# vorzeichenlos in 32 Bit passt, wird beim Uebersetzen laut abgewiesen.
-#
-# Beide Richtungen: die Grenzwerte, die passen (2^32-1, -2^31, 2^31-1, -1),
-# uebersetzen und rechnen richtig (qemu, Semihosting); 2^32 und ein 64-Bit-
-# Wert werden abgewiesen. Dazu: ein Programm mit `import std.hash`, das nur
-# HashDJB2 nutzt, uebersetzt weiter — die Anfangswerte der Modulkonstanten
-# (FNV) werden nicht beim Uebersetzen abgewiesen, sondern beim LESEN
-# (Merkerwort, #2239, tests/wort32_merker_2239_test.sh). Wuerde dieser Weg
-# mit abgewiesen, waere std.hash auf arm-cm4 ganz unbenutzbar.
+# arm-cm4 und lieferte 98376185. #2237 wies solche Konstanten ab; seit #4026
+# ist int64 dort ein Registerpaar, und der VOLLE Wert muss ankommen
+# (qemu, Semihosting). Dazu die Grenzwerte 2^32-1, -2^31, 2^31-1, -1 und ein
+# Programm mit `import std.hash`, das nur HashDJB2 nutzt.
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -38,12 +31,16 @@ if uebersetze "$TMP/g.lyx" "$TMP/g"; then
   fi
 else no "Grenzwerte" "abgewiesen: $(grep -m1 -i error "$TMP/g.log")"; fi
 
-# Nicht darstellbar: abgewiesen, mit Meldung und Issue.
-for v in 4294967296 6833185961996073490 "0 - 4294967297"; do
-  printf 'fn main(): int64 { var x: int64 := %s; return x & 7; }\n' "$v" > "$TMP/n.lyx"
-  if uebersetze "$TMP/n.lyx" "$TMP/n"; then no "$v" "uebersetzt, waere still gekuerzt worden"
-  elif grep -q "passt nicht in 32 Bit (#2237)" "$TMP/n.log"; then ok "$v laut abgewiesen"
-  else no "$v" "abgewiesen, aber andere Meldung: $(grep -m1 -i error "$TMP/n.log")"; fi
+# Jenseits von 32 Bit: der ganze Wert, nicht die untere Haelfte.
+for p in "4294967296 4294967296" "6833185961996073490 6833185961996073490" "0-4294967297 -4294967297"; do
+  read -r v exp <<<"$p"
+  printf 'fn main(): int64 {\n  var x: int64 := %s;\n  PrintInt(x); PrintStr("\\n"c);\n  return 0;\n}\n' "$v" > "$TMP/n.lyx"
+  if ! uebersetze "$TMP/n.lyx" "$TMP/n"; then no "$v" "$(grep -m1 -i error "$TMP/n.log")"
+  elif [ -z "$QARM" ]; then ok "$v uebersetzt (qemu-system-arm fehlt)"
+  else
+    got="$(timeout 20 "$QARM" -M olimex-stm32-h405 -nographic -semihosting -kernel "$TMP/n" 2>&1 </dev/null | tr -d '\r' | grep -vE 'terminating on signal|^qemu' | head -1)"
+    if [ "$got" = "$exp" ]; then ok "$v voll ($got)"; else no "$v" "'$got' erwartet '$exp'"; fi
+  fi
 done
 
 # std.hash ohne die 64-Bit-Funktionen bleibt nutzbar.

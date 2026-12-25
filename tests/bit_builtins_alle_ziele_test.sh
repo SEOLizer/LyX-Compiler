@@ -3,18 +3,16 @@
 # den 32-Bit-Zielen esp32 (Xtensa) und arm-cm4 (Cortex-M4) (#2228, Punkt 4).
 #
 # Bis hierher brachen beide Backends bei Builtin-ID 255 … 262 laut ab
-# (#1388). Beide halten einen int64-Wert als EIN 32-Bit-Wort, gelesen als
-# Vorzeichenerweiterung — gemessen wird darum mit Eingaben in [-2^31, 2^31),
-# fuer die das Ergebnis dem auf x86 GLEICHEN muss:
+# (#1388). Gemessen wird mit Eingaben in [-2^31, 2^31), fuer die das Ergebnis
+# dem auf x86 GLEICHEN muss:
 #
 #   1. die WERTE: popcount/clz/ctz fuer zwoelf Eingaben (0, -1, INT32_MIN …)
 #      gegen feste Erwartungen, rotl32/rotr32 fuer vier Eingaben und alle
 #      Weiten -40..70 gegen eine Referenz aus Schieben und Maskieren. Dasselbe
 #      Programm laeuft auf x86 (Bezug), arm-cm4 (qemu-system-arm, Semihosting)
 #      und esp32 (qemu-xtensa ueber tests/lib/xtensa_huelle.py, Rueckgabewert);
-#   2. dass bswap64/rotl/rotr auf beiden Zielen LAUT abgewiesen werden: ihr
-#      Ergebnis hat auf einem 32-Bit-Wort keine Darstellung. Gemessen an der
-#      Meldung (der Uebersetzer scheitert);
+#   2. bswap64/rotl/rotr auf beiden Zielen: seit #4026 ist int64 dort ein
+#      Registerpaar, die 64-Bit-Formen liefern den x86-Wert;
 #   3. auf x86 den Weg fuer KONSTANTE Weiten (Rotation mit Direktwert, ohne
 #      %cl) und dass er dieselben Werte liefert wie der allgemeine Weg.
 
@@ -50,10 +48,7 @@ lit = lambda v: str(v) if v >= 0 else "(0 - %d)" % (-v)
 L = ["fn ref_rotl32(x: int64, n: int64): int64 {",
      "  var k: int64 := n & 31; var w: int64 := x & 0xFFFFFFFF;",
      "  if (k == 0) { return w; }",
-     # #2236: vorzeichenlos schieben. Auf esp32/arm-cm ist int64 ein Wort;
-     # `x & 0xFFFFFFFF` mit gesetztem Bit 31 ist dort NEGATIV, und `>>` auf
-     # einem vorzeichenbehafteten Wert ist seit #2236 auf jedem Ziel
-     # arithmetisch (vorher auf diesen Zielen still logisch).
+     # #2236: vorzeichenlos schieben.
      "  return ((w << k) | ((w as uint32) >> (32 - k))) & 0xFFFFFFFF;",
      "}",
      ]
@@ -140,16 +135,29 @@ elif [ -n "$QEMU_XTENSA" ] && uebersetze "$TMP/falsch.lyx" esp32 "$TMP/f.esp" &&
   if [ "$rc" -eq 3 ]; then ok "Gegenprobe esp32: popcount(-1) != 32 erkannt (rc=3)"; else no "Gegenprobe esp32" "rc=$rc erwartet 3"; fi
 fi
 
-# --- 64-Bit-Formen: laut abgewiesen -------------------------------------------
-for f in "bswap64(x)" "rotl(x, 3)" "rotr(x, 3)"; do
-  printf 'fn main(): int64 { var x: int64 := 5; var r: int64 := %s; return r; }\n' "$f" > "$TMP/w64.lyx"
-  for t in esp32 arm-cm4; do
-    rm -f "$TMP/w64.out"
-    if uebersetze "$TMP/w64.lyx" "$t" "$TMP/w64.out"; then no "$t $f" "uebersetzt — haette abgewiesen werden muessen"
-    elif ! grep -q 'braucht 64 Bit' "$TMP/w64.out.log"; then no "$t $f" "falsche Meldung: $(grep -m1 -i error "$TMP/w64.out.log")"
-    else ok "$t $f laut abgewiesen"; fi
-  done
-done
+# --- 64-Bit-Formen (#4026) -----------------------------------------------------
+{ echo 'fn pruefe(): int64 {'
+  echo '  var x: int64 := 5;'
+  echo '  if (bswap64(x) != 360287970189639680) { return 1; }'
+  echo '  if (rotl(x, 3) != 40) { return 2; }'
+  echo '  if (rotr(x, 3) != 0 - 6917529027641081856) { return 3; }'
+  echo '  return 0;'
+  echo '}'; } > "$TMP/w64k.lyx"
+{ cat "$TMP/w64k.lyx"; echo 'fn main(): int64 { PrintInt(pruefe()); PrintStr("\n"c); return 0; }'; } > "$TMP/w64d.lyx"
+{ cat "$TMP/w64k.lyx"; echo 'fn main(): int64 { return pruefe(); }'; } > "$TMP/w64r.lyx"
+if ! uebersetze "$TMP/w64d.lyx" arm-cm4 "$TMP/w.cm4"; then no "arm-cm4 64 Bit" "$(grep -m1 -i error "$TMP/w.cm4.log")"
+elif [ -z "$QARM" ]; then ok "arm-cm4 64 Bit uebersetzt"
+else
+  got="$(timeout 20 "$QARM" -M olimex-stm32-h405 -nographic -semihosting -kernel "$TMP/w.cm4" 2>&1 </dev/null | tr -d '\r' | grep -vE 'terminating on signal|^qemu' | head -1)"
+  if [ "$got" = "0" ]; then ok "arm-cm4 bswap64/rotl/rotr"; else no "arm-cm4 64 Bit" "Ausgabe '$got' erwartet '0'"; fi
+fi
+if ! uebersetze "$TMP/w64r.lyx" esp32 "$TMP/w.esp"; then no "esp32 64 Bit" "$(grep -m1 -i error "$TMP/w.esp.log")"
+elif [ -z "$QEMU_XTENSA" ]; then ok "esp32 64 Bit uebersetzt"
+else
+  python3 "$HUELLE" "$TMP/w.esp" "$TMP/w.run" >/dev/null 2>&1
+  (cd "$TMP" && timeout 60 "$QEMU_XTENSA" "$TMP/w.run" >/dev/null 2>&1); rc=$?
+  if [ "$rc" -eq 0 ]; then ok "esp32 bswap64/rotl/rotr"; else no "esp32 64 Bit" "rc=$rc erwartet 0"; fi
+fi
 
 # --- x86: konstante Weite (#2228) ---------------------------------------------
 # rotl/rotr/rotl32/rotr32 mit fester Weite gehen auf x86 einen eigenen Weg
