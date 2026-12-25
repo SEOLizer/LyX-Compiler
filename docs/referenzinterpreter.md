@@ -272,13 +272,29 @@ Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
 - `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append` (nur ein Element;
   ein Feld derselben Elementart weist der Compiler ab, #4078).
 
+Dazu kamen:
+
+- `parallel for` (`std.rt.muster`): `lyxref` führt die Aufrufe aufsteigend aus. Ein Urteil
+  gibt es nur, wenn jeder Ablauf dasselbe liefert. Zulässig im Rumpf: eigene Variablen,
+  Steuerung, `atomic_fetch_add(@modulvariable, x)` als Anweisung und Schreiben auf
+  Elemente. Schreibt der Rumpf ein Element, muss jeder Elementzugriff `x[i]` mit der
+  Laufvariable sein. Eine atomar beschriebene Variable darf der Rumpf nicht lesen.
+  Alles andere ergibt rc 120, auch eine Ausgabe oder ein Aufruf.
+- `cpu_id` in Units unter `std.cpu.` meldet „keine Erweiterung“. Das Programm nimmt dann den
+  Software-Weg. `cpu_id` im Programm selbst bleibt ohne Urteil.
+- `std.process.spawn_argv_raw` und damit `std.os.exec`: nur `/bin/echo`, `/bin/true` und
+  `/bin/false`.
+- `rotl32`, `rotr32`, die Zielkonstanten `TARGET_*` als Wert, und `feld as int64` für ein
+  `con`-Feld aus Ganzzahlen.
+
+Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
+(`tests/lyxref/modul/modul_r2_rest.lyx`). Damit haben `examples/test_exec.lyx`,
+`test_exec3.lyx`, `tests/lyx/test_hmac.lyx` und `test_sha256.lyx` ein Urteil. Einzeln
+nachgemessen: 161 von 163. Den ganzen Bestandskorpus hat niemand erneut gemessen.
+
 ### Rest (Stand #4031)
 
 | Dateien ohne Urteil | Grund |
 |---|---|
-| `examples/test_exec.lyx`, `test_exec3.lyx` | Prozessstart und `sys_sendmsg` (externe Wirkung) |
-| `test_hmac.lyx`, `test_sha256.lyx` | `cpu_id`: das Ergebnis hängt an der Maschine |
-| `test_meta_safe.lyx` | liest das eigene Binary |
+| `test_meta_safe.lyx` | liest das eigene Binary (`/proc/self/exe`) |
 | `test_map_stats.lyx` | liest eine `Map` als `int64`; der Innenaufbau ist nicht Teil der Sprache |
-
-Außerdem ohne Urteil: `parallel for`.
