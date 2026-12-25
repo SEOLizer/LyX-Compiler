@@ -261,5 +261,44 @@ for z in esp32 arm-cm4; do
 done
 done
 
+# #4082 Rest: Alias aus einer IMPORTIERTEN Unit als Array-Element (8-Byte-Platz, gerundet).
+cat > "$TMP/u82.lyx" <<'LYX'
+unit u82;
+pub type S = f32;
+pub type H = bf16;
+LYX
+cat > "$TMP/imp.lyx" <<'LYX'
+import u82;
+type B = struct { a: S[2]; };
+var gd: S[] := [0.1, 0.1];
+var gr: S[2] := [mk(), 0.0];
+var fails: int64 := 0;
+fn mk(): f64 { return 0.1; }
+fn r(x: f64, want: f64, n: pchar) { if (x != want) { PrintStr(n); PrintStr(" FAIL\n"c); fails += 1; } }
+fn main(): int64 {
+  var d: f64 := 0.1;
+  var w: f64 := d as f32;
+  var a: S[3] := [d, d, d]; r(a[0], w, "lit"c);
+  a[1] := d; r(a[1], w, "set"c);
+  a[2] := 0.0; a[2] += d; r(a[2], w, "plus"c);
+  var v: S[] := []; v.push(d); r(v[0], w, "push"c);
+  append(v, d); r(v[1], w, "append"c);
+  var h: H[1] := [0.0]; h[0] := d; r(h[0], d as bf16, "bf16"c);
+  r(gd[1], w, "glit"c); gd[0] := d; r(gd[0], w, "gset"c); r(gr[0], w, "grun"c);
+  var b: B; b.a[0] := d; r(b.a[0], w, "feld"c);
+  var n: S[] := new S[2]; n[0] := 16777217; r(n[0], 16777216.0, "ganz"c);
+  if (fails == 0) { return 77; }
+  return 1;
+}
+LYX
+for z in x86 arm64 riscv; do
+  f=""; lauf=""; [ $z = arm64 ] && { f=--target=arm64; lauf="$QEMU_ARM64"; }; [ $z = riscv ] && { f=--target=riscv; lauf="$QEMU_RISCV64"; }
+  if ! ( cd "$ROOT" && "$LYXC" $f "$TMP/imp.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/imp.$z" ) >"$TMP/imp.log" 2>&1; then
+    nok "Alias importiert $z uebersetzt nicht: $(grep -m1 -i error "$TMP/imp.log")"; continue
+  fi
+  out=$($lauf "$TMP/imp.$z" 2>&1); rc=$?
+  if [ $rc = 77 ]; then ok "Alias importiert $z"; else nok "Alias importiert $z: rc=$rc $(echo "$out" | tr '\n' ' ')"; fi
+done
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = 0 ]
