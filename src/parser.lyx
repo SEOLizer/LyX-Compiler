@@ -457,6 +457,12 @@ pub fn NumProfilBau(mode: int64, bits: int64, maxb: int64, width: int64, frac: i
   return 0;
 }
 
+// #3650: die EINE Positivliste der freigegebenen Profile (x86-64-Schnellweg).
+// NUM-07 ff. tragen ein; alles andere ist NUM005.
+pub fn NumProfilFrei(prof: int64): int64 {
+  return 0;
+}
+
 pub fn NumProfilText(prof: int64) {
   var m: int64 := prof & 255;
   if (m == 1) { EPrintStr("precision bits="c); EPrintInt((prof >> 8) & 255); }
@@ -906,7 +912,8 @@ pub type Parser = class {
   // #3648: num, @accuracy, @numeric. Profil als Zahl: Modus 1..3 | a<<8 | b<<16
   // (precision: a=bits; adaptive: a=bits, b=max_bits; fixed: a=width, b=frac).
   // Je Eintrag der Tabelle: [0]=Funktionsknoten [8]=Profil [16]=Zeile des
-  // @numeric [24]=Zeile des @accuracy (0 = fehlt). Zeile 0 heisst ueberall
+  // @numeric [24]=Zeile des @accuracy (0 = fehlt), [32]=1 freigegeben,
+  // [40]=Token eines unvertraeglichen Attributs. Zeile 0 heisst ueberall
   // "nicht vorhanden". Noch gibt es KEINEN freigegebenen Rechenweg: _numEnde
   // weist jeden Eintrag ab. NUM-03 gibt dort den ersten frei.
   numTab:       int64;
@@ -926,6 +933,9 @@ pub type Parser = class {
   scopeTiefe: int64;   // #3173: >0 im Block von `scope e { .. }` (`spawn` nur dort)
   closureLokal: int64;
   numOutLine:   int64;   // erstes num ausserhalb eines Rumpfes
+  pub numFreigabe: int64;  // #3650: 1 = dieser Lauf erzeugt ein x86-64-Programm
+  numFremdTok:  int64;   // #3650: erstes Attribut der folgenden Funktion, das num nicht vertraegt
+  numUnitAttr: int64;
   // #3814: Befund, den erst sema entscheiden kann (`num` koennte aus einem Import stammen).
   pub numSpaetZeile: int64;
   pub numSpaetMsg:   pchar;
@@ -1916,21 +1926,50 @@ pub type Parser = class {
     if (z != 0) { self._numMeld(z, "@accuracy/@numeric: nur an einer freien Funktion (fn) zulaessig"c); }
   }
 
-  fn _numMerke(ni: int64, prof: int64, profLine: int64, accLine: int64) {
+  // #3650: erstes Attribut der Kette ab `von`, das nicht auf der Positivliste
+  // fuer num steht (0 = keines).
+  fn _numFremdAttr(von: int64): int64 {
+    var i: int64 := von;
+    while (i < self.cur) {
+      if (self.TokKind(i) == TK_AT) {
+        var t: int64 := i + 1;
+        if (self._istNumAttr(t) == 0 && self._tokTextEq(t, "overflow_check"c) == 0 && self._tokTextEq(t, "bounds_check"c) == 0
+            && self._tokTextEq(t, "io_check"c) == 0 && self._tokTextEq(t, "debug_info"c) == 0 && self._tokTextEq(t, "must_use"c) == 0
+            && self._tokTextEq(t, "description"c) == 0 && self._tokTextEq(t, "author"c) == 0
+            && self._tokTextEq(t, "copyright"c) == 0 && self._tokTextEq(t, "version"c) == 0) { return t; }
+        i := i + 2;
+      } else if (self.TokKind(i) == TK_LPAREN) {
+        var tiefe: int64 := 1;
+        i := i + 1;
+        while (tiefe > 0 && i < self.cur) {
+          if (self.TokKind(i) == TK_LPAREN) { tiefe := tiefe + 1; }
+          else if (self.TokKind(i) == TK_RPAREN) { tiefe := tiefe - 1; }
+          i := i + 1;
+        }
+      } else {
+        i := i + 1;
+      }
+    }
+    return 0;
+  }
+
+  fn _numMerke(ni: int64, prof: int64, profLine: int64, accLine: int64, fremd: int64) {
     if (self.numCount >= self.numCap) {
       var nc: int64 := self.numCap * 2;
       if (nc < 8) { nc := 8; }
-      var nb: int64 := alloc(nc * 32);
-      if (self.numCount > 0) { memcpy(nb, self.numTab, self.numCount * 32); }
+      var nb: int64 := alloc(nc * 48);
+      if (self.numCount > 0) { memcpy(nb, self.numTab, self.numCount * 48); }
       self.numTab := nb;
       self.numCap := nc;
     }
-    var base: int64 := self.numTab + self.numCount * 32;
+    var base: int64 := self.numTab + self.numCount * 48;
     if (self.numIfTiefe > 0) { ni := ni | NUM_IM_IF; }   // #4034
     poke64(base, ni);
     poke64(base + 8, prof);
     poke64(base + 16, profLine);
     poke64(base + 24, accLine);
+    poke64(base + 32, 0);
+    poke64(base + 40, fremd);
     self.numCount := self.numCount + 1;
   }
 
@@ -1961,7 +2000,7 @@ pub type Parser = class {
 
   // Ein Eintrag aus numTab; 1 = gemeldet.
   fn _numEintrag(i: int64, eigen: int64, spaet: int64): int64 {
-    var base: int64 := self.numTab + i * 32;
+    var base: int64 := self.numTab + i * 48;
     var ni: int64 := peek64(base) & (NUM_IM_IF - 1);
     var prof: int64 := peek64(base + 8);
     var zeile: int64 := peek64(base + 16);
@@ -1985,11 +2024,23 @@ pub type Parser = class {
         self._numMeld(fnZeile, "NUM001: `num`/@accuracy ohne Profil (@numeric an der Funktion oder @numeric(...); der Unit)"c);
         return 1;
       }
+      var fremd: int64 := peek64(base + 40);
+      if (fremd == 0 && self.numUnitAttr != 0) { fremd := self.numUnitAttr; }
+      if (fremd != 0) {
+        self._numMeld(self.TokLine(fremd), "NUM005: num vertraegt dieses Attribut noch nicht: @"c);
+        EPrintStr("  @"c); self._printTokTextErr(fremd); EPrintStr("\n"c);
+        return 1;
+      }
       if (ausCli != 0) { numCliTreffer := numCliTreffer + 1; }
       else if (numCliProf != 0 && prof != numCliProf) {
         EPrintStr("NUM: Hinweis: Zeile "c); EPrintInt(fnZeile); EPrintStr(" nutzt "c); NumProfilText(prof);
         EPrintStr(" ("c); EPrintStr(woher); EPrintStr(", Zeile "c); EPrintInt(zeile);
         EPrintStr(") statt "c); NumProfilText(numCliProf); EPrintStr(" (Kommandozeile)\n"c);
+      }
+      if (self.numFreigabe != 0 && NumProfilFrei(prof) != 0) {
+        poke64(base + 8, prof);
+        poke64(base + 32, 1);
+        return 0;
       }
       self._numMeld(fnZeile, "NUM005: der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
       EPrintStr("  Profil: "c);
@@ -2019,7 +2070,7 @@ pub type Parser = class {
     var i: int64 := 0;
     var wirksam: int64 := 0;
     while (i < self.numCount) {
-      var ni: int64 := peek64(self.numTab + i * 32);
+      var ni: int64 := peek64(self.numTab + i * 48);
       if ((ni & NUM_IM_IF) == 0) { wirksam := 1; }
       else if (self.NKind(ni - NUM_IM_IF) == NK_FUNC_DECL) {
         wirksam := 1;
@@ -2048,7 +2099,7 @@ pub type Parser = class {
     var i: int64 := 0;
     while (i < self.numCount) {
       // #4034: Eintraege aus @if-Bloecken erst nach dem Stilllegen (NumIfEnde).
-      if ((peek64(self.numTab + i * 32) & NUM_IM_IF) == 0 && self._numEintrag(i, eigen, spaet) != 0) { return; }
+      if ((peek64(self.numTab + i * 48) & NUM_IM_IF) == 0 && self._numEintrag(i, eigen, spaet) != 0) { return; }
       i := i + 1;
     }
     if (self.numUnitLine != 0 && self.numCount == 0) { self._numUnitOhneNutzer(); }
@@ -2705,6 +2756,7 @@ pub type Parser = class {
     self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
     self.numUnitProf := 0; self.numUnitLine := 0; self.numFnCount := 0;
     self.numInBody := 0; self.numUses := 0; self.numOutLine := 0; self.numSpaetZeile := 0;
+    self.numFremdTok := 0; self.numUnitAttr := 0;
 
     self.gtBuf := 0; self.gtN := 0; self.gtCap := 0;   // #2134
     self.pzBuf := 0; self.pzN := 0; self.pzCap := 0; self.pzGlobal := 0; self.atOhneAs := 0; self.spaetDeref := -1;   // #2837
@@ -8164,6 +8216,8 @@ pub type Parser = class {
     var numP: int64 := self.numProf;
     var numPL: int64 := self.numProfLine;
     var numAL: int64 := self.numAccLine;
+    var numFr: int64 := self.numFremdTok;
+    self.numFremdTok := 0;
     var fpBits: int64 := self.fpVorgemerkt;
     self.fpVorgemerkt := 0;
     self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
@@ -8264,7 +8318,7 @@ pub type Parser = class {
       self._err("@fp_reassoc/@fp_contract: nur an einer Funktion mit Rumpf"c);
     }
     self.numInBody := self.numInBody - 1;
-    if (numPL != 0 || numAL != 0 || self.numUses != numVor) { self._numMerke(n, numP, numPL, numAL); }
+    if (numPL != 0 || numAL != 0 || self.numUses != numVor) { self._numMerke(n, numP, numPL, numAL, numFr); }
     self._fnTupRet := fnTupAlt;
     self._fnOhneRet := fnOhneRetAlt;
     // #2143: generische Funktion mit ihrem Knotenbereich vormerken.
@@ -12445,12 +12499,20 @@ pub type Parser = class {
     var k: int64 := self.Peek();
     var decl: int64 := -1;
     self._annoZiel(azTop, self._zielHier() | blockZusatz);   // #3706
+    if (self._zielHier() == AZ_UNIT) {   // #3650: unit-weite Zusicherung trifft jede num-Funktion
+      var ai: int64 := azTop;
+      while (ai < self.cur) {
+        if (self.TokKind(ai) == TK_AT && self._tokTextEq(ai + 1, "integrity"c) != 0) { self.numUnitAttr := ai + 1; }
+        ai := ai + 1;
+      }
+    }
     if (isMustUse != 0 && k != TK_FN) {   // #3436
       self._err("@must_use: nur an einer freien Funktion (fn) zulaessig"c);
     }
     if (k != TK_FN) { self._numOhneFn(); }   // #3648
 
     if (k == TK_FN) {
+      self.numFremdTok := self._numFremdAttr(azTop);   // #3650
       decl := self.ParseFuncDecl(isPub);
       if decl != -1 {
         if (isMustUse != 0) { self._mustUseMerke(decl); }   // #3436
@@ -12900,6 +12962,7 @@ pub type Parser = class {
                  self._tokTextEq(self.cur + 1, "energy"c) != 0) {
         // WP-EN-02: @energy(N); as top-level directive
         self.Advance();  // consume @
+        self.numUnitAttr := self.cur;   // #3650: unit-weit, trifft jede num-Funktion
         var enDecl: int64 := self._parseAtEnergy();
         if (enDecl >= 0) {
           if (head < 0) { head := enDecl; }
