@@ -22,6 +22,10 @@ AB='var a: int64[]; var b: int64[] := [1];'
 for r in 'append(a,b);' 'push(a,b);' 'a.append(b);' 'a.push(b);' 'append(a,[5,6]);' 'append(a,mk());'; do nein "$AB $r"; done
 nein 'var a: pchar[]; var b: pchar[] := ["x"]; append(a,b);'
 nein 'var a: int64[][]; var b: int64[][]; append(a,b);'
+nein 'var a: array := []; var b: array := []; append(a,b);'
+nein 'var a: array := []; var b: int64[] := [1]; a.push(b);'
+nein 'var a: int64[]; var b: array := []; append(a,b);'
+nein 'var a: array := []; append(a,[1]);'
 nein 'var g: int64[][]; var x: int64[] := [1]; append(g,x); append(g[0],x);'
 if quelle 'var a: int64[][]; var b: int64[] := [3]; append(a,b); append(a,[4,5]); a.push(mk()); var c: int64[]; append(c,b[0]); c.push(b.pop()); PrintLn(len(a)); PrintLn(a[1][1]); PrintLn(len(c));' \
    && [ "$("$TMP/p.bin")" = $'3\n5\n2' ]; then echo "PASS gueltige Formen"; else echo "FAIL gueltige Formen"; FAIL=1; fi

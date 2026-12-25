@@ -1002,7 +1002,8 @@ FixedArrayType      = "[" ConstExpr "]" Type
    `push(a, x)`, `append(a, x)`, `a.push(x)` und `a.append(x)` haengen EIN
    Element an. Ist `x` ein Array derselben Elementart wie `a` (auch als
    Literal), bricht die Uebersetzung ab (#4078); bei `a: T[][]` ist ein `T[]`
-   das Element und gueltig. *)
+   das Element und gueltig. Ein `array` ohne Elementtyp zaehlt dabei als
+   `int64[]`. *)
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 
