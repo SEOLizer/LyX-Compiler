@@ -43308,50 +43308,140 @@ pub type Codegen = class {
     if (p == 24) { self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x5A); self.cg_e8(0xC0); }   // cvtss2sd xmm0, xmm0
   }
 
-  fn cg_numRumpf(f: int64) {
-    var prof: int64 := peek64(f + NF_PROF);
-    if ((prof & 255) == 3) { self.cg_numFest(f); return; }
+  // Die Rechenschritte einer Stufe mit p Bit. pRoh: num-Parameterkopien.
+  // nullPanik = 0 (adaptive erste Stufe): ein Divisor null fuehrt nicht zum
+  // Abbruch, die Pruefung danach verwirft den Kandidaten.
+  fn cg_numRechne(f: int64, slot: int64, pRoh: int64, p: int64, nullPanik: int64) {
     var n: int64 := peek64(f + NF_NOPS);
-    var slot: int64 := alloc(n * 8);
     var i: int64 := 0;
-    while (i < n) { poke64(slot + i * 8, self.cg_addLocal("$num"c, 4)); i := i + 1; }
-    // MXCSR: Rundung zur naechsten, weder FTZ noch DAZ -- sonst gilt der Nachweis nicht.
-    var mx: int64 := self.cg_addLocal("$mxcsr"c, 6);
-    self.cg_e8(0x0F); self.cg_e8(0xAE); self.cg_e8(0x9D); self.cg_e32(mx);   // stmxcsr [rbp+mx]
-    self.cg_e8(0x8B); self.cg_e8(0x85); self.cg_e32(mx);                     // mov eax, [rbp+mx]
-    self.cg_e8(0x25); self.cg_e32(0xE040);                                   // and eax, FTZ|RC|DAZ
-    self.cg_numPanicWennNicht(0x84, "panic: num: MXCSR-Rundungsmodus ist nicht 'zur naechsten' ohne FTZ/DAZ\n"c);
-    i := 0;
     while (i < n) {
       var o: int64 := f + NF_OPS + i * NO_SZ;
       var art: int64 := peek64(o + NO_ART);
       var a: int64 := peek64(o + NO_A);
       var b: int64 := peek64(o + NO_B);
       if (art == NOP_PARAM) {
-        var pn: int64 := peek64(f + NF_PARAMS + a * NP_SZ + NP_NODE);
-        self.cg_loadLocalByName(self.cg_nsval(pn), self.cg_nslen(pn));
+        self.cg_loadRax(peek64(pRoh + a * 8));
         self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);   // cvtsi2sd xmm0, rax
         self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
       } else if (art == NOP_KONST) {
-        self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64(b);
+        var k: int64 := b;
+        if (p == 24) { k := peek64(o + NO_K24); }
+        self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64(k);
       } else if (art == NOP_NEG) {
         self.cg_loadRax(peek64(slot + a * 8));
         self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBA); self.cg_e8(0xF8); self.cg_e8(0x3F);   // btc rax, 63
       } else {
-        if (art == NOP_DIV) {
+        if (art == NOP_DIV && nullPanik != 0) {
           self.cg_loadRax(peek64(slot + b * 8));
           self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC0);              // add rax, rax (+-0)
           self.cg_numPanicWennNicht(0x85, "panic: num: Division durch null\n"c);
         }
         self.cg_numXmm(peek64(slot + a * 8), 0);
         self.cg_numXmm(peek64(slot + b * 8), 1);
-        self.cg_numOp(art, (prof >> 8) & 255);
+        self.cg_numOp(art, p);
         self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
       }
       self.cg_storeRax(peek64(slot + i * 8));
       i := i + 1;
     }
-    self.cg_loadRax(peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
+  }
+
+  fn cg_numData64(v: int64) {
+    var i: int64 := 0;
+    while (i < 8) { self.cg_edata((v >> (i * 8)) & 255); i := i + 1; }
+  }
+
+  // Tabelle fuer __lyx_num_pruef (lyxc.lyx, numLaufzeitQuelle): Kopf n, erg,
+  // stufe, rest, abs, rel; je Operation art, a, b, klo, khi.
+  fn cg_numTabelle(f: int64, stufe: int64): int64 {
+    var off: int64 := self.dataLen;
+    var n: int64 := peek64(f + NF_NOPS);
+    var rest: int64 := 0;
+    if (stufe == 1) { rest := peek64(f + NF_REST); }   // b*r ist nur bei 24-Bit-r exakt
+    self.cg_numData64(n); self.cg_numData64(peek64(f + NF_ERGEBNIS));
+    self.cg_numData64(stufe); self.cg_numData64(rest);
+    self.cg_numData64(peek64(f + NF_ABSB)); self.cg_numData64(peek64(f + NF_RELB));
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      self.cg_numData64(peek64(o + NO_ART)); self.cg_numData64(peek64(o + NO_A));
+      self.cg_numData64(peek64(o + NO_B));
+      self.cg_numData64(peek64(o + NO_KLO)); self.cg_numData64(peek64(o + NO_KHI));
+      i := i + 1;
+    }
+    return off;
+  }
+
+  // Ruft __lyx_num_pruef(tabelle, parameter, kandidat); Ergebnis in rax.
+  fn cg_numPruefAufruf(f: int64, stufe: int64, ergSlot: int64, pRoh: int64) {
+    var npar: int64 := peek64(f + NF_NPAR);
+    var paare: int64 := npar + (npar & 1);              // rsp bleibt 16-Byte-ausgerichtet
+    var i: int64 := paare;
+    while (i > 0) {
+      i := i - 1;
+      if (i < npar) { self.cg_loadRax(peek64(pRoh + i * 8)); }
+      self.cg_e8(0x50);                                  // push rax
+    }
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE6);   // mov rsi, rsp
+    self.cg_loadRax(ergSlot);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax
+    self.cg_emitLeaRdiData(self.cg_numTabelle(f, stufe));
+    self.cg_e8(0xE8);
+    var pp: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(pp, "__lyx_num_pruef"c as int64, 15, CG_PATCH_CALL);
+    if (paare > 0) { self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC4); self.cg_e32(paare * 8); }   // add rsp, ..
+  }
+
+  fn cg_numRumpf(f: int64) {
+    var prof: int64 := peek64(f + NF_PROF);
+    if ((prof & 255) == 3) { self.cg_numFest(f); return; }
+    var adaptiv: bool := (prof & 255) == 2;
+    var n: int64 := peek64(f + NF_NOPS);
+    var slot: int64 := alloc(n * 8);
+    var i: int64 := 0;
+    while (i < n) { poke64(slot + i * 8, self.cg_addLocal("$num"c, 4)); i := i + 1; }
+    // MXCSR: Rundung zur naechsten, weder FTZ noch DAZ -- sonst gilt der Nachweis
+    // nicht. Adaptiv zusaetzlich alle Ausnahmen maskiert: ein unmaskiertes 1/0
+    // der ersten Stufe toetete den Prozess vor der zweiten.
+    var mx: int64 := self.cg_addLocal("$mxcsr"c, 6);
+    self.cg_e8(0x0F); self.cg_e8(0xAE); self.cg_e8(0x9D); self.cg_e32(mx);   // stmxcsr [rbp+mx]
+    self.cg_e8(0x8B); self.cg_e8(0x85); self.cg_e32(mx);                     // mov eax, [rbp+mx]
+    if (adaptiv) {
+      self.cg_e8(0x25); self.cg_e32(0xFFC0);                                 // and eax, Modusbits
+      self.cg_e8(0x3D); self.cg_e32(0x1F80);                                 // cmp eax, Vorgabe
+    } else {
+      self.cg_e8(0x25); self.cg_e32(0xE040);                                 // and eax, FTZ|RC|DAZ
+    }
+    self.cg_numPanicWennNicht(0x84, "panic: num: MXCSR-Rundungsmodus ist nicht 'zur naechsten' ohne FTZ/DAZ\n"c);
+    // Eingaben genau einmal uebernehmen.
+    var npar: int64 := peek64(f + NF_NPAR);
+    var pRoh: int64 := alloc(NUM_PARAMS_MAX * 8);
+    i := 0;
+    while (i < npar) {
+      var pn: int64 := peek64(f + NF_PARAMS + i * NP_SZ + NP_NODE);
+      poke64(pRoh + i * 8, self.cg_addLocal("$nump"c, 5));
+      self.cg_loadLocalByName(self.cg_nsval(pn), self.cg_nslen(pn));
+      self.cg_storeRax(peek64(pRoh + i * 8));
+      i := i + 1;
+    }
+    var erg: int64 := peek64(slot + peek64(f + NF_ERGEBNIS) * 8);
+    if (!adaptiv) {
+      self.cg_numRechne(f, slot, pRoh, (prof >> 8) & 255, 1);
+    } else {
+      // #3657: Stufe 1 mit 24 Bit, bei Ablehnung der ganze Ausdruck mit 53 Bit.
+      self.cg_numRechne(f, slot, pRoh, 24, 0);
+      self.cg_numPruefAufruf(f, 1, erg, pRoh);
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax, rax
+      self.cg_e8(0x0F); self.cg_e8(0x85);                                    // jnz fertig
+      var j1: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_numRechne(f, slot, pRoh, 53, 1);
+      self.cg_numPruefAufruf(f, 2, erg, pRoh);
+      self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);
+      self.cg_numPanicWennNicht(0x85, "panic: num: NUM_ACCURACY_UNPROVEN\n"c);
+      poke32(self.code + j1, self.codeLen - j1 - 4);
+    }
+    self.cg_loadRax(erg);
     self.cg_emitEpilogue();
   }
 

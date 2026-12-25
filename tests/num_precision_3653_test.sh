@@ -76,10 +76,7 @@ EOL
   else no "Bau MXCSR" "$(grep -i error "$TMP/log" | head -3)"; fi
 done
 
-# Andere Profile bleiben NUM005.
+# precision 24 allein haelt 1e-6 nicht (NUM003).
 prog '@numeric(mode: precision, bits: 24)' 3 'f[4]' p24; bau "$TMP/p24.lyx" "$TMP/x"; grep -qF NUM003 "$TMP/log" && ok "p24 weiter abgewiesen" || no "p24"
-printf '%s\n' '@accuracy(abs: 0.01)' '@numeric(mode: adaptive, bits: 24, max_bits: 53)' 'fn f(a: int8): f64 { var x: num := a as num; return x as f64; }' 'fn main(): int64 { return 0; }' > "$TMP/a.lyx"
-bau "$TMP/a.lyx" "$TMP/x"; grep -qF NUM005 "$TMP/log" && ok "adaptive NUM005" || no "adaptive"
-
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
