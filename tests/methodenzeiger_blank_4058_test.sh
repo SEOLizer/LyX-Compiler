@@ -25,6 +25,8 @@ type B = class { k: int64; fn g(x: int64): int64 { return x + self.k; } };
 type H = class { m: TM; fn setze(x: TM) { self.m := x; } };
 struct S { m: TM; };
 type A = class { m: TM; fn Create(x: TM) { self.m := x; } };
+type HC = struct { c: closure(int64): int64; };
+fn gib(n: int64): closure(int64): int64 { return fn(x: int64): int64 { return x + n; }; }
 var gm: TM;
 var gi: TM := plus;
 fn plus(x: int64): int64 { return x + 1000; }
@@ -62,10 +64,13 @@ fn main(): int64 {
   var dy: TM[]; push(dy, plus); r := dy[0](4); p(r);
   r := nimm(m: plus); p(r);
   var cv: closure(int64): int64 := fn(z: int64): int64 { return z + n; }; var tc: TM := cv; r := tc(15); p(r);
+  var hc: HC; hc.c := cv; var th: TM := hc.c; r := th(1); p(r);
+  var ac: [1]closure(int64): int64; ac[0] := cv; var ta: TM := ac[0]; r := ta(2); p(r);
+  var tg: TM := gib(200); r := tg(4); p(r);
   return 0;
 }
 LYX
-WANT="1001 1002 1003 1004 1005 1006 1007 1001 1008 1009 1010 1011 512 713 1014 1001 1002 1003 42 41 1001 1002 1003 43 1004 1001 715"
+WANT="1001 1002 1003 1004 1005 1006 1007 1001 1008 1009 1010 1011 512 713 1014 1001 1002 1003 42 41 1001 1002 1003 43 1004 1001 715 701 702 204"
 
 for z in x86_64 arm64 riscv64; do
   run=""
