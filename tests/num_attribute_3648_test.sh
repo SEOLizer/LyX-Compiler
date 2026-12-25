@@ -17,8 +17,9 @@ MAIN='fn main(): int64 { return 0; }'
 weist() {
   local name="$1" text="$2"; printf '%s\n' "$3" > "$TMP/f.lyx"; shift 3
   rm -f "$TMP/f.out"
-  "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/f.out" "$@" > "$TMP/log" 2>&1; local rc=$?
-  if [ $rc -eq 0 ] || [ $rc -ge 128 ]; then no "$name" "rc=$rc"; return; fi
+  timeout 60 "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/f.out" "$@" > "$TMP/log" 2>&1; local rc=$?
+  # #4066: 124 (Zeitueberschreitung) ist keine Abweisung.
+  if [ $rc -eq 0 ] || [ $rc -ge 124 ]; then no "$name" "rc=$rc"; return; fi
   if [ -e "$TMP/f.out" ]; then no "$name" "Erzeugnis geschrieben"; return; fi
   grep -qF -- "$text" "$TMP/log" && ok "$name" || no "$name" "Meldung fehlt: $(grep -i error "$TMP/log" | head -3)"
 }
@@ -114,6 +115,10 @@ geht "eigener Typ num" 3 'type num = int64;
 fn f(a: num): num { return a; }
 var g: num := 2;
 fn main(): int64 { var x: num := 1; return f(x) + g; }'
+
+# #4066: weitere Anweisungsformen endeten ebenso nicht.
+weist "an return"                 "$POS" "fn main(): int64 { $P return 0; }"
+weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; $P }"
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
