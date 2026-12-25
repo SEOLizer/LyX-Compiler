@@ -92,8 +92,9 @@ laut() { # name, quelle
     [ $rc != 0 ] && grep -q "#3894" "$TMP/l" && [ ! -e "$TMP/n.$t" ] && pass "$t weist ab: $1" || fail "$t: $1 rc $rc"
   done
 }
-laut "Parameter" 'fn f(x: M): int64 { return x as int64; } fn main(): int64 { var a: Km := 2; return f(a); }'
-laut "Rueckgabe" 'fn f(): M { var a: Km := 2; return a; } fn main(): int64 { var m: M := f(); return 0; }'
+# Freie Funktionen: Parameter/Rueckgabe rechnet der IR-Weg um (utype_ir_sig_4042_test.sh).
+laut "Methodenparameter" 'type K = class { fn f(x: M): int64 { return x as int64; } }; fn main(): int64 { var a: Km := 2; var k: K := new K(); return k.f(a); }'
+laut "Methodenrueckgabe" 'type K = class { fn f(): M { var a: Km := 2; return a; } }; fn main(): int64 { var k: K := new K(); var m: M := k.f(); return 0; }'
 laut "Array-Element" 'fn main(): int64 { var a: Km := 2; var xs: [3]M; xs[0] := a; return 0; }'
 laut "Tupel" 'fn f(): (M, int64) { var a: Km := 2; return (a, 1); } fn main(): int64 { var p, q := f(); return 0; }'
 laut "Typargument" 'fn id<T>(x: T): T { return x; } fn main(): int64 { var a: Km := 2; var m: M := id<Km>(a); return 0; }'
