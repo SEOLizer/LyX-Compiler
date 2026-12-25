@@ -181,7 +181,7 @@ stimmen mit dem Interpreter überein. Darum läuft `tests/lyxref/f64_runden.lyx`
 | 8 Module, Teil 2 | Units: der Interpreter führt mehrere Syntaxbäume (ein Knoten ist `Unit << 32 | Index`, Unit 0 das Hauptprogramm; die Kanten tragen die Unit mit). Die Bäume holt er aus dem Parse-Cache, den sema beim Laden der Imports füllt (wie der Codegen); Funktionen, Typen und Modulvariablen heißen je Unit, ein Name wird zuerst in der Unit des Namens gesucht, dann in den anderen (flacher Namensraum). Verschachtelte und rautenförmige Importe. Berechnete `con` (Literale, Operatoren, `as`, Namen; auch vorwärts, per Fixpunkt) | 112 |
 
 Nicht umgesetzt (rc 120): `import ... as alias`, `grant`, eine Unit ohne Quelltext im Parse-Cache
-(`.lyu`), `var` mit berechnetem Startwert (bleibt still 0, #1164), Modulaggregate (`[N]T`).
+(`.lyu`), `var` mit berechnetem Startwert (Regel: `ebnf.md` 20.1, #4079), Modulaggregate (`[N]T`).
 `std.alloc` bleibt ein Vertrag. Jede andere Unit der stdlib läuft als Quelltext; was sie braucht
 und der Interpreter nicht kennt, endet beim Erreichen mit rc 120.
 
@@ -235,7 +235,7 @@ Das jeweils erste Hindernis der 19 Dateien ohne Urteil:
 | Builtin `open` | 3 | Dateizugriff fehlt | Dateitabelle mit Sandbox |
 | Builtins `cpu_id` | 2 | Ergebnis hängt an der Maschine | bleibt ohne Urteil |
 | Builtins `StrAppend`, `malloc` | 2 | Speichermodell des Ergebnisses nicht nachgebaut | Semantik am Laufzeithelfer ablesen, dann nachbauen |
-| Modulvariable mit berechnetem Startwert (`std.os`) | 2 | keine Regel in `ebnf.md` (#1164) | zuerst Regel festlegen |
+| Modulvariable mit berechnetem Startwert (`std.os`) | 2 | Regel in `ebnf.md` 20.1 (#4079) | Startreihenfolge im Interpreter nachbauen |
 | Parameter mit Zusatz (`data.core`) | 2 | Zusatz am Parameter nicht ausgewertet | Zusatz je Art umsetzen |
 | `parallel Array` | 2 | nicht umgesetzt | Vektorsemantik aus `ebnf.md` |
 | `test_lexer` (`dispose`) | 1 | `dispose` fehlt | Freigabe als leere Anweisung prüfen |
