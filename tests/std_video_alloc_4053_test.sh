@@ -30,18 +30,20 @@ fn main(argc: int64, argv: pchar): int64 {
   var vid: int64 := alloc(VID_SIZE);
   var p: pchar := peek64((argv as int64) + 8) as pchar;
   var ok: int64 := 0;
+  var g: int64 := alloc(8);
   var i: int64 := 0;
   while (i < 100) {
     ok := ok + AviMetaFile(p, 0, vid);
-    Mp4MetaFile(p, 0, vid);
+    poke64(g, 0);
+    Mp4MetaFile(p, g, vid);
     i := i + 1;
   }
   AviMetaFile(p, 0, vid);
-  PrintInt(ok); PrintStr(" "c); PrintInt(peek64(vid + VID_OFF_WIDTH)); PrintStr("\n"c);
+  PrintInt(ok); PrintStr(" "c); PrintInt(peek64(vid + VID_OFF_WIDTH)); PrintStr(" "c); PrintInt(peek64(g)); PrintStr("\n"c);
   return 0;
 }
 L
 "$LYXC" "$TMP/v.lyx" --std-path="$ROOT" -o "$TMP/v" > "$TMP/v.log" 2>&1 || { grep -i error "$TMP/v.log" | head -4; echo "FAIL: uebersetzt nicht"; exit 1; }
 ist="$(ulimit -v 1000000; timeout 60 "$TMP/v" "$TMP/k.avi" 2>&1)"; rc=$?
-[ "$rc" = 0 ] && [ "$ist" = "100 320" ] && { echo "PASS std_video_alloc_4053"; exit 0; }
-echo "FAIL: rc=$rc '$ist' statt '100 320'"; exit 1
+[ "$rc" = 0 ] && [ "$ist" = "100 320 16777216" ] && { echo "PASS std_video_alloc_4053"; exit 0; }
+echo "FAIL: rc=$rc '$ist' statt '100 320 16777216'"; exit 1
