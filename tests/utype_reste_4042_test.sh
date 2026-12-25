@@ -374,10 +374,11 @@ fn p(f: closure(Km): M, k: M): M { return f(k); }
 fn main(): int64 { var k: M := 2000; PrintLn(p(fn(x: Km): M { return x; }, k)); return 0; }' "2000.000000"
 laut "closure-Aufruf ueber Dimensionsgrenzen" "$FH"'
 fn main(): int64 { var cl: closure(Km): M := fn(x: Km): M { return x; }; var s: S := 1; var m: M := cl(s); return 0; }' "Dimensionsgrenzen"
+# #4038: `var f := d` kennt die Signatur; f(2) liefert wie d(2) einen f64 (vorher die Bits als Ganzzahl).
 wert "ein Faktor: Funktionswert bleibt frei" "x86" 'dim L;
 utype M: L = 1;
 fn d(x: M): M { return x; }
-fn main(): int64 { var f := d; PrintLn(f(2)); var g: fn(M): M := null; if (g != null) { return 1; } var l := fn(x: M): M { return x; }; return 0; }' "2"
+fn main(): int64 { var f := d; PrintLn(f(2)); var g: fn(M): M := null; if (g != null) { return 1; } var l := fn(x: M): M { return x; }; return 0; }' "2.000000"
 
 wert "f64-Argumente ueber Feld und Array-Element" "x86" 'type F = fn(f64): f64;
 type St = struct { f: fn(f64): f64; g: F; };

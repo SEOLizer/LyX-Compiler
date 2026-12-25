@@ -233,5 +233,153 @@ fn main(): int64 { var a: B := new B(); a.k := 10; return rc(a.v); }
 LYX
 (cd "$TMP" && "$LYXC" y.lyx --std-path="$ROOT" --target=lyxos -o y.lbf > y.log 2>&1) || fail "lyxos: $(grep -m2 -i error "$TMP/y.log")"
 
+# Regression #4038: Aufruf ueber einen method-/fn-Wert wandelt ein Ganzzahl-Literal an f64
+# wie der direkte Aufruf (vorher still 0.0). Zwei Operationen, denn x*25.0 allein war beim
+# importierten Alias zufaellig richtig (Bitmuster 3 ist eine denormale Zahl).
+mkdir -p "$TMP/g"
+printf 'unit sigm;\npub type XF = fn(f64): f64;\npub type XM = method(f64): f64;\npub type XI = method(int64): int64;\n' > "$TMP/g/sigm.lyx"
+printf 'unit cl;\npub type C = class { fn h(x: f64): f64 { return x + 0.5; } };\n' > "$TMP/g/cl.lyx"
+cat > "$TMP/g/plus.lyx" <<'LYX'
+import sigm;
+type M = method(f64): f64;
+type F = fn(f64): f64;
+type MI = method(int64): int64;
+type G = method(int64, f64, int64, f64, int64, f64, int64, f64): f64;
+type R = struct { a: f64; b: f64; c: f64; };
+type MR = method(f64): R;
+type S = struct { f: F; g: fn(f64): f64; };
+type B = class {
+  m: M; x: XM; inl: method(f64): f64;
+  fn h(x: f64): f64 { return x + 0.5; }
+  fn i(x: int64): int64 { return x + 1; }
+  fn g(a: int64, b: f64, c: int64, d: f64, e: int64, f: f64, g: int64, h: f64): f64 {
+    return (a as f64) + b * 10.0 + (c as f64) * 100.0 + d * 1000.0 + (e as f64) * 10000.0 + f * 100000.0 + (g as f64) * 1000000.0 + h * 10000000.0; }
+  fn r(x: f64): R { var r: R; r.a := x + 0.5; r.b := x * 25.0; return r; }
+};
+fn d(x: f64): f64 { return x + 0.5; }
+var gm: M;
+fn p(v: f64) { PrintLn(v); }
+fn pn(v: int64) { PrintInt(v); PrintStr(" "c); }
+var gf: F;
+var gi: method(f64): f64;
+var gx: XM;
+var gxf: XF;
+fn pm(f: M) { p(f(3)); p(f(3) * 2.0); }
+fn pi(f: method(f64): f64) { p(f(3)); }
+fn px(f: XM, g: XF) { p(f(3)); p(g(3)); }
+fn gib(b: B): M { return b.h; }
+fn main(): int64 {
+  var b: B := new B();
+  var k: f64 := 3.0;
+  PrintLn("lokal"); var f: M := b.h; p(f(3)); p(f(k)); p(f(f(3)));
+  PrintLn("inline"); var fi: method(f64): f64 := b.h; p(fi(3));
+  PrintLn("ref"); var u := b.h; p(u(3));
+  PrintLn("kopie"); var z := f; p(z(3));
+  PrintLn("fnname"); var fd := d; p(fd(3));
+  PrintLn("param"); pm(b.h); pi(b.h);
+  PrintLn("global"); gm := b.h; p(gm(3)); gf := d; p(gf(3)); gi := b.h; p(gi(3));
+  PrintLn("feld"); b.m := b.h; p(b.m(3)); b.inl := b.h; p(b.inl(3));
+  var s: S; s.f := d; s.g := d; p(s.f(3)); p(s.g(3));
+  PrintLn("array"); var a: M[2]; a[0] := b.h; p(a[0](3)); var af: F[2]; af[0] := d; p(af[0](3));
+  PrintLn("ergebnis"); var q := gib(b); p(q(3));
+  PrintLn("erfasst"); var cl: closure(): f64 := fn(): f64 { return f(3); }; p(cl());
+  PrintLn("import"); var x: XM := b.h; p(x(3)); var xf: XF := d; p(xf(3)); p(xf(3) + 1.0);
+  px(b.h, d); gx := b.h; p(gx(3)); gxf := d; p(gxf(3)); b.x := b.h; p(b.x(3));
+  PrintLn("int"); var mi: MI := b.i; var n: int64 := 3; pn(mi(3)); pn(mi(n)); var xi: XI := b.i; pn(xi(n));
+  PrintLn("stapel"); var gg: G := b.g; p(gg(1, 2, 3, 4, 5, 6, 7, 8));
+  PrintLn("struct"); var mr: MR := b.r; var rr: R := mr(3); p(rr.a); p(rr.b);
+  return 0;
+}
+LYX
+sed 's/return x + 0\.5;/return x * 25.0;/; s/r\.a := x + 0\.5;/r.a := x * 25.0;/' "$TMP/g/plus.lyx" > "$TMP/g/mal.lyx"
+printf 'import cl;\ntype M = method(f64): f64;\nfn main(): int64 { var c: C := new C(); var u := c.h; var a: f64 := u(3); PrintLn(a); var f: M := c.h; var r: f64 := f(3); PrintLn(r); return 0; }\n' > "$TMP/g/kl.lyx"
+w() { local i; for ((i=0;i<$2;i++)); do printf '%s ' "$1"; done; }
+soll() {  # $1 = Ergebnis, $2 = f(f(3)), $3 = Ergebnis+1, $4 = f(3)*2, $5 = Array-Abschnitt
+  printf 'lokal %s%sinline %sref %skopie %sfnname %sparam %s%s%sglobal %sfeld %s%sergebnis %serfasst %simport %s%s%s%sint 4 4 4 stapel 87654321.000000 struct %s75.000000 ' \
+    "$(w $1 2)" "$2 " "$1 " "$1 " "$1 " "$1 " "$1 " "$4 " "$1 " "$(w $1 3)" "$(w $1 4)" "$5" "$1 " "$1 " "$(w $1 2)" "$3 " "$(w $1 5)" "" "$1 "
+}
+for ziel in x86_64 arm64 riscv64; do
+  q=""; z=""; arr=""
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; z=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; z=--target=riscv64; }
+  [ -z "$q" ] || command -v "$q" >/dev/null || continue
+  for op in plus mal; do
+    src=$op.lyx
+    # Array aus Methodenzeigern kennt der IR-Weg nicht (meldet laut).
+    [ $ziel = x86_64 ] || { grep -v 'PrintLn("array")' "$TMP/g/$op.lyx" > "$TMP/g/ir_$op.lyx"; src=ir_$op.lyx; }
+    (cd "$TMP/g" && "$LYXC" $src --std-path="$ROOT" -I . $z -o p_$ziel > p.log 2>&1) \
+      || { fail "$ziel $op uebersetzt nicht: $(grep -m2 -i error "$TMP/g/p.log")"; continue; }
+    ist="$(cd "$TMP/g" && timeout 60 $q ./p_$ziel 2>&1 | tr '\n' ' ')"
+    [ $ziel = x86_64 ] && arr="array 3.500000 3.500000 "
+    [ $ziel = x86_64 ] && [ $op = mal ] && arr="array 75.000000 75.000000 "
+    if [ $op = plus ]; then e="$(soll 3.500000 4.000000 4.500000 7.000000 "$arr")"
+    else e="$(soll 75.000000 1875.000000 76.000000 150.000000 "$arr")"; fi
+    [ "$ist" = "$e" ] || fail "$ziel $op '$ist' soll '$e'"
+  done
+done
+(cd "$TMP/g" && "$LYXC" kl.lyx --std-path="$ROOT" -I . -o kl > kl.log 2>&1) || fail "importierte Klasse uebersetzt nicht"
+ist="$(cd "$TMP/g" && timeout 60 ./kl 2>&1 | tr '\n' ' ')"; [ "$ist" = "3.500000 3.500000 " ] || fail "importierte Klasse '$ist'"
+# Eine int-Variable an f64 weist auch der Weg ueber den Wert ab, wie der direkte Aufruf.
+G='import sigm;
+type M = method(f64): f64;
+type S = struct { f: fn(f64): f64; };
+type B = class { m: M; fn h(x: f64): f64 { return x + 0.5; } };
+fn d(x: f64): f64 { return x + 0.5; }'
+n=0
+while IFS= read -r rumpf; do
+  n=$((n+1))
+  printf '%s\nfn main(): int64 { var b: B := new B(); var n: int64 := 3; %s return 0; }\n' "$G" "$rumpf" > "$TMP/g/n$n.lyx"
+  if (cd "$TMP/g" && "$LYXC" n$n.lyx --std-path="$ROOT" -I . -o n$n > n.log 2>&1); then fail "int angenommen: $rumpf"
+  elif ! grep -q "f64 erwartet, int64 gegeben" "$TMP/g/n.log"; then fail "$rumpf: $(grep -m2 -i error "$TMP/g/n.log")"; fi
+done <<'ZEILEN'
+var f: M := b.h; PrintLn(f(n));
+b.m := b.h; PrintLn(b.m(n));
+var s: S; s.f := d; PrintLn(s.f(n));
+var a: M[2]; a[0] := b.h; PrintLn(a[0](n));
+var c: closure(f64): f64 := fn(x: f64): f64 { return x; }; PrintLn(c(n));
+var f: XF := d; PrintLn(f(n));
+var f: XM := b.h; PrintLn(f(n));
+ZEILEN
+
+# Wo sema die Parametertypen nicht sieht (importierter Alias, `var f := d`): jeder Ganzzahlausdruck
+# wird abgewiesen, Gleitkommaausdruecke gehen durch.
+E='import sigm;
+type O = class { k: int64; };
+fn zahl(): int64 { return 3; }
+fn d(x: f64): f64 { return x + 0.5; }'
+n=0
+for a in 'n + 1' '-n' 'o.k' 'a[0]' 'zahl()'; do
+  for decl in 'var f: XF := d;' 'var f := d;'; do
+    n=$((n+1))
+    printf '%s\nfn main(): int64 { var o: O := new O(); var a: int64[2]; a[0] := 3; var n: int64 := 3; %s var r: f64 := f(%s); return 0; }\n' "$E" "$decl" "$a" > "$TMP/g/e$n.lyx"
+    for z in "" --target=arm64; do
+      if (cd "$TMP/g" && "$LYXC" e$n.lyx --std-path="$ROOT" -I . $z -o e > e.log 2>&1); then fail "angenommen: $decl f($a) $z"
+      elif ! grep -q "f64 erwartet, int64 gegeben" "$TMP/g/e.log"; then fail "f($a): $(grep -m2 -i error "$TMP/g/e.log")"; fi
+    done
+  done
+done
+# `var m := 3` -- nur x86-64 weist es ab.
+printf '%s\nfn main(): int64 { var m := 3; var f: XF := d; var r: f64 := f(m); return 0; }\n' "$E" > "$TMP/g/em.lyx"
+(cd "$TMP/g" && "$LYXC" em.lyx --std-path="$ROOT" -I . -o em > em.log 2>&1) && fail "int-Variable ohne Typangabe angenommen"
+# Der Local-Index wird wiederverwendet: die f64-Maske des ersten Blocks darf nicht am zweiten haengen.
+cat > "$TMP/g/alt.lyx" <<'LYX'
+type B = class { fn h(x: f64): f64 { return x + 0.5; } fn i(x: int64): int64 { return x + 1; } };
+fn main(): int64 { var b: B := new B();
+  { var u := b.h; var r: f64 := u(3); PrintLn(r); }
+  { var u := b.i; var r: int64 := u(3); PrintInt(r); }
+  return 0; }
+LYX
+for ziel in x86_64 arm64 riscv64; do
+  q=""; z=""
+  [ $ziel = arm64 ] && { q="${QEMU_ARM64:-qemu-fehlt}"; z=--target=arm64; }
+  [ $ziel = riscv64 ] && { q="${QEMU_RISCV64:-qemu-fehlt}"; z=--target=riscv64; }
+  [ -z "$q" ] || command -v "$q" >/dev/null || continue
+  for p in alt:'3.500000 4' kl:'3.500000 3.500000 '; do
+    (cd "$TMP/g" && "$LYXC" ${p%%:*}.lyx --std-path="$ROOT" -I . $z -o q > q.log 2>&1) \
+      || { fail "$ziel ${p%%:*}: $(grep -m2 -i error "$TMP/g/q.log")"; continue; }
+    ist="$(cd "$TMP/g" && timeout 60 $q ./q 2>&1 | tr '\n' ' ')"; [ "$ist" = "${p#*:}" ] || fail "$ziel ${p%%:*} '$ist'"
+  done
+done
+
 [ $FAIL = 0 ] && echo "PASS: Methodenreferenzen (#4038)"
 exit $FAIL

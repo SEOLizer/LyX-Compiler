@@ -1672,6 +1672,7 @@ fn _irMethodenZahl(l: IRLower, expr: int64): int64 {
       zahl := 0;
       var p: int64 := l.nodeC0(m);
       while p >= 0 { zahl := zahl + 1; p := l.nodeNext(p); }
+      l.irGlTmp := l._glMaskeKette(l.nodeC0(m), 1);   // #4038
     } else {
       var pn: int64 := l.nodeC2(td);
       if pn < 0 { break; }
@@ -2596,7 +2597,9 @@ pub type IRLower = class {
   clSatzKontext: int64; clVdSatz: int64;
   irRufIn:   int64;   // #4042: indirekter Aufruf+1, dessen Parametertypen gerade gelten
   irRufArg0: int64;   // #4042: dessen erstes Argument (+1) und fn-Typknoten
-  irRufTyp:  int64;
+  irRufTyp:  int64;   // #4042: Bit i = Parameter i des gerufenen Werts ist Gleitkomma
+  irGlBuf: int64; irGlN: int64; irGlCap: int64;   // #4038: {Funktion, Slot, Maske} je Local ohne Typangabe
+  irGlTmp: int64;
   clPlatzAktiv: int64;   // #3171: Knoten+1, dessen Laden gerade gesenkt wird
   // #2133: Verzeichnis der Deklarationen mit Funktionstyp-Rueckgabe ueber
   // alle Module (_clDeclFnWert), gebaut je Importstand.
@@ -4495,13 +4498,123 @@ self.irAliasRuf := 0;
     }
   }
 
-  // #4042: fn(..)-Knoten eines Aufrufs ueber einen Funktionswert, sonst -1.
-  // Dieselbe Frage wie cg_rufFnTyp (x86) -- die beiden muessen uebereinstimmen.
+  // #4038: Gleitkomma-Maske der Parameter eines fn-/method-Typknotens; Aliase auch
+  // importierter Units. Dieselbe Frage wie cg_fnTypKnoten/cg_fnAliasKnoten (x86).
+  fn _glMaske(t: int64): int64 {
+    if t < 0 { return 0; }
+    if self.nodeKind(t) == NK_TYPE_NAME {
+      var np: pchar := self.nodeSVal(t);
+      var nl: int64 := self.nodeSLen(t);
+      var d: int64 := self._findTypeDecl(np, nl);
+      if d >= 0 { t := self.nodeC0(d); }
+      else { return self._glMaskeImport(np, nl); }
+    }
+    if t < 0 || (self.nodeKind(t) != NK_FN_PTR && self.nodeKind(t) != NK_METHOD_PTR) { return 0; }
+    return self._glMaskeKette(self.nodeC0(t), 0);
+  }
+
+  // deklParams = die Kette sind Parameterknoten (Typ in c0), sonst Typknoten.
+  fn _glMaskeKette(p: int64, deklParams: int64): int64 {
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while p >= 0 && i < 63 {
+      var t: int64 := p;
+      if deklParams != 0 { t := self.nodeC0(p); }
+      if t >= 0 && self.nodeKind(t) == NK_TYPE_NAME && self._istGleitTypName(self.nodeSVal(t), self.nodeSLen(t)) != 0 {
+        m := m | (1 << i);
+      }
+      i := i + 1;
+      p := self.nodeNext(p);
+    }
+    return m;
+  }
+
+  fn _glMaskeImport(np: pchar, nl: int64): int64 {
+    var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
+    var r: int64 := 0;
+    var m: int64 := 1;
+    while m < self.impLstN {
+      self.src       := peek64(self.impLstSrc + m * 8) as pchar;
+      self.nodes     := peek64(self.impLstNodes + m * 8);
+      self.nodeCount := peek64(self.impLstCnt + m * 8);
+      var d: int64 := peek64(self.impLstHead + m * 8);
+      while d >= 0 {
+        if self.nodeKind(d) == NK_TYPE_DECL && self.nodeSLen(d) == nl && self.seq(self.nodeSVal(d), nl, np, nl) != 0 {
+          var body: int64 := self.nodeC0(d);
+          if body >= 0 && (self.nodeKind(body) == NK_FN_PTR || self.nodeKind(body) == NK_METHOD_PTR) {
+            r := self._glMaskeKette(self.nodeC0(body), 0);
+          }
+        }
+        d := self.nodeNext(d);
+      }
+      m := m + 1;
+    }
+    self.src := svS; self.nodes := svN; self.nodeCount := svC;
+    return r;
+  }
+
+  // Maske des Locals `name` ohne Typangabe (aus seinem Startwert), sonst 0.
+  fn _glLocal(np: pchar, nl: int64): int64 {
+    var slot: int64 := self._localIdx(np, nl);
+    if slot < 0 { return 0; }
+    var i: int64 := self.irGlN - 1;
+    while i >= 0 {
+      var e: int64 := self.irGlBuf + i * 24;
+      if peek64(e) == self.curFunc && peek64(e + 8) == slot { return peek64(e + 16); }
+      i := i - 1;
+    }
+    return 0;
+  }
+
+  // Maske des Werts hinter einem Namen: deklarierter Typ, sonst Startwert.
+  fn _glName(np: pchar, nl: int64): int64 {
+    var t: int64 := self._localTypeNode(np, nl);
+    if t >= 0 { return self._glMaske(t); }
+    return self._glLocal(np, nl);
+  }
+
+  // #4038: `var u := o.M` / `var z := f` / `var fd := d` -- Maske am Slot merken.
+  fn _glVarMerken(init: int64, slot: int64) {
+    var m: int64 := 0;
+    var ik: int64 := self.nodeKind(init);
+    if ik == NK_FIELD && self._istMethodenwert(init) != 0 {
+      self.irGlTmp := 0;
+      var zahl: int64 := _irMethodenZahl(self, init);
+      if zahl >= 0 { m := self.irGlTmp; }
+    } else if ik == NK_IDENT {
+      var np: pchar := self.nodeSVal(init);
+      var nl: int64 := self.nodeSLen(init);
+      m := self._glName(np, nl);
+      if m == 0 && self._localIdx(np, nl) < 0 {
+        var d: int64 := self.irModHead;   // Funktionsname als Wert
+        while d >= 0 {
+          if self.nodeKind(d) == NK_FUNC_DECL && self.nodeSLen(d) == nl && self.seq(self.nodeSVal(d), nl, np, nl) != 0 {
+            m := self._glMaskeKette(self.nodeC0(d), 1);
+          }
+          d := self.nodeNext(d);
+        }
+      }
+    } else if ik == NK_CALL || ik == NK_INDEX {
+      m := self._glMaske(self._exprTypeNode(init));
+    }
+    // Auch die Maske 0 eintragen: der Local-Index wird wiederverwendet, der neueste Eintrag gilt.
+    if self.irGlN >= self.irGlCap {
+      var nc: int64 := self.irGlCap * 2 + 16;
+      var nb: int64 := alloc(nc * 24);
+      if self.irGlN > 0 { memcpy(nb, self.irGlBuf, self.irGlN * 24); }
+      self.irGlBuf := nb; self.irGlCap := nc;
+    }
+    var e: int64 := self.irGlBuf + self.irGlN * 24;
+    poke64(e, self.curFunc); poke64(e + 8, slot); poke64(e + 16, m);
+    self.irGlN := self.irGlN + 1;
+  }
+
+  // #4042: fn(..)-Knoten eines Aufrufs ueber Feld oder berechneten Zeiger, sonst -1
+  // (Rueckgabetyp).
   fn _rufFnTyp(nd: int64): int64 {
     var k: int64 := self.nodeKind(nd);
     var t: int64 := 0 - 1;
     if k == NK_CALL_PTR { t := self._exprTypeNode(self.nodeC0(nd)); }
-    else if k == NK_CALL && self.nodeIVal(nd) == 0 { t := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd)); }
     else if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
       var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
       if cd >= 0 { t := self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd)); }
@@ -4510,8 +4623,21 @@ self.irAliasRuf := 0;
       var d: int64 := self._findTypeDecl(self.nodeSVal(t), self.nodeSLen(t));
       if d >= 0 { t := self.nodeC0(d); }
     }
-    if t >= 0 && self.nodeKind(t) == NK_FN_PTR { return t; }
+    if t >= 0 && (self.nodeKind(t) == NK_FN_PTR || self.nodeKind(t) == NK_METHOD_PTR) { return t; }   // #4038
     return 0 - 1;
+  }
+
+  // #4042: Gleitkomma-Maske eines Aufrufs ueber einen Funktionswert, sonst 0.
+  // Dieselbe Frage wie cg_rufFnTyp (x86) -- die beiden muessen uebereinstimmen.
+  fn _rufGlMaske(nd: int64): int64 {
+    var k: int64 := self.nodeKind(nd);
+    if k == NK_CALL_PTR { return self._glMaske(self._exprTypeNode(self.nodeC0(nd))); }
+    if k == NK_CALL && self.nodeIVal(nd) == 0 { return self._glName(self.nodeSVal(nd), self.nodeSLen(nd)); }
+    if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
+      var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
+      if cd >= 0 { return self._glMaske(self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd))); }
+    }
+    return 0;
   }
 
   fn lowerExpr(expr: int64): int64 {
@@ -4521,8 +4647,8 @@ self.irAliasRuf := 0;
     }
     // #4042: fuer die Dauer des indirekten Aufrufs die Parametertypen merken.
     if (self.nodeKind(expr) == NK_CALL || self.nodeKind(expr) == NK_CALL_PTR) && self.irRufIn != expr + 1 {
-      var rft: int64 := self._rufFnTyp(expr);
-      if rft >= 0 {
+      var rft: int64 := self._rufGlMaske(expr);
+      if rft != 0 {
         var rIn: int64 := self.irRufIn; var rA: int64 := self.irRufArg0; var rT: int64 := self.irRufTyp;
         self.irRufIn := expr + 1;
         var a0: int64 := self.nodeC1(expr);
@@ -6963,8 +7089,8 @@ self.irAliasRuf := 0;
     var gm: int64 := self.irExGleitMask;
     self.irExGleitMask := 0;
     // #4042: Ruf ueber einen Funktionswert -- Ganzzahl an f64-Parameter wandeln.
-    var pt: int64 := 0 - 1;
-    if decl < 0 && arg0 >= 0 && self.irRufArg0 == arg0 + 1 { pt := self.nodeC0(self.irRufTyp); }
+    var pt: int64 := 0;   // Gleitkomma-Maske
+    if decl < 0 && arg0 >= 0 && self.irRufArg0 == arg0 + 1 { pt := self.irRufTyp; }
     var argc: int64 := 0;
     var a: int64 := arg0;
     while a >= 0 { argc := argc + 1; a := self.nodeNext(a); }
@@ -7051,14 +7177,16 @@ self.irAliasRuf := 0;
           t := self._irImportVorgabe(dx, m, gl, np, nl);
         }
       }
-      if pt >= 0 && a >= 0 {
-        if self.nodeKind(pt) == NK_TYPE_NAME && self._istGleitTypName(self.nodeSVal(pt), self.nodeSLen(pt)) != 0
-           && self._istGanzzahlAusdruck(a) != 0 {
-          var gw: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_ITOF, gw, t, -1, 0);
-          t := gw;
+      if i < 63 && ((pt >> i) & 1) != 0 && a >= 0 && self._istGanzzahlAusdruck(a) != 0 {
+        // #4038: Konstante wandeln, andere Ganzzahlausdruecke abweisen -- wie x86. Positiv geprueft:
+        // _isF64Expr kennt das Ergebnis eines Aufrufs ueber importierte Aliase nicht.
+        if self._constFaltbar(a) == 0 {
+          EPrintStrLn("codegen error: Argument: f64 erwartet, int64 gegeben (Aufruf ueber einen Funktionswert)"c);
+          exit(1);
         }
-        pt := self.nodeNext(pt);
+        var gw: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_ITOF, gw, t, -1, 0);
+        t := gw;
       }
       self.irAddInstrDirect(IRO_STORE_LOCAL, base + start + i, t, -1, 0);
       i := i + 1;
@@ -29460,6 +29588,7 @@ self.irAliasRuf := 0;
     if init < 0 { return; }
     var typ: int64 := self.nodeC0(stmt);
     var ik: int64 := self.nodeKind(init);
+    if typ < 0 { self._glVarMerken(init, self._localIdx(self.nodeSVal(stmt), self.nodeSLen(stmt))); }   // #4038
     // #4027: `var f := obj.Methode` (oder die Kopie eines solchen Namens) haelt wie
     // auf x86 einen Methodenzeiger, keinen closure-Satz.
     if typ < 0 && ((ik == NK_FIELD && self._istMethodenwert(init) != 0)
