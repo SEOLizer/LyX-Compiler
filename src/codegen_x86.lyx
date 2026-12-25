@@ -129,6 +129,7 @@ con CGN_CAST:        int64 := 53;  // WP-11: x as Type
 con CGN_CLOSURE:     int64 := 54;  // WP-13: closure { fn ptr, captured env }
 // #1113: Bereichsmuster; iVal = untere Grenze, c1 = obere Grenze oder -1.
 con CGN_PATTERN_RANGE: int64 := 131;
+con CG_DEF_EIMER:    int64 := 65536;    // #4036: Eimer der Vorgabentab-Suche (Zweierpotenz)
 con CG_CL_MARKE:     int64 := 1000000;  // #3171
 con CG_FNZ_MARKE:    int64 := 2000000;  // #4038: `fn(...)`-Parameter importierter Funktionen
 con CG_F64_MARKE:    int64 := 2000000;  // #4019: Gleitkomma-Parameter importierter Methoden
@@ -1674,6 +1675,9 @@ pub type Codegen = class {
   satzKontext:           int64;
   fnWertFnList:          int64;   // Funktionen mit Funktionstyp als Rueckgabe (CG_FW_SZ, cg_registerFnWertKandidat)
   fnWertFnCount:         int64;
+  // #4036: Namensketten ueber fnWertFnList (Index+1, 0 = Ende, neuester vorn).
+  fnWertKopf:            int64;
+  fnWertNext:            int64;
   fnWertFnCap:           int64;
   curFnRetFnWert:        int64;   // 1 = die gerade erzeugte Funktion gibt einen Funktionswert zurueck
   satzLocalJe:           int64;   // 1 = irgendein Local wurde schon als Satz vermerkt (Abkuerzung)
@@ -2179,6 +2183,10 @@ pub type Codegen = class {
   //       3 = Zeichenkette (wert = Zeiger, wert2 = Laenge)
   defTab:      int64;
   defCount:    int64;
+  // #4036: Hash-Ketten ueber defTab (Schluessel Name+pidx). defKopf[b] = juengster
+  // Eintrag+1 (0 = leer), defNaechst[i] = naechstaelterer+1. Gepflegt in cg_addDefault.
+  defKopf:     int64;
+  defNaechst:  int64;
   defCap:      int64;
 
   // WP-MEM-05: top-level AST head for default-param lookup in cg_genCall
@@ -5399,6 +5407,9 @@ pub type Codegen = class {
       var nc: int64 := self.fnWertFnCap * 2;
       var nb: int64 := alloc(nc * CG_FW_SZ);
       memcpy(nb, self.fnWertFnList, self.fnWertFnCount * CG_FW_SZ);
+      var nn: int64 := alloc(nc * 8);
+      memcpy(nn, self.fnWertNext, self.fnWertFnCount * 8);
+      self.fnWertNext := nn;
       self.fnWertFnList := nb;
       self.fnWertFnCap  := nc;
     }
@@ -5417,7 +5428,31 @@ pub type Codegen = class {
       poke64(b + 24, CG_FW_METHODE_INLINE);
     }
     self.cg_fnTiefeEintragen(b, retNi);   // #2143
+    self.cg_fnWertEin(self.fnWertFnCount);
     self.fnWertFnCount += 1;
+  }
+
+  fn cg_fnWertKopfVon(name: pchar, nlen: int64): int64 {
+    return self.fnWertKopf + (self.cg_hxHash(name, nlen) & (CG_DEF_EIMER - 1)) * 8;
+  }
+
+  fn cg_fnWertEin(idx: int64) {
+    var b: int64 := self.fnWertFnList + idx * CG_FW_SZ;
+    var kopf: int64 := self.cg_fnWertKopfVon(peek64(b) as pchar, peek64(b + 8));
+    poke64(self.fnWertNext + idx * 8, peek64(kopf));
+    poke64(kopf, idx + 1);
+  }
+
+  // Erster (aeltester) Eintrag namens `name` mit (mitTyp) bzw. ohne Typmarke, 0 = keiner.
+  fn cg_fnWertSuche(name: pchar, nlen: int64, mitTyp: bool): int64 {
+    var treffer: int64 := 0;
+    var i: int64 := peek64(self.cg_fnWertKopfVon(name, nlen)) - 1;
+    while (i >= 0) {   // jung -> alt: der LETZTE Treffer ist der erste Eintrag
+      var b: int64 := self.fnWertFnList + i * CG_FW_SZ;
+      if ((peek64(b + 24) != 0) == mitTyp && self.cg_seq(peek64(b) as pchar, peek64(b + 8), name, nlen) != 0) { treffer := b; }
+      i := peek64(self.fnWertNext + i * 8) - 1;
+    }
+    return treffer;
   }
 
   // Kandidaten mit Typnamen: behalten, wenn der Name ein Funktionstyp-Alias
@@ -5439,6 +5474,10 @@ pub type Codegen = class {
       i += 1;
     }
     self.fnWertFnCount := j;
+    // #4036: die Eintraege sind zusammengerueckt -- Ketten neu aufbauen.
+    memset(self.fnWertKopf, 0, CG_DEF_EIMER * 8);
+    var k: int64 := 0;
+    while (k < j) { self.cg_fnWertEin(k); k += 1; }
   }
 
   fn cg_istFnWertFunc(name: pchar, nlen: int64): int64 {
@@ -5473,40 +5512,28 @@ pub type Codegen = class {
 
   // Kiste {1, Rueckgabetypname oder 0}: nil = liefert keinen method-Wert.
   fn cg_methodRetEintrag(name: pchar, nlen: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnWertFnCount) {
-      var b: int64 := self.fnWertFnList + i * CG_FW_SZ;
-      var m: int64 := peek64(b + 24);
-      if (m != 0 && self.cg_seq(peek64(b) as pchar, peek64(b + 8), name, nlen) != 0) {
-        var ret: int64 := 0;
-        if (m == CG_FW_METHODE_INLINE) {
-          ret := peek64(b + 16);
-        } else {
-          var tl: int64 := m;
-          if (tl < 0) { tl := 0 - tl; }
-          var ai: int64 := self.cg_findMethodAlias(peek64(b + 16) as pchar, tl);
-          if (ai < 0) { return 0; }
-          if (peek64(self.methodAliasList + ai * 32 + 16) != 0) { ret := self.methodAliasList + ai * 32 + 16; }
-        }
-        var box: int64 := alloc(16);
-        poke64(box, 1);
-        poke64(box + 8, ret);
-        return box;
-      }
-      i += 1;
+    var b: int64 := self.cg_fnWertSuche(name, nlen, true);
+    if (b == 0) { return 0; }
+    var m: int64 := peek64(b + 24);
+    var ret: int64 := 0;
+    if (m == CG_FW_METHODE_INLINE) {
+      ret := peek64(b + 16);
+    } else {
+      var tl: int64 := m;
+      if (tl < 0) { tl := 0 - tl; }
+      var ai: int64 := self.cg_findMethodAlias(peek64(b + 16) as pchar, tl);
+      if (ai < 0) { return 0; }
+      if (peek64(self.methodAliasList + ai * 32 + 16) != 0) { ret := self.methodAliasList + ai * 32 + 16; }
     }
-    return 0;
+    var box: int64 := alloc(16);
+    poke64(box, 1);
+    poke64(box + 8, ret);
+    return box;
   }
 
   // #2143: Eintrag der Funktion in fnWertFnList (0 = keiner).
   fn cg_fnWertFuncEintrag(name: pchar, nlen: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnWertFnCount) {
-      var b: int64 := self.fnWertFnList + i * CG_FW_SZ;
-      if (peek64(b + 24) == 0 && self.cg_seq(peek64(b) as pchar, peek64(b + 8), name, nlen) != 0) { return b; }
-      i += 1;
-    }
-    return 0;
+    return self.cg_fnWertSuche(name, nlen, false);
   }
 
   // ==================================================================
@@ -7276,8 +7303,13 @@ pub type Codegen = class {
       var nc: int64 := self.defCap * 2;
       var nb: int64 := alloc(nc * 48);
       memcpy(nb, self.defTab, self.defCount * 48);
-      self.defTab := nb; self.defCap := nc;
+      var nn: int64 := alloc(nc * 8);
+      memcpy(nn, self.defNaechst, self.defCount * 8);
+      self.defTab := nb; self.defNaechst := nn; self.defCap := nc;
     }
+    var kopf: int64 := self.cg_defEimer(namePtr, nameLen, pidx);
+    poke64(self.defNaechst + self.defCount * 8, peek64(kopf));
+    poke64(kopf, self.defCount + 1);
     var b: int64 := self.defTab + self.defCount * 48;
     poke64(b,      namePtr as int64);
     poke64(b + 8,  nameLen);
@@ -7288,19 +7320,27 @@ pub type Codegen = class {
     self.defCount := self.defCount + 1;
   }
 
+  // Adresse des Kettenkopfs fuer (namePtr, pidx) in defKopf.
+  fn cg_defEimer(namePtr: pchar, nameLen: int64, pidx: int64): int64 {
+    return self.defKopf + ((self.cg_hxHash(namePtr, nameLen) + pidx * 40503) & (CG_DEF_EIMER - 1)) * 8;
+  }
+
   // #1342: Vorgabe fuer Parameter pidx von namePtr — Index im defTab oder -1.
+  // #4036: ueber die Hash-Kette statt ueber die ganze Tabelle (77 % des Selbstbaus).
+  // Die Kette laeuft von jung nach alt; der LETZTE Treffer ist der erste Eintrag.
   fn cg_findDefault(namePtr: pchar, nameLen: int64, pidx: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.defCount) {
+    var treffer: int64 := 0 - 1;
+    var i: int64 := peek64(self.cg_defEimer(namePtr, nameLen, pidx)) - 1;
+    while (i >= 0) {
       var b: int64 := self.defTab + i * 48;
       if (peek64(b + 16) == pidx) {
         if (peek64(b + 8) == nameLen) {
-          if (self.cg_seq(peek64(b) as pchar, nameLen, namePtr, nameLen)) { return i; }
+          if (self.cg_seq(peek64(b) as pchar, nameLen, namePtr, nameLen)) { treffer := i; }
         }
       }
-      i := i + 1;
+      i := peek64(self.defNaechst + i * 8) - 1;
     }
-    return 0 - 1;
+    return treffer;
   }
 
   // #1342: Ganzzahlige Vorgabe ausrechnen, soweit sie zur Uebersetzungszeit
@@ -26572,9 +26612,16 @@ pub type Codegen = class {
     return self.cg_inlNimmtAdresse(self.cg_nnext(ni), tiefe + 1);
   }
 
+  // #4036: die Adresspruefung laeuft ueber den ganzen Rumpf und steht deshalb
+  // HINTER den billigen Ausschluessen in cg_einbettbarKern.
   fn cg_einbettbar(fni: int64): int64 {
-    if (self.cg_nestHatRumpf(fni) == 0) { return 0; }
+    if (self.cg_einbettbarKern(fni) == 0) { return 0; }
     if (self.cg_inlNimmtAdresse(self.cg_nc2(fni), 0) != 0) { return 0; }   // #4051
+    return 1;
+  }
+
+  fn cg_einbettbarKern(fni: int64): int64 {
+    if (self.cg_nestHatRumpf(fni) == 0) { return 0; }
     if (self.cg_nc3(fni) >= 0) { return 0; }          // generisch oder extern
     if (self.cg_hatClosureParam(fni) != 0) { return 0; }   // #3171: Umwandlung an der Aufrufstelle
     // Keine Funktion mit Annotation. iVal traegt sie alle (ANNO_FLIGHTCRIT,
@@ -47618,6 +47665,9 @@ pub type Codegen = class {
     self.fnWertFnCap           := 16;
     self.fnWertFnList          := alloc(self.fnWertFnCap * CG_FW_SZ);   // cg_registerFnWertKandidat
     self.fnWertFnCount         := 0;
+    self.fnWertNext            := alloc(self.fnWertFnCap * 8);
+    self.fnWertKopf            := alloc(CG_DEF_EIMER * 8);
+    memset(self.fnWertKopf, 0, CG_DEF_EIMER * 8);
     self.curFnRetFnWert        := 0;
     self.satzLocalJe           := 0;
 
@@ -47979,6 +48029,9 @@ pub type Codegen = class {
     // #1342: Vorgabewerte importierter Funktionen
     self.defCap   := 256;
     self.defTab   := alloc(self.defCap * 48);
+    self.defNaechst := alloc(self.defCap * 8);
+    self.defKopf  := alloc(CG_DEF_EIMER * 8);
+    memset(self.defKopf, 0, CG_DEF_EIMER * 8);
     self.defCount := 0;
 
     // #1262: Aliastabelle (Platz fuer 256 Eintraege: Zeiger + Laenge).
