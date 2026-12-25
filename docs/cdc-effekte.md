@@ -1,0 +1,95 @@
+# Effektanalyse, Entfernung und Artefaktprüfung (CDC, #3670–#3676)
+
+Diese Referenz beschreibt, was `lyxc --effects` berechnet und unter welchen Annahmen.
+Ziel ist Linux x86-64. Status: Entwurf, Fachprüfung offen.
+
+## Aufruf
+
+`lyxc prog.lyx --effects -o prog` gibt je Effekt einen Aufrufpfad aus, dazu
+die Effektmenge E und `Effektergebnis: PASS` oder `UNPROVEN`. Der Schalter ändert das
+Erzeugnis und den Exit-Code nicht. Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
+Profile sind nicht Teil davon (#3669, #3672).
+
+## Effekttabelle (#3670)
+
+`src/security/effekte.lyx` nennt jedes Builtin genau einmal. Ein Effekt ist ein
+Capability-Name, dazu `konsole` (Ausgabe auf Deskriptor 1 oder 2) und `unbekannt`.
+Ein Builtin ohne Eintrag ist `unbekannt`, nie wirkungslos;
+`tests/effekt_tabelle_3670_test.sh` wird dann rot. Derselbe Test hält die Tabelle gegen
+den seccomp-Filter (`seccomp_gen.lyx`, gemessen über `tools/cap_inventur.py`).
+
+| Aufruf | Bewertung |
+|---|---|
+| `open`, `sys_open` | Flags konstant (Literal, `con`, `\|`, parameterlose Funktion mit konstanten Rückgaben): `fs.read`/`fs.write`/`fs.create` nach Zugriffsart, `O_CREAT`, `O_TRUNC`. Sonst alle drei. |
+| `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei Schreiben und Ausführen zugleich oder unbekanntem `prot`. |
+| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`. |
+| `read` & Co. | Deskriptor konstant 0: kein Effekt. Sonst `fs.read`. |
+| `sys_socket` | Netzrechte nach Domäne und Art; unbekannt: alle `network.*`. |
+| `ioctl`, `prctl`, `io_uring`, `seccomp` | `unbekannt` |
+
+### Grenze der Konsolen-Ausnahme (Konzept 6.1b)
+
+Ein Aufruf `write(1, …)` kann nur dann eine Datei erreichen, wenn Deskriptor 1 auf
+eine beschreibbare Datei zeigt. Ein `open` mit Schreibzugriff steht selbst als
+`fs.write` in E. Bleibt ein fremder Deskriptor, der auf 1 oder 2 umgelegt wird:
+erreichbare `dup`, `dup2`, `dup3`, `fcntl(F_DUPFD)`, `recvmsg` und `pidfd_getfd`
+heben die Ausnahme auf (E erhält `fs.write`). Was die Umgebung beim Start auf 0, 1
+und 2 gelegt hat (etwa eine Umleitung in der Shell), ist Teil der Startrechte R und
+nicht Teil der Zusage.
+
+## Grundlage: welcher Aufrufgraph (#3671)
+
+Grundlage ist `src/cg_erreichbar.lyx` (#2551): Es kennt alle Units und entscheidet
+bereits, was emittiert wird. Ein vierter Graph ist nicht entstanden.
+
+| Graph | Ebene | Verhältnis |
+|---|---|---|
+| `cg_erreichbar.lyx` | Funktionen, alle Units | Grundlage für E und für das Entfernen |
+| `ir_call_graph.lyx` | Funktionen der Wurzeldatei | nur Bericht `--call-graph` (Rekursion, Laufzeit im schlechtesten Fall) |
+| `security/cap_graph.lyx` | Module | deklarierte Rechte über Importe; obere Schranke, ersetzt keine Analyse |
+| `security/cap_stripper.lyx` | Module | verwirft ganze Module ohne gewährtes Recht; ergänzt das Entfernen, ersetzt es nicht |
+
+E ist die Vereinigung der direkten Effekte aller erreichbaren Rümpfe. Rekursion und
+lange Ketten brauchen deshalb keinen eigenen Fixpunkt.
+
+**Wurzeln:** `main`; jede Funktion mit Annotation; Modulvariablen, Konstanten und
+`@if`-Inhalte auf oberster Ebene; Feldvorgaben; bei `--compile-unit`, `--shared` und
+`--emit=obj` jede `pub`-Funktion. Ein Funktionsname als Wert (Thread-Einstieg,
+Callback) macht die Funktion erreichbar.
+
+**Konservativ, mit Folgen:**
+
+- Jede Methode wird erzeugt, also zählen die Effekte aller Methoden aller
+  importierten Units zu E.
+- Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
+  macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
+
+## Offene Ziele: UNPROVEN (#3676)
+
+E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
+
+- Aufruf einer `extern fn` (auch dynamisches Laden über `dlopen`)
+- Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
+- virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
+  Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
+  Methodenaufruf dieses Namens als offen)
+- Inline-Assembler
+- unbekanntes Ziel, etwa eine Funktion nur aus einer `.lyu`
+- `mmap` mit Schreiben und Ausführen zugleich (JIT, selbstmodifizierender Code)
+
+`UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
+Profil (#3669, #3672).
+
+## Entfernen (#3673)
+
+Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
+Erzeugnis unverändert. Entfernt werden freie Funktionen samt ihren
+Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Modulvariablen
+bleiben im Datenbereich. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
+Rumpf doch, bricht der Build mit `undefined function` ab.
+
+## Artefaktprüfung (#3675)
+
+`tools/effekt_artefakt.py` vergleicht die erreichbare Menge mit den Symbolen aus
+`--map-file` und mit den Syscall-Stellen im Code. Ein fehlender Symbolname allein
+beweist nichts, weil Inlining Code verlegt.
