@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/feld_arg_reste_4046_test.sh -- #4046: festes Array-Feld als Argument an
-# super.M, generische Funktionen und als `x[i].a`; Zeigerzugriff neben dem
+# super.M, Interfaces, generische Funktionen und als `x[i].a`; Zeigerzugriff neben dem
 # Rueckschreiben wird abgewiesen (er saehe die Kopie nicht). Werte gemessen.
 set -uo pipefail
 ulimit -c 0
@@ -58,6 +58,27 @@ printf '%s\ntype B = class { abstract fn s(x: int64[4]): int64; };\ntype C = cla
 pruef virta 8
 printf '%s\ntype B = class { virtual fn s(x: int64[4]): int64 { return x[0]; } };\nvar keep: int64[4];\ntype C = class extends B { override fn s(x: int64[4]): int64 { keep := x; return 0; } };\nfn main(): int64 { var h: H; var b: B := new C(); return b.s(h.a); }\n' "$H" > "$TMP/virtn.lyx"
 nein virtn 'nicht nur als'
+# Interface: jeder Rumpf des Namens in der Datei (schreibend, lesend, geerbt, Default).
+printf '%s\ntype I = interface { fn s(x: int64[4]): int64; fn d(x: int64[4]): int64 { x[2] := 6; return x[0]; } };\ntype B = class { fn s(x: int64[4]): int64 { x[1] := 5; return x[0] + 1; } };\ntype C = class extends B implements I { fn z(): int64 { return 0; } };\ntype D = class implements I { fn s(x: int64[4]): int64 { return x[0] + 2; } };\nfn main(): int64 { var h: H; h.a[0] := 1; var i: I := new C(); PrintInt(i.s(h.a)); PrintInt(h.a[1]); h.a[1] := 0; i := new D(); PrintInt(i.s(h.a)); PrintInt(h.a[1]); PrintInt(i.d(h.a)); PrintInt(h.a[2]); return 0; }\n' "$H" > "$TMP/if.lyx"
+pruef if 253016
+printf 'type H = struct { n: int64; a: f64[4]; };\ntype I = interface { fn s(x: f64[4]): int64; };\ntype C = class implements I { fn s(x: f64[4]): int64 { x[0] := x[0] * 2.0; return len(x); } };\nfn main(): int64 { var h: H; h.a[0] := 3.5; var i: I := new C(); PrintInt(i.s(h.a)); PrintInt(h.a[0] as int64); return 0; }\n' > "$TMP/iff.lyx"
+pruef iff 47
+printf '%s\nvar keep: int64[4];\ntype I = interface { fn s(x: int64[4]): int64; };\ntype C = class implements I { fn s(x: int64[4]): int64 { keep := x; return 0; } };\nfn main(): int64 { var h: H; var i: I := new C(); return i.s(h.a); }\n' "$H" > "$TMP/ifn.lyx"
+nein ifn 'nicht nur als'
+# eine Fassung schreibt p[i], eine andere dasselbe Feld direkt: das Rueckschreiben loeschte es
+for art in iface virt; do
+  if [ $art = iface ]; then K='type I = interface { fn s(x: int64[4]): int64; };\ntype B = class implements I { a: int64[4]; fn s(x: int64[4]): int64 { x[0] := 1; return 0; } };\ntype C = class extends B { fn z(): int64 { return 0; } };\ntype D = class implements I { a: int64[4]; fn s(x: int64[4]): int64 { self.a[0] := 9; return 0; } };'; T=I; N=D
+  else K='type B = class { a: int64[4]; virtual fn s(x: int64[4]): int64 { x[0] := 1; return 0; } };\ntype D = class extends B { override fn s(x: int64[4]): int64 { self.a[0] := 9; return 0; } };'; T=B; N=D; fi
+  printf "$K\nfn main(): int64 { var d: $N := new $N(); var i: $T := d; return i.s(d.a); }\n" > "$TMP/zw_$art.lyx"
+  nein zw_$art 'auf anderem Weg'
+done
+# Eine importierte Klasse kann das Interface erfuellen; ihr Rumpf ist hier unsichtbar.
+printf 'unit iu;\npub type K = class { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\n' > "$TMP/iu.lyx"
+for art in direkt erbt; do
+  if [ $art = direkt ]; then N=K; E=''; else N=C; E='type C = class extends K implements I { fn z(): int64 { return 0; } };'; fi
+  printf 'import iu;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\n%s\nfn main(): int64 { var h: H; var i: I := new %s(); return i.s(h.a); }\n' "$H" "$E" $N > "$TMP/im_$art.lyx"
+  ( cd "$TMP" && nein im_$art 'alle in dieser'; exit $FAIL ) || FAIL=1
+done
 # `f()^^` aus einer anderen Unit: lesen, schreiben, f64, Struct-Ziel
 cat > "$TMP/pu.lyx" <<'LYX'
 unit pu;
