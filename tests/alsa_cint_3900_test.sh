@@ -61,6 +61,10 @@ for s in malloc any access format rate channels params; do pruef "$s" "-1 1 64 0
 pruef prepare  "0 -22 64 0"
 pruef writei   "0 1 -32 0"
 # #4053: AudioOpen reicht sein Argument an snd_pcm_open durch.
+# std.audio.playback zieht libmpg123 herein, die nicht ueberall liegt; AudioOpen
+# ruft daraus nichts, also genuegt eine Attrappe (wie libasound oben).
+grep -oE 'extern fn mpg123_[A-Za-z0-9_]+' "$ROOT/std/audio/mpg123.lyx" | awk '{print "int "$3"(){return -1;}"}' > "$TMP/mpg.c"
+gcc -w -shared -fPIC -Wl,-soname,libmpg123.so.0 -o "$TMP/libmpg123.so.0" "$TMP/mpg.c" || { echo "FAIL: gcc mpg123"; exit 1; }
 cat > "$TMP/d.lyx" <<'LYXEOF'
 import std.io;
 import std.audio.playback;
