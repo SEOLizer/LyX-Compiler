@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # #4053: AudioPlayWAV/AudioPlayMP3 ueber das ALSA-file-Plugin (kein Tongeraet).
-# Gemessen wird die WIRKUNG: die am Geraet angekommenen Bytes gegen ffmpeg.
+# Gemessen wird die WIRKUNG: die am Geraet angekommenen Abtastwerte gegen ffmpeg.
 # Vorher verwarf AudioPlayMP3 den Block, der mit MPG123_DONE kommt (kurze Datei:
 # AUDIO_ERROR). Unter Seccomp: die Liste aus docs/capabilities.md genuegt,
 # `audio.play` allein gibt nichts frei (SIGSYS).
@@ -40,7 +40,13 @@ for d in 0.3 0.05; do
     bau ", $CAPS" "$1" "$2"
     ( ulimit -c 0; ulimit -v 4000000; timeout 30 "$TMP/p" ) >/dev/null 2>&1; rc=$?
     ist=$(stat -c %s "$TMP/out.raw" 2>/dev/null || echo 0)
-    [ "$rc" = 0 ] && [ "$ist" = "$soll" ] && echo "PASS $1 ${d}s: $ist Bytes" || { echo "FAIL $1 ${d}s: rc=$rc $ist statt $soll Bytes"; FAIL=1; }
+    # Inhalt, nicht nur Laenge: WAV bytegleich; MP3-Dekoder runden verschieden,
+    # je Abtastwert hoechstens 2 Stufen Abstand.
+    ffmpeg -loglevel error -y -i "$TMP/$2" -f s16le "$TMP/soll.raw"
+    gleich=$(python3 -I -c 'import sys,array
+a,b=(array.array("h",open(f,"rb").read()) for f in sys.argv[1:3])
+print("ja" if len(a)==len(b) and max(abs(x-y) for x,y in zip(a,b))<=int(sys.argv[3]) else "nein")' "$TMP/out.raw" "$TMP/soll.raw" "$([ "$1" = AudioPlayWAV ] && echo 0 || echo 2)" 2>/dev/null)
+    [ "$rc" = 0 ] && [ "$ist" = "$soll" ] && [ "$gleich" = ja ] && echo "PASS $1 ${d}s: $ist Bytes, Inhalt wie ffmpeg" || { echo "FAIL $1 ${d}s: rc=$rc $ist statt $soll Bytes, Inhalt $gleich"; FAIL=1; }
   done
 done
 bau "" AudioPlayWAV t.wav
