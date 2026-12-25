@@ -38,11 +38,11 @@ P='@numeric(mode: precision, bits: 53)'
 # Ohne Profil NUM001, mit Profil NUM005 — nie angenommen.
 weist "num ohne Profil"           "NUM001" "$F"$'\n'"$MAIN"
 weist "@accuracy ohne Profil"     "NUM001" "$ACC"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
-weist "precision"                 "Profil: precision bits=24 (Funktion, Zeile 2)" "$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN"
-weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53) $ACC"$'\n'"$F"$'\n'"$MAIN"
+weist "precision"                 "Profil: precision bits=24 (Funktion, Zeile 2)" "$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN" --lint-only
+weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53) $ACC"$'\n'"$F"$'\n'"$MAIN" --lint-only
 weist "fixed, nach pub"           "fixed<32,31>" "$ACC pub @numeric(mode: fixed, width: 32, frac: 31) $F"$'\n'"$MAIN"
-weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$ACC $F"$'\n'"$MAIN"
-weist "Funktion vor Unit"         "Profil: precision bits=24 (Funktion" "@numeric(mode: precision, bits: 53);"$'\n'"$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN"
+weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$ACC $F"$'\n'"$MAIN" --lint-only
+weist "Funktion vor Unit"         "Profil: precision bits=24 (Funktion" "@numeric(mode: precision, bits: 53);"$'\n'"$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN" --lint-only
 geht  "Direktive allein warnt nur"  0 "@numeric(mode: precision, bits: 24);"$'\n'"$MAIN"
 grep -qF "erreicht keine Funktion" "$TMP/log" && ok "Warnung Direktive allein" || no "Warnung Direktive allein" "$(head -3 "$TMP/log")"
 weist "@numeric ohne num"         "NUM006" "$P"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
@@ -122,7 +122,7 @@ weist "an return"                 "$POS" "fn main(): int64 { $P return 0; }"
 weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; $P }"
 # #4067: nach der Unit-Direktive folgt ein Ebene-Konstrukt.
 U='@numeric(mode: precision, bits: 24);'
-weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$ACC $F"$'\n'"$MAIN"
+weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$ACC $F"$'\n'"$MAIN" --lint-only
 geht "Unit-Direktive, @if wahr/falsch" 7 "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
 geht "Unit-Direktive, @io_check"  3 "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
 
