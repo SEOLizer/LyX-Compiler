@@ -136,9 +136,9 @@ ziele_lauf "$TMP/x.lyx" --std-path="$ROOT" -I "$TMP"
 for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = "2000 2000 2000 2000 2000 2000 2 2000 2000 2000" ] && pass "$z: importierte Signaturen" || fail "$z: importierte Signaturen [$(echo $o)]"; done
 
 # `var` ohne Typ verlaere die Einheit: abgewiesen wie `var y := x` (alle Ziele).
-for q in 'xs[0]' 'g()' 'k.h()' 's.k'; do
+for q in 'xs[0]' 'g()' 'k.h()' 's.k' 'pop(d)' 'd.pop()'; do
   printf '%s\n' "$H" 'type K = class { fn h(): Km { return 2 as Km; } }; type S = struct { k: Km; }; fn g(): Km { return 2 as Km; }' \
-    "fn main(): int64 { var xs: [2]Km; var k: K := new K(); var s: S; var y := $q; return 0; }" > "$TMP/v.lyx"
+    "fn main(): int64 { var xs: [2]Km; var d: array<Km>; var k: K := new K(); var s: S; var y := $q; return 0; }" > "$TMP/v.lyx"
   "$LYXC" "$TMP/v.lyx" -o "$TMP/v.x86" > "$TMP/l" 2>&1; rc=$?
   [ $rc != 0 ] && grep -q "dimensionslosen Typ" "$TMP/l" && pass "var ohne Typ aus $q abgewiesen" || fail "var aus $q rc $rc"
 done
