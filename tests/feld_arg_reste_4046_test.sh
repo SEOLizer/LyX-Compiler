@@ -95,6 +95,20 @@ printf 'import iu;\n%s\nfn main(): int64 { var h: H; var k: K := new K(); PrintI
 printf 'unit bh;\nvar g: int64[4];\ntype P = class implements Q { fn s(x: int64[4]): int64 { g := x; return 1; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new P(); }\n' > "$TMP/bh.lyx"
 printf 'import bh;\n%s\nfn main(): int64 { var h: H; return mk().s(h.a); }\n' "$H" > "$TMP/bhn.lyx"
 ( cd "$TMP" && nein bhn 'nicht jeder Methodenrumpf'; exit $FAIL ) || FAIL=1
+# Rumpf in einem `@if`-Block der Unit: fehlte er im Urteil, ginge sein Schreiben verloren
+printf 'unit ai;\ntype A = class implements Q { fn s(x: int64[4]): int64 { return x[0]; } };\n@if (TARGET_OS == OS_LINUX) {\n  type B = class implements Q { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\n}\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new B(); }\n' > "$TMP/ai.lyx"
+printf 'import ai;\n%s\nfn main(): int64 { var h: H; PrintInt(mk().s(h.a)); PrintInt(h.a[0]); return 0; }\n' "$H" > "$TMP/aim.lyx"
+if ( cd "$TMP" && "$LYXC" aim.lyx --std-path="$ROOT" -o aim.bin >c.log 2>&1 ); then
+  [ "$("$TMP/aim.bin")" = 199 ] && echo "PASS Rumpf im @if-Block" || { echo "FAIL Rumpf im @if-Block: $("$TMP/aim.bin")"; FAIL=1; }
+else echo "PASS Rumpf im @if-Block abgewiesen"; fi
+# Unit nur als .lyu: ihre privaten Ruempfe sind unsichtbar
+mkdir "$TMP/nl" "$TMP/nl/u"
+cp "$TMP/pv.lyx" "$TMP/nl/pv.lyx"
+( cd "$TMP/nl" && "$LYXC" --std-path="$ROOT" --compile-unit pv.lyx -o u/pv.lyu >c.log 2>&1 && mv pv.lyx pv.quelle ) || { echo "FAIL pv.lyu"; FAIL=1; }
+printf 'import pv;\n%s\nfn main(): int64 { var h: H; var q: Q := mk(); return q.s(h.a); }\n' "$H" > "$TMP/nl/m.lyx"
+if ( cd "$TMP/nl" && "$LYXC" m.lyx --std-path="$ROOT" -I u -o m.bin >c.log 2>&1 ); then echo "FAIL .lyu angenommen"; FAIL=1
+elif grep -q 'nur als .lyu' "$TMP/nl/c.log"; then echo "PASS .lyu abgewiesen"
+else echo "FAIL .lyu: $(grep -m1 error "$TMP/nl/c.log")"; FAIL=1; fi
 # eine Fassung schreibt p[i], eine andere das Feld direkt: das Rueckschreiben loeschte es
 printf 'unit zz;\ntype A = class implements Q { fn s(x: int64[4]): int64 { x[0] := 1; return 0; } };\ntype B = class implements Q { a: int64[4]; fn s(x: int64[4]): int64 { self.a[1] := 9; return 0; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new A(); }\n' > "$TMP/zz.lyx"
 printf 'import zz;\n%s\nfn main(): int64 { var h: H; return mk().s(h.a); }\n' "$H" > "$TMP/zzn.lyx"
