@@ -979,6 +979,10 @@ FixedArrayType      = "[" ConstExpr "]" Type
    Lesepfad kennt genau eine Zeilenlaenge. Bis 1.0.16G wurde `[N][M]T`
    abgewiesen, davor belegte es nur N Slots und stuerzte bei JEDEM Zugriff ab
    (#1230).
+   Ein Literal fuer `[N][M]T` wird als N ausgeschriebene Zeilen mit je M
+   Elementen geschrieben und flach abgelegt (`[[1,2,3],[4,5,6]]`); jede andere
+   Form mit abweichender Elementzahl wird gemeldet (#4061). Struct-Elemente
+   werden in die Objekte des Arrays KOPIERT.
 
    Ein festes Array, das INLINE liegt (Feld, Zeile), traegt keinen Kopf.
    Zuweisung von Literal, Feld oder Array an ein solches Feld und Feld oder
