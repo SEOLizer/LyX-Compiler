@@ -959,6 +959,9 @@ pub type Inflater = class {
     clCnt:     int64;   // count[16] für Code-Längen-Baum (dynamic)
     clSym:     int64;   // symbol[19]
     lensBuf:   int64;   // int64[320] Code-Längen-Scratch (288 lit + 32 dist)
+    offs:      int64;   // int64[16]  Kratzfeld für buildHuff
+    order:     int64;   // int64[19]
+    clLens:    int64;   // int64[19]
 
     pub fn init(inp: int64, ilen: int64, outp: int64): void {
         self.input     := inp;
@@ -979,7 +982,22 @@ pub type Inflater = class {
         self.clCnt     := alloc(16 * 8);
         self.clSym     := alloc(19 * 8);
         self.lensBuf   := alloc(320 * 8);
+        self.offs      := alloc(16 * 8);
+        self.order     := alloc(19 * 8);
+        self.clLens    := alloc(19 * 8);
         self.fillTables();
+        self.fillOrder(self.order);
+    }
+
+    // Gegenstück zu init: ohne das blieben je Aufruf alle Tabellen belegt.
+    pub fn release(): void {
+        free(self.lenBase, 29 * 8);   free(self.lenExtra, 29 * 8);
+        free(self.distBase, 30 * 8);  free(self.distExtra, 30 * 8);
+        free(self.litCnt, 16 * 8);    free(self.litSym, 288 * 8);
+        free(self.distCnt, 16 * 8);   free(self.distSym, 32 * 8);
+        free(self.clCnt, 16 * 8);     free(self.clSym, 19 * 8);
+        free(self.lensBuf, 320 * 8);  free(self.offs, 16 * 8);
+        free(self.order, 19 * 8);     free(self.clLens, 19 * 8);
     }
 
     // Ein Bit aus dem Strom (LSB-first innerhalb des Bytes).
@@ -1007,7 +1025,8 @@ pub type Inflater = class {
     }
 
     // Canonical-Huffman aus Code-Längen lens[0..n-1] in cnt[16]/sym[n] bauen.
-    fn buildHuff(lens: int64, n: int64, cnt: int64, sym: int64): void {
+    // Rückgabe: 0 vollständig/leer, 1 Einzelcode, -1 ungültig.
+    fn buildHuff(lens: int64, n: int64, cnt: int64, sym: int64): int64 {
         var i: int64 := 0;
         while (i <= 15) { poke64(cnt + i * 8, 0); i := i + 1; }
         i := 0;
@@ -1016,8 +1035,16 @@ pub type Inflater = class {
             poke64(cnt + l * 8, peek64(cnt + l * 8) + 1);
             i += 1;
         }
+        // Kraft-Summe wie in puff.c: <0 überbelegt, >0 unvollständig.
+        var left: int64 := 1;
+        i := 1;
+        while (i <= 15) {
+            left := (left << 1) - peek64(cnt + i * 8);
+            if (left < 0) { return -1; }
+            i += 1;
+        }
         // Offsets je Länge (Symbole der Länge 0 werden nicht platziert)
-        var offs: int64 := alloc(16 * 8);
+        var offs: int64 := self.offs;
         poke64(offs + 1 * 8, 0);
         var ln: int64 := 1;
         while (ln < 15) {
@@ -1034,6 +1061,11 @@ pub type Inflater = class {
             }
             i += 1;
         }
+        if (left == 0) { return 0; }
+        var leer: int64 := peek64(cnt);
+        if (leer == n) { return 0; }
+        if (leer == n - 1 && peek64(cnt + 8) == 1) { return 1; }
+        return -1;
     }
 
     // Ein Symbol aus dem Strom dekodieren (MSB-first Code-Akkumulation).
@@ -1122,11 +1154,10 @@ pub type Inflater = class {
         var hlit:  int64 := self.readBits(5) + 257;
         var hdist: int64 := self.readBits(5) + 1;
         var hclen: int64 := self.readBits(4) + 4;
-        if (hlit < 257 || hdist < 1 || hclen < 4) { return -1; }
+        if (hlit < 257 || hdist < 1 || hclen < 4 || hlit > 286 || hdist > 30) { return -1; }
         // Reihenfolge der Code-Längen-Code-Längen
-        var order: int64 := alloc(19 * 8);
-        self.fillOrder(order);
-        var cl: int64 := alloc(19 * 8);
+        var order: int64 := self.order;
+        var cl: int64 := self.clLens;
         var i: int64 := 0;
         while (i < 19) { poke64(cl + i * 8, 0); i := i + 1; }
         i := 0;
@@ -1136,7 +1167,7 @@ pub type Inflater = class {
             poke64(cl + peek64(order + i * 8) * 8, v);
             i += 1;
         }
-        self.buildHuff(cl, 19, self.clCnt, self.clSym);
+        if (self.buildHuff(cl, 19, self.clCnt, self.clSym) != 0) { return -1; }
         // HLIT+HDIST Code-Längen mit dem CL-Baum dekodieren
         var lens: int64 := self.lensBuf;
         var total: int64 := hlit + hdist;
@@ -1165,14 +1196,14 @@ pub type Inflater = class {
         }
         if (n != total) { return -1; }
         // In Literal/Längen- und Distanz-Längen aufteilen
-        self.buildHuff(lens, hlit, self.litCnt, self.litSym);
+        if (self.buildHuff(lens, hlit, self.litCnt, self.litSym) < 0) { return -1; }
         // Distanz-Längen ans Array-Anfang verschieben
         var d: int64 := 0;
         while (d < hdist) {
             poke64(lens + d * 8, peek64(lens + (hlit + d) * 8));
             d += 1;
         }
-        self.buildHuff(lens, hdist, self.distCnt, self.distSym);
+        if (self.buildHuff(lens, hdist, self.distCnt, self.distSym) < 0) { return -1; }
         return 0;
     }
 
@@ -1232,6 +1263,8 @@ pub type Inflater = class {
                 var bytePos: int64 := bp >> 3;
                 if (bytePos + 4 > self.input_len) { return -1; }
                 var slen: int64 := peek8(self.input + bytePos) + peek8(self.input + bytePos + 1) * 256;
+                var nlen: int64 := peek8(self.input + bytePos + 2) + peek8(self.input + bytePos + 3) * 256;
+                if ((slen ^ 65535) != nlen) { return -1; }
                 bytePos += 4;
                 if (bytePos + slen > self.input_len) { return -1; }
                 var k: int64 := 0;
@@ -1260,7 +1293,10 @@ pub type Inflater = class {
 pub fn InflateDEFLATE(input: pchar, input_len: int64, output: pchar): int64 {
     var inf: Inflater := new Inflater();
     inf.init(input as int64, input_len, output as int64);
-    return inf.run();
+    var n: int64 := inf.run();
+    inf.release();
+    dispose inf;
+    return n;
 }
 
 // #1070: Wie InflateDEFLATE, aber mit Obergrenze fuer die Ausgabe. Ohne sie
@@ -1290,7 +1326,10 @@ fn _zlibInflate(input: pchar, input_len: int64, output: pchar,
     if (consumedOut != 0) { poke64(consumedOut, (inf.bit_pos + 7) / 8); }
     // #1070: "Puffer zu klein" und "Strom kaputt" muessen unterscheidbar sein,
     // sonst meldet der Aufrufer einem zu kleinen Puffer Datenverfall.
-    if ((n < 0) && (inf.out_full != 0)) { return -2; }
+    var voll: int64 := inf.out_full;
+    inf.release();
+    dispose inf;
+    if ((n < 0) && (voll != 0)) { return -2; }
     return n;
 }
 
