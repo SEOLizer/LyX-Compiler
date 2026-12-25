@@ -112,12 +112,32 @@ fn app(f: fn(M): M, v: Km): int64 { var r: M := f(v); return r as int64; }
 fn main(): int64 { var a: Km := 2; var f: fn(M): M := d; var r: M := f(a); PrintLn(r as int64); r := f(3); PrintLn(r as int64); PrintLn(app(d, a)); PrintLn(app(f, a)); var g: fn(M): Km := e; var k: Km := g(a); PrintLn(k as int64); f := d; var h: fn(M): M := f; r := h(a); PrintLn(r as int64); return 0; }' \
   "2000 3 2000 2000 2 2000" "$ALLE"
 
+# Gleiche Namen: die Deklaration zaehlt, nicht der Name; ein fn-Local nimmt seinen fn-Typ.
+printf 'unit u.ka;\npub type K = class { fn f(x: int64): int64 { return x + 1; } };\n' > "$TMP/u_ka.lyx"; mkdir -p "$TMP/u"; mv "$TMP/u_ka.lyx" "$TMP/u/ka.lyx"
+printf '%s\n' 'import u.ka;' "$H" 'fn d(x: M): M { return x; }
+fn f2(x: M): int64 { return x as int64; }
+type J = class { fn m(x: M): int64 { return x as int64; } }; type N = class { fn m(x: Km): int64 { return x as int64; } };
+type G = class { fn g(x: M): M { return x; } };
+fn h(x: f64): f64 { return x; }
+fn main(): int64 { var a: Km := 2; var f: fn(M): M := d; var k: K := new K(); PrintLn(k.f(3)); PrintLn(f2(a));
+  var j: J := new J(); var n: N := new N(); PrintLn(j.m(a)); PrintLn(n.m(a));
+  var g: fn(f64): f64 := h; var r: Km := g(2.0); PrintLn(r as int64); return 0; }' > "$TMP/kn.lyx"
+ziele_lauf "$TMP/kn.lyx" --std-path="$ROOT" -I "$TMP"
+for z in $ALLE; do eval "o=\$OUT_$z"; [ "$(echo $o)" = "4 2000 2000 2 2" ] && pass "$z: gleiche Namen, Deklaration zaehlt" || fail "$z: Namen [$(echo $o)]"; done
+
+# `var` ohne Typ verlaere die Einheit: abgewiesen wie `var y := x` (alle Ziele).
+for q in 'xs[0]' 'g()' 'k.h()' 's.k'; do
+  printf '%s\n' "$H" 'type K = class { fn h(): Km { return 2 as Km; } }; type S = struct { k: Km; }; fn g(): Km { return 2 as Km; }' \
+    "fn main(): int64 { var xs: [2]Km; var k: K := new K(); var s: S; var y := $q; return 0; }" > "$TMP/v.lyx"
+  "$LYXC" "$TMP/v.lyx" -o "$TMP/v.x86" > "$TMP/l" 2>&1; rc=$?
+  [ $rc != 0 ] && grep -q "dimensionslosen Typ" "$TMP/l" && pass "var ohne Typ aus $q abgewiesen" || fail "var aus $q rc $rc"
+done
+
 laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: M := match i { case 1 => 2.5 case _ => 1.5 }; return 0; }'
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 laut "Funktionswert ohne passenden fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
 laut "fn-Typ mit anderer Einheit" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
 laut "fn-Variable an ungeprueftem Ziel" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; return 0; }'
-laut "gleichnamige Methoden verschiedener Einheit" 'type K = class { fn m(x: M): int64 { return 1; } }; type J = class { fn m(x: Km): int64 { return 1; } }; fn main(): int64 { return 0; }'
 laut "Methodenwert" 'type K = class { fn m(x: M): int64 { return 1; } }; fn main(): int64 { var k: K := new K(); var f := k.m; return 0; }'
 laut "fn-Feld mit Einheit" 'type S = struct { h: fn(M): M; }; fn main(): int64 { return 0; }'
 mkdir -p "$TMP/u"
