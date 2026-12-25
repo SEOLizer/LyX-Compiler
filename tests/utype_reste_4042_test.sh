@@ -16,8 +16,9 @@ utype M: L = 1;
 utype Km: L = 1000;
 utype Sek: T = 1;'
 ZIELE_ALLE="x86"
-command -v qemu-aarch64 >/dev/null && ZIELE_ALLE="$ZIELE_ALLE arm64"
-command -v qemu-riscv64 >/dev/null && ZIELE_ALLE="$ZIELE_ALLE riscv64"
+. "$(dirname "$(realpath "${BASH_SOURCE[0]}")")/lib/qemu.sh"
+[ -n "$QEMU_ARM64" ] && ZIELE_ALLE="$ZIELE_ALLE arm64"
+[ -n "$QEMU_RISCV64" ] && ZIELE_ALLE="$ZIELE_ALLE riscv64"
 bau() { # ziel
   local a=""; [ "$1" = arm64 ] && a=--target=linux-arm64; [ "$1" = riscv64 ] && a=--target=linux-riscv64
   rm -f "$TMP/g"; "$LYXC" "$TMP/g.lyx" --std-path="$ROOT" -I "$TMP" $a -o "$TMP/g" > "$TMP/l" 2>&1
@@ -27,7 +28,7 @@ wert() { # name, ziele, quelle, erwartet
   printf '%s\n' "$3" > "$TMP/g.lyx"
   for z in $2; do
     case " $ZIELE_ALLE " in *" $z "*) ;; *) continue;; esac
-    q=""; [ "$z" = arm64 ] && q=qemu-aarch64; [ "$z" = riscv64 ] && q=qemu-riscv64
+    q=""; [ "$z" = arm64 ] && q=$QEMU_ARM64; [ "$z" = riscv64 ] && q=$QEMU_RISCV64
     bau "$z"
     if [ -x "$TMP/g" ]; then o="$(echo $( (ulimit -v 4000000; timeout 20 $q "$TMP/g") 2>&1))"; else o="$(grep -i error "$TMP/l" | head -2)"; fi
     [ "$o" = "$4" ] && pass "$z: $1" || fail "$z: $1 -- [$o] statt [$4]"
