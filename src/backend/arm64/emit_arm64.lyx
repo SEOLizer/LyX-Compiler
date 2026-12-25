@@ -27,6 +27,7 @@ import src.backend.builtin_namen;   // #3158: Namen je Builtin-ID fuer die Meldu
 import src.backend.win_arm64;   // #2795: WAB_API_* -- EINE Tabelle fuer die Importe
 import src.backend.linux_syscalls;   // #2021
 import src.magie;   // #2893
+import src.speicherprofil;   // #4021: ro-Regionen
 import src.backend.cpu_merkmale;   // #2868: Merkmalsmaske aus --target-cpu/@cpu
 pub con ARM64_X0:  int64 := 0;
 pub con ARM64_X1:  int64 := 1;
@@ -1320,6 +1321,7 @@ pub type EmitARM64 = class {
       }
       pSpillI := pSpillI + 1;
     }
+    if self.isMainFunc(funcId) != 0 { self.emitBasis(); self.emitRoSchutz(); }
     // WP-AND-03: stash prologue length for DWARF CFI advance_loc.
     poke64(self.funcPrologueLen + funcId * 8, self.codeLen - prologueStart);
 
@@ -2088,6 +2090,51 @@ pub type EmitARM64 = class {
   // Ladeadresse+8*0, in den ELF-Kopf. globalRelocBuf merkt hier
   // {ADRP-Offset, gIdx}; die Bedeutung des ersten Felds haengt am Modus.
   fn _emitGlobalAddrX9(gIdx: int64) {
+    // #4021: Zelle einer Region mit base= -- feste Adresse statt Datenbereich.
+    if spBasisLinux != 0 && SpSlotAdresse(gIdx) >= 0 { self.emitFest(9, SpSlotAdresse(gIdx)); return; }
+    self._emitGlobalAddrDaten(gIdx);
+  }
+
+  // MOVZ/MOVK: 64-Bit-Konstante in xR.
+  fn emitFest(r: int64, v: int64) {
+    self.emit32(0xD2800000 | ((v & 0xFFFF) << 5) | r);
+    self.emit32(0xF2A00000 | (((v >> 16) & 0xFFFF) << 5) | r);
+    self.emit32(0xF2C00000 | (((v >> 32) & 0xFFFF) << 5) | r);
+    self.emit32(0xF2E00000 | (((v >> 48) & 0xFFFF) << 5) | r);
+  }
+
+  // #4021: Regionen mit base= am Anfang von main anlegen und die Anfangswerte aus dem
+  // Datenbereich hineinkopieren (dieselbe Aufgabe wie cg_emitBasis auf x86).
+  fn emitBasis() {
+    if spBasisLinux == 0 || spAktiv == 0 { return; }
+    var ri: int64 := 0;
+    while ri < spAnz {
+      if SpAdresse(ri) >= 0 && SpBase(ri) >= 0 {
+        var n: int64 := (SpGroesse(ri) + 4095) / 4096 * 4096;
+        self.emitFest(0, SpAdresse(ri));
+        self.emitFest(1, n);
+        self.emitFest(2, 3);             // PROT_READ|WRITE
+        self.emitFest(3, 0x100022);      // PRIVATE|ANONYMOUS|FIXED_NOREPLACE
+        self.emit32(0x92800004);         // movn x4, #0 (fd -1)
+        self.emitFest(5, 0);
+        self.emit32(0xD2801BC8);         // movz x8, #222 (mmap)
+        self.emit32(0xD4000001);         // svc #0
+        self.emitFest(10, SpAdresse(ri));
+        self.emit32(0xEB0A001F);         // cmp x0, x10
+        self.emit32(0x54000040);         // b.eq +8
+        self.emit32(0xD4200000 | (0x4021 << 5));   // brk
+        self._emitGlobalAddrDaten(SpBase(ri));
+        self.emitFest(11, (SpGroesse(ri) + 7) / 8);
+        self.emit32(0xF840852C);         // ldr x12, [x9], #8
+        self.emit32(0xF800854C);         // str x12, [x10], #8
+        self.emit32(0xF100056B);         // subs x11, x11, #1
+        self.emit32(0x54FFFFA1);         // b.ne -12
+      }
+      ri := ri + 1;
+    }
+  }
+
+  fn _emitGlobalAddrDaten(gIdx: int64) {
     if self.isSharedLib != 0 {
       var instrOff: int64 := self.codeLen;
       self.emit32(0x90000009);         // ADRP x9, 0          (nachgetragen)
@@ -2113,6 +2160,29 @@ pub type EmitARM64 = class {
 
   // #2116: `@g` auf eine Modulvariable — dieselbe Adressfolge wie
   // emitLoadGlobal (_emitGlobalAddrX9), nur ohne den Ladebefehl.
+  // #4021: mprotect(PROT_READ) je ro-Region am Anfang von main (dieselbe Aufgabe wie
+  // cg_emitRoSchutz auf x86). Der Block beginnt auf einer Seite und belegt ganze Seiten
+  // (_regionBytes in ir_lower). Scheitert der Aufruf, endet das Programm mit SIGTRAP.
+  fn emitRoSchutz() {
+    if spRoSchutz == 0 || spAktiv == 0 { return; }
+    var ri: int64 := 0;
+    while ri < spAnz {
+      if SpSchreibgeschuetzt(ri) != 0 && SpBase(ri) >= 0 {
+        var n: int64 := (SpGroesse(ri) + 4095) / 4096 * 4096;
+        self._emitGlobalAddrX9(SpBase(ri));
+        self.emit32(0xAA0903E0);                              // mov x0, x9
+        self.emit32(0xD2800001 | ((n & 0xFFFF) << 5));        // movz x1, #n
+        self.emit32(0xF2A00001 | (((n >> 16) & 0xFFFF) << 5)); // movk x1, lsl 16
+        self.emit32(0xD2800022);                              // movz x2, #PROT_READ
+        self.emit32(0xD2801C48);                              // movz x8, #226 (mprotect)
+        self.emit32(0xD4000001);                              // svc #0
+        self.emit32(0xB4000040);                              // cbz x0, +8
+        self.emit32(0xD4200000 | (0x4021 << 5));              // brk
+      }
+      ri := ri + 1;
+    }
+  }
+
   fn emitLoadGlobalAddr(addr: int64, dest: int64) {
     self._emitGlobalAddrX9(addr);
     self.emitStur(9, ARM64_X29, self.slotOff(dest));

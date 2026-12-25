@@ -343,6 +343,7 @@ con CG_H_USER:         int64 := 3376;  // CG_H_F64FMT + CG_H_F64FMT_LEN, auf 16 
 // Patch kinds
 con CG_PATCH_CALL:     int64 := 0;
 con CG_PATCH_STR:      int64 := 1;
+con CG_PATCH_ROH:      int64 := 9;   // #4021: Datenbezug OHNE Umlenkung auf base=
 con CG_PATCH_VMT_ADDR: int64 := 2;  // absolute 8-byte VMT address in code buffer
 con CG_PATCH_EXTERN:   int64 := 3;  // FFI call: disp32 of `call *got(%rip)`, namePtr field = extern index
 con CG_PATCH_EXTERN_DATA: int64 := 4;  // WSP-07: disp32 von `lea rax,[rip+0]` auf externes Daten-Symbol; wird zu R_X86_64_PC32 in cg_writeELFObj
@@ -4530,6 +4531,63 @@ pub type Codegen = class {
     SpSetBase(ri, self.cg_reserveData(n));
   }
 
+  // #4021: Regionen mit base= am Anfang von main anlegen (mmap MAP_FIXED_NOREPLACE, Rueckgabe
+  // muss die Adresse sein) und die Anfangswerte aus dem Datenbereich hineinkopieren. Die
+  // Zugriffe lenkt cg_patchAll um. Dieselbe Aufgabe wie emitBasis in arm64/emit_arm64.lyx.
+  fn cg_emitBasis() {
+    if (spBasisLinux == 0 || spAktiv == 0) { return; }
+    var ri: int64 := 0;
+    while (ri < spAnz) {
+      if (SpAdresse(ri) >= 0) {
+        self.cg_regionAnlegen(ri);
+        self.cg_e8(0x48); self.cg_e8(0xBF); self.cg_e64(SpAdresse(ri));             // mov rdi, base
+        self.cg_e8(0xBE); self.cg_e32((SpGroesse(ri) + 4095) / 4096 * 4096);        // mov esi, len
+        self.cg_e8(0xBA); self.cg_e32(3);                                           // mov edx, RW
+        self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e32(0x100022);                  // mov r10d, flags
+        self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e32(0xFFFFFFFF);   // mov r8, -1
+        self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);                       // xor r9d, r9d
+        self.cg_e8(0xB8); self.cg_e32(9);                                           // mov eax, mmap
+        self.cg_e8(0x0F); self.cg_e8(0x05);
+        self.cg_e8(0x48); self.cg_e8(0xB9); self.cg_e64(SpAdresse(ri));             // mov rcx, base
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                       // cmp rax, rcx
+        var jOk: int64 := self.cg_tmrJcc32(0x84);
+        var msg: pchar := "lyxc: base=: Adresse nicht belegbar (mmap)\n"c;
+        var msgOff: int64 := self.dataLen;
+        var i: int64 := 0;
+        while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i += 1; }
+        self.cg_edata(0);
+        self.cg_emitLeaRdiData(msgOff);
+        self.cg_emitPanicBody();
+        self.cg_tmrPatch32(jOk, self.codeLen);
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);                       // lea rsi, [Daten]
+        var pp: int64 := self.codeLen;
+        self.cg_e32(0);
+        self.cg_addPatch(pp, SpBase(ri), 0, CG_PATCH_ROH);
+        self.cg_e8(0x48); self.cg_e8(0xBF); self.cg_e64(SpAdresse(ri));             // mov rdi, base
+        self.cg_e8(0xB9); self.cg_e32(SpGroesse(ri));                               // mov ecx, n
+        self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);                       // cld; rep movsb
+      }
+      ri += 1;
+    }
+  }
+
+  // #4021: liegt der Datenversatz in einer Region mit base=, ist das Ziel die feste Adresse
+  // (Versatz zum Codeanfang im statischen ELF), sonst -1.
+  fn cg_basisZiel(dataOff: int64): int64 {
+    var ri: int64 := 0;
+    while (spBasisLinux != 0 && spAktiv != 0 && ri < spAnz) {
+      if (SpAdresse(ri) >= 0 && SpBase(ri) >= 0 && dataOff >= SpBase(ri) && dataOff < SpBase(ri) + SpGroesse(ri)) {
+        if (self.externCount > 0) {
+          EPrintStrLn("error: region: base= geht auf x86-64 nur in einem statisch gebundenen Programm (kein extern) (#4021)"c);
+          exit(1);
+        }
+        return SpAdresse(ri) + (dataOff - SpBase(ri));
+      }
+      ri += 1;
+    }
+    return 0 - 1;
+  }
+
   // #4021: mprotect(PROT_READ) fuer jede ro-Region, am Anfang von main VOR Proxy,
   // Landlock und seccomp (der Filter liesse mprotect nicht durch). Die Werte stehen
   // schon im Abbild. Scheitert der Aufruf, bricht das Programm ab.
@@ -4587,6 +4645,11 @@ pub type Codegen = class {
     }
     var bytes: int64 := SP_SLOT_BYTES;
     if ((self.cg_nival(cur) & 4) != 0) { bytes := 8 + 2 * CG_TMR_STRIDE; }
+    // #4021: dieselbe Grenze wie _regionPlatz in ir_lower.
+    if (bytes != SP_SLOT_BYTES && spBasisLinux != 0 && SpAdresse(ri) >= 0) {
+      EPrintStrLn("error: region: @redundant in einer Region mit base= ist unter Linux nicht umgesetzt (#4021)"c);
+      exit(1);
+    }
     if (SpSchreibgeschuetzt(ri) != 0) {
       // #4021: ohne Seitenschutz waere `ro` nur die sema-Pruefung -- laut abweisen; der
       // Wert muss im Abbild stehen (Laufzeit-Anfangswerte weist cg_miVormerkenBlk ab).
@@ -7812,7 +7875,9 @@ pub type Codegen = class {
         // DATENBEREICH, namePtr der Offset der Zeichenkette.
         var slotOff: int64 := codeOff;
         var strOff:  int64 := namePtr;
-        poke64(self.data + slotOff, CG_ELF_BASE + CG_CODE_OFF + self.codeLen + strOff);
+        var festP: int64 := self.cg_basisZiel(strOff);   // #4021: Aggregatblock in Region mit base=
+        if (festP < 0) { festP := CG_ELF_BASE + CG_CODE_OFF + self.codeLen + strOff; }
+        poke64(self.data + slotOff, festP);
         // Der Slot traegt eine absolute Adresse: PE und der LyxOS-Loader
         // muessen ihn um (load_base - CG_ELF_BASE) verschieben. Ohne diesen
         // Eintrag waere der Zeiger ueberall dort falsch, wo nicht auf
@@ -7836,10 +7901,14 @@ pub type Codegen = class {
         // #2146 Stufe C: schon beim Emittieren geschrieben (cg_helferRel32).
         // Der Eintrag ist der Vermerk für den Binder, keine offene Auflösung.
         // Gewollter Durchfall, deshalb benannt statt stillschweigend.
-      } else if (kind == CG_PATCH_STR) {
+      } else if (kind == CG_PATCH_STR || kind == CG_PATCH_ROH) {
         // namePtr encodes data offset
         var dataOff: int64 := namePtr;
         var disp32: int64 := self.codeLen - codeOff - 4 + dataOff;
+        if (kind == CG_PATCH_STR) {
+          var fest: int64 := self.cg_basisZiel(dataOff);
+          if (fest >= 0) { disp32 := fest - (CG_ELF_BASE + CG_CODE_OFF + codeOff + 4); }
+        }
         poke32(self.code + codeOff, disp32);
       } else {
         // Bis 1.2.38A behandelte dieser Zweig JEDE unbekannte Art als
@@ -43836,6 +43905,7 @@ pub type Codegen = class {
     if fnlen == 4 {
       if StrCharAt(fname, 0) == 109 && StrCharAt(fname, 1) == 97 &&
          StrCharAt(fname, 2) == 105 && StrCharAt(fname, 3) == 110 {
+        self.cg_emitBasis();        // #4021
         self.cg_emitRoSchutz();     // #4021: vor jedem Filter
         self.cg_emitCompatWarn();   // WP-25.2: Laufzeit-Warnung wenn Compat-Modus (noop sonst)
         if self.lcbsEnabled != 0 {
@@ -50551,6 +50621,17 @@ pub type Codegen = class {
     return 1;
   }
 
+  // #4021: Nummer (in regNr) der Region, deren Block den Datenversatz enthaelt, sonst -1.
+  fn cg_objRegion(regNr: int64, nReg: int64, dataOff: int64): int64 {
+    var k: int64 := 0;
+    while (k < nReg) {
+      var ri: int64 := peek64(regNr + k * 8);
+      if (dataOff >= SpBase(ri) && dataOff < SpBase(ri) + SpGroesse(ri)) { return k; }
+      k += 1;
+    }
+    return -1;
+  }
+
   // #2146 Stufe B: das Objektabbild in einen PUFFER bauen statt in eine Datei.
   // Rueckgabe: Puffer, Laenge in lenBox. cg_writeELFObj schreibt denselben
   // Puffer -- eine zweite Fassung derselben Rechnung gibt es damit nicht.
@@ -50854,8 +50935,43 @@ pub type Codegen = class {
     var uCount: int64 := peek64(uCntB);
     var uStr:   int64 := peek64(uStrB);
 
-    var symCount:  int64 := 3 + self.externDataCount + fnSyms + uCount;   // null, .ltext, _start, externs, Funktionen, UNDEF
-    var relaCount: int64 := brNutz + edPatch + uRelCount + uDRelCount;
+    // #4021: im eigenstaendigen Objekt je Speicherregion mit Variablen ein Abschnitt
+    // `.lyx.region.NAME` samt `.rela...`, damit ein Linkerskript ihn platzieren kann --
+    // dieselbe Aufgabe wie writeELFObjA64 (lyxc.lyx). Die Symbole `_lyxr_NAME` stehen als
+    // letzte, so bleiben alle Symbolnummern oben gueltig. Das Unit-Abbild (nurEigene) hat
+    // keine Regionsabschnitte.
+    // shortcut: die Kopie des Blocks in .ltext bleibt ungenutzt liegen.
+    var nReg: int64 := 0;
+    var regNr: int64 := alloc((spAnz + 1) * 8);
+    var rk: int64 := 0;
+    while (nurEigene == 0 && spAktiv != 0 && rk < spAnz) {
+      if (SpBase(rk) >= 0) { poke64(regNr + nReg * 8, rk); nReg += 1; }
+      rk += 1;
+    }
+    // STR-Bezuege in eine Region werden R_X86_64_PC32 gegen ihr Symbol.
+    var regRel: int64 := 0;
+    var rp: int64 := 0;
+    while (rp < self.patchCount) {
+      var rb: int64 := self.patches + rp * CG_PATCH_SZ;
+      if (peek64(rb + CG_PATCH_OFF_KIND) == CG_PATCH_STR
+          && self.cg_objRegion(regNr, nReg, peek64(rb + CG_PATCH_OFF_NAMEPTR)) >= 0) { regRel += 1; }
+      rp += 1;
+    }
+    // Zeiger IN einem Regionsblock (Aggregat-Zellen) wandern in dessen .rela.
+    var regCnt: int64 := alloc((nReg + 1) * 8);
+    var regWo:  int64 := alloc((nReg + 1) * 8);
+    rk := 0;
+    while (rk <= nReg) { poke64(regCnt + rk * 8, 0); rk += 1; }
+    var inRegion: int64 := 0;
+    var bq: int64 := 0;
+    while (nReg > 0 && bq < self.baseRelocCount) {
+      var qk: int64 := self.cg_objRegion(regNr, nReg, peek64(self.baseRelocBuf + bq * 8) - CG_CODE_OFF - self.codeLen);
+      if (qk >= 0) { poke64(regCnt + qk * 8, peek64(regCnt + qk * 8) + 1); inRegion += 1; }
+      bq += 1;
+    }
+
+    var symCount:  int64 := 3 + self.externDataCount + fnSyms + uCount + nReg;   // null, .ltext, _start, externs, Funktionen, UNDEF, Regionen
+    var relaCount: int64 := brNutz + edPatch + uRelCount + uDRelCount + regRel - inRegion;
 
     // .strtab-Größe: null + "_start\0" + je extern-Name+null + je Funktionsname+null
     var strtabSize: int64 := 1 + 7 + fnStr + uStr;
@@ -50865,6 +50981,13 @@ pub type Codegen = class {
       es += 1;
     }
     var shstrtabSize: int64 := 45;   // "\0.ltext\0.symtab\0.strtab\0.rela.text\0.shstrtab\0"
+    rk := 0;
+    while (rk < nReg) {
+      var rl: int64 := SpNameLen(peek64(regNr + rk * 8));
+      strtabSize := strtabSize + 7 + rl;          // "_lyxr_NAME\0"
+      shstrtabSize := shstrtabSize + 18 + rl;     // ".rela.lyx.region.NAME\0"
+      rk += 1;
+    }
 
     // Datei-Layout
     var ltextOff:   int64 := 64;
@@ -50874,8 +50997,25 @@ pub type Codegen = class {
     var relaOff:    int64 := ((strtabOff + strtabSize + 7) / 8) * 8;
     var relaSize:   int64 := relaCount * 24;
     var shstrOff:   int64 := relaOff + relaSize;
-    var shTableOff: int64 := ((shstrOff + shstrtabSize + 7) / 8) * 8;
-    var fileSize:   int64 := shTableOff + 6 * 64;
+    var regDatOff: int64 := shstrOff + shstrtabSize;   // ohne Region bleibt das Objekt bytegleich
+    if (nReg > 0) { regDatOff := ((regDatOff + 15) / 16) * 16; }
+    var regDat: int64 := alloc((nReg + 1) * 8);
+    var regEnde: int64 := regDatOff;
+    rk := 0;
+    while (rk < nReg) {
+      poke64(regDat + rk * 8, regEnde);
+      regEnde := regEnde + (SpGroesse(peek64(regNr + rk * 8)) + 15) / 16 * 16;
+      rk += 1;
+    }
+    rk := 0;
+    while (rk < nReg) {
+      poke64(regWo + rk * 8, regEnde);
+      regEnde := regEnde + peek64(regCnt + rk * 8) * 24;
+      rk += 1;
+    }
+    var shTableOff: int64 := ((regEnde + 7) / 8) * 8;
+    var shNum:      int64 := 6 + 2 * nReg;
+    var fileSize:   int64 := shTableOff + shNum * 64;
 
     var buf: int64 := alloc(fileSize);
     var z: int64 := 0;
@@ -50895,7 +51035,7 @@ pub type Codegen = class {
     poke16(buf + 54, 56);    // e_phentsize
     poke16(buf + 56, 0);     // e_phnum
     poke16(buf + 58, 64);    // e_shentsize
-    poke16(buf + 60, 6);     // e_shnum
+    poke16(buf + 60, shNum); // e_shnum
     poke16(buf + 62, 5);     // e_shstrndx → .shstrtab
 
     // .ltext = code || data, Code ab dem Schnitt (#2146 Stufe C2b).
@@ -51063,10 +51203,24 @@ pub type Codegen = class {
           // negativer Offset. Gewollter Durchfall, deshalb benannt.
           bi += 1;
         } else {
-        poke64(ro + buf, loc - anf);                                  // r_offset
-        poke64(buf + ro + 8, (1 << 32) | 1);                          // r_info: sym=1(.ltext), R_X86_64_64
-        poke64(buf + ro + 16, ziel);                                  // r_addend = Ziel-Offset in .ltext
-        ro += 24;
+        // #4021: Ziel in einer Region -> ihr Symbol; Stelle in einer Region -> ihr .rela.
+        var zsym: int64 := 1;
+        var zadd: int64 := ziel;
+        var zk: int64 := self.cg_objRegion(regNr, nReg, ziel - codeSz);
+        if (zk >= 0) { zsym := symCount - nReg + zk; zadd := ziel - codeSz - SpBase(peek64(regNr + zk * 8)); }
+        var sk2: int64 := self.cg_objRegion(regNr, nReg, loc - anf - codeSz);
+        var wohin: int64 := ro;
+        var roff: int64 := loc - anf;
+        if (sk2 >= 0) {
+          wohin := peek64(regWo + sk2 * 8);
+          roff := loc - anf - codeSz - SpBase(peek64(regNr + sk2 * 8));
+          poke64(regWo + sk2 * 8, wohin + 24);
+        } else {
+          ro += 24;
+        }
+        poke64(wohin + buf, roff);                                    // r_offset
+        poke64(buf + wohin + 8, (zsym << 32) | 1);                    // r_info: R_X86_64_64
+        poke64(buf + wohin + 16, zadd);                               // r_addend
         bi += 1;
         }
       }
@@ -51130,8 +51284,58 @@ pub type Codegen = class {
       ur += 1;
     }
 
+    // #4021: STR-Bezuege auf Regionen, Abschnittsinhalt, Symbole.
+    var sp2: int64 := 0;
+    while (nReg > 0 && sp2 < self.patchCount) {
+      var pr: int64 := self.patches + sp2 * CG_PATCH_SZ;
+      var pd: int64 := peek64(pr + CG_PATCH_OFF_NAMEPTR);
+      var pk: int64 := -1;
+      if (peek64(pr + CG_PATCH_OFF_KIND) == CG_PATCH_STR) { pk := self.cg_objRegion(regNr, nReg, pd); }
+      if (pk >= 0) {
+        poke32(buf + ltextOff + peek64(pr), 0);
+        poke64(buf + ro, peek64(pr));
+        poke64(buf + ro + 8, ((symCount - nReg + pk) << 32) | 2);      // R_X86_64_PC32
+        poke64(buf + ro + 16, pd - SpBase(peek64(regNr + pk * 8)) - 4);
+        ro += 24;
+      }
+      sp2 += 1;
+    }
+
     // .shstrtab
     poke8(buf + shstrOff, 0);
+    var rnam: int64 := alloc((nReg + 1) * 8);
+    var shw: int64 := 45;
+    rk := 0;
+    while (rk < nReg) {
+      var ri: int64 := peek64(regNr + rk * 8);
+      var nl: int64 := SpNameLen(ri);
+      poke64(rnam + rk * 8, shw);
+      memcpy(buf + shstrOff + shw, ".rela.lyx.region."c as int64, 17);
+      memcpy(buf + shstrOff + shw + 17, SpName(ri) as int64, nl);
+      shw := shw + 18 + nl;
+      memcpy(buf + peek64(regDat + rk * 8), self.data + SpBase(ri), SpGroesse(ri));
+      memcpy(buf + wo, "_lyxr_"c as int64, 6);
+      var su2: int64 := buf + symtabOff + (symCount - nReg + rk) * 24;
+      poke32(su2, wo - strtabOff);
+      poke8(su2 + 4, (1 << 4) | 1);        // STB_GLOBAL<<4 | STT_OBJECT
+      poke16(su2 + 6, 6 + rk);
+      poke64(su2 + 16, SpGroesse(ri));
+      memcpy(buf + wo + 6, SpName(ri) as int64, nl);
+      wo := wo + 7 + nl;
+      var sr: int64 := buf + shTableOff + (6 + rk) * 64;             // .lyx.region.NAME
+      poke32(sr, peek64(rnam + rk * 8) + 5); poke32(sr + 4, 1);      // SHT_PROGBITS
+      poke64(sr + 8, 3);                                             // ALLOC|WRITE
+      poke64(sr + 24, peek64(regDat + rk * 8)); poke64(sr + 32, SpGroesse(ri));
+      poke64(sr + 48, 16);
+      var sq: int64 := buf + shTableOff + (6 + nReg + rk) * 64;      // .rela.lyx.region.NAME
+      poke32(sq, peek64(rnam + rk * 8)); poke32(sq + 4, 4);          // SHT_RELA
+      poke64(sq + 8, 0x40);
+      var anzR: int64 := peek64(regCnt + rk * 8) * 24;
+      poke64(sq + 24, peek64(regWo + rk * 8) - anzR); poke64(sq + 32, anzR);
+      poke32(sq + 40, 2); poke32(sq + 44, 6 + rk);
+      poke64(sq + 48, 8); poke64(sq + 56, 24);
+      rk += 1;
+    }
     self.cg_objPutName(buf, shstrOff + 1,  ".ltext"c as int64, 6);
     self.cg_objPutName(buf, shstrOff + 8,  ".symtab"c as int64, 7);
     self.cg_objPutName(buf, shstrOff + 16, ".strtab"c as int64, 7);

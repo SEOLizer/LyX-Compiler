@@ -1243,6 +1243,20 @@ pub type CompilerConfig = class {
   // Werte, das Ergebnis ist verschieden, und jede andere Bedingung, die in BEIDEN
   // Zeilen ausgewertet wurde, hat denselben Wert (Masking).
   // ---------------------------------------------------------------------
+  // #4021: main schuetzt ro-Regionen nur in einem Programm. Objekt und Shared Library
+  // werden abgewiesen wie auf x86-64 (cg_regionPlatz) statt still ungeschuetzt zu bleiben.
+  fn _roZiel(keinSo: bool) {
+    if keinSo && !self.emitObj { spRoSchutz := 1; return; }
+    var i: int64 := 0;
+    while spAktiv != 0 && i < spAnz {
+      if SpSchreibgeschuetzt(i) != 0 && SpBase(i) >= 0 {
+        EPrintStrLn("error: region: Variablen in ro-Regionen brauchen ein Linux-Programm (nicht --shared, --emit=obj) (#4021)"c);
+        exit(1);
+      }
+      i += 1;
+    }
+  }
+
   fn mcdcPutS(out: int64, pos: int64, s: pchar): int64 {
     var k: int64 := 0;
     while (peek8(s + k) != 0) {
@@ -4276,13 +4290,31 @@ pub type CompilerConfig = class {
       self.exitCode := 1;
       return 1;
     }
-    // #4021: `base=` gibt es nur auf den freistehenden 32-Bit-Zielen. Das SRAM, das der
+    // #4021: `base=` gibt es auf den freistehenden 32-Bit-Zielen und als virtuelle Adresse in
+    // einem Linux-Programm (x86-64, arm64, riscv64). Das SRAM, das der
     // Compiler selbst belegt (Modulvariablen und Stapel, arm-cm), ist tabu.
     var spB: int64 := 0;
     while spB < spAnz {
       if SpAdresse(spB) >= 0 {
-        if self.target != LYX_TC_ARM_CM4 && self.target != LYX_TC_XTENSA {
-          EPrintStrLn("error: region: base= (feste Adresse) ist nur auf arm-cm und xtensa/esp32 umgesetzt (#4021)"c);
+        var frei: bool := self.target == LYX_TC_ARM_CM4 || self.target == LYX_TC_XTENSA;
+        var linux: bool := self.target == 0 || self.target == LYX_TC_X86_64 || self.target == LYX_TC_ARM64
+                           || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64;
+        if linux && !frei {
+          if self.emitObj || self.outputType == OUTPUT_TYPE_SHARED_LIB || self.kernelMode != 0 {
+            EPrintStrLn("error: region: base= braucht ein Linux-Programm (nicht --shared, --emit=obj, Kernel) (#4021)"c);
+            self.exitCode := 1;
+            return 1;
+          }
+          // x86-64 erreicht die Adresse RIP-relativ (32 Bit).
+          if SpAdresse(spB) % 4096 != 0 || SpAdresse(spB) < 0x10000 || SpAdresse(spB) + SpGroesse(spB) > 0x70000000 {
+            EPrintStrLn("error: region: base= braucht unter Linux eine seitenausgerichtete Adresse von 0x10000 bis 0x70000000 (#4021)"c);
+            self.exitCode := 1;
+            return 1;
+          }
+          spBasisLinux := 1;
+        }
+        if !frei && !linux {
+          EPrintStrLn("error: region: base= (feste Adresse) ist auf diesem Ziel nicht umgesetzt (#4021)"c);
           self.exitCode := 1;
           return 1;
         }
@@ -5688,6 +5720,7 @@ pub type CompilerConfig = class {
       codeBuffer := self.emitX86_64(irMod as int64, lower);
     } else if self.target == LYX_TC_ARM64 {
       if self.outputType == OUTPUT_TYPE_SHARED_LIB { self._armSoSignaturen(parser, astRoot, lower); }   // #2149
+      self._roZiel(self.outputType != OUTPUT_TYPE_SHARED_LIB);   // #4021
       codeBuffer := self.emitARM64(irMod as int64);
     } else if self.target == LYX_TC_ANDROID_ARM64 {
       // WP-AND-01: Android target registered; routes to Linux ARM64 backend.
@@ -5702,6 +5735,7 @@ pub type CompilerConfig = class {
     } else if self.target == LYX_TC_WINDOWS_ARM64 {
       codeBuffer := self.emitWindowsARM64(irMod as int64);
     } else if self.target == LYX_TC_LINUX_RISCV64 {
+      self._roZiel(self.outputType != OUTPUT_TYPE_SHARED_LIB);   // #4021
       codeBuffer := self.emitLinuxRISCV64(irMod as int64, parser, astRoot, lower);
     } else if self.target == LYX_TC_ARM_CM4 {
       codeBuffer := self.emitARMCM4(irMod as int64);
@@ -5712,6 +5746,7 @@ pub type CompilerConfig = class {
     } else if self.target == LYX_TC_RISCV64 {
       // #1360: frueher self.emitRISCV — ein Emitter ohne IR-Durchlauf, der
       // stets 0 lieferte. Derselbe Backend wie linux-riscv64.
+      self._roZiel(self.outputType != OUTPUT_TYPE_SHARED_LIB);   // #4021
       codeBuffer := self.emitLinuxRISCV64(irMod as int64, parser, astRoot, lower);
     } else if self.target == LYX_TC_LYXOS {
       codeBuffer := self.emitLyxOS(irMod as int64);
@@ -7058,24 +7093,37 @@ pub type CompilerConfig = class {
     var fc: int64 := peek64(irm + IR_MOD_OFF_FUNCLEN);
     var nRela: int64 := 2 * (self.globalRelocCount + self.litRecCount + self.armGotCallCount);
 
-    // Symbole: 0 leer, 1 .text, 2 .data, lokale, dann globale.
-    var nSymMax: int64 := 4 + fc + self.armExternCount;
-    var strCap: int64 := 16;
+    // #4021: je Speicherregion mit Variablen ein Abschnitt `.lyx.region.NAME` (Inhalt: der
+    // Regionsblock), damit ein Linkerskript ihn platzieren kann. Index 8+k, Symbol 3+k.
+    // shortcut: die Luecke des Blocks in .data bleibt, erst verdichten, wenn sie stoert.
+    var nReg: int64 := 0;
+    var regNr: int64 := alloc((spAnz + 1) * 8);
     var i: int64 := 0;
+    while spAktiv != 0 && i < spAnz {
+      if SpBase(i) >= 0 { poke64(regNr + nReg * 8, i); nReg += 1; }
+      i += 1;
+    }
+
+    // Symbole: 0 leer, 1 .text, 2 .data, je Region eines, lokale, dann globale.
+    var nSymMax: int64 := 4 + nReg + fc + self.armExternCount;
+    var strCap: int64 := 16;
+    i := 0;
     while i < fc { strCap := strCap + peek64(fb + i * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN) + 1 + 5; i += 1; }
     i := 0;
     while i < self.armExternCount { strCap := strCap + peek64(self.armExternBuf + i * 32 + 8) + 1; i += 1; }
     var sym: int64 := alloc(nSymMax * 24);
     var str: int64 := alloc(strCap);
     var extSym: int64 := alloc(self.armExternCount * 8 + 8);
-    var nSym: int64 := 3;
+    var nSym: int64 := 3 + nReg;
     var strLen: int64 := 1;
     poke8(str, 0);
     i := 0;
-    while i < 3 * 24 { poke8(sym + i, 0); i += 1; }
+    while i < nSym * 24 { poke8(sym + i, 0); i += 1; }
     poke8(sym + 24 + 4, 3); poke16(sym + 24 + 6, 1);   // STT_SECTION .text
     poke8(sym + 48 + 4, 3); poke16(sym + 48 + 6, 2);   // STT_SECTION .data
-    var firstGlobal: int64 := 3;
+    i := 0;
+    while i < nReg { poke8(sym + (3 + i) * 24 + 4, 3); poke16(sym + (3 + i) * 24 + 6, 8 + i); i += 1; }
+    var firstGlobal: int64 := nSym;
     var lauf: int64 := 0;   // 0 = lokale (Dubletten), 1 = globale
     while lauf < 2 {
       if lauf == 1 {
@@ -7140,6 +7188,22 @@ pub type CompilerConfig = class {
 
     var shstr: pchar := "\0.text\0.data\0.rela.text\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0"c;
     var shstrLen: int64 := 66;
+    var regCap: int64 := 0;
+    i := 0;
+    while i < nReg { regCap := regCap + SpNameLen(peek64(regNr + i * 8)) + 13; i += 1; }
+    var names: int64 := alloc(shstrLen + regCap);
+    memcpy(names, shstr as int64, shstrLen);
+    var regNam: int64 := alloc(nReg * 8 + 8);
+    i := 0;
+    while i < nReg {
+      var rn: int64 := peek64(regNr + i * 8);
+      poke64(regNam + i * 8, shstrLen);
+      memcpy(names + shstrLen, ".lyx.region."c as int64, 12);
+      memcpy(names + shstrLen + 12, SpName(rn) as int64, SpNameLen(rn));
+      poke8(names + shstrLen + 12 + SpNameLen(rn), 0);
+      shstrLen := shstrLen + 13 + SpNameLen(rn);
+      i += 1;
+    }
     var textOff: int64 := 64;
     var dataOff: int64 := (textOff + size + 15) & -16;
     var relaOff: int64 := (dataOff + dataSize + 7) & -8;
@@ -7147,7 +7211,7 @@ pub type CompilerConfig = class {
     var strOff: int64 := symOff + nSym * 24;
     var shsOff: int64 := strOff + strLen;
     var shOff: int64 := (shsOff + shstrLen + 7) & -8;
-    var total: int64 := shOff + 8 * 64;
+    var total: int64 := shOff + (8 + nReg) * 64;
     var buf: int64 := alloc(total);
     i := 0;
     while i < total { poke8(buf + i, 0); i += 1; }
@@ -7162,9 +7226,17 @@ pub type CompilerConfig = class {
     while i < self.globalRelocCount {
       var grec: int64 := self.globalRelocBuf + i * GRELOCBUF_SZ;
       var at: int64 := self.codeStubOff + peek64(grec);
-      var add: int64 := peek64(grec + GRELOCBUF_OFF_GIDX) * 8;
-      self._objA64Rela(r, at, 2, 275, add);       // ADR_PREL_PG_HI21
-      self._objA64Rela(r + 24, at + 4, 2, 277, add);   // ADD_ABS_LO12_NC
+      var gi: int64 := peek64(grec + GRELOCBUF_OFF_GIDX);
+      var add: int64 := gi * 8;
+      var ssym: int64 := 2;                       // .data
+      var k: int64 := 0;
+      while k < nReg {
+        var rk: int64 := peek64(regNr + k * 8);
+        if gi >= SpBase(rk) && gi < SpBase(rk) + (SpGroesse(rk) + 7) / 8 { ssym := 3 + k; add := (gi - SpBase(rk)) * 8; }
+        k += 1;
+      }
+      self._objA64Rela(r, at, ssym, 275, add);       // ADR_PREL_PG_HI21
+      self._objA64Rela(r + 24, at + 4, ssym, 277, add);   // ADD_ABS_LO12_NC
       r := r + 48;
       i += 1;
     }
@@ -7190,7 +7262,7 @@ pub type CompilerConfig = class {
     }
     memcpy(buf + symOff, sym, nSym * 24);
     memcpy(buf + strOff, str, strLen);
-    memcpy(buf + shsOff, shstr as int64, shstrLen);
+    memcpy(buf + shsOff, names, shstrLen);
 
     poke32(buf, 0x464C457F);
     poke8(buf + 4, 2); poke8(buf + 5, 1); poke8(buf + 6, 1);
@@ -7198,7 +7270,7 @@ pub type CompilerConfig = class {
     poke16(buf + 18, 183);    // EM_AARCH64
     poke32(buf + 20, 1);
     poke64(buf + 40, shOff);
-    poke16(buf + 52, 64); poke16(buf + 58, 64); poke16(buf + 60, 8); poke16(buf + 62, 6);
+    poke16(buf + 52, 64); poke16(buf + 58, 64); poke16(buf + 60, 8 + nReg); poke16(buf + 62, 6);
     var sh: int64 := buf + shOff;
     //                        name type flags off      size        link info align entsize
     self._objA64Shdr(sh + 64,  1,  1, 6, textOff, size,        0, 0, 16, 0);
@@ -7208,6 +7280,13 @@ pub type CompilerConfig = class {
     self._objA64Shdr(sh + 320, 32, 3, 0, strOff, strLen,       0, 0, 1, 0);
     self._objA64Shdr(sh + 384, 40, 3, 0, shsOff, shstrLen,     0, 0, 1, 0);
     self._objA64Shdr(sh + 448, 50, 1, 0, shsOff, 0,            0, 0, 1, 0);   // Stapel nicht ausfuehrbar
+
+    i := 0;
+    while i < nReg {
+      var rr: int64 := peek64(regNr + i * 8);
+      self._objA64Shdr(sh + (8 + i) * 64, peek64(regNam + i * 8), 1, 3, dataOff + SpBase(rr) * 8, (SpGroesse(rr) + 7) / 8 * 8, 0, 0, 16, 0);
+      i += 1;
+    }
 
     EmitWriteFile(path, buf, total);
     free(buf, total);
