@@ -46,6 +46,10 @@ pub fn lyx_lauf(): int64 {
 }
 fn main(): int64 { return 0; }
 LYX
+# Bindung gegen gleichnamige Lyx-Funktion einer Unit: es gilt die Bibliothek
+mkdir -p "$TMP/q"
+printf 'unit q.u;\npub fn labs(x: int64): int64 { return 1000 + x; }\n' > "$TMP/q/u.lyx"
+printf 'import q.u;\n@cap(system.unsafe.format_string)\nextern fn labs(x: int64): int64 link "libc.so.6";\npub fn lyx_lauf(): int64 { return labs(0-7); }\nfn main(): int64 { return 0; }\n' > "$TMP/kol.lyx"
 # Gegenseite: ohne Bindung bleibt das Objekt ohne libc bindbar (clone-Weg)
 cat > "$TMP/frei.lyx" <<'LYX'
 import std.thread;
@@ -82,6 +86,12 @@ for ziel in x86_64 arm64; do
       else nok "$ziel gcc $s bindet nicht: $(grep -m2 . "$TMP/ld.log")"; fi
     done
   else nok "$ziel churn uebersetzt nicht: $(grep -im1 error "$TMP/c.log")"; fi
+  if "$LYXC" --std-path=. -I"$TMP" $z --emit=obj "$TMP/kol.lyx" -o "$TMP/k.o" > "$TMP/k.log" 2>&1; then
+    ${pre}objcopy --localize-symbol=_start --localize-symbol=main "$TMP/k.o" "$TMP/kl.o"
+    ${pre}gcc "$TMP/h.c" "$TMP/kl.o" -o "$TMP/k" > "$TMP/ld.log" 2>&1
+    ist=$(timeout 60 $q "$TMP/k" 2>&1)
+    [ "$ist" = corrupted=7 ] && ok "$ziel: Bindung vor gleichnamiger Unit-Funktion" || nok "$ziel Kollision: '$ist'"
+  else nok "$ziel kol uebersetzt nicht: $(grep -im1 error "$TMP/k.log")"; fi
   if "$LYXC" --std-path=. $z --emit=obj "$TMP/frei.lyx" -o "$TMP/f.o" > "$TMP/f.log" 2>&1; then
     u=$(${pre}nm -u "$TMP/f.o" | tr -d '\n')
     [ -z "$u" ] && ok "$ziel: ohne Bindung nichts offen" || nok "$ziel: ohne Bindung offen: $u"
