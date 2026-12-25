@@ -492,9 +492,10 @@ FlightCritAttr      = "@flight_crit" ;
    .lyu (Flag bit0 der Signatur). *)
 MustUseAttr         = "@must_use" ;
 
-(* #3648: numerische Praezision (Epic #3646). Gelesen und geprueft, aber noch
-   KEIN Rechenweg ist freigegeben: jede Verwendung wird abgewiesen
-   (NUM001 ohne Profil, sonst NUM005). Beide nur an einer freien Funktion der
+(* #3648: numerische Praezision (Epic #3646). Freigegeben sind auf dem
+   x86-64-Programmweg `precision bits=53` (#3653) und `fixed width=32` (#3654);
+   alles andere (andere Ziele und Ausgabeformen, precision 24, adaptive,
+   unvertraegliche Attribute) ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
    Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
    (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
@@ -523,6 +524,13 @@ NumericDirective    = NumericAttr ";" ;
    NumExpr: Literal, num-Variable, Parameter "as" "num", unaeres "-", + - * /.
    Parameter in der Rechnung brauchen einen Ganzzahltyp oder einen Bereichstyp
    derselben Unit (sonst NUM004); `wraps` und importierte Typen haben keinen. *)
+
+(* #3653: precision 53 = IEEE binary64, je Grundoperation einmal zur naechsten
+   (bei Gleichstand gerade) gerundet; das Programm bricht ab, wenn MXCSR eine
+   andere Rundung, FTZ oder DAZ eingestellt hat.
+   #3654: fixed 32/F: int32 in Einheiten 2^-F; Eingabe, `*` und `/` runden zur
+   naechsten, bei Gleichstand gerade; Ueberlauf und Division durch null brechen
+   ab -- auch unter @overflow_check(false). *)
 
 (* #3652: Nachweis vor der Codeerzeugung. Eine erfolgreiche Rueckgabe erfuellt
    |r - y| <= A + R*|y| (y = exakter Wert). NUM002 Eingabe/Literal passt nicht
@@ -2996,7 +3004,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
-| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Gelesen und geprueft, aber **kein Rechenweg ist freigegeben**: jede Verwendung wird abgewiesen (NUM001 ohne Profil, sonst NUM005). Ein importierter Typ namens `num` wird nicht von dem kontextabhaengigen `num` unterschieden. (#3648, Epic #3646) |
+| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Umgesetzt nur `precision bits=53` und `fixed width=32` auf dem x86-64-Programmweg; `precision 24`, `adaptive`, IR-Ziele und importierte Units mit `num` sind NUM005. Ein importierter Typ namens `num` wird nicht vom kontextabhaengigen `num` unterschieden. (#3653, #3654, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | `Set<T>` | 7 | Seit #2825 benutzbar (§7). `T` nur ganzzahlig, `bool`, `char`, Enum; keine Iteration, keine Mengenoperationen. |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |

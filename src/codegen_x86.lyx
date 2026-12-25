@@ -42909,8 +42909,108 @@ pub type Codegen = class {
     self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0 + (reg << 3));
   }
 
+  // #3654: rax muss ein int32 sein. Haengt an keinem Schalter.
+  fn cg_numInt32() {
+    self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0xD0);   // movsxd rdx, eax
+    self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC2);   // cmp rdx, rax
+    self.cg_numPanicWennNicht(0x84, "panic: num: Ueberlauf im Festkommaformat (int32)\n"c);
+  }
+
+  fn cg_numShl(n: int64) {   // shl rax, n
+    if (n > 0) { self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xE0); self.cg_e8(n); }
+  }
+
+  // Festkommarumpf 32/F: int32-Werte in 64-Bit-Stellen. Dieselbe Rundung wie
+  // _rundFest in src/num_pruefung (zur naechsten, bei Gleichstand gerade) --
+  // die beiden muessen uebereinstimmen.
+  fn cg_numFest(f: int64) {
+    var frac: int64 := peek64(f + NF_PROF) >> 16;
+    var n: int64 := peek64(f + NF_NOPS);
+    var slot: int64 := alloc(n * 8);
+    var i: int64 := 0;
+    while (i < n) { poke64(slot + i * 8, self.cg_addLocal("$num"c, 4)); i := i + 1; }
+    i := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      if (art == NOP_PARAM) {
+        var pn: int64 := peek64(f + NF_PARAMS + a * NP_SZ + NP_NODE);
+        self.cg_loadLocalByName(self.cg_nsval(pn), self.cg_nslen(pn));
+        self.cg_numShl(frac);
+      } else if (art == NOP_KONST) {
+        self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64(b);
+      } else if (art == NOP_NEG) {
+        self.cg_loadRax(peek64(slot + a * 8));
+        self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xD8);                      // neg rax
+      } else {
+        self.cg_loadRax(peek64(slot + b * 8));
+        self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC1);                      // mov rcx, rax
+        if (art == NOP_DIV) {
+          self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC9);                    // test rcx, rcx
+          self.cg_numPanicWennNicht(0x85, "panic: num: Division durch null\n"c);
+        }
+        self.cg_loadRax(peek64(slot + a * 8));
+        if (art == NOP_ADD) { self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC8); }   // add rax, rcx
+        if (art == NOP_SUB) { self.cg_e8(0x48); self.cg_e8(0x29); self.cg_e8(0xC8); }   // sub rax, rcx
+        if (art == NOP_MUL) {
+          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xAF); self.cg_e8(0xC1);  // imul rax, rcx
+          if (frac > 0) {
+            // floor-Quotient und nichtnegativer Rest -- traegt auch negative Werte.
+            self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);                  // mov rdx, rax
+            self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xE2); self.cg_e32((1 << frac) - 1);   // and rdx, maske
+            self.cg_e8(0x48); self.cg_e8(0xC1); self.cg_e8(0xF8); self.cg_e8(frac);               // sar rax, frac
+            self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xFA); self.cg_e32(1 << (frac - 1));   // cmp rdx, halb
+            self.cg_e8(0x7C); self.cg_e8(0x09);                                    // jl fertig
+            self.cg_e8(0x7F); self.cg_e8(0x04);                                    // jg auf
+            self.cg_e8(0xA8); self.cg_e8(0x01);                                    // test al, 1
+            self.cg_e8(0x74); self.cg_e8(0x03);                                    // jz fertig
+            self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0);                  // auf: inc rax
+          }
+        }
+        if (art == NOP_DIV) {
+          self.cg_numShl(frac);                                                    // |a * 2^F| <= 2^62
+          self.cg_e8(0x48); self.cg_e8(0x99);                                      // cqo
+          self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xF9);                    // idiv rcx
+          self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xD1);                    // mov r9, rdx
+          self.cg_e8(0x49); self.cg_e8(0x31); self.cg_e8(0xC9);                    // xor r9, rcx (Vorzeichen des Bruchs)
+          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xD6);                    // mov rsi, rdx
+          self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xDE);                    // neg rsi
+          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x48); self.cg_e8(0xF2);  // cmovs rsi, rdx  (|Rest|)
+          self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xCF);                    // mov rdi, rcx
+          self.cg_e8(0x48); self.cg_e8(0xF7); self.cg_e8(0xDF);                    // neg rdi
+          self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x48); self.cg_e8(0xF9);  // cmovs rdi, rcx  (|b|)
+          self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xF6);                    // add rsi, rsi
+          self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xFE);                    // cmp rsi, rdi
+          self.cg_e8(0x7C); self.cg_e8(0x13);                                      // jl fertig
+          self.cg_e8(0x7F); self.cg_e8(0x04);                                      // jg weg
+          self.cg_e8(0xA8); self.cg_e8(0x01);                                      // test al, 1
+          self.cg_e8(0x74); self.cg_e8(0x0D);                                      // jz fertig
+          self.cg_e8(0x4D); self.cg_e8(0x85); self.cg_e8(0xC9);                    // weg: test r9, r9
+          self.cg_e8(0x78); self.cg_e8(0x05);                                      // js ab
+          self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC0);                    // inc rax
+          self.cg_e8(0xEB); self.cg_e8(0x03);                                      // jmp fertig
+          self.cg_e8(0x48); self.cg_e8(0xFF); self.cg_e8(0xC8);                    // ab: dec rax
+        }
+      }
+      if (art != NOP_KONST) { self.cg_numInt32(); }
+      self.cg_storeRax(peek64(slot + i * 8));
+      i := i + 1;
+    }
+    // k / 2^F: int32 und Zweierpotenz, in binary64 exakt.
+    self.cg_loadRax(peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
+    self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);   // cvtsi2sd xmm0, rax
+    self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64((1023 + frac) << 52);                       // mov rax, 2^F
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC8);   // movq xmm1, rax
+    self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5E); self.cg_e8(0xC1);                     // divsd xmm0, xmm1
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
+    self.cg_emitEpilogue();
+  }
+
   fn cg_numRumpf(f: int64) {
     var prof: int64 := peek64(f + NF_PROF);
+    if ((prof & 255) == 3) { self.cg_numFest(f); return; }
     var n: int64 := peek64(f + NF_NOPS);
     var slot: int64 := alloc(n * 8);
     var i: int64 := 0;
