@@ -14137,7 +14137,7 @@ pub type Codegen = class {
       }
       var kb: int64 := peek64(kbBox);
       var kn: int64 := peek64(kbBox + 8);
-      if (modus == 0 && k == CGN_VAR_DECL && (self.cg_nival(cur) & 4) == 0
+      if (k == CGN_VAR_DECL && (self.cg_nival(cur) & 4) == 0
           && self.cg_rlTypOk(self.cg_nc0(cur)) != 0 && kn < 64) {
         var nb: int64 := kb + kn * CG_RLK_SZ;
         poke64(nb, cur); poke64(nb + 8, 0); poke64(nb + 16, 1); poke64(nb + 24, 0); poke64(nb + 32, 0);
@@ -24385,6 +24385,24 @@ pub type Codegen = class {
       var savedCanary:     int64 := self.canaryAn;
       self.canaryAn := 1;
 
+      // #4075: der Aufschub-Zustand gehoert zum aeusseren Rahmen. Ohne eigenen Stand
+      // gab `return` im Lambda die Arrays der aeusseren Funktion frei -- ueber deren
+      // Rahmenversatz, also den eigenen Parameter (SIGSEGV bei `[N]closure` + Lambda).
+      var sDfBuf: int64 := self.deferBuf; var sDfCap: int64 := self.deferCap;
+      var sDfCnt: int64 := self.deferCount; var sDfMax: int64 := self.deferMaxCount;
+      var sDfSlot: int64 := self.deferDepthSlot; var sDfThunk: int64 := self.deferThunkOff;
+      var sDfLoop: int64 := self.loopDeferMark; var sDfTry: int64 := self.tryDeferMark;
+      var sTryTiefe: int64 := self.tryDepth; var sTryLoop: int64 := self.loopTryMark;
+      var sDfArg: int64 := self.dfCount;
+      var sDfLande: int64 := self.deferLandePatch; var sDfHigh: int64 := self.localHigh;
+      var sTrySlot: int64 := self.trySlotBuf; var sTryFin: int64 := self.tryFinBuf;
+      self.trySlotBuf := alloc(self.tryCap * 8); self.tryFinBuf := alloc(self.tryCap * 8);
+      self.deferBuf := alloc(self.deferCap * 8);
+      self.deferThunkOff := alloc(CG_DEFER_MAX * 8);
+      self.deferCount := 0; self.deferMaxCount := 0; self.deferDepthSlot := 0;
+      self.loopDeferMark := -1; self.tryDeferMark := -1;
+      self.tryDepth := 0; self.loopTryMark := 0;
+
       // 6. Reset for inner function (locals start after outer)
       self.localBase  := savedLocalCount;
       self.frameSize  := 0;
@@ -24502,6 +24520,10 @@ pub type Codegen = class {
       self.curFnRetNarrow := self.cg_retNarrowKind(lRetTy);
       var savedLRetTy: int64 := self.curFnRetTy;   // #4011
       self.curFnRetTy := lRetTy + 1;
+      // #4075: eigener Abwickel-Halt, wie bei der freien Funktion (cg_genFuncDecl).
+      self.deferMaxCount := 0;
+      self.localHigh := self.localCount;
+      self.deferDepthSlot := self.cg_emitDeferHalt(closureBody);
       self.cg_genBlock(closureBody);
       self.curFnRetTy := savedLRetTy;
       self.cpFnNam := savedLCpFnNam;   // #2343
@@ -24514,6 +24536,11 @@ pub type Codegen = class {
       self.curFnRetNarrow := savedLRetNarrow;
       self.cg_zeroRax();
       self.cg_emitEpilogue();
+      if (self.deferDepthSlot != 0) {
+        poke32(self.code + self.deferLandePatch, self.codeLen - self.deferLandePatch - 4);
+        self.localCount := self.localHigh;
+        self.cg_emitDeferLandepunkt();
+      }
 
       // 11. Patch inner function frame size (align to 16)
       var ifs: int64 := self.frameSize + 15;
@@ -24534,6 +24561,14 @@ pub type Codegen = class {
       self.staticLinkOffset  := savedStaticLink;
       self.closureCapturedCount := savedCapCount;
       self.canaryAn := savedCanary;   // #2245
+      self.deferBuf := sDfBuf; self.deferCap := sDfCap;   // #4075
+      self.deferCount := sDfCnt; self.deferMaxCount := sDfMax;
+      self.deferDepthSlot := sDfSlot; self.deferThunkOff := sDfThunk;
+      self.loopDeferMark := sDfLoop; self.tryDeferMark := sDfTry;
+      self.tryDepth := sTryTiefe; self.loopTryMark := sTryLoop;
+      self.trySlotBuf := sTrySlot; self.tryFinBuf := sTryFin;
+      self.dfCount := sDfArg;
+      self.deferLandePatch := sDfLande; self.localHigh := sDfHigh;
 
       // 14. Heap-allocate env (numCap * 8 bytes) via mmap
       if (numCap > 0) {
@@ -35153,11 +35188,9 @@ pub type Codegen = class {
   //
   // Liefert den Slot des Tiefenzaehlers, oder 0, wenn kein Halt noetig war.
   fn cg_emitDeferHalt(body: int64): int64 {
-    // #3419: ein lokales Heap-Array braucht den Halt ebenfalls (Wurf aus tieferer Funktion), ausser die
-    // Funktion traegt ein Lambda: Halt und Lambda im selben Rahmen stuerzen ab (auch mit `defer`, schon
-    // vor #3419) -- dort bleibt es bei der Freigabe ohne Wurfweg.
-    if (self.cg_hatDefer(body) == 0
-        && (self.cg_scanHeapArr(body, 0) == 0 || self.cg_scanHeapArr(body, 1) != 0)) { return 0; }
+    // #3419: ein lokales Heap-Array braucht den Halt ebenfalls (Wurf aus tieferer Funktion). Die
+    // Ausnahme fuer Funktionen mit Lambda ist seit #4075 weg: sie verdeckte den Zustandsuebertrag.
+    if (self.cg_hatDefer(body) == 0 && self.cg_scanHeapArr(body) == 0) { return 0; }
     // #3181: Rahmenplaetze der Thunks gelten je Funktion.
     var ti: int64 := 0;
     while (ti < CG_DEFER_MAX) { poke64(self.deferThunkOff + ti * 8, 0); ti += 1; }
@@ -35235,18 +35268,17 @@ pub type Codegen = class {
     return 0;
   }
 
-  // #3419: modus 0: traegt der Teilbaum ein `var` mit Heap-Array (cg_hatHeapArr)? modus 1: ein Lambda?
+  // #3419: traegt der Teilbaum ein `var` mit Heap-Array (cg_hatHeapArr)?
   // Verschachtelte Funktionen zaehlen nicht mit (eigener Rahmen).
-  fn cg_scanHeapArr(ni: int64, modus: int64): int64 {
+  fn cg_scanHeapArr(ni: int64): int64 {
     var cur: int64 := ni;
     while (cur != -1) {
       var k: int64 := self.cg_nkind(cur);
-      if (modus == 0 && k == CGN_VAR_DECL && self.cg_hatHeapArr(cur) != 0) { return 1; }
-      if (modus == 1 && k == CGN_CLOSURE) { return 1; }
+      if (k == CGN_VAR_DECL && self.cg_hatHeapArr(cur) != 0) { return 1; }
       if (k != CGN_FUNC_DECL && k != CGN_AT_DIRECTIVE) {
-        if (self.cg_scanHeapArr(self.cg_nc0(cur), modus) != 0) { return 1; }
-        if (self.cg_scanHeapArr(self.cg_nc1(cur), modus) != 0) { return 1; }
-        if (self.cg_scanHeapArr(self.cg_nc2(cur), modus) != 0) { return 1; }
+        if (self.cg_scanHeapArr(self.cg_nc0(cur)) != 0) { return 1; }
+        if (self.cg_scanHeapArr(self.cg_nc1(cur)) != 0) { return 1; }
+        if (self.cg_scanHeapArr(self.cg_nc2(cur)) != 0) { return 1; }
       }
       cur := self.cg_nnext(cur);
     }
