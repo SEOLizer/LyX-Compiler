@@ -4,6 +4,7 @@
 #     importierter Units ab ("free(): invalid size").
 #   * src/std/alloc.lyx ohne Schloss: zwei Threads bekamen denselben Block.
 #   * Windows: Fremdthreads (CreateThread) neben dem ungesperrten std.alloc-Pool.
+#   * macOS: dasselbe (pthread_create aus libSystem).
 #   * std.rt-Pool "startet unter qemu-arm64 nicht": am 2026-12-25 nicht
 #     reproduzierbar (statisch und dynamisch, je 30-60 Laeufe); hier gehalten.
 set -u
@@ -117,6 +118,28 @@ lauf arena 'corrupted=0|'
 lauf pool1 's=5050|'
 lauf pool4 's=5050|'
 lauf pool0 's=5050|'
+
+# macOS hat hier kein Geraet: am Erzeugnis pruefen, dass _apoolThreads mit
+# Bindung 1 ist und ohne 0. Eine eigene std.alloc rahmt die Zelle mit Marken.
+mkdir -p "$TMP/m/std"
+cat > "$TMP/m/std/alloc.lyx" <<'LYX'
+unit std.alloc;
+pub var _mA: int64 := 0x1122334455667788;
+pub var _apoolThreads: int64 := 0;
+pub var _mB: int64 := 0x7766554433221199;
+pub fn Zelle(): int64 { return _mA + _apoolThreads + _mB; }
+LYX
+printf 'import std.alloc;\n@cap(system.unsafe.format_string)\nextern fn pthread_self(): int64 link "libSystem.B.dylib";\nfn main(): int64 { var p: int64 := pthread_self(); return Zelle(); }\n' > "$TMP/m/mit.lyx"
+printf 'import std.alloc;\nfn main(): int64 { return Zelle(); }\n' > "$TMP/m/ohne.lyx"
+LYXC_ABS="$(realpath "$LYXC")"
+for f in mit:1 ohne:0; do
+  n="${f%:*}"
+  # aus $TMP/m heraus: das Arbeitsverzeichnis schlaegt --std-path
+  if (cd "$TMP/m" && "$LYXC_ABS" --std-path="$TMP/m" --target=macos-x86_64 "$n.lyx" -o "$n" > "$n.log" 2>&1); then
+    ist=$(od -An -v -tx1 "$TMP/m/$n" | tr -d ' \n' | grep -o '8877665544332211[0-9a-f]\{16\}9911223344556677' | head -1 | cut -c17-32)
+    [ "$ist" = "0${f#*:}00000000000000" ] && ok "macos $n Bindung: _apoolThreads=${f#*:}" || nok "macos $n: Zelle '$ist'"
+  else nok "macos $n uebersetzt nicht: $(grep -im1 error "$TMP/m/$n.log")"; fi
+done
 
 if command -v wine >/dev/null 2>&1; then
   cat > "$TMP/win.lyx" <<'LYX'
