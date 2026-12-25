@@ -119,6 +119,11 @@ fn main(): int64 { var x: num := 1; return f(x) + g; }'
 # #4066: weitere Anweisungsformen endeten ebenso nicht.
 weist "an return"                 "$POS" "fn main(): int64 { $P return 0; }"
 weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; $P }"
+# #4067: nach der Unit-Direktive folgt ein Ebene-Konstrukt.
+U='@numeric(mode: precision, bits: 24);'
+weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$F"$'\n'"$MAIN"
+geht "Unit-Direktive, @if wahr/falsch" 7 "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
+geht "Unit-Direktive, @io_check"  3 "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
