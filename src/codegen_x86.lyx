@@ -7,6 +7,7 @@
 import src.emit_write;
 import src.lyu_reader;   // #1966: symCount einer .lyu pruefen
 import src.parser;
+import src.num_pruefung;   // #3646
 import src.ir_mcdc;   // #3529: McdcNamen
 import src.speicherprofil;   // #2908
 import src.dwarf_gen;
@@ -42885,6 +42886,79 @@ pub type Codegen = class {
   // nicht bis zum Ende der Uebersetzung. Bis 1.3.5H wirkte es auf jede Funktion
   // danach (auf x86 wie auf dem IR-Weg, lowerFunc). Die Direktive auf Dateiebene
   // behaelt ihre Bedeutung: ab der Stelle, bis zum Dateiende.
+  // ── #3653/#3654: num-Funktionen ──────────────────────────────────────────
+  // Eine Speicherstelle je Operation; die Folge entspricht Operation fuer
+  // Operation der Beschreibung aus src/num_pruefung (Rundungsstellen!).
+  fn cg_numPanic(msg: pchar) {
+    var off: int64 := self.cg_emitCStrData(msg);
+    self.cg_emitLeaRdiData(off);
+    self.cg_emitPanicBody();
+  }
+
+  // Bedingter Sprung (0F cc rel32) ueber die Panikstelle.
+  fn cg_numPanicWennNicht(cc: int64, msg: pchar) {
+    self.cg_e8(0x0F); self.cg_e8(cc);
+    var j: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_numPanic(msg);
+    poke32(self.code + j, self.codeLen - j - 4);
+  }
+
+  fn cg_numXmm(off: int64, reg: int64) {   // movq xmm<reg>, [off]
+    self.cg_loadRax(off);
+    self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0 + (reg << 3));
+  }
+
+  fn cg_numRumpf(f: int64) {
+    var prof: int64 := peek64(f + NF_PROF);
+    var n: int64 := peek64(f + NF_NOPS);
+    var slot: int64 := alloc(n * 8);
+    var i: int64 := 0;
+    while (i < n) { poke64(slot + i * 8, self.cg_addLocal("$num"c, 4)); i := i + 1; }
+    // MXCSR: Rundung zur naechsten, weder FTZ noch DAZ -- sonst gilt der Nachweis nicht.
+    var mx: int64 := self.cg_addLocal("$mxcsr"c, 6);
+    self.cg_e8(0x0F); self.cg_e8(0xAE); self.cg_e8(0x9D); self.cg_e32(mx);   // stmxcsr [rbp+mx]
+    self.cg_e8(0x8B); self.cg_e8(0x85); self.cg_e32(mx);                     // mov eax, [rbp+mx]
+    self.cg_e8(0x25); self.cg_e32(0xE040);                                   // and eax, FTZ|RC|DAZ
+    self.cg_numPanicWennNicht(0x84, "panic: num: MXCSR-Rundungsmodus ist nicht 'zur naechsten' ohne FTZ/DAZ\n"c);
+    i := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      if (art == NOP_PARAM) {
+        var pn: int64 := peek64(f + NF_PARAMS + a * NP_SZ + NP_NODE);
+        self.cg_loadLocalByName(self.cg_nsval(pn), self.cg_nslen(pn));
+        self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);   // cvtsi2sd xmm0, rax
+        self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
+      } else if (art == NOP_KONST) {
+        self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64(b);
+      } else if (art == NOP_NEG) {
+        self.cg_loadRax(peek64(slot + a * 8));
+        self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBA); self.cg_e8(0xF8); self.cg_e8(0x3F);   // btc rax, 63
+      } else {
+        if (art == NOP_DIV) {
+          self.cg_loadRax(peek64(slot + b * 8));
+          self.cg_e8(0x48); self.cg_e8(0x01); self.cg_e8(0xC0);              // add rax, rax (+-0)
+          self.cg_numPanicWennNicht(0x85, "panic: num: Division durch null\n"c);
+        }
+        self.cg_numXmm(peek64(slot + a * 8), 0);
+        self.cg_numXmm(peek64(slot + b * 8), 1);
+        var opc: int64 := 0x58;                                              // addsd
+        if (art == NOP_SUB) { opc := 0x5C; }
+        if (art == NOP_MUL) { opc := 0x59; }
+        if (art == NOP_DIV) { opc := 0x5E; }
+        self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(opc); self.cg_e8(0xC1);
+        self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
+      }
+      self.cg_storeRax(peek64(slot + i * 8));
+      i := i + 1;
+    }
+    self.cg_loadRax(peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
+    self.cg_emitEpilogue();
+  }
+
   fn cg_genFuncDecl(ni: int64) {
     var ovfFn: int64 := self.overflowCheckEnabled;
     self.cg_genFuncDeclRumpf(ni);
@@ -43506,6 +43580,10 @@ pub type Codegen = class {
         "lyxc: generische Funktion ohne Typargumente aufgerufen, sie nennt einen generischen Typ ueber ihren Typparameter (#2143)\n"c);
       self.cg_emitLeaRdiData(gaOff);
       self.cg_emitPanicBody();
+    } else if (self.pSrc as int64 == numSrc && NumFnSatz(ni) != 0) {
+      // #3653: num-Rumpf aus der geprueften Beschreibung; kein AST-Weg, also
+      // weder Faltung noch Umformung.
+      self.cg_numRumpf(NumFnSatz(ni));
     } else {
       self.cg_genBlock(body);
     }

@@ -30,9 +30,9 @@ CFIX="--numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction-bits=19"
 CADA="--numeric-mode=adaptive --numeric-precision=24 --numeric-max-precision=53"
 
 # Nur CLI: jedes Ganzprofil kommt an.
-lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CP53;  hat "CLI precision" "precision bits=53 (Kommandozeile)"
-lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CFIX;  hat "CLI fixed"     "fixed width=32 frac=19 (Kommandozeile)"
-lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CADA;  hat "CLI adaptive"  "adaptive bits=24 max_bits=53 (Kommandozeile)"
+lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CP53 --numeric-report;  hat "CLI precision" "precision bits=53 (Kommandozeile)"
+lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CFIX --numeric-report;  hat "CLI fixed"     "fixed width=32 frac=19 (Kommandozeile)"
+lauf "$A"$'\n'"$F"$'\n'"$MAIN" $CADA --numeric-report;  hat "CLI adaptive"  "adaptive bits=24 max_bits=53 (Kommandozeile)"
 lauf "$A"$'\n'"$F"$'\n'"$MAIN";        hat "ohne Profil"   "NUM001"
 
 # Unit schlaegt CLI, Funktion schlaegt Unit und CLI; Abweichung mit Herkunft.
