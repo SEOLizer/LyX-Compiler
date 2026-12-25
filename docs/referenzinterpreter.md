@@ -187,9 +187,7 @@ und der Interpreter nicht kennt, endet beim Erreichen mit rc 120.
 
 | 9 dynamische Felder | `T[]` mit `int64`, `uint64`, `f64`, `bool`, `pchar` als Element: nie angelegt oder `[]` (leer), Literal, `push`, `pop` (leer: Abbruch `pop from empty array`, rc 1, #3478), `len` (auch auf `T[N]`), Index lesen und schreiben, Übergabe an Funktionen (Zeiger; Wachstum verschiebt das Feld, ein Alias sieht es nicht) | 120 |
 
-Nicht umgesetzt (rc 120): `append` (**Befund, nicht behoben:** x86-64, arm64 und riscv64 hängen den
-ZEIGER des zweiten Felds als ein Element an, `append(a, b)` mit `b = [5, 6, 7]` ergibt `len(a)` + 1 und
-einen Adresswert als Element; keine Quelle legt eine Bedeutung fest), Elementtypen unter 64 Bit
+Nicht umgesetzt (rc 120): Elementtypen unter 64 Bit
 (der Compiler kürzt beim Speichern nicht: `push` von 200 in ein `int8[]` bleibt 200), Elemente mit
 Struct oder Klasse, Ansichten `a[lo..hi]`, der Typ `array`, `parallel Array`.
 
@@ -241,7 +239,6 @@ Das jeweils erste Hindernis der 19 Dateien ohne Urteil:
 | Parameter mit Zusatz (`data.core`) | 2 | Zusatz am Parameter nicht ausgewertet | Zusatz je Art umsetzen |
 | `parallel Array` | 2 | nicht umgesetzt | Vektorsemantik aus `ebnf.md` |
 | `test_lexer` (`dispose`) | 1 | `dispose` fehlt | Freigabe als leere Anweisung prüfen |
-| `test_append` (`append`) | 1 | `append` ohne festgelegte Bedeutung | zuerst Bedeutung festlegen |
 | `@at`/`@packed` | 1 | Byte-Layout fehlt im Speichermodell | Speichermodell mit Versatz |
 | `@overflow_check(true)` | 1 | Überlauffalle nicht umgesetzt | Falle in der Arithmetik |
 | `@redundant` | 1 | dreifache Speicherung fehlt | Wähler nachbauen |
@@ -271,8 +268,8 @@ Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
 - `parallel Array<f32>`: anlegen, Elemente, `+ - * /` und Vorzeichen auf Variablen, `.len`.
 - Lambdas. Beim Anlegen erfasst `lyxref` die lokalen Variablen by value. Eine Zuweisung
   an eine erfasste Variable ergibt rc 120.
-- `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append`.
-  `append(a, b)` mit zwei Feldern hängt den Zeiger als ein Element an, wie der Compiler.
+- `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append` (nur ein Element;
+  ein Feld derselben Elementart weist der Compiler ab, #4078).
 
 ### Rest (Stand #4031)
 

@@ -993,7 +993,12 @@ FixedArrayType      = "[" ConstExpr "]" Type
    `T[][]` ist ein dynamisches Array aus dynamischen Arrays, fuer jede
    Elementart (#4040). `len`, Index, `push` und `pop` wirken auch auf `g[i]`;
    `push(g[i], x)` schreibt den neuen Zeiger nach `g[i]` zurueck und wertet `g`
-   und `i` einmal aus. *)
+   und `i` einmal aus.
+
+   `push(a, x)`, `append(a, x)`, `a.push(x)` und `a.append(x)` haengen EIN
+   Element an. Ist `x` ein Array derselben Elementart wie `a` (auch als
+   Literal), bricht die Uebersetzung ab (#4078); bei `a: T[][]` ist ein `T[]`
+   das Element und gueltig. *)
 
 TensorType          = "Tensor" "[" IntLiteral { "," IntLiteral } "," TensorElemType "]" ;
 
