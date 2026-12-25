@@ -37,7 +37,7 @@ bau bl 'hardware.block' "$TMP/fremd" 0 && { lauf "block: ohne Geraetepfad kein o
 K=""; for k in /dev/bus/usb/*/*; do [ -r "$k" ] && { K="$k"; break; }; done
 if [ -n "$K" ]; then
   bau g 'hardware.usb' "$K" 0 && lauf "usb: Geraeteknoten geht ($K)" 0 "$TMP/g"
-elif mkdir -p "$TMP/bus/001" && : > "$TMP/bus/001/001" && bwrap --dev-bind / / true >/dev/null 2>&1; then   # vorhanden UND darf (CI: User-Namespaces gesperrt)
+elif mkdir -p "$TMP/bus/001" && : > "$TMP/bus/001/001" && bwrap --dev-bind / / --bind "$TMP/bus" /dev/bus/usb true >/dev/null 2>&1; then   # Probe = derselbe Aufruf (CI: kein /dev/bus/usb)
   bau g 'hardware.usb' /dev/bus/usb/001/001 2 && lauf "usb: Knoten geht (nachgebaut)" 0 bwrap --dev-bind / / --bind "$TMP/bus" /dev/bus/usb "$TMP/g"
 else echo "SKIP Geraeteknoten (kein USB, bwrap fehlt oder darf nicht) -- Freigabe NICHT gemessen"; fi
 
