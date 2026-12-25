@@ -986,6 +986,27 @@ fn cg_konstBinOpUnbekannt(bop: int64) {
   exit(1);
   }
 
+// #4043: Namen, die std.alloc/std.thread definieren und die C-Bibliothek auch.
+// Ein Objekt MIT Bindungen wird gegen die libc gebunden; unter diesen Namen
+// ueberschriebe (oder verdoppelte) die Lyx-Fassung die der Bibliothek. Das
+// Symbol heisst dann "_lyx_<name>". Beide ET_REL-Schreiber fragen hier
+// (cg_buildELFObj und writeELFObjA64 in lyxc.lyx).
+fn _cgNameBeginnt(p: int64, n: int64, lit: pchar, m: int64): int64 {
+  if (n < m) { return 0; }
+  var i: int64 := 0;
+  while (i < m) { if (peek8(p + i) != peek8(lit as int64 + i)) { return 0; } i += 1; }
+  return 1;
+}
+
+pub fn CgObjLibcName(p: int64, n: int64): int64 {
+  if (n > 8 && _cgNameBeginnt(p, n, "pthread_"c, 8) != 0) { return 1; }
+  if (n == 6 && (_cgNameBeginnt(p, n, "malloc"c, 6) != 0 || _cgNameBeginnt(p, n, "calloc"c, 6) != 0)) { return 1; }
+  if (n == 7 && _cgNameBeginnt(p, n, "realloc"c, 7) != 0) { return 1; }
+  if (n == 4 && _cgNameBeginnt(p, n, "free"c, 4) != 0) { return 1; }
+  if (n == 5 && _cgNameBeginnt(p, n, "_exit"c, 5) != 0) { return 1; }
+  return 0;
+}
+
 pub type Codegen = class {
 
   // Code emission buffer
@@ -42721,10 +42742,10 @@ pub type Codegen = class {
     self.cfiInFn := 1;
 
     // #4010: _lyxNurDyn-Funktionen binden nur, wenn das Erzeugnis ohnehin dynamisch
-    // ist. In Objekt und auf Android (bionic) nicht -> Rumpf liefert 0.
+    // ist (auch ein Objekt mit Bindungen, #4043). Auf Android -> Rumpf liefert 0.
     var savedNurDyn: int64 := self.inNurDyn;
     if (self.cg_istNurDyn(self.cg_nsval(ni), self.cg_nslen(ni)) != 0) {
-      if (self.objMode != 0 || self.androidZiel != 0) {
+      if (self.androidZiel != 0) {
         self.cg_zeroRax();
         self.cg_e8(0xC3);
         self.cg_cfi(CFI_ENDE, 0);
@@ -49821,7 +49842,7 @@ pub type Codegen = class {
       if (self.cg_objSymExport(lf, nurEigene) != 0) {
         var lnl: int64 := peek64(self.labels + lf * CG_LABEL_SZ + CG_LABEL_OFF_NAMELEN);
         fnSyms := fnSyms + 1;
-        fnStr  := fnStr + lnl + 1;
+        fnStr  := fnStr + lnl + 1 + 5;   // 5 = "_lyx_" (#4043)
       }
       lf += 1;
     }
@@ -50059,6 +50080,27 @@ pub type Codegen = class {
         bz += 1;
       }
     }
+    // #4043: `extern fn` im eigenstaendigen Objekt -- UNDEF-Symbol plus GOT-
+    // Relokation. Ohne sie blieb das disp32 von `call *[rip]` 0 und der erste
+    // Aufruf sprang ins Leere (SIGSEGV).
+    if (nurEigene == 0) {
+      var xp: int64 := 0;
+      while (xp < self.patchCount) {
+        var xb: int64 := self.patches + xp * CG_PATCH_SZ;
+        var xi: int64 := peek64(xb + CG_PATCH_OFF_NAMEPTR);
+        // Index >= externCount: _lyxNurDyn-Rumpf in einem Objekt ohne echte
+        // Bindung (cg_dynEntscheiden), wird nie ausgefuehrt.
+        if (peek64(xb + CG_PATCH_OFF_KIND) == CG_PATCH_EXTERN && xi >= 0 && xi < self.externCount) {
+          var xe: int64 := self.externSyms + xi * CG_EXTERN_SZ;
+          poke64(uRel + uRelCount * 24, peek64(xb));
+          poke64(uRel + uRelCount * 24 + 8, self.cg_uSymIdx(uNames, uLens, uCntB, uStrB, uDef, uVal,
+                 peek64(xe), peek64(xe + CG_EXTERN_OFF_NAMELEN), 0, 0));
+          poke64(uRel + uRelCount * 24 + 16, 0);
+          uRelCount += 1;
+        }
+        xp += 1;
+      }
+    }
     var uCount: int64 := peek64(uCntB);
     var uStr:   int64 := peek64(uStrB);
 
@@ -50143,6 +50185,11 @@ pub type Codegen = class {
         var fnl: int64 := peek64(self.labels + lf * CG_LABEL_SZ + CG_LABEL_OFF_NAMELEN);
         poke64(fnNameOff + fw * 8, wo - strtabOff);
         poke64(fnLabIdx  + fw * 8, lf);
+        // #4043: siehe cg_objLibcName. Das Unit-Abbild behaelt die Namen.
+        if (nurEigene == 0 && self.externCount > 0 && CgObjLibcName(fnp as int64, fnl) != 0) {
+          memcpy(buf + wo, "_lyx_"c as int64, 5);
+          wo := wo + 5;
+        }
         wo := self.cg_objPutName(buf, wo, fnp as int64, fnl);
         fw := fw + 1;
       }
@@ -50319,7 +50366,10 @@ pub type Codegen = class {
       var urv: int64 := peek64(uRel + ur * 24 + 16);
       poke32(buf + ltextOff + urc, 0);
       poke64(buf + ro, urc);                                              // r_offset
-      poke64(buf + ro + 8, ((3 + self.externDataCount + fnSyms + uri) << 32) | 2);  // R_X86_64_PC32
+      // Abbild: R_X86_64_PC32; Objekt (nur FFI-Stellen): R_X86_64_GOTPCREL.
+      var urt: int64 := 2;
+      if (nurEigene == 0) { urt := 9; }
+      poke64(buf + ro + 8, ((3 + self.externDataCount + fnSyms + uri) << 32) | urt);
       // #2146 Stufe C2c: Summand = -4 (PC-relativ ab dem Befehlsende) plus der
       // Versatz IN der Variablen, falls die Stelle nicht ihren Anfang meint.
       poke64(buf + ro + 16, urv - 4);                                     // r_addend
@@ -51055,7 +51105,7 @@ pub type Codegen = class {
   // #4009/#4010: nach allen Funktionen steht fest, ob das Erzeugnis dynamisch wird.
   fn cg_dynEntscheiden() {
     if (self.cuTagL > 0) { return; }   // .lyu-Abbild: entscheidet der Einbindende
-    if (self.externEcht == 0 && ((self.sharedLib == 0 && self.objMode == 0) || self.androidZiel != 0)) { self.externCount := 0; }
+    if (self.externEcht == 0 && (self.sharedLib == 0 || self.androidZiel != 0)) { self.externCount := 0; }
     // #4043: auch unter Windows koennen Bibliotheken eigene Threads mitbringen
     // (CreateThread, Callbacks) -- Pool sperren; _thrDyn gibt es dort nicht.
     if (self.msAbi != 0) {
@@ -51071,7 +51121,7 @@ pub type Codegen = class {
       self.cg_setzeGlobal("_apoolThreads"c, 13);
     }
     if (self.externCount > 0 || self.sharedLib != 0) {
-      if (self.objMode == 0) { self.cg_setzeGlobal("_thrDyn"c, 7); }
+      self.cg_setzeGlobal("_thrDyn"c, 7);
     }
   }
 
