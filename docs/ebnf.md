@@ -1085,6 +1085,10 @@ TupleType           = "(" Type "," Type ")" ;
    Methodenzeiger, weil es nur eine Adresse traegt: die Uebersetzung bricht ab
    (#4038). `method(...)` und `closure(...)` nehmen ihn.
 
+   Auch eine freie Funktion, ein `fn(...)`-Wert oder ein Lambda passt in ein
+   `method(...)`-Ziel (Variable, Feld, Element, Parameter, Rueckgabe); es wird
+   ohne Empfaenger gerufen (#4058).
+
    Der Typ darf inline geschrieben werden (`var f: fn(int64): int64 := g;`) --
    als lokale Variable, als Parameter und als Feld. Bis 1.0.11B stuerzte der
    AUFRUF eines inline geschriebenen fn-Zeigers ab, weil der Aufrufpfad ihn nur
