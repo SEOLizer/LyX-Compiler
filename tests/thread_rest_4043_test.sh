@@ -9,7 +9,7 @@
 #     reproduzierbar (statisch und dynamisch, je 30-60 Laeufe); hier gehalten.
 set -u
 cd "$(dirname "$0")/.."
-LYXC="${LYXC:-./lyxc}"
+LYXC="$(realpath "${LYXC:-./lyxc}")"   # absolut: unten wird das Verzeichnis gewechselt
 _g="tests/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"   # #1294
 . tests/lib/qemu.sh
 
