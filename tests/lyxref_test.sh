@@ -90,6 +90,9 @@ fall "parallel for: Ausgabe im Rumpf" 120 "$M: parallel for" "$PF PrintInt(i); }
 fall "parallel for: Nachbarelement gelesen" 120 "$M: parallel for" "$PF a[i] := a[0] + 1; } return 0; }"
 fall "parallel for: atomar beschrieben und gelesen" 120 "$M: parallel for" "$PF atomic_fetch_add(@s, 1); a[i] := s; } return 0; }"
 fall "parallel for: Modulvariable ohne atomic" 120 "$M: parallel for" "$PF s := s + i; } return 0; }"
+fall "parallel for: Modulvariable hinter gleichnamigem Block-Local" 120 "$M: parallel for" "$PF { var s: int64 := 0; } s := s + i; } return 0; }"
+fall "parallel for: Map statt Feld" 120 "$M: parallel for" 'import std.rt.muster; fn main(): int64 { var m: Map<int64,int64> := {}; parallel for i := 0 to 7 { m[i] := i; } return 0; }'
+fall "Merkmalserkennung im Programm" 120 "$M: Merkmalserkennung" 'import std.cpu.features; fn main(): int64 { PrintInt(CpuHasSHANI()); return 0; }'
 fall "cpu_id im Programm" 120 "$M: Builtin oder importierte Funktion \`cpu_id\`" 'fn main(): int64 { PrintInt(cpu_id(0, 0, 0)); return 0; }'
 fall "Prozessstart ausser echo/true/false" 120 "$M: Prozessstart" 'import std.os; fn main(): int64 { return exec("/bin/cat"c, ""c, ""c, ""c, ""c); }'
 fall "Aufruf in der Schleifengrenze" 120 "$M: Aufruf" 'fn g(): int64 { return 2; } fn main(): int64 { for i := 0 to g() { } return 0; }'

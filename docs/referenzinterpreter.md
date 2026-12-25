@@ -277,11 +277,12 @@ Dazu kamen:
 - `parallel for` (`std.rt.muster`): `lyxref` führt die Aufrufe aufsteigend aus. Ein Urteil
   gibt es nur, wenn jeder Ablauf dasselbe liefert. Zulässig im Rumpf: eigene Variablen,
   Steuerung, `atomic_fetch_add(@modulvariable, x)` als Anweisung und Schreiben auf
-  Elemente. Schreibt der Rumpf ein Element, muss jeder Elementzugriff `x[i]` mit der
-  Laufvariable sein. Eine atomar beschriebene Variable darf der Rumpf nicht lesen.
+  Elemente von Feldern. Schreibt der Rumpf ein Element, muss jeder Elementzugriff `x[i]` mit
+  der Laufvariable sein. Eine atomar beschriebene Variable darf der Rumpf nicht lesen.
   Alles andere ergibt rc 120, auch eine Ausgabe oder ein Aufruf.
 - `cpu_id` in Units unter `std.cpu.` meldet „keine Erweiterung“. Das Programm nimmt dann den
-  Software-Weg. `cpu_id` im Programm selbst bleibt ohne Urteil.
+  Software-Weg. `cpu_id` im Programm selbst bleibt ohne Urteil, ebenso ein Aufruf einer
+  `std.cpu`-Funktion aus Code außerhalb von `std.`.
 - `std.process.spawn_argv_raw` und damit `std.os.exec`: nur `/bin/echo`, `/bin/true` und
   `/bin/false`.
 - `rotl32`, `rotr32`, die Zielkonstanten `TARGET_*` als Wert, und `feld as int64` für ein
