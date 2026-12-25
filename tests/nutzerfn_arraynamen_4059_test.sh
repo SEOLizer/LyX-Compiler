@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/nutzerfn_arraynamen_4059_test.sh -- #4059: eine eigene Funktion
 # push/append/pop verdeckt die Array-Operation (x86-64 wie arm64/riscv64). Beide Seiten:
-# die Methodenform und private Funktionen importierter Units bleiben die Operation.
+# die Methodenform und Funktionen importierter Units (ebnf.md 15.4) bleiben die Operation.
 set -uo pipefail
 ulimit -c 0
 ulimit -s 8192
@@ -51,6 +51,21 @@ fn main(): int64 {
 }
 EOF
 pruef eigen $'100\n201\n302\n2\n3\n5\n2\ny'
+cat > "$TMP/lpub.lyx" <<'EOF'
+unit lpub;
+pub fn pop(a: pchar[]): int64 { return 55; }
+pub fn push(a: int64[], v: int64) { PrintLn(77); }
+pub fn append(a: int64[], v: int64) { PrintLn(78); }
+EOF
+cat > "$TMP/imp.lyx" <<'EOF'
+import src.std.io;
+import lpub;
+fn main(): int64 {
+  var s: pchar[] := ["x", "y"]; PrintLn(pop(s));
+  var a: int64[] := [1, 2]; push(a, 5); append(a, 6); PrintLn(len(a)); return 0;
+}
+EOF
+pruef imp $'y\n4'
 cat > "$TMP/lpriv.lyx" <<'EOF'
 unit lpriv;
 fn pop(a: int64[]): int64 { return 55; }
