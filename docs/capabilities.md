@@ -249,6 +249,16 @@ Jede dieser Capabilities (außer `network.raw`) gibt zusätzlich die Datenübert
 | `hardware.usb` | *(keine)* | `/dev/bus/usb` | USB-Gerät |
 | `hardware.block` | *(keine)* | *(nur LyxOS)* | Rohzugriff auf Blockgeräte |
 
+##### Gerätedatei öffnen (Linux x86-64, #4023)
+
+`hardware.gpio`, `hardware.i2c`, `hardware.spi` und `hardware.usb` erlauben `open`, `read` und `close`.
+Landlock begrenzt den Zugriff auf den Gerätepfad.
+`O_CREAT` und `O_TRUNC` bleiben bei `fs.create` und `fs.write`.
+Ohne Landlock bricht das Programm beim Start ab.
+`hardware.block` nennt keinen Gerätepfad und erlaubt deshalb kein `open`.
+Der Compiler meldet das.
+Die Messwerte je Capability stehen in [cdc-registry.md](cdc-registry.md).
+
 ##### Was davon im LBF-Ziel ankommt (#1755)
 
 `--target=lyxos` schreibt die Capabilities als Bitmaske in die CAPS-TLV des
