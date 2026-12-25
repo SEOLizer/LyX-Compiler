@@ -83,6 +83,30 @@ cat > "$TMP/andere.lyx" <<'E'
 fn main(): int64 { var b: [2][3]int64 := [[1,2,3],[4,5,6]]; PrintInt(b[1][0]); PrintStr(" "); var p: [2][2]pchar := [["a","b"],["c","d"]]; PrintStr(p[1][0]); PrintStr(p[0][1]); PrintStr(" "); var d: int64[][] := [[1,2,3],[4]]; PrintInt(len(d)); PrintInt(len(d[0])); PrintStr("\n"); return 0; }
 E
 pruef andere "4 cb 23"
+cat > "$TMP/alias.lyx" <<'E'
+type M = [2][2]int64;
+fn main(): int64 { var a: M := [[1,2],[3,4]]; PrintInt(a[0][1]); PrintInt(a[1][0]); PrintStr("\n"); return 0; }
+E
+pruef alias "23"
+cat > "$TMP/param.lyx" <<'E'
+fn f(p: [2][2]int64): int64 { return p[0][1]*10+p[1][0]; }
+fn main(): int64 { PrintInt(f([[1,2],[3,4]])); PrintStr("\n"); return 0; }
+E
+pruef param "23"
+cat > "$TMP/rueck.lyx" <<'E'
+fn f(): [2][2]int64 { return [[1,2],[3,4]]; }
+fn main(): int64 { var a: [2][2]int64 := f(); PrintInt(a[0][1]); PrintInt(a[1][0]); PrintStr("\n"); return 0; }
+E
+pruef rueck "23"
+cat > "$TMP/methode.lyx" <<'E'
+type K = class { fn m(p: [2][2]int64): int64 { return p[0][1]*10+p[1][0]; } };
+fn main(): int64 { var k: K := new K(); PrintInt(k.m([[1,2],[3,4]])); PrintStr("\n"); return 0; }
+E
+pruef methode "23"
+cat > "$TMP/platt.lyx" <<'E'
+fn main(): int64 { var a: [2][2]int64 := [1,2,3,4]; PrintInt(a[0][1]); PrintInt(a[1][0]); PrintStr("\n"); return 0; }
+E
+pruef platt "23"
 cat > "$TMP/zeile.lyx" <<'E'
 fn main(): int64 { var a: [2][2]int64 := [[1,2],[3]]; return 0; }
 E
