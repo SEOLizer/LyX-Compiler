@@ -1096,6 +1096,10 @@ pub type Codegen = class {
   vfSigned: int64;   // #4029: Vorzeichen des zuletzt erkannten Ganzzahl-Arrays
   elemKopf: int64;   // #4029: Verschiebung im naechsten Elementzugriff
   licmTab: int64; licmN: int64;   // #4029: je 16 Byte Knoten, Rahmenversatz des gehobenen Werts
+  licmSchl: int64;   // #4029: Schleifenknoten waehrend cg_licmVor
+  // #4029: die rlTab-Eintraege basAb..basEnd-1 (uebrige r12..r15) halten in
+  // Schleifen Array-Basen; basN davon sind gerade belegt.
+  basAb: int64; basEnd: int64; basN: int64;
   mapFeldNi: int64;   // #3839
   memoN: int64; memoB: int64; memoStmt: int64; stmtNr: int64;
   flIdx:   int64;
@@ -14209,6 +14213,27 @@ pub type Codegen = class {
     }
   }
 
+  // #4029: Indexzugriffe mit Bezeichner-Basis innerhalb von Schleifen --
+  // Obergrenze dafuer, wie viele Basisregister sich lohnen koennen.
+  fn cg_basisZaehl(n: int64, inSchleife: int64, tiefe: int64): int64 {
+    var c: int64 := n;
+    var z: int64 := 0;
+    while (c >= 0 && z < 4 && tiefe < 400) {
+      var k: int64 := self.cg_nkind(c);
+      if (k != CGN_AT_DIRECTIVE) {
+        var s: int64 := inSchleife;
+        if (k == CGN_WHILE || k == CGN_FOR || k == CGN_FOR_C || k == CGN_FOR_RANGE || k == CGN_REPEAT_UNTIL) { s := 1; }
+        if (s != 0 && k == CGN_INDEX && self.cg_nc0(c) >= 0 && self.cg_nkind(self.cg_nc0(c)) == CGN_IDENT) { z += 1; }
+        z += self.cg_basisZaehl(self.cg_nc0(c), s, tiefe + 1);
+        z += self.cg_basisZaehl(self.cg_nc1(c), s, tiefe + 1);
+        z += self.cg_basisZaehl(self.cg_nc2(c), s, tiefe + 1);
+        z += self.cg_basisZaehl(self.cg_nc3(c), s, tiefe + 1);
+      }
+      c := self.cg_nnext(c);
+    }
+    return z;
+  }
+
   // Waehlt fuer die Funktion fni (Parameterliste c0, Rumpf c2) bis zu vier
   // Locals fuer r12..r15. Ausgeschlossen sind Funktionen, deren Rahmen von
   // aussen gelesen oder per longjmp betreten wird: innere Funktionen und
@@ -14224,6 +14249,7 @@ pub type Codegen = class {
     // der Locals entfaellt dort; die Sicherung im Prolog/Epilog laeuft ueber rlTab
     // (drei Eintraege ohne Bindung, Knoten -1 trifft kein echtes Local).
     self.rgDeclCount := 0;
+    self.basAb := 0; self.basEnd := 0; self.basN := 0;   // #4029
     self.curFnBody := self.cg_nc2(fni);   // #3852
     self.curFnNode := fni;                // #4029
     self.kfOk := 0;
@@ -14287,7 +14313,7 @@ pub type Codegen = class {
       pp := self.cg_nnext(pp);
     }
     self.cg_rlLauf(body, 0, 0, kbBox, 0);
-    if (peek64(kbBox + 16) != 0 || peek64(kbBox + 8) == 0) { return; }
+    if (peek64(kbBox + 16) != 0) { return; }
     self.cg_rlLauf(body, 1, 0, kbBox, 0);
     var kb: int64 := peek64(kbBox);
     var kn: int64 := peek64(kbBox + 8);
@@ -14319,6 +14345,21 @@ pub type Codegen = class {
       poke64(knt + n * 8, bk);
       poke64(br + 16, 0);
       n += 1;
+    }
+    // #4029: uebrige Register fuer Array-Basen in Schleifen (cg_basisVor). Nach
+    // den Skalaren, also ohne eines davon zu verdraengen.
+    if (self.cg_astOptErlaubt(2) != 0) {
+      var frei: int64 := self.cg_basisZaehl(body, 0, 0);
+      if (frei > 4 - n) { frei := 4 - n; }
+      self.basAb := n;
+      while (frei > 0) {
+        poke64(tab + n * 48, 0); poke64(tab + n * 48 + 8, 0); poke64(tab + n * 48 + 16, 0);
+        poke64(tab + n * 48 + 32, alloc(8)); poke64(tab + n * 48 + 40, 1);
+        poke64(knt + n * 8, 0 - 1);
+        n += 1;
+        frei -= 1;
+      }
+      self.basEnd := n;
     }
     self.rlKnoten := knt;
     self.rlTab := tab;
@@ -22722,6 +22763,7 @@ pub type Codegen = class {
     if (aligned == 0) { aligned := 16; }
     poke32(self.code + prologuePatch, aligned);
     self.rlAnz := 0;   // #2114
+    self.basAb := 0; self.basEnd := 0;   // #4029
     self.fcActive   := savedMFcActive;   // #1140
     self.fcMxSlot   := savedMFcMx;
     self.fcNameSlot := savedMFcName;
@@ -36651,6 +36693,27 @@ pub type Codegen = class {
     return (self.cg_typNameIst(tp, tl, "bool"c, 4) || self.cg_seq(tp, tl, "f64"c, 3) || self.cg_seq(tp, tl, "f32"c, 3)) as int64;
   }
 
+  // #4029: i-te Kante der Schleife, die gerade gehoben wird. Alles, was je
+  // Runde laeuft, haengt daran -- nicht nur Bedingung und Rumpf, auch die
+  // Grenze von `for ... to` und der Schritt der C-Form. c3 ist nur dort ein Knoten.
+  fn cg_licmKante(i: int64): int64 {
+    var n: int64 := self.licmSchl;
+    if (i == 0) { return self.cg_nc0(n); }
+    if (i == 1) { return self.cg_nc1(n); }
+    if (i == 2) { return self.cg_nc2(n); }
+    if (self.cg_nkind(n) == CGN_FOR_C) { return self.cg_nc3(n); }
+    return 0 - 1;
+  }
+
+  fn cg_licmGeschrieben(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < 4) {
+      if (self.cg_nameGeschrieben(self.cg_licmKante(i), nm, nl, 1) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
   // Rein, ohne Trap, in jeder Runde dasselbe: Skalar-Locals, die weder in
   // Bedingung/Rumpf geschrieben noch irgendwo per @ genommen werden. Der Knoten
   // bleibt stehen (nur cg_genExpr liest den Slot), Typabfragen sehen also
@@ -36664,7 +36727,7 @@ pub type Codegen = class {
       var nm: pchar := self.cg_nsval(ni);
       var nl: int64 := self.cg_nslen(ni);
       if (xl == nl && self.cg_seq(xn, xl, nm, nl)) { return 0; }   // for-Zaehler
-      if (self.cg_nameGeschrieben(cond, nm, nl, 1) != 0 || self.cg_nameGeschrieben(body, nm, nl, 1) != 0) { return 0; }
+      if (self.cg_licmGeschrieben(nm, nl) != 0) { return 0; }
       return (self.cg_fnName(nm, nl, 2) == 0) as int64;
     }
     if (k != CGN_BINOP) { return 0; }
@@ -36799,19 +36862,149 @@ pub type Codegen = class {
     }
   }
 
+  // #4029: Knoten, hinter dem bei einem globalen Array sicher kein Nutzercode
+  // laeuft. Aufzaehlung des Erlaubten, nicht des Verbotenen: Get/Set einer
+  // Klasse hinter `b[i]`, ueberladene Operatoren, dispose, for-in usw. koennen
+  // das Feld neu setzen. Klassentypisierte Deklarationen sind ausgeschlossen,
+  // weil ihr Typ vor der Schleife noch unbekannt ist.
+  fn cg_basisHarmlos(c: int64, k: int64, z: int64): int64 {
+    if (k == CGN_BLOCK || k == CGN_IF || k == CGN_WHILE || k == CGN_FOR || k == CGN_FOR_C
+        || k == CGN_BREAK || k == CGN_CONTINUE || k == CGN_RETURN || k == CGN_EXPR_STMT || k == CGN_ASSIGN
+        || k == CGN_IDENT || k == CGN_UNOP || k == CGN_CAST || k == 60) { return 1; }
+    if (k >= CGN_LIT_INT && k <= CGN_LIT_NULL) { return 1; }
+    if (k == CGN_INDEX) { return (z >= 0 && self.cg_objClassIdx(z) < 0) as int64; }
+    if (k == CGN_BINOP) {
+      var r: int64 := self.cg_nc1(c);
+      return (z >= 0 && r >= 0 && self.cg_objClassIdx(z) < 0 && self.cg_objClassIdx(r) < 0) as int64;
+    }
+    if (k == CGN_VAR_DECL) {
+      return (z >= 0 && self.cg_nkind(z) == 60 && self.cg_findClass(self.cg_nsval(z), self.cg_nslen(z)) < 0) as int64;
+    }
+    return 0;
+  }
+
+  // #4029: Kommt nm im Teilbaum NUR als Basis eines Indexzugriffs vor (oder in
+  // len(nm))? Dann wechselt der Zeiger dort nicht: keine Zuweisung, kein
+  // push/append, keine Verdeckung. fremd: der Name ist global -- dann darf auch
+  // nichts anderes ihn neu setzen koennen (cg_basisHarmlos).
+  fn cg_basisFest(n: int64, nm: pchar, nl: int64, fremd: int64, tiefe: int64): int64 {
+    var c: int64 := n;
+    while (c >= 0) {
+      if (tiefe > 400) { return 0; }
+      var k: int64 := self.cg_nkind(c);
+      if (k != CGN_AT_DIRECTIVE) {
+        var z: int64 := self.cg_nc0(c);
+        var zName: int64 := 0;
+        if (z >= 0 && self.cg_nkind(z) == CGN_IDENT && self.cg_nslen(z) == nl && self.cg_seq(self.cg_nsval(z), nl, nm, nl)) { zName := 1; }
+        var istLen: int64 := (k == CGN_CALL && self.cg_nslen(c) == 3 && self.cg_seq(self.cg_nsval(c), 3, "len"c, 3)) as int64;
+        if (k != CGN_INDEX && self.cg_nslen(c) == nl && self.cg_seq(self.cg_nsval(c), nl, nm, nl)) { return 0; }
+        if (fremd != 0 && istLen == 0 && self.cg_basisHarmlos(c, k, z) == 0) { return 0; }
+        if (zName == 0 || (k != CGN_INDEX && (istLen == 0 || self.cg_nnext(z) >= 0))) {
+          if (self.cg_basisFest(z, nm, nl, fremd, tiefe + 1) == 0) { return 0; }
+        }
+        if (self.cg_basisFest(self.cg_nc1(c), nm, nl, fremd, tiefe + 1) == 0) { return 0; }
+        if (self.cg_basisFest(self.cg_nc2(c), nm, nl, fremd, tiefe + 1) == 0) { return 0; }
+        if (self.cg_basisFest(self.cg_nc3(c), nm, nl, fremd, tiefe + 1) == 0) { return 0; }
+      }
+      c := self.cg_nnext(c);
+    }
+    return 1;
+  }
+
+  // Jeden Basis-Knoten `nm[...]` im Teilbaum auf den gehobenen Slot zeigen lassen.
+  fn cg_basisTrage(n: int64, nm: pchar, nl: int64, slot: int64) {
+    var c: int64 := n;
+    while (c >= 0) {
+      var k: int64 := self.cg_nkind(c);
+      if (k != CGN_AT_DIRECTIVE) {
+        var z: int64 := self.cg_nc0(c);
+        if (k == CGN_INDEX && z >= 0 && z < CG_INL_BASIS && self.cg_nkind(z) == CGN_IDENT && self.cg_nslen(z) == nl
+            && self.cg_seq(self.cg_nsval(z), nl, nm, nl) && self.cg_licmHat(z) == 0 && self.licmN < LICM_MAX) {
+          poke64(self.licmTab + self.licmN * 16, z);
+          poke64(self.licmTab + self.licmN * 16 + 8, slot);
+          self.licmN += 1;
+        }
+        self.cg_basisTrage(z, nm, nl, slot);
+        self.cg_basisTrage(self.cg_nc1(c), nm, nl, slot);
+        self.cg_basisTrage(self.cg_nc2(c), nm, nl, slot);
+        self.cg_basisTrage(self.cg_nc3(c), nm, nl, slot);
+      }
+      c := self.cg_nnext(c);
+    }
+  }
+
+  // #4029: Basisadressen der in der Schleife indizierten Arrays einmal davor in
+  // ein freies Register laden. Der Slot ist wie bei einem Skalar an das
+  // Register gebunden (cg_loadRax/cg_storeRax lenken um), die Zugriffe finden
+  // ihn ueber licmTab.
+  fn cg_basisVor(n: int64, cond: int64, body: int64) {
+    var c: int64 := n;
+    while (c >= 0 && self.basAb + self.basN < self.basEnd && self.licmN < LICM_MAX) {
+      var k: int64 := self.cg_nkind(c);
+      if (k != CGN_AT_DIRECTIVE) {
+        var z: int64 := self.cg_nc0(c);
+        if (k == CGN_INDEX && z >= 0 && z < CG_INL_BASIS && self.cg_nkind(z) == CGN_IDENT && self.cg_licmHat(z) == 0) {
+          var nm: pchar := self.cg_nsval(z);
+          var nl: int64 := self.cg_nslen(z);
+          var li: int64 := self.cg_findLocalIdx(nm, nl);
+          var ja: int64 := 0;
+          var fremd: int64 := 0;
+          if (li >= 0) {
+            ja := (peek8(self.localIsArray + li) != 0 && peek8(self.localIsSimd + li) == 0
+                   && peek8(self.localIsRedundant + li) == 0) as int64;
+          } else {
+            var gi: int64 := self.cg_findGlobalIdx(nm, nl);
+            fremd := 1;
+            if (gi >= 0) { ja := (peek8(self.globalIsArray + gi) != 0) as int64; }
+          }
+          if (ja != 0 && self.cg_fnName(nm, nl, 2) == 0
+              && self.cg_basisFest(self.cg_licmKante(0), nm, nl, fremd, 0) != 0 && self.cg_basisFest(self.cg_licmKante(1), nm, nl, fremd, 0) != 0
+              && self.cg_basisFest(self.cg_licmKante(2), nm, nl, fremd, 0) != 0 && self.cg_basisFest(self.cg_licmKante(3), nm, nl, fremd, 0) != 0) {
+            var e: int64 := self.rlTab + (self.basAb + self.basN) * 48;
+            var slot: int64 := self.cg_addLocal("__lyx_basis"c, 11);
+            poke64(peek64(e + 32), slot);
+            poke64(e + 16, 1);
+            self.basN += 1;
+            self.cg_genExpr(z);
+            self.cg_storeRax(slot);
+            self.cg_basisTrage(cond, nm, nl, slot);
+            self.cg_basisTrage(body, nm, nl, slot);
+          }
+        }
+        self.cg_basisVor(z, cond, body);
+        self.cg_basisVor(self.cg_nc1(c), cond, body);
+        self.cg_basisVor(self.cg_nc2(c), cond, body);
+        self.cg_basisVor(self.cg_nc3(c), cond, body);
+      }
+      c := self.cg_nnext(c);
+    }
+  }
+
   // Vor loopTop rufen; Ergebnis an cg_licmZurueck nach der Schleife (0 = nichts).
   // xn: Name des for-Zaehlers (xl = 0 bei while). cond darf -1 sein.
-  fn cg_licmVor(cond: int64, body: int64, xn: pchar, xl: int64): int64 {
+  fn cg_licmVor(schleife: int64, cond: int64, body: int64, xn: pchar, xl: int64): int64 {
     if (self.cg_astOptErlaubt(2) == 0 || body < 0) { return 0; }
     if (self.licmTab == 0) { self.licmTab := alloc(LICM_MAX * 16); }
-    var marke: int64 := self.licmN + 1;
+    self.licmSchl := schleife;
+    var marke: int64 := self.licmN + 1 + self.basN * 65536;
     self.cg_licmLauf(cond, cond, body, xn, xl);
     self.cg_licmLauf(body, cond, body, xn, xl);
+    if (self.basEnd > 0) {
+      self.cg_basisVor(cond, cond, body);
+      self.cg_basisVor(body, cond, body);
+    }
     return marke;
   }
 
   fn cg_licmZurueck(marke: int64) {
-    if (marke != 0) { self.licmN := marke - 1; }
+    if (marke == 0) { return; }
+    self.licmN := (marke & 65535) - 1;
+    // #4029: Bindung loesen -- ein spaeter wiederverwendeter Rahmenversatz darf
+    // nicht still auf das Register zeigen.
+    while (self.basN > (marke >> 16)) {
+      self.basN -= 1;
+      poke64(self.rlTab + (self.basAb + self.basN) * 48 + 16, 0);
+    }
   }
 
   // WP-EN-05: copy-unrolling with U copies (U = cg_unrollFactor()).
@@ -39819,7 +40012,7 @@ pub type Codegen = class {
       vecMarke := self.cg_vecMarkeSetzen();
     }
 
-    var licm: int64 := self.cg_licmVor(self.cg_nc0(ni), self.cg_nc1(ni), ""c, 0);   // #3852
+    var licm: int64 := self.cg_licmVor(ni, self.cg_nc0(ni), self.cg_nc1(ni), ""c, 0);   // #3852
     var loopTop:        int64 := self.codeLen;
 
     var copy: int64 := 0;
@@ -39882,7 +40075,7 @@ pub type Codegen = class {
         && self.cg_vecEntkommtRumpf(self.cg_nc0(ni)) == 0) {
       vecMarke := self.cg_vecMarkeSetzen();
     }
-    var licm: int64 := self.cg_licmVor(self.cg_nc1(ni), self.cg_nc0(ni), ""c, 0);   // #3852
+    var licm: int64 := self.cg_licmVor(ni, self.cg_nc1(ni), self.cg_nc0(ni), ""c, 0);   // #3852
     var loopTop: int64 := self.codeLen;
     self.cg_vecMarkeZurueck(vecMarke);   // #2206
     // Save outer break/continue lists
@@ -40107,7 +40300,7 @@ pub type Codegen = class {
         && self.cg_vecEntkommtRumpf(self.cg_nc2(ni)) == 0) {
       vecMarke := self.cg_vecMarkeSetzen();
     }
-    var licm: int64 := self.cg_licmVor(0 - 1, self.cg_nc2(ni), name, nlen);   // #3852
+    var licm: int64 := self.cg_licmVor(ni, 0 - 1, self.cg_nc2(ni), name, nlen);   // #3852
     var loopTop:        int64 := self.codeLen;
 
     var copy: int64 := 0;
@@ -40216,7 +40409,7 @@ pub type Codegen = class {
         && self.cg_vecEntkommtRumpf(self.cg_nc2(ni)) == 0) {
       vecMarke := self.cg_vecMarkeSetzen();
     }
-    var licm: int64 := self.cg_licmVor(0 - 1, self.cg_nc2(ni), name, nlen);   // #3852
+    var licm: int64 := self.cg_licmVor(ni, 0 - 1, self.cg_nc2(ni), name, nlen);   // #3852
     var loopTop:        int64 := self.codeLen;
     self.cg_vecMarkeZurueck(vecMarke);   // #2206
 
@@ -40303,7 +40496,7 @@ pub type Codegen = class {
     }
     var fn_: pchar := ""c; var fl_: int64 := 0;
     if (initNi >= 0) { fn_ := self.cg_nsval(initNi); fl_ := self.cg_nslen(initNi); }
-    var licm: int64 := self.cg_licmVor(condNi, bodyNi, fn_, fl_);   // #3852
+    var licm: int64 := self.cg_licmVor(ni, condNi, bodyNi, fn_, fl_);   // #3852
     var loopTop:        int64 := self.codeLen;
 
     var copy: int64 := 0;
