@@ -40,5 +40,10 @@ for t in linux arm64 riscv; do
   lauf elseif "$t" 1
 done
 
+# #3768: Inspect auf ein Struct erzeugt synthetische Feldknoten (Index ab
+# GEN_SYN_BASIS); der Feldknoten-Merker forderte dafuer 32 TiB an (arm64/riscv).
+printf 'type P = struct { a: int64; b: int64; };\nfn main(): int64 { var p: P; Inspect(p); return 0; }\n' > "$TMP/inspect.lyx"
+for t in linux arm64 riscv; do lauf inspect "$t" 0; done
+
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
