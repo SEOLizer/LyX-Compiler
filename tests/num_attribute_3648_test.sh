@@ -32,20 +32,20 @@ geht() {
 }
 
 ACC='@accuracy(abs: 0.000001, rel: 0.0)'
-F='fn d(raw: int64): f64 { var x: num := raw as num; return (x / 10) as f64; }'
+F='fn d(raw: int32): f64 { var x: num := raw as num; return (x / 10) as f64; }'
 P='@numeric(mode: precision, bits: 53)'
 
 # Ohne Profil NUM001, mit Profil NUM005 — nie angenommen.
 weist "num ohne Profil"           "NUM001" "$F"$'\n'"$MAIN"
 weist "@accuracy ohne Profil"     "NUM001" "$ACC"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
 weist "precision"                 "Profil: precision bits=53 (Funktion, Zeile 2)" "$ACC"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
-weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53)"$'\n'"$F"$'\n'"$MAIN"
-weist "fixed, nach pub"           "Profil: fixed width=32 frac=19" "pub @numeric(mode: fixed, width: 32, frac: 19) $F"$'\n'"$MAIN"
-weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$F"$'\n'"$MAIN"
-weist "Funktion vor Unit"         "Profil: precision bits=53 (Funktion" "@numeric(mode: precision, bits: 24);"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
+weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53) $ACC"$'\n'"$F"$'\n'"$MAIN"
+weist "fixed, nach pub"           "Profil: fixed width=32 frac=19" "$ACC pub @numeric(mode: fixed, width: 32, frac: 19) $F"$'\n'"$MAIN"
+weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$ACC $F"$'\n'"$MAIN"
+weist "Funktion vor Unit"         "Profil: precision bits=53 (Funktion" "@numeric(mode: precision, bits: 24);"$'\n'"$ACC"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 geht  "Direktive allein warnt nur"  0 "@numeric(mode: precision, bits: 24);"$'\n'"$MAIN"
 grep -qF "erreicht keine Funktion" "$TMP/log" && ok "Warnung Direktive allein" || no "Warnung Direktive allein" "$(head -3 "$TMP/log")"
-weist "@numeric ohne num"         "NUM005" "$P"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
+weist "@numeric ohne num"         "NUM006" "$P"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
 weist "Methode mit num"           "NUM001" "type K = class { fn m() { var x: num := 1; } };"$'\n'"$MAIN"
 weist "Cast as num"               "NUM001" "fn d(): int64 { var x: int64 := (1 as num) as int64; return x; }"$'\n'"$MAIN"
 
@@ -122,11 +122,9 @@ weist "an return"                 "$POS" "fn main(): int64 { $P return 0; }"
 weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; $P }"
 # #4067: nach der Unit-Direktive folgt ein Ebene-Konstrukt.
 U='@numeric(mode: precision, bits: 24);'
-weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$F"$'\n'"$MAIN"
-# Die Direktive selbst bleibt abgewiesen (NUM005, kein Rechenweg) -- aber erst
-# nach dem Parsen; vorher endete es an Zeile 2 mit "unexpected top-level token".
-weist "Unit-Direktive, @if/@else mit fn" "NUM005" "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
-weist "Unit-Direktive vor @io_check" "NUM005" "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
+weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$ACC $F"$'\n'"$MAIN"
+geht "Unit-Direktive, @if wahr/falsch" 7 "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
+geht "Unit-Direktive, @io_check"  3 "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

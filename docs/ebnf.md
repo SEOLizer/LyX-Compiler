@@ -516,6 +516,14 @@ NumericParam        = "mode" ":" ( "precision" | "adaptive" | "fixed" )
    fixed:     width = 32, frac = 0..31 *)
 NumericDirective    = NumericAttr ";" ;
 
+(* #3651: Rumpf einer num-Funktion (sonst NUM006): freie Funktion der obersten
+   Ebene, Rueckgabetyp f64, nur
+     "var" Name ":" "num" ":=" NumExpr ";" | Name ":=" NumExpr ";"
+   und als letzte Anweisung "return" NumExpr "as" "f64" ";".
+   NumExpr: Literal, num-Variable, Parameter "as" "num", unaeres "-", + - * /.
+   Parameter in der Rechnung brauchen einen Ganzzahltyp oder einen Bereichstyp
+   derselben Unit (sonst NUM004); `wraps` und importierte Typen haben keinen. *)
+
 (* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
    Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
    einer Anweisung (if, while, for, Block, ...) und gilt fuer genau diese Stelle
