@@ -2286,6 +2286,12 @@ UnaryExpr           = ( "+" | "-" | "!" | "not" | "~" ) UnaryExpr
    Slotadresse eines Wert-Structs gibt es nicht; kein Bestand brauchte sie.
    Die FELDzugriffe (`r.status`) sind unberuehrt.
 
+   Bei einem ARRAY ist `@a` die Adresse des SLOTS, der den Verweis auf die
+   Elemente haelt. `poke64(@a, 42)` ueberschreibt also den Verweis, und der
+   naechste Zugriff `a[0]` bricht ab (SIGSEGV). Das bleibt gueltig; der
+   Compiler gibt bei `poke*(@a, ..)` einen Hinweis (#4045). Elemente
+   beschreibt man mit `a[i] := v` oder ueber `@a[0]`.
+
    `@r.status` ist die Adresse des FELDES (#2813). *)
 
 CastExpr            = PostfixExpr [ ( "as" | "as" "?" | "is" ) Type ] ;
