@@ -122,8 +122,10 @@ weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; 
 # #4067: nach der Unit-Direktive folgt ein Ebene-Konstrukt.
 U='@numeric(mode: precision, bits: 24);'
 weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$F"$'\n'"$MAIN"
-geht "Unit-Direktive, @if wahr/falsch" 7 "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
-geht "Unit-Direktive, @io_check"  3 "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
+# Die Direktive selbst bleibt abgewiesen (NUM005, kein Rechenweg) -- aber erst
+# nach dem Parsen; vorher endete es an Zeile 2 mit "unexpected top-level token".
+weist "Unit-Direktive, @if/@else mit fn" "NUM005" "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
+weist "Unit-Direktive vor @io_check" "NUM005" "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
