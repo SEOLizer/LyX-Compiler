@@ -4,6 +4,8 @@
 #     importierter Units ab ("free(): invalid size").
 #   * src/std/alloc.lyx ohne Schloss: zwei Threads bekamen denselben Block.
 #   * Windows: Fremdthreads (CreateThread) neben dem ungesperrten std.alloc-Pool.
+#   * std.rt-Pool "startet unter qemu-arm64 nicht": am 2026-12-25 nicht
+#     reproduzierbar (statisch und dynamisch, je 30-60 Laeufe); hier gehalten.
 set -u
 cd "$(dirname "$0")/.."
 LYXC="${LYXC:-./lyxc}"
@@ -71,6 +73,27 @@ fn main(): int64 {
 }
 LYX
 
+# statisch (ohne extern), also clone-Weg: Start mit 1, 4 und allen Kernen
+cat > "$TMP/pool.lyx" <<'LYX'
+import std.rt;
+var s: int64 := 0;
+fn w(a: int64): int64 { var u: int64 := atomic_fetch_add(@s, a); return 0; }
+fn lauf(): void {
+  var i: int64 := 1;
+  while (i <= 100) { var h: int64 := RtSpawn(w as int64, i); RtJoin(h); RtAufgabeFreigeben(h); i := i + 1; }
+  PrintStr("s="); PrintInt(s); PrintLn("");
+}
+fn main(): int64 {
+  var n: int64 := RtStartMit(@N@);
+  if (n < 1) { PrintLn("kein Start"); return 1; }
+  lauf();
+  return 0;
+}
+LYX
+sed 's/@N@/1/' "$TMP/pool.lyx" > "$TMP/pool1.lyx"
+sed 's/@N@/4/' "$TMP/pool.lyx" > "$TMP/pool4.lyx"
+sed 's/RtStartMit(@N@)/RtStart()/' "$TMP/pool.lyx" > "$TMP/pool0.lyx"
+
 # lauf <name> <erwartete Ausgabe>
 lauf() {
   local n="$1" soll="$2" ziel q z ist
@@ -91,6 +114,9 @@ lauf() {
 }
 lauf frei 's=120|'
 lauf arena 'corrupted=0|'
+lauf pool1 's=5050|'
+lauf pool4 's=5050|'
+lauf pool0 's=5050|'
 
 if command -v wine >/dev/null 2>&1; then
   cat > "$TMP/win.lyx" <<'LYX'
