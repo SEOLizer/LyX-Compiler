@@ -11,9 +11,13 @@ Handler) als `<programm>.mcdc` neben dem Erzeugnis
   Übersetzer; das Programm endet dann beim Dump mit 3. `McdcAuswertungen` und `McdcWahr`
   arbeiten auch ohne das Recht.
 - **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001000` (1520 Byte), die Zähler ab
-  `0x20001600` (32 Entscheidungen). Entscheidungen mit mehr als 8 Bedingungen erhalten nur den
-  Zähler. Die Datei entsteht per Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit
-  `-semihosting` läuft das nicht. Dem Stapel bleiben mit `--mcdc-laufzeit` 2 KB.
+  `0x20001600` (32 Entscheidungen). Ab 9 Bedingungen hält die Zeilenliste dort 32 Zeilen statt
+  256. Entscheidungen mit mehr als 31 Bedingungen, oder deren Block nicht mehr in die Arena
+  passt, erhalten nur den Zähler; der Übersetzer warnt. Den Platz vergibt der Übersetzer in Quelltextreihenfolge; mehr als 32 Entscheidungen bleiben ein
+  Fehler. Die Datei entsteht per Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit
+  `-semihosting` läuft das nicht. Dem Stapel bleiben mit `--mcdc-laufzeit` 2 KB,
+  direkt darunter liegen die Zähler. Nichts prüft den Überlauf: Ein tiefer Aufruf überschreibt
+  Zähler still, ohne Meldung. Gemessen ab 32 Bedingungen, deshalb die Grenze 31.
 
 ## Aufbau
 
@@ -37,14 +41,14 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 |---|---|---|
 | 0 | u32 | Entscheidungs-Nummer (0..8191), in Erzeugungsreihenfolge |
 | 4 | u32 | Quellzeile der Entscheidung |
-| 8 | u32 | `n` = Zahl der Bedingungen (1..255) |
+| 8 | u32 | Bits 0..15: `n` = Zahl der Bedingungen (1..255). Bits 16..31: Zeilenzahl der Liste, 0 = 256 (arm-cm: 32) |
 | 12 | u32 | `blen` = 64 + Bitmapgröße + Namensbereich, auf ein Vielfaches von 8 aufgerundet |
 | 16 | 48 Byte | Funktionsname, NUL-terminiert |
 | 64 | Bitmapgröße | Bitmap |
 | 64 + Bitmapgröße | Rest bis `blen` | Namensbereich: `n` NUL-terminierte Bedingungsnamen in Auswertungsreihenfolge, dann Füllnullen |
 
 Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte für `n` bis 8. Ab 9 Bedingungen steht an ihrer Stelle eine
-Zeilenliste von 16 + 2048·W Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen zu je W u64. W ist die Zahl der Wörter je Zeile, aufgerundet (2n+1)/64: bis 31 Bedingungen 1 (Liste 2064 Byte), bei 255 Bedingungen 8. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
+Zeilenliste von 16 + 2048·W Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen (arm-cm: 32, also 16 + 256·W Byte) zu je W u64. W ist die Zahl der Wörter je Zeile, aufgerundet (2n+1)/64: bis 31 Bedingungen 1 (Liste 2064 Byte), bei 255 Bedingungen 8. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
 (`blen == 64 + Bitmapgröße`, Dateien älterer Übersetzer) bleibt lesbar; der Bericht nennt dann keine Namen.
 Ein Name ist der aus dem Syntaxbaum zurückgerechnete Quelltext der Bedingung, höchstens 39 Zeichen
 (länger: gekürzt auf `..` am Ende). Nicht darstellbare Teile erscheinen als `..`; verschachtelte

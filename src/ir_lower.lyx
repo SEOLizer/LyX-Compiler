@@ -3404,6 +3404,12 @@ self.irAliasRuf := 0;
       i += 1;
     }
     var nbytes: int64 := 16 + 256 * 8 * ((2 * n + 64) / 64);   // n > 8: Anzahl, Ueberlauf, 256 Zeilen zu W Woertern
+    var nFeld: int64 := n;
+    // #4028: arm-cm hat 1520 Byte Arena -- 32 Zeilen (CM_MCDC_ZEILEN), die Zahl steht ab Bit 16.
+    if (n > 8 && self.target == LYX_TC_ARM_CM4) {
+      nbytes := 16 + 32 * 8 * ((2 * n + 64) / 64);
+      nFeld := n | (32 << 16);
+    }
     if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
     // #3529: hinter der Bitmap die n Bedingungsnamen, Blocklaenge auf 8 aufgerundet.
     var cond: int64 := self.nodeC0(stmt);
@@ -3418,7 +3424,7 @@ self.irAliasRuf := 0;
     while (x >= 0 && peek64(self.nodeOff(x) + NODE_OFF_SVAL) <= 0 && self.nodeC0(x) >= 0) { x := self.nodeC0(x); }
     poke32(bo, self._mcMapN);
     poke32(bo + 4, self._lineOf(x));
-    poke32(bo + 8, n);
+    poke32(bo + 8, nFeld);
     poke32(bo + 12, blen);
     var fl: int64 := self.nodeSLen(self.curFunc);
     if (fl > 47) { fl := 47; }
@@ -3432,6 +3438,21 @@ self.irAliasRuf := 0;
     self._mcLen := self._mcLen + blen;
     self._mcMapN := self._mcMapN + 1;
     return e;
+  }
+
+  // #4028: passt der Block (64 + Liste + Namen) noch in die 1520-Byte-Arena von arm-cm?
+  // Dieselbe Rechnung wie in _mcBlock; die Grenze prueft mcdcAbschluss.
+  fn _mcPasstCM(stmt: int64, n: int64): bool {
+    var i: int64 := 0;
+    while (i < self._mcMapN) {
+      if (peek64(self._mcMap + i * 32) == self.nodeOff(stmt)) { return peek64(self._mcMap + i * 32 + 16) != 0; }
+      i += 1;
+    }
+    var nameLen: int64 := McdcNamen(self.nodes, self.genSynBuf - GEN_SYN_BASIS * 88 - self.nodes, GEN_SYN_BASIS, self.src, self.nodeC0(stmt), n, 0);
+    var nbytes: int64 := 16 + 32 * 8 * ((2 * n + 64) / 64);
+    if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
+    var blen: int64 := (64 + nbytes + nameLen + 7) / 8 * 8;
+    return self._mcLen + blen + 4 <= 1520;
   }
 
   // Nummer einer Entscheidung ohne Block (mehr als 255 Bedingungen), einmal je Anweisung.
@@ -3449,6 +3470,7 @@ self.irAliasRuf := 0;
     var e: int64 := self._mcMap + self._mcMapN * 32;
     poke64(e, key);
     poke64(e + 8, self._mcMapN);
+    poke64(e + 16, 0);   // kein Block (_mcPasstCM)
     self._mcMapN := self._mcMapN + 1;
     return self._mcMapN - 1;
   }
@@ -3459,18 +3481,26 @@ self.irAliasRuf := 0;
     if (self.nodeKind(node) == NK_BINOP && (self.nodeIVal(node) == 85 || self.nodeIVal(node) == 86)) {
       var lEnd: int64 := self.genLabel();
       var nxt: int64 := self._mcVal(self.nodeC0(node), acc, res, leaf, n);
+      var tm: int64 := self.tempCount;
+      var tp: int64 := self._slotTop();
       var t: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_LOCAL, t, res, -1, 0);
       if (self.nodeIVal(node) == 85) { self.irEmitBrFalse(t, lEnd); }
       else { self.irAddInstrDirect(IRO_BR_TRUE, -1, t, -1, lEnd); }
+      self._slotsFrei(tm, tp);
       nxt := self._mcVal(self.nodeC1(node), acc, res, nxt, n);
       self.irEmitLabel(lEnd);
       return nxt;
     }
+    // #4028: die Temps eines Blatts sind nach dem Schreiben tot. Ohne Freigabe wuchs der
+    // Rahmen je Bedingung (arm-cm: 2 KB Stapel, ab 9 Bedingungen Lockup).
+    var vMarke: int64 := self.tempCount;
+    var pMarke: int64 := self._slotTop();
     var v: int64 := self._t1Rechnung(IRO_CMP_NEQ, self.lowerExpr(node), self._konst(0));
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, v, -1, 0);
     self._mcOder(acc, leaf, self._konst(1));
     self._mcOder(acc, n + leaf, v);
+    self._slotsFrei(vMarke, pMarke);
     return leaf + 1;
   }
 
@@ -3516,10 +3546,11 @@ self.irAliasRuf := 0;
     var id: int64 := 0;
     var acc: int64 := 0 - 1;
     var res: int64 := self.allocTemp();
-    // arm-cm: der Speicher ist knapp -- nur Bitmaps (n <= 8).
+    // arm-cm: der Speicher ist knapp -- bis 31 Bedingungen (ein Wort je Zeile, 32 Plaetze),
+    // und nur solange der Block in die Arena passt.
     var mcMax: int64 := 255;
-    if (self.target == LYX_TC_ARM_CM4) { mcMax := 8; }
-    if (n <= mcMax) {   // CG_MCDC_MAX_BED
+    if (self.target == LYX_TC_ARM_CM4) { mcMax := 31; }
+    if (n <= mcMax && (self.target != LYX_TC_ARM_CM4 || self._mcPasstCM(stmt, n))) {   // CG_MCDC_MAX_BED
       e := self._mcBlock(stmt, n);
       id := peek64(e + 8);
       self._mcZaehl(id * 16);
@@ -3538,7 +3569,7 @@ self.irAliasRuf := 0;
       // Paarabdeckung (Zeilenbits 2n+1 <= 63). Die Nummer MUSS verbraucht werden, sonst
       // verschieben sich McdcAuswertungen/McdcWahr aller folgenden Entscheidungen gegen x86.
       id := self._mcNummerOhneBlock(stmt);
-      if (mcMax == 8) { EPrintStrLn("warning: --mcdc-laufzeit auf arm-cm: if-Entscheidung mit mehr als 8 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
+      if (mcMax == 31) { EPrintStrLn("warning: --mcdc-laufzeit auf arm-cm: if-Entscheidung mit mehr als 31 Bedingungen oder ohne Platz in der Arena: nur der Zaehler, keine Paarabdeckung"c); }
       else { EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 255 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
       self._mcZaehl(id * 16);
       self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerExpr(cond), -1, 0);
