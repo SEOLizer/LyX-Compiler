@@ -1378,6 +1378,9 @@ belegt. Regeln:
   Nutzlast-Enum laesst sich nicht unter einem Alias importieren (Fehler).
 * Als Fehler gemeldet: `<`, `<=`, `>`, `>=` auf Enum-Werten, der Vergleich
   zweier verschiedener Enums und der Vergleich mit etwas anderem.
+* Ebenso gemeldet (#4063): jede Rechnung mit einem solchen Wert (`+ - * / %`,
+  Bit- und Schiebeoperatoren, `&&`, `||`, unaere Operatoren). Der Wert ist ein
+  Zeiger; `e as int64` bleibt als ausdruecklicher Weg.
 * Ein nie zugewiesenes Feld vom Typ eines solchen Enums ist 0; ein `match`
   darauf endet mit einem Speicherzugriffsfehler.
 
