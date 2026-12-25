@@ -310,7 +310,8 @@ Mit `process.exec` startet ein Helferprozess (Proxy) die Programme; der Hauptpro
 `audio.play` gibt auf Linux keinen Syscall frei (#1873). Wer mit
 `std.audio.playback` ueber das Standardgeraet abspielt, deklariert die Rechte,
 die das ALSA-Plugin braucht. Gemessen mit dem PipeWire-Plugin unter Linux x86-64
-(Stille ueber `AudioPlayPCM`):
+(Stille ueber `AudioPlayPCM`). Fuer das ALSA-`file`-Plugin genuegt dieselbe
+Liste mit `AudioPlayWAV` und `AudioPlayMP3` (#4053):
 
 `fs.read`, `fs.write`, `fs.meta`, `fs.create`, `io.wait`, `network.unix`,
 `process.sched`, `process.fork`, `system.tty`, `memory.lock`.
