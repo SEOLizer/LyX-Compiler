@@ -16,6 +16,19 @@ menge() {
   if [ "$ist" = "Effektmenge: {$3}" ]; then ok "$1: {$3}"; else nok "$1: erwartet {$3}, ist: $ist"; fi
 }
 
+# Speicheranforderungen, die erst der Codegen kennt: lokales Array per mmap,
+# pchar + pchar, auch in einer importierten Unit. Beide Seiten: kleines Array
+# im Rahmen und leeres main fordern nichts an.
+mkdir -p "$TMP/u"
+printf '%s\n' 'unit uu;' 'pub fn UA(): int64 { var v: int64[1000]; v[0] := 0; return v[0]; }' > "$TMP/u/uu.lyx"
+menge leer      'fn main(): int64 { return 0; }' ""
+menge rahmen    'fn main(): int64 { var a: int64[4]; a[0] := 1; return a[0] - 1; }' ""
+menge lokal     'fn main(): int64 { var a: int64[512]; a[0] := 1; return a[0] - 1; }' "system.memory.heap"
+menge konkat    'fn j(a: pchar, b: pchar): pchar { return a + b; }
+fn main(): int64 { var x: pchar := j("a"c, "b"c); return 0; }' "system.memory.heap"
+menge import    'import uu;
+fn main(): int64 { return UA(); }' "system.memory.heap"
+
 # Zweites @capabilities an derselben Deklaration: Fehler statt still verworfen.
 for fall in '@capabilities([fs.read])
 @capabilities([system.exit])

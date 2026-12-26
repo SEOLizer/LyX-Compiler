@@ -43,7 +43,7 @@ menge write_variabel  'fn f(d: int64) { write(d, "x"c, 1); }
 fn main(): int64 { f(1); return 0; }'                 "fs.write"
 # stdout-Ausnahme faellt, sobald ein Deskriptor umgelegt werden kann.
 menge write_umgelegt  'fn main(): int64 { sys_dup2(3, 1); write(1, "x"c, 1); return 0; }' "fs.write, io.fd, konsole"
-menge read_stdin      'fn main(): int64 { var b: int64[2]; return read(0, b as pchar, 1); }' ""
+menge read_stdin      'fn main(): int64 { var p: int64 := 0; return read(0, p as pchar, 0); }' ""
 menge mmap_anonym     'fn main(): int64 { var p: int64 := mmap(0, 4096, 3, 34, 0 - 1, 0); return 0; }' "memory.mmap"
 menge mmap_geteilt    'fn main(): int64 { var p: int64 := mmap(0, 4096, 3, 1, 3, 0); return 0; }' "fs.write, memory.mmap"
 menge mmap_wx         'fn main(): int64 { var p: int64 := mmap(0, 4096, 7, 34, 0 - 1, 0); return 0; }' "memory.mmap, unbekannt"
