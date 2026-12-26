@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/num_attribute_3661_test.sh — #3661: @wcet, @stack_limit, @flight_crit,
-# @dal und @energy mit num. Je Attribut: zugelassen nur mit wirkender Pruefung
-# (sonst rot), Gegenbeispiel abgewiesen. @integrity/@redundant bleiben NUM005.
+# @dal mit num. Je Attribut: zugelassen nur mit wirkender Pruefung
+# (sonst rot), Gegenbeispiel abgewiesen. @energy/@integrity/@redundant bleiben NUM005.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -75,10 +75,12 @@ unit us "$A $AD @stack_limit(200) pub fn dS(a: int8): f64 { var x: num := a as n
 weist "stack_limit adaptiv in importierter Unit" "NUM005" 'import us;'$'\n''fn main(): int64 { var y: f64 := dS(5); return 0; }'
 unit uf "$A $AD fn dF(a: int8): f64 { var x: num := a as num; return (x / 10) as f64; }"$'\n''@flight_crit pub fn g(): f64 { return dF(5); }'
 weist "flight_crit ruft adaptive in importierter Unit" "adaptive num-Funktionen" 'import uf;'$'\n''fn main(): int64 { var y: f64 := g(); return 0; }'
-# @energy hat keinen eigenen Code: nachgewiesen ist es durch den Vertragsbeweis.
-weist "energy laesst keine vertragsbrechende Umsetzung zu" "NUM003" "$A @energy(1) @numeric(mode: precision, bits: 24) fn d(raw: int64): f64 { var x: num := 999 as num; var t: num := 10; return (x / t) as f64; }"$'\n''fn main(): int64 { return 0; }'
 cd "$ROOT"
 weist "NUM001 nennt die Funktion" "Funktion: ohneprofil" "$A fn ohneprofil(a: int8): f64 { var x: num := a as num; return x as f64; }"$'\n''fn main(): int64 { return 0; }'
+
+# ── @energy: keine eigene Pruefung, also NUM005 ─────────────────────────
+for p in "$P" "$FX" "$AD"; do weist "energy an num" "NUM005" "$A $p @energy(1) $F"$'\n'"$M"; done
+weist "energy unit-weit" "NUM005" '@energy(1);'$'\n'"$A $P $F"$'\n'"$M"
 
 # ── @dal ─────────────────────────────────────────────────────────────────
 N='@dal(B) @accuracy(abs: 0.000001) @numeric(mode: precision, bits: 53)'
@@ -86,14 +88,10 @@ baut "dal statisch" "$N $F"$'\n''@dal(B) fn main(): int64 { if (d(5) == 0.5) { r
 weist "dal-Aufruf in schwaechere Stufe" "weniger streng eingestuft" "@dal(C) $A $P $F"$'\n''@dal(A) fn main(): int64 { if (d(5) == 0.5) { return 42; } return 1; }'
 weist "dal adaptiv" "NUM005" "@dal(C) $A $AD $F"$'\n'"$M"
 
-# ── @energy, @flight_crit, @wcet ueber alle 2001 Eingaben ────────────────
+# ── @flight_crit, @wcet ueber alle 2001 Eingaben ────────────────
 lang() { # <attribute> <profil> <m> <e>
   sed -e "s/@PROFIL@/$1 $2/" -e "s/@M@/$3/" -e "s/@E@/$4/" "$ROOT/tests/num_degrees_lauf.lyx.in" > "$TMP/lang.lyx"
   "$LYXC" "$TMP/lang.lyx" --std-path="$ROOT" -o "$TMP/lang" > "$TMP/log" 2>&1 && "$TMP/lang" "$CSV" 2>&1 | tail -1; }
-for e in 1 3 5; do
-  [ "$(lang "@energy($e)" "$P" 6 'f[7]')" = "zeilen 2001 falsch 0" ] && ok "energy($e) precision bitgleich" || no "energy($e)" "$(fehlt)"
-  [ "$(lang "@energy($e)" "$FX" 13 19)" = "zeilen 2001 falsch 0" ] && ok "energy($e) fixed bitgleich" || no "energy($e) fixed" "$(fehlt)"
-done
 [ "$(lang "@flight_crit @wcet(1)" "$P" 6 'f[7]')" = "zeilen 2001 falsch 0" ] && ok "flight_crit+wcet 2001 Werte" || no "2001" "$(fehlt)"
 
 # main(argc, argv) unter @flight_crit und @integrity(mode: scrubbed): der Handler-Einbau

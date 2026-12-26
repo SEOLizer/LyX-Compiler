@@ -85,12 +85,11 @@ Das gilt auch für Units, die eine `num`-Unit importieren.
 
 | Attribut | Stand |
 | --- | --- |
-| `@energy(N)` | zulässig; jede Stufe rechnet bitgleich |
 | `@wcet(N)` | zulässig; adaptive braucht `N >= 2 * (Operationen + 4 * Mul/Div)` |
 | `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit; in importierten Units nicht für adaptive |
 | `@flight_crit` | nur x86-64; zulässig für precision und fixed, nicht für adaptive |
 | `@dal(Stufe)` | zulässig für precision und fixed, nicht für adaptive |
-| `@integrity`, `@redundant`, `@critical` | NUM005 |
+| `@energy`, `@integrity`, `@redundant`, `@critical` | NUM005 |
 
 ## Diagnosen
 
