@@ -10,14 +10,15 @@ Handler) als `<programm>.mcdc` neben dem Erzeugnis
 - **lyxos:** Die Datei entsteht nur mit `@capabilities([fs.write])`. Ohne das Recht warnt der
   Übersetzer; das Programm endet dann beim Dump mit 3. `McdcAuswertungen` und `McdcWahr`
   arbeiten auch ohne das Recht.
-- **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001000` (1520 Byte), die Zähler ab
-  `0x20001600` (32 Entscheidungen). Ab 9 Bedingungen hält die Zeilenliste dort 32 Zeilen statt
-  256. Entscheidungen mit mehr als 31 Bedingungen, oder deren Block nicht mehr in die Arena
-  passt, erhalten nur den Zähler; der Übersetzer warnt. Den Platz vergibt der Übersetzer in Quelltextreihenfolge; mehr als 32 Entscheidungen bleiben ein
-  Fehler. Die Datei entsteht per Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit
-  `-semihosting` läuft das nicht. Dem Stapel bleiben mit `--mcdc-laufzeit` 2 KB,
-  direkt darunter liegen die Zähler. Nichts prüft den Überlauf: Ein tiefer Aufruf überschreibt
-  Zähler still, ohne Meldung. Gemessen ab 32 Bedingungen, deshalb die Grenze 31.
+- **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001800` (1520 Byte), die Zähler ab
+  `0x20001E00` (32 Entscheidungen). Ab 9 Bedingungen hält die Zeilenliste dort 32 Zeilen, ab 32
+  Bedingungen n+1 (statt 256). Entscheidungen, deren Block nicht in die Arena passt, erhalten nur
+  den Zähler; der Übersetzer warnt. Mit kurzen Namen endet das bei etwa 50 Bedingungen: 255
+  Bedingungen brauchen 16 KiB Zeilen, das SRAM hat 8 KiB. Den Platz vergibt der Übersetzer in
+  Quelltextreihenfolge; mehr als 32 Entscheidungen bleiben ein Fehler. Die Datei entsteht per
+  Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit `-semihosting` läuft das nicht.
+  Der Stapel beginnt unter der Arena. Läuft er in die Modulvariablen, endet das Programm mit
+  `error: arm-cm: Stapelueberlauf` (#4117).
 
 ## Aufbau
 

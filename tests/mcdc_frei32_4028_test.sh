@@ -66,10 +66,10 @@ PY
   "$LYXC" --mcdc-bericht=v2.txt v2.elf.mcdc >r 2>&1
   grep -q "32 verschiedene Zeilen" v2.txt && grep -q "Zeilenliste voll" v2.txt && ok arm-cm-zeilenliste-voll || no arm-cm-liste "$(head -3 v2.txt r cc)"
   python3 > g.lyx <<'PY'
-print("fn main(): int64 {\n  var a: int64 := 1;\n  if (%s) { a := 2; }\n  return a;\n}" % " && ".join(["a == 1"] * 32))
+print("fn main(): int64 {\n  var a: int64 := 1;\n  if (%s) { a := 2; }\n  return a;\n}" % " && ".join(["a == 1"] * 120))
 PY
   "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit g.lyx -o g.elf >cc 2>&1
-  grep -q "mehr als 31 Bedingungen" cc && ok arm-cm-32-bedingungen-warnt || no arm-cm-32 "$(head -c 160 cc)"
+  grep -q "ohne Platz in der Arena" cc && ok arm-cm-arena-voll-warnt || no arm-cm-arena "$(head -c 160 cc)"
 else echo "HINWEIS: qemu-system-arm fehlt"; fi
 
 "$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit m.lyx -o m.lbf >cc 2>&1

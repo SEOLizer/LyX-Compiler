@@ -49,6 +49,27 @@ for fall in "31 30" "32 31" "33 32" "64 40" "100 99" "255 200"; do
   done
 done
 
+# #4117: arm-cm ab 32 Bedingungen mit Paarabdeckung (n+1 Zeilen), Bericht wie x86-64.
+if command -v qemu-system-arm >/dev/null 2>&1; then
+  for fall in "32 31" "33 32" "40 20"; do
+    set -- $fall; n=$1; aus=$2
+    programm $n $aus
+    "$LYXC" --std-path="$ROOT" --mcdc-laufzeit p.lyx -o p.bin >cc 2>&1; timeout 60 ./p.bin
+    "$LYXC" --mcdc-bericht=b.x p.bin.mcdc >cc 2>&1
+    sed 's/return McdcWahr(0);/PrintInt(McdcWahr(0)); PrintLn(""); return 0;/' p.lyx > q.lyx
+    rm -f q.elf.mcdc b.cm
+    "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit q.lyx -o q.elf >cc 2>&1
+    timeout 20 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel q.elf >aus 2>&1
+    "$LYXC" --mcdc-bericht=b.cm q.elf.mcdc >r 2>&1
+    da="$(grep -c 'Bedingung [0-9]*: abgedeckt' b.cm 2>/dev/null)"
+    fehl="$(grep -o 'Bedingung [0-9]*: NICHT' b.cm 2>/dev/null | grep -o '[0-9]*' | paste -sd,)"
+    if [ "$da" = $n ] && [ "$fehl" = "$aus" ] && ! grep -q "Zeilenliste voll" b.cm; then ok "arm-cm n=$n: nur Bedingung $aus offen"
+    else no "arm-cm n=$n" "abgedeckt=$da offen=$fehl $(head -1 cc) $(head -2 aus)"; fi
+    if cmp -s <(sed 's/p\.lyx/X/g' b.x) <(sed 's/q\.lyx/X/g' b.cm); then ok "arm-cm n=$n: Bericht wie x86-64"
+    else no "arm-cm n=$n Bericht" "$(diff b.x b.cm | head -3)"; fi
+  done
+fi
+
 # Ueber der Grenze (255): kein Block, der Uebersetzer sagt es.
 programm 256 0
 for z in $ZIELE; do
