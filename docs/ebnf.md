@@ -1629,7 +1629,26 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    Referenz undefiniert. DEC006 Nachweis oder Ressourcen reichen nicht.
    DEC007 Ziel, Attributkombination oder Profil nicht freigegeben. DEC008
    die Gegenpruefung widerspricht dem Plan (Compilerfehler).
-   Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts. *)
+   Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts.
+
+   Freigegeben (Stufe 1): ein ausfuehrbares Programm fuer linux-x86_64 aus dem
+   Schnellweg, jede Optimierungsstufe; die Funktion ist eine num-Funktion
+   derselben Unit mit genau einem ganzzahligen Parameter und dem Profil
+   `precision, bits: 53`; die Stelle steht in der Wurzel-Unit.
+
+   Semantik: die Bedingung ist wahr genau dann, wenn Y(x) OP t gilt -- Y die
+   exakt gerechnete Funktion (ohne die abschliessende `as f64`), t das
+   Dezimalliteral als Bruch (20.3 und 20.30 sind gleich, -0 ist 0). lyxc
+   rechnet die Schwelle zur Uebersetzungszeit zurueck und emittiert
+   `x OP grenze` oder eine Konstante; die Funktion wird an der Stelle nicht
+   aufgerufen (damit entfaellt dort auch die Pruefung des Rundungsmodus).
+
+   Bereich an der Stelle: weil der Aufruf entfaellt, muss der Typ des
+   Arguments (lokale Variable mit Startwert oder Parameter, Bereichstyp dieser
+   Unit oder schmaler Ganzzahltyp) im Parameterbereich liegen, sonst DEC004.
+   Ebenso DEC004, wenn im Gueltigkeitsbereich `@name`, asm, eine
+   verschachtelte Funktion oder ein Lambda steht, der Wert @volatile ist oder
+   einem Lambda als Parameter gehoert. Abhilfe: `var r: Raw := x;` davor. *)
 
 WhileStmt           = "while"
                       "(" Expr ")"

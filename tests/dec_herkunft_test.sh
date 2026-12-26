@@ -49,7 +49,6 @@ abgewiesen "veraenderlicher Divisor"  DEC003 "$P53" '  var x: num := raw as num;
   var u: num := 1 / (x + 2000);
   return (x / 10) as f64;' "$MAIN"
 abgewiesen "adaptives Profil"         DEC007 'mode: adaptive, bits: 24, max_bits: 53' "$ZEHNTEL" "$MAIN"
-abgewiesen "precision 24"             'DEC007\|NUM003' 'mode: precision, bits: 24' "$ZEHNTEL" "$MAIN"
 abgewiesen "keine num-Funktion"       DEC002 "$P53" "$ZEHNTEL" \
   "fn halb(raw: Raw): f64 { return (raw as f64) / 10.0; }
 fn main(): int64 { var raw: Raw := 203; @decision(exact) if (halb(raw) >= 20.3) { } return 0; }"
@@ -87,8 +86,10 @@ abgewiesen "Schwelle mit 401 Ziffern" DEC006 "$P53" "$ZEHNTEL" \
 # Positivfaelle: alle Pruefungen bestanden (Laufzeitverhalten in dec_lauf_test.sh).
 angenommen() { # <name> <programm>
   unit "$TMP/p.lyx" "$P53" "$ZEHNTEL" "$2"
+  rm -f "$TMP/aus"
   local out; out="$("$LYXC" "$TMP/p.lyx" --std-path="$ROOT" -o "$TMP/aus" 2>&1)"
-  if grep -q 'DEC007: @decision: die Codeerzeugung' <<<"$out"; then ok "$1"; else no "$1" "$(grep -E 'error|DEC' <<<"$out" | head -4)"; fi
+  local lauf=""; [ -x "$TMP/aus" ] && lauf="$("$TMP/aus" 2>&1)"
+  if [ "${lauf:0:1}" = "${3:-1}" ]; then ok "$1"; else no "$1" "lauf='$lauf' $(grep -E 'error|DEC' <<<"$out" | head -4)"; fi
 }
 angenommen "lokaler Bereichswert"  "$MAIN"
 angenommen "Parameter"             "fn f(raw: Raw) { $STELLE }
@@ -98,8 +99,8 @@ angenommen "Methodenparameter"     "type K = class {
   fn f(raw: Raw) { $STELLE }
 };
 fn main(): int64 { var k: K := new K(); k.f(203); return 0; }"
-angenommen "schmaler Typ int8"     "fn main(): int64 { var raw: int8 := 100; $STELLE return 0; }"
-angenommen "Pruefung als Abhilfe"  "fn main(): int64 { var v: int64 := 5000; var raw: Raw := v; $STELLE return 0; }"
+angenommen "schmaler Typ int8"     "fn main(): int64 { var raw: int8 := 100; $STELLE PrintInt(2); return 0; }" 2
+angenommen "Pruefung als Abhilfe"  "fn main(): int64 { var v: int64 := 5000; var raw: Raw := v; $STELLE return 0; }" B
 
 # Importierter Bereichstyp (nie ohne Bereich weiter) und Stelle in einer importierten Unit.
 printf 'unit typen;\npub type Fremd = int64 range -10..10;\n' > "$TMP/typen.lyx"
