@@ -1035,7 +1035,8 @@ FixedArrayType      = "[" ConstExpr "]" Type
    Die Regeln gelten auch in importierten Units, ueber die Unit-Grenze
    (Funktion, Methode, Konstruktor, Feld, Modulvariable) und ueber .lyu. *)
 
-(* Beide Schreibweisen ergeben denselben Typ; die Groesse ist eine Konstante,
+(* Beide Schreibweisen ergeben denselben Typ -- fuer EINE Dimension. `T[N][M]`
+   wird abgewiesen (#4114); zwei Dimensionen schreibt man `[N][M]T`. Die Groesse ist eine Konstante,
    ein Bereich (`int64[0..100]`) wird abgewiesen. Eine Konstante ist ein
    Literal oder der Name eines `con` mit positivem Wert (#3550); `[M]u8` und
    `int64[M]` ergeben dieselbe Groesse M. GENAU EINE Verschachtelung
