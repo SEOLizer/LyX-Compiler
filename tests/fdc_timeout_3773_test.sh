@@ -45,7 +45,7 @@ global st: u8 [0 .. 2]
 global cur: u8 [0 .. 3]
 global age: u8 [0 .. 8]
 global lim: u8 [1 .. 8] $1
-timeout wd start start reply reply limit limit tick tick bound lim
+timeout wd open start reply reply limit limit tick tick bound lim
 $2
 FDC
 }

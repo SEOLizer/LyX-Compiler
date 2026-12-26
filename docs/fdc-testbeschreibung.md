@@ -46,7 +46,7 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `ensures <ausdruck>` | Nachbedingung; geprüft am Rumpf der Funktion |
 | `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
 | `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared [lock <sperre>]]` | Kapazitätsbilanz der Modulvariable `<global>` |
-| `timeout <id> start <p> reply <p> limit <p> tick <p> bound <global>` | Timeout-Automat der Schrittfunktion |
+| `timeout <id> open <p> reply <p> limit <p> tick <p> bound <global>` | Timeout-Automat der Schrittfunktion |
 | `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
@@ -185,7 +185,7 @@ fn step(start: u8, reply: u8, limit: u8, tick: u8): u8 { … }   // Rückgabe: a
 ```
 global st: u8 [0 .. 2]
 global lim: u8 [1 .. 8]
-timeout wd start start reply reply limit limit tick tick bound lim
+timeout wd open start reply reply limit limit tick tick bound lim
 ```
 
 `lyxc` führt den Rumpf aus, per Breitensuche von allen Anfangszuständen.
