@@ -68,7 +68,7 @@ done
 OVMF_VARS="$(dirname "$OVMF_CODE")/$(basename "$OVMF_CODE" | sed 's/CODE/VARS/')"
 [ -r "$OVMF_VARS" ] || skip "OVMF_VARS neben $OVMF_CODE fehlt"
 
-# Das Abbild ist 256 MB, data.img 64 MB. Auf /tmp liegt eine NUTZERWEITE
+# Das Abbild ist 544 MB, data.img 64 MB. Auf /tmp liegt eine NUTZERWEITE
 # Quota, die `df` nicht zeigt und die sich mit den Nachbarsitzungen teilt --
 # darum wird der Platz GETASTET und nicht gerechnet.
 TMP="$(mktemp -d)" || skip "kein Kratzverzeichnis"
@@ -83,20 +83,20 @@ beleg_und_raeumen() {
   rm -rf "$TMP"
 }
 trap beleg_und_raeumen EXIT
-if ! dd if=/dev/zero of="$TMP/platz" bs=1M count=400 status=none 2>/dev/null; then
+if ! dd if=/dev/zero of="$TMP/platz" bs=1M count=700 status=none 2>/dev/null; then
   rm -f "$TMP/platz"
-  skip "weniger als 400 MB Luft -- das Abbild (256 MB) plus data.img (64 MB) passt nicht"
+  skip "weniger als 700 MB Luft -- das Abbild (544 MB) plus data.img (64 MB) passt nicht"
 fi
 rm -f "$TMP/platz"
 
 # ── Ein Lauf auf dem Geraet ───────────────────────────────────────────────
-# fahre <lbf> <serial-ziel> -> rc von QEMU
+# fahre <lbf> <serial-ziel> <schlussmarke> -> rc von QEMU (124 = von uns beendet)
 #
 # Das Abbild wird JE LAUF frisch aus dem Original kopiert: der erste Boot
 # schreibt hinein (Variablen, Zeitstempel), und ein zweiter Lauf auf dem
 # benutzten Abbild wuerde messen, was der erste hinterlassen hat.
 fahre() {
-  local lbf="$1" ziel="$2"
+  local lbf="$1" ziel="$2" marke="$3" q i
   cp "$DISK_ORIG" "$TMP/disk.img" || return 90
   cp "$OVMF_VARS" "$TMP/vars.fd"  || return 91
   mcopy -o -i "$TMP/disk.img@@1048576" "$lbf" ::/vega.elf 2>"$TMP/mcopy.log" || return 92
@@ -113,15 +113,34 @@ fahre() {
       -drive file="$TMP/disk.img",format=raw,if=ide,index=0 \
       -drive file="$TMP/data.img",format=raw,if=ide,index=1 \
       -display none -serial "file:$ziel" -no-reboot \
-      >"$TMP/qemu.log" 2>&1
-  return $?
+      >"$TMP/qemu.log" 2>&1 &
+  q=$!
+  # Die Maschine laeuft nach dem Programm weiter: an der Schlussmarke beenden,
+  # statt den Zeitdeckel abzusitzen.
+  while kill -0 "$q" 2>/dev/null; do
+    if grep -q "$marke" "$ziel" || lyxos_kvm_defekt "$TMP/qemu.log"; then
+      sleep 2; kill "$q" 2>/dev/null; wait "$q"; break
+    fi
+    sleep 1
+  done
+  wait "$q"; i=$?
+  # #4118: versagt KVM, lief die vCPU nie -- mit TCG wiederholen.
+  if lyxos_kvm_defekt "$TMP/qemu.log"; then
+    case "$KVM" in
+      *kvm*) echo "hinweis: KVM gestoert ($(grep -m1 KVM "$TMP/qemu.log")) -- Wiederholung mit TCG"
+             tcg; fahre "$@"; return $? ;;
+      *) return 95 ;;
+    esac
+  fi
+  [ "$i" = 143 ] && i=124
+  return "$i"
 }
 
-# KVM wenn moeglich: mit reiner Softwareemulation (TCG) kam der Boot in 150 s
-# nur bis `sched init ok` und die Marken fehlten -- das sah wie ein
-# Fehlschlag aus und war eine zu kurze Frist.
-if [ -r /dev/kvm ] && [ -w /dev/kvm ]; then KVM="-enable-kvm -cpu host"; else KVM="-cpu qemu64"; fi
-GRENZE="${LYXOS_GERAET_GRENZE:-300}"
+# KVM wenn moeglich. TCG braucht laenger: gemessen 380 s bis zum Desktop bei
+# Last 33.
+tcg() { KVM="-accel tcg -cpu max"; GRENZE="${LYXOS_GERAET_GRENZE:-1800}"; }
+. tests/lib/lyxos_kvm.sh
+if lyxos_kvm_nutzbar; then KVM="-enable-kvm -cpu host"; GRENZE="${LYXOS_GERAET_GRENZE:-300}"; else tcg; echo "hinweis: ohne KVM (TCG)"; fi
 cp "$DATA_ORIG" "$TMP/data.img" || { no "data.img kopieren" "fehlgeschlagen"; ende; }
 
 # rc 124 ist der ERWARTETE Fall: das Programm endet, die Maschine laeuft
@@ -140,7 +159,7 @@ else
   no "Stufe 0" "keine LYX!-Magie -- kein LBF"; ende
 fi
 
-fahre "$TMP/probe0.lbf" "$TMP/s0.txt"; RC0=$?
+fahre "$TMP/probe0.lbf" "$TMP/s0.txt" 'LYXOS-PROBE-ENDE-7F3A'; RC0=$?
 if lauf_ok "$RC0"; then
   ok "Stufe 0: QEMU lief und wurde beendet (rc=$RC0)"
 else
@@ -194,7 +213,7 @@ if ! "$LYXC" --target=lyxos --std-path="$ROOT" "$TMP/rfc.lyx" \
 fi
 ok "Stufe 1: uebersetzt fuer --target=lyxos"
 
-fahre "$TMP/rfc.lbf" "$TMP/s1.txt"; RC1=$?
+fahre "$TMP/rfc.lbf" "$TMP/s1.txt" '^fails [0-9]'; RC1=$?
 if lauf_ok "$RC1"; then
   ok "Stufe 1: QEMU lief und wurde beendet (rc=$RC1)"
 else

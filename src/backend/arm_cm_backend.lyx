@@ -107,6 +107,8 @@ pub type EmitARMCM = class {
   udivOff:    int64;   // #4026: Code-Offset der 64-Bit-Division ohne Vorzeichen
   sdivOff:    int64;   // #4026: dito mit Vorzeichen
   printIntOff: int64;  // #4026: PrintInt (64 Bit)
+  stapelOff:  int64;  // #4117: Abbruchroutine bei Stapelueberlauf
+  stapelUnten: int64; // #4117: tiefste erlaubte sp
 
   // --------------------------------------------------------------------------
   // Code emission primitives
@@ -526,6 +528,43 @@ pub type EmitARMCM = class {
     self.cm_PUSH_r7_lr();
     self.cm_MOV_r7_sp();
     self.cm_SUB_sp(self.stackSize);
+    self.cm_stapelPruefe();
+  }
+
+  // #4117: sp unter dem Ende der Daten? Dann ueberschriebe der Stapel still Modulvariablen und
+  // --mcdc-laufzeit-Zaehler. MOVW/MOVT r12; CMP sp, r12; BHS +2; BL Abbruch.
+  fn cm_stapelPruefe() {
+    self.cm_MOVW(12, self.stapelUnten & 0xFFFF);
+    self.cm_MOVT(12, (self.stapelUnten >> 16) & 0xFFFF);
+    self.cm_e16(0x45E5);
+    self.cm_e16(0xD201);
+    self.cm_BLzu(self.stapelOff);
+  }
+
+  // #4117: Meldung per Semihosting, Exit 134. Zuerst sp an das RAM-Ende, sonst schriebe die
+  // Ausgabe selbst in die Daten. Der Code beginnt an Flash-Adresse 0x0800000E (Vektoren +
+  // Reset-Rumpf, acb.Build), ADR braucht eine 4-Byte-Grenze.
+  fn cm_emitStapelAbbruch() {
+    self.stapelOff := self.codeLen;
+    self.cm_MOVW(12, CM_RAM_TOP & 0xFFFF);
+    self.cm_MOVT(12, CM_RAM_TOP >> 16);
+    self.cm_e16(0x46E5);                        // MOV sp, r12
+    while ((self.codeLen + 14) & 3) != 0 { self.cm_e16(0xBF00); }
+    var adrAt: int64 := self.codeLen;
+    self.cm_e16(0);                              // ADR r4, Meldung
+    var msg: pchar := "error: arm-cm: Stapelueberlauf\n";
+    self.cm_MOVS_imm(CM_R5, StrLen(msg));
+    self.emitSemihostWrite();
+    self.cm_MOVS_imm(CM_R4, 134);
+    self.emitSemihostExit();
+    self.cm_e16(0xE7FE);                         // B .
+    while ((self.codeLen + 14) & 3) != 0 { self.cm_e16(0xBF00); }
+    self.cm_poke16at(adrAt, 0xA400 | (((self.codeLen - (adrAt + 4)) / 4) & 0xFF));
+    var i: int64 := 0;
+    while i < StrLen(msg) {
+      self.cm_e16((peek8(msg + i) & 255) | ((peek8(msg + i + 1) & 255) << 8));
+      i := i + 2;
+    }
   }
 
   fn emitEpilogue() {
@@ -855,6 +894,7 @@ pub type EmitARMCM = class {
       if stackBytes > 0 {
         self.cm_SUB_sp(stackBytes);
         self.spExtra := stackBytes;
+        self.cm_stapelPruefe();   // #4117: die Argumente laegen sonst schon in den Daten
         var si: int64 := 0;
         while si < argCount {
           self.cm_loadA(argBase + si);
@@ -1712,6 +1752,12 @@ pub type EmitARMCM = class {
       }
       fi := fi + 1;
     }
+    // #4117: 128 Byte Reserve fuer die kleinen Puffer der Hilfsroutinen und Semihosting-Bloecke.
+    var gCells: int64 := peek64(self.ir + 120);
+    if spAktiv != 0 { gCells := gCells - SpBasisPlaetzeUnter(gCells); }
+    self.stapelUnten := CM_GLOBALS_BASE + gCells * 8;
+    self.stapelUnten := self.stapelUnten + 128;
+    self.cm_emitStapelAbbruch();
     if brauchtDiv != 0 || brauchtPrintInt != 0 { self.cm_emitUDiv(); }
     if brauchtDiv != 0 { self.cm_emitSDiv(); }
     if brauchtPrintInt != 0 { self.cm_emitPrintIntRoutine(); }
@@ -1772,6 +1818,7 @@ pub type ARMCMBackend = class {
   code:    int64;
   codeLen: int64;
   codeCap: int64;
+  stapelOben: int64;  // #4117: initiale sp; --mcdc-laufzeit legt Arena und Zaehler darueber
   mainOff: int64;   // #1765: Code-Offset von main (0 = erste Funktion)
 
   fn acb_e8(v: int64) {
@@ -1797,7 +1844,7 @@ pub type ARMCMBackend = class {
   //   [0] initial SP = 0x20002000 (top of 8KB SRAM)
   //   [4] reset handler VA | 1 = 0x08000009 (Thumb bit)
   fn acb_emitVectorTable() {
-    self.acb_e32(0x20002000);   // initial SP
+    self.acb_e32(self.stapelOben);   // initial SP
     self.acb_e32(0x08000009);   // reset handler addr (Thumb bit set)
   }
 
@@ -1827,6 +1874,7 @@ pub type ARMCMBackend = class {
   }
 
   pub fn Init() {
+    self.stapelOben := CM_RAM_TOP;
     self.codeCap := 65536;
     self.code    := alloc(self.codeCap);
     self.codeLen := 0;
@@ -1916,5 +1964,7 @@ pub type ARMCMBackend = class {
 
   // #1765: Code-Offset von main. Muss VOR Build gesetzt werden — der
   // Reset-Rumpf entsteht dort.
+  pub fn SetStapelOben(adr: int64) { self.stapelOben := adr; }   // #4117
+
   pub fn SetMainOff(off: int64) { self.mainOff := off; }
 };

@@ -72,6 +72,7 @@ F='fn d(raw: T): f64 { var x: num := raw as num; return x as f64; }'
 printf 'unit nr;\npub type Fern = int64 range 0..10;\n' > "$TMP/nr.lyx"
 bereich "importierter Bereichstyp" "import nr;"$'\n'"$H"$'\n'"${F/T/Fern}"$'\n'"$M"
 bereich "f64-Parameter genutzt"    "$H"$'\n'"${F/T/f64}"$'\n'"$M"
+bereich "f32-Parameter genutzt"    "$H"$'\n'"${F/T/f32}"$'\n'"$M"
 bereich "wraps-Typ" "type W = int64 wraps 0..10;"$'\n'"$H"$'\n'"${F/T/W}"$'\n'"$M"
 lauf "type Raw = int64 range 0..1;"$'\n'"@numeric(mode: precision, bits: 53)"$'\n'"fn d(raw: Raw): f64 { var x: num := raw as num; return x as f64; }"$'\n'"$M"
 grep -qF "NUM004" "$TMP/log" && ok "ohne @accuracy" || no "ohne @accuracy" "$(head -3 "$TMP/log")"

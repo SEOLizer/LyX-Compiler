@@ -54,10 +54,10 @@ lyxc my_program.lyx -o my_program
 ```lyx
 @capabilities([
   network.tcp.connect,
-  hardware.gpio(pin: 18)
+  hardware.gpio
 ])
 fn main(): int64 {
-  // Darf TCP-Verbindungen aufbauen und GPIO-Pin 18 steuern
+  // Darf TCP-Verbindungen aufbauen und GPIO steuern
   return 0;
 }
 ```
@@ -243,11 +243,15 @@ Jede dieser Capabilities (außer `network.raw`) gibt zusätzlich die Datenübert
 
 | Capability | Argument | Gerät | Beschreibung |
 |-----------|---------|-------|-------------|
-| `hardware.gpio` | `pin: N` | `/dev/gpiochipX` | GPIO-Pin |
+| `hardware.gpio` | *(keine)* | `/dev/gpiochip0` | GPIO |
 | `hardware.i2c` | `bus: N` | `/dev/i2c-N` | I2C-Bus |
 | `hardware.spi` | `bus: N, cs: M` | `/dev/spidevN.M` | SPI-Bus |
 | `hardware.usb` | *(keine)* | `/dev/bus/usb` | USB-Gerät |
 | `hardware.block` | *(keine)* | *(nur LyxOS)* | Rohzugriff auf Blockgeräte |
+
+`pin:` weist der Compiler ab (#4116): Weder Kernel noch Proxy sehen die Leitung.
+Ein Rechnername als `host:` wird ebenfalls abgewiesen.
+Erlaubt sind IPv4- und IPv6-Adressen, Netze und `*`.
 
 ##### Gerätedatei öffnen (Linux x86-64, #4023)
 
@@ -327,8 +331,7 @@ Viele Capabilities akzeptieren Parameter zur Feinsteuerung des Zugriffs. Je prä
 
 ```lyx
 @capabilities([
-  hardware.gpio(pin: 18, direction: output, initial: low),
-  hardware.gpio(pin: 23, direction: input, pull: up),
+  hardware.gpio,
   hardware.i2c(bus: 1, address: 0x48),
   hardware.spi(bus: 0, cs: 0, speed: 1000000),
   hardware.usb,
@@ -380,7 +383,7 @@ Mit explizitem `grant` vergibt der Importierende genau die erlaubten Capabilitie
 
 ```lyx
 import
-  std.hardware.gpio  grant [hardware.gpio(pin: 18)],
+  std.hardware.gpio  grant [hardware.gpio],
   std.net.tcp        grant [network.tcp.connect],
   ThirdParty.Logger  restrict [fs.write];
 ```
@@ -701,8 +704,7 @@ ausdrücklich **nicht** enthalten: wer melden darf, darf deshalb nicht mitlesen.
 
 ```lyx
 @capabilities([
-  hardware.gpio(pin: 18, direction: output, initial: low),
-  hardware.gpio(pin: 23, direction: input, pull: up),
+  hardware.gpio,
   network.udp.connect(addr: "192.168.1.0/24", port: 5000),
   fs.read(path: "/etc/robot.conf")
 ])
@@ -717,12 +719,12 @@ fn main(): int64 {
 ```lyx
 // robot_controller.lyx
 import
-  std.hardware.gpio  grant [hardware.gpio(pin: 18)],
+  std.hardware.gpio  grant [hardware.gpio],
   std.net.udp        grant [network.udp.connect],
   std.config         grant [fs.read(path: "/etc/robot.conf")];
 
 @capabilities([
-  hardware.gpio(pin: 18),
+  hardware.gpio,
   network.udp.connect,
   fs.read(path: "/etc/robot.conf")
 ])

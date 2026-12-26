@@ -47,12 +47,13 @@ abgewiesen() { # name, meldung, datei
   elif grep -qF -- "$2" "$TMP/c.log"; then pass "$1"; else fail "$1: $(grep -m1 -iE 'error|NUM0' "$TMP/c.log")"; fi
 }
 printf '@if (1 == 1) {\n  @numeric(mode: precision, bits: 24) fn b(x: f64): f64 { return x; }\n}\nfn main(): int64 { return 0; }\n' > "$TMP/live.lyx"
-abgewiesen "genommener Zweig meldet NUM005" NUM005 "$TMP/live.lyx"
+# #4103: num im @if erreicht die Regelpruefung (vorher NUM005 "nur oberste Ebene").
+abgewiesen "genommener Zweig meldet NUM006" NUM006 "$TMP/live.lyx"
 printf '@if (1 == 1) {\n  @accuracy(abs: 0.001) fn a(x: f64): f64 { return x; }\n}\nfn main(): int64 { return 0; }\n' > "$TMP/live2.lyx"
 abgewiesen "genommener Zweig ohne Profil meldet NUM001" NUM001 "$TMP/live2.lyx"
 printf 'unit nu;\n@if (1 == 1) {\n  @numeric(mode: precision, bits: 24) pub fn b(x: f64): f64 { return x; }\n}\n' > "$TMP/nu.lyx"
 printf 'import nu;\nfn main(): int64 { return 0; }\n' > "$TMP/inu.lyx"
-abgewiesen "importierte Unit, genommener Zweig" NUM005 "$TMP/inu.lyx"
+abgewiesen "importierte Unit, genommener Zweig" NUM006 "$TMP/inu.lyx"
 printf '@if (1 == 0) {\n  @numeric(mode: precision, bits: 24);\n}\nfn main(): int64 { return 0; }\n' > "$TMP/ud.lyx"
 abgewiesen "Unit-Direktive im @if bleibt abgewiesen" "Kopf der Unit" "$TMP/ud.lyx"
 printf '@numeric(mode: precision, bits: 24);\nfn g(): int64 { return 1; }\n@if (1 == 0) {\n  @accuracy(abs: 0.001) fn f(x: f64): f64 { return x; }\n}\nfn main(): int64 { return 0; }\n' > "$TMP/tot.lyx"

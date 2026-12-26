@@ -102,7 +102,7 @@ fi
 mkdir -p "$T/src/d5" "$T/nur/d5"
 cat > "$T/src/d5/arg.lyx" <<'LYX'
 unit d5.arg;
-@capabilities([network.tcp.connect(host: "example.test", port: 443)])
+@capabilities([network.tcp.connect(host: "192.0.2.1", port: 443)])
 extern fn connect(s: int64, a: int64, l: int64): int64 link "libc.so.6";
 pub fn Mach(s: int64): int64 { return connect(s, 0, 0); }
 LYX

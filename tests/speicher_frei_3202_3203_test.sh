@@ -256,6 +256,7 @@ fn main(): int64 {
 schranke obj_issue 4096 "5 Mio new/dispose (vorher 153 MB)"
 
 # Wiederverwendung, GENULLT, LIFO, andere Groessenklasse, null, Basisvariable
+# (#4101: dispose ueber die Basis gibt den Block an die Liste der WIRKLICHEN Klasse).
 lauf obj_wieder 'type P = class {
     a: int64;
     b: int64;
@@ -312,7 +313,7 @@ true
 false
 true
 0
-false
+true
 18"
 
 # Ohne dispose kommt nie ein belegter Block zurueck.

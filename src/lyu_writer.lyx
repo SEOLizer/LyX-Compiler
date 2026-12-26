@@ -33,7 +33,7 @@
 //     u8   Art   (2 = Funktion, 3 = Struct, 4 = Klasse, 5 = Typalias,
 //                 6 = f64-Konstante, 7 = Import, 8 = pub var,
 //                 9 = Objektabbild, 10 = extern fn, 11 = dim, 12 = utype,
-//                 13 = Interface, 14 = Erzeuger)
+//                 13 = Interface, 14 = Erzeuger, 19 = num-Vermerk #4105)
 //     u32  Laenge des Rests in Byte — ein Leser UEBERSPRINGT unbekannte Arten
 //     str  Name  (Bindung ueber den NAMEN, nicht ueber den Symbolindex)
 //     ...  artabhaengiger Rumpf:
@@ -67,7 +67,11 @@
 //     ir_lower._parseFloatBits und codegen_x86.cg_parseFloat.
 //
 //   Art 3 (Struct):
-//     u32  Gesamtgroesse in Byte, u8 Flags (0)
+//     u32  Gesamtgroesse in Byte, u8 Flags (#4102: bit1 = flat/packed, bit2 =
+//          Methoden folgen hinter den Feldern (u16 n, je str Name, u8 Flags,
+//          Signatur), bit3 = Typwort; Feldflag
+//          bit0 = at(Offset); #4101: bit0 = privates Struct, dann
+//          Groesse 0xFFFFFFFF)
 //     u16  Anzahl Felder, je Feld: str Name, str Typ, u32 Offset, u32 Groesse,
 //          u8 Flags (Feld-iVal & 0x36: bit1 @big_endian, bit2 @little_endian,
 //                    bits4-5 Sichtbarkeit)
@@ -91,7 +95,7 @@
 //   folgt als u32 (nur nachgewiesene, geschlossene Schranken).
 //
 //   Art 13 (Interface, #2604):
-//     u16  Anzahl Methoden, je: str Name, Signatur
+//     u16  Anzahl Methoden (#4101: Bit 15 = privates Interface), je: str Name, Signatur
 //     Kein Feld, keine Basisklasse, keine Groesse, kein VMT-Platz: ein
 //     Interface hat davon nichts. Jede Methode ist rumpflos und oeffentlich,
 //     also braucht es auch die Flags der Art 4 nicht.
@@ -152,6 +156,7 @@
 import src.sema;
 import src.lyu_reader;  // #1971/#2142: LYU_MAX_BYTES, LYU_ANH_* (eine Quelle)
 import src.ir;          // #1974: IR_MOD_OFF_* fuer den IR-Abschnitt
+import src.dec_pruefung;  // #3701: Formeln fuer @decision
 import src.parser;      // #1971: NODE_OFF_* / PARSER_NODE_SIZE fuer den AST-Lauf
 import src.std.alloc;
 import src.codegen_x86; // #2014: Layouts aus dem x86-Codegen (CgLyuTyp/CgLyuFeld)
@@ -200,6 +205,8 @@ con LYU_DK_PUBVAR: int64 := 8;   // pub var X: <Typ> [:= <Wert>]
 con LYU_DK_KONSTFELD: int64 := 17;
 // #4034: `@align(N) pub var` -- u16 N, sonst wie Art 8.
 con LYU_DK_PUBVAR_AL: int64 := 18;
+con LYU_DK_NUM: int64 := 19;   // #4105: Vermerk je num-Funktion (Aufbau: num_pruefung)
+con LYU_DK_DEC: int64 := 21;   // #3701: Formel je num-Funktion als Quelltext (20 = UTYPE_GRENZE)
 // #2146 Stufe B: das ObjektABBILD der Unit (relozierbares ELF, wie
 // --emit=obj es schreibt). Art 9 und nicht 6 wie im Issue-Text von #2146
 // notiert: 6 ist seit #2488 die f64-Konstante.
@@ -252,6 +259,10 @@ con LYU_DK_EXTERNFN: int64 := 10;
 // bei TY_USER, 1.1.14F) braucht es dafuer nicht.
 con LYU_DK_DIM:    int64 := 11;  // pub dim X [= DimAusdruck]
 con LYU_DK_UTYPE:  int64 := 12;  // pub utype x: Dim = Faktor
+// #4096: utype mit `range`/`wraps`/`saturates`. Eigene Art, damit ein alter Leser die
+// Unit quellpflichtig laesst, statt die Grenzen still zu verwerfen. Rumpf wie Art 12,
+// danach u8 Modus (0 range, 2 wraps, 4 saturates), u64 LO, u64 HI (Zweierkomplement).
+con LYU_DK_UTYPE_GRENZE: int64 := 20;   // #4096 (19 = LYU_DK_NUM aus #4105)
 // #2604: `pub type X = interface { ... }`. Ohne eigene Art fiel die
 // Interface-Deklaration hier heraus (der Zweig unten schloss Bit 32
 // ausdruecklich aus) -- der TYPNAME stand trotzdem in der Symboltabelle, nur
@@ -516,6 +527,8 @@ pub type LyuWriter = class {
   dkHatCg:  int64;
   dkHatIr:  int64;
   dkPriv:    int64;   // #4041: s. LywPrivKlassen
+  dkBusy:    int64;   // #4101: s. _dkFeldTypen
+  dkBusyN:   int64;
   dkRoot:    int64;   // Wurzel der Deklarationskette
   dkBox:    int64;     // 4 x 8 Byte Rueckgabefelder der Layoutabfragen
   tb:       int64;     // Puffer fuer Typtexte
@@ -1185,7 +1198,66 @@ pub type LyuWriter = class {
     return 0;
   }
 
+  // #4101: private Wert-Structs in Feldtypen mitbeschreiben (vor ihrem Benutzer),
+  // sonst rechnet der Einbindende ein anderes Layout. Gesucht wird ueber die
+  // Namen im Typtext -- das deckt auch `P[3]` ab.
+  fn _dkFeldTypen(td: int64) {
+    // Selbst- und Ringbezug (`n: ^P`, `P[]`): was schon in Arbeit ist, nicht erneut.
+    if (self.dkBusyN >= 64) { return; }
+    if (self.dkBusy == 0) { self.dkBusy := alloc(64 * 8); }
+    poke64(self.dkBusy + self.dkBusyN * 8, td);
+    self.dkBusyN := self.dkBusyN + 1;
+    var f: int64 := self._nc(td, 0);
+    while (f >= 0) {
+      if (self._nk(f) == NK_FIELD_DECL) {
+        self.tbLen := 0;
+        if (self._typText(self._nc(f, 0)) != 0) {
+          var len: int64 := self.tbLen;
+          var txt: int64 := alloc(len + 1);
+          memcpy(txt, self.tb, len);
+          var cur: int64 := self.dkRoot;
+          while (cur >= 0) {
+            var k: int64 := self._nk(cur);
+            if (self._npub(cur) == 0 && (k == NK_STRUCT_DECL || (k == NK_TYPE_DECL && (self._niv(cur) & 16) != 0))
+                && self._textNennt(txt, len, cur) != 0) {
+              var i: int64 := 0;
+              while (i < self.dkCount && peek64(self.dkList + i * 16 + 8) != cur) { i += 1; }
+              var b: int64 := 0;
+              while (b < self.dkBusyN && peek64(self.dkBusy + b * 8) != cur) { b += 1; }
+              if (i == self.dkCount && b == self.dkBusyN) { self._dkAdd(LYU_DK_STRUCT, cur); }
+            }
+            cur := self._nnx(cur);
+          }
+          free(txt, len + 1);
+        }
+      }
+      f := self._nnx(f);
+    }
+    self.dkBusyN := self.dkBusyN - 1;
+  }
+
+  // Kommt der Name der Deklaration `n` als ganzes Wort in `txt` vor?
+  fn _textNennt(txt: int64, len: int64, n: int64): int64 {
+    var nm: int64 := self._nsp(n) as int64;
+    var nl: int64 := self._nsl(n);
+    var i: int64 := 0;
+    while (i + nl <= len) {
+      var j: int64 := 0;
+      while (j < nl && peek8(txt + i + j) == peek8(nm + j)) { j += 1; }
+      if (j == nl && (i == 0 || self._istWortZeichen(peek8(txt + i - 1)) == 0)
+          && (i + nl == len || self._istWortZeichen(peek8(txt + i + nl)) == 0)) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  fn _istWortZeichen(c: int64): int64 {
+    if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) { return 1; }
+    return 0;
+  }
+
   fn _dkAdd(art: int64, n: int64) {
+    if (art == LYU_DK_STRUCT || art == LYU_DK_KLASSE) { self._dkFeldTypen(n); }
     if (self.dkCount >= self.dkCap) {
       var nc: int64 := self.dkCap * 2;
       if (nc < 16) { nc := 16; }
@@ -1256,9 +1328,29 @@ pub type LyuWriter = class {
   // Kommt die Methode in die Beschreibung der Klasse? An einer privaten Klasse
   // nur, was verteilt wird (virtual/override/abstract, oder sie erfuellt ein
   // Interface) -- ihre Helfer sieht niemand.
+  // #4101: (auch mittelbare) Basis einer pub-Klasse? Dann erbt der Einbindende
+  // ihre Felder und Methoden und braucht beides.
+  fn _istPubBasis(n: int64): int64 {
+    var cur: int64 := self.dkRoot;
+    while (cur >= 0) {
+      if (self._nk(cur) == NK_TYPE_DECL && self._npub(cur) != 0 && (self._niv(cur) & 50) == 0) {
+        var c: int64 := cur;
+        var tiefe: int64 := 0;
+        while (self._nc(c, 2) >= 0 && tiefe < 64) {
+          c := self._typDeklNamens(self.dkRoot, self._nc(c, 2));
+          if (c == n) { return 1; }
+          if (c < 0) { break; }
+          tiefe += 1;
+        }
+      }
+      cur := self._nnx(cur);
+    }
+    return 0;
+  }
+
   fn _methodeZaehlt(td: int64, m: int64): int64 {
     if (self._nk(m) != NK_FUNC_DECL) { return 0; }
-    if (self._npub(td) != 0 || self._nc(td, 3) >= 0 || (self._niv(m) & 14) != 0) { return 1; }
+    if (self._npub(td) != 0 || self._istPubBasis(td) != 0 || self._nc(td, 3) >= 0 || (self._niv(m) & 14) != 0) { return 1; }
     return 0;
   }
 
@@ -1283,6 +1375,20 @@ pub type LyuWriter = class {
     }
     return 0 - 1;
   }
+  // #4101: private Interfaces einer beschriebenen Klasse kommen mit (vor ihr) --
+  // sonst fehlt ihr Anteil am Layout.
+  fn _dkPrivIfaces(astRoot: int64, n: int64) {
+    var ifc: int64 := self._nc(n, 3);
+    while (ifc >= 0) {
+      var id: int64 := self._typDeklNamens(astRoot, ifc);
+      if (id >= 0 && self._npub(id) == 0) {
+        var i: int64 := 0;
+        while (i < self.dkCount && peek64(self.dkList + i * 16 + 8) != id) { i += 1; }
+        if (i == self.dkCount) { self._dkAdd(LYU_DK_IFACE, id); }
+      }
+      ifc := self._nnx(ifc);
+    }
+  }
   // nimm = 0: ist die Kette ab `n` beschreibbar? nimm = 1: sie eintragen (Basis zuerst).
   fn _privKette(astRoot: int64, n: int64, nimm: int64): int64 {
     if (self._npub(n) != 0) { return 1; }
@@ -1290,7 +1396,7 @@ pub type LyuWriter = class {
     var ifc: int64 := self._nc(n, 3);
     while (ifc >= 0) {
       var id: int64 := self._typDeklNamens(astRoot, ifc);
-      if (id >= 0 && self._npub(id) == 0) { return 0; }
+      if (id >= 0 && self._istGenerisch(id) != 0) { return 0; }
       ifc := self._nnx(ifc);
     }
     var bn: int64 := self._nc(n, 2);
@@ -1301,6 +1407,7 @@ pub type LyuWriter = class {
     if (nimm != 0) {
       var i: int64 := 0;
       while (i < self.dkCount) { if (peek64(self.dkList + i * 16 + 8) == n) { return 1; } i += 1; }
+      self._dkPrivIfaces(astRoot, n);
       self._dkAdd(LYU_DK_KLASSE, n);
     }
     return 1;
@@ -1347,10 +1454,16 @@ pub type LyuWriter = class {
         if (tauglich != 0) {
           if ((iv & 16) != 0) {
             // Struct: ohne Methoden, ohne flat/packed (Bit0) und ohne at(...).
-            if (self._nc(cur, 1) < 0 && (iv & 1) == 0 && self._feldMitAt(cur) == 0) {
-              self._dkAdd(LYU_DK_STRUCT, cur);
-            }
+            self._dkAdd(LYU_DK_STRUCT, cur);
           } else {
+            // #4101: die privaten Basen zuerst, sonst rechnet der Einbindende
+            // ein anderes Layout ("Layout weicht ab").
+            var bn: int64 := self._nc(cur, 2);
+            if (bn >= 0) {
+              var bd: int64 := self._typDeklNamens(astRoot, bn);
+              if (bd >= 0 && self._privKette(astRoot, bd, 0) != 0) { self._privKette(astRoot, bd, 1); }
+            }
+            self._dkPrivIfaces(astRoot, cur);
             self._dkAdd(LYU_DK_KLASSE, cur);
           }
         }
@@ -1396,11 +1509,10 @@ pub type LyuWriter = class {
         // _dkAdd haengt in Durchlaufreihenfolge an -- also stimmt sie.
         self._dkAdd(LYU_DK_DIM, cur);
       } else if (k == NK_UTYPE_DECL && self._npub(cur) != 0) {
-        self._dkAdd(LYU_DK_UTYPE, cur);
+        if (self._nc(cur, 2) >= 0) { self._dkAdd(LYU_DK_UTYPE_GRENZE, cur); }   // #4096
+        else { self._dkAdd(LYU_DK_UTYPE, cur); }
       } else if (k == NK_STRUCT_DECL && self._npub(cur) != 0) {
-        if ((self._niv(cur) & 1) == 0 && self._feldMitAt(cur) == 0) {
-          self._dkAdd(LYU_DK_STRUCT, cur);
-        }
+        self._dkAdd(LYU_DK_STRUCT, cur);
       }
       cur := self._nnx(cur);
     }
@@ -1752,6 +1864,7 @@ pub type LyuWriter = class {
     // Schranken stehen hier noch am Knoten (lyxc.lyx, _wcetNachweis).
     var wb: int64 := (self._niv(fnN) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
     if (wb > 0) { sgFl := sgFl | 2; }
+    if ((self._niv(fnN) & 2048) != 0) { sgFl := sgFl | 4; }   // #4086: @flight_crit, additiv
     self._e8(sgFl);
     if (wb > 0) { self._e32le(wb); }
     return 1;
@@ -1785,7 +1898,7 @@ pub type LyuWriter = class {
         if (self._layoutFeld(self._nsp(td), self._nsl(td), self._nsp(f), self._nsl(f)) == 0) { return 0; }
         self._e32le(peek64(self.dkBox));
         self._e32le(peek64(self.dkBox + 8));
-        self._e8(self._niv(f) & 0x36);
+        self._e8(self._niv(f) & 0x37);   // #4102: bit0 = at(Offset)
       }
       f := self._nnx(f);
     }
@@ -1952,23 +2065,29 @@ pub type LyuWriter = class {
         self._eStr(dbuf as pchar, dlen);
         free(dbuf, 1024);
       }
-    } else if (art == LYU_DK_UTYPE) {
+    } else if (art == LYU_DK_UTYPE || art == LYU_DK_UTYPE_GRENZE) {
       // #2514: Dimensionsname, Faktor als Text wie im Quelltext (dieselbe
       // Form wie LYU_DK_CONF64), und `wraps` aus Bit 1.
-      //
-      // range/wraps mit Grenzen (c2) wird NICHT beschrieben: die Unit bleibt
-      // dann quellpflichtig, also laut statt still falsch. Im Bestand kommt
-      // die Form nicht vor (gemessen: 0 von 66 in std/units.lyx), und eine
-      // ungemessene Kodierung waere geraten.
-      if (self._nc(n, 2) >= 0) { return 0; }
       var udim: int64 := self._nc(n, 0);
       if (udim < 0) { return 0; }
       self._eStr(self._nsp(udim), self._nsl(udim));
       var ufak: int64 := self._nc(n, 1);
       if (ufak < 0) { self._eStr(""c, 0); }
-      else {
-        if (self._nk(ufak) != NK_LIT_FLOAT && self._nk(ufak) != NK_LIT_INT) { return 0; }
+      else if (self._nk(ufak) == NK_LIT_INT) {
+        // Ein Ganzzahlliteral traegt keinen Textbereich -- bis #4096 stand hier ein
+        // leerer Faktor, und `.lyu`-Verbraucher rechneten still mit 1.
+        var zahl: pchar := IntToStr(self._niv(ufak));
+        self._eStr(zahl, StrLen(zahl));
+      } else {
+        if (self._nk(ufak) != NK_LIT_FLOAT) { return 0; }
         self._eStr(self._nsp(ufak), self._nsl(ufak));
+      }
+      if (art == LYU_DK_UTYPE_GRENZE) {   // #4096
+        var rng: int64 := self._nc(n, 2);
+        if (rng < 0 || self._nc(rng, 0) < 0 || self._nc(rng, 1) < 0) { return 0; }
+        self._e8(self._niv(n) & 6);
+        self._e64le(self._niv(self._nc(rng, 0)));
+        self._e64le(self._niv(self._nc(rng, 1)));
       }
     } else if (art == LYU_DK_FN) {
       if (self._eSignatur(n) == 0) { return 0; }
@@ -2046,10 +2165,38 @@ pub type LyuWriter = class {
       else { self._e16le(0); }
     } else if (art == LYU_DK_STRUCT) {
       if (self._layoutTyp(self._nsp(n), self._nsl(n)) == 0) { return 0; }
-      if (peek64(self.dkBox + 8) != 0) { return 0; }   // Struct mit Typwort: nicht diese Art
-      self._e32le(peek64(self.dkBox));
-      self._e8(0);
+      // #4101: ein privates Struct (Feldtyp) bleibt privat (Bit0) und wird nicht
+      // verglichen -- das Layout des Benutzers deckt es ab.
+      // #4102: Bit1 = flat/packed.
+      var sfl: int64 := (self._niv(n) & 1) * 2;
+      // #4102: Bit2 = hinter den Feldern stehen die Methoden (Name, Flags, Signatur).
+      var nsm: int64 := 0;
+      var sm: int64 := -1;
+      if (self._nk(n) == NK_TYPE_DECL) { sm := self._nc(n, 1); }
+      while (sm >= 0) { if (self._nk(sm) == NK_FUNC_DECL) { nsm := nsm + 1; } sm := self._nnx(sm); }
+      if (nsm > 0) { sfl := sfl | 4; }
+      // Bit3 = Felder hinter einem Typwort (x86: Struct mit Methoden).
+      if (peek64(self.dkBox + 8) != 0) {
+        if (nsm == 0) { return 0; }
+        sfl := sfl | 8;
+      }
+      if (self._npub(n) == 0) { self._e32le(0xFFFFFFFF); self._e8(sfl | 1); }
+      else { self._e32le(peek64(self.dkBox)); self._e8(sfl); }
       if (self._eFelder(n) == 0) { return 0; }
+      if (nsm > 0) {
+        self._e16le(nsm);
+        sm := self._nc(n, 1);
+        while (sm >= 0) {
+          if (self._nk(sm) == NK_FUNC_DECL) {
+            var smt: int64 := self._nc(sm, 3);
+            if (smt >= 0) { if (self._nk(smt) == NK_TYPE_PARAM) { return 0; } }   // generische Methode
+            self._eStr(self._nsp(sm), self._nsl(sm));
+            self._e8(self._niv(sm) & 0x7F);
+            if (self._eSignatur(sm) == 0) { return 0; }
+          }
+          sm := self._nnx(sm);
+        }
+      }
     } else if (art == LYU_DK_KLASSE) {
       var basis: int64 := self._nc(n, 2);
       if (basis >= 0) { self._eName(basis); } else { self._eStr(""c, 0); }
@@ -2061,6 +2208,9 @@ pub type LyuWriter = class {
       while (ifc >= 0) { self._eStr(self._nsp(ifc), self._nsl(ifc)); ifc := self._nnx(ifc); }
       if (self._layoutTyp(self._nsp(n), self._nsl(n)) == 0) { return 0; }
       // #4041: private Klasse -- Groesse 0xFFFFFFFF, der Leser prueft ihr Layout nicht.
+      // #4101: die private Basis einer pub-Klasse braucht ihre Felder (J erbt sie).
+      var verdeckt: int64 := 0;
+      if (self._npub(n) == 0 && self._istPubBasis(n) == 0) { verdeckt := 1; }
       if (self._npub(n) == 0) { self._e32le(0xFFFFFFFF); }
       else { self._e32le(peek64(self.dkBox)); }
       var kf: int64 := 0;
@@ -2074,7 +2224,7 @@ pub type LyuWriter = class {
       if (npr > 0) { kf := kf | 4; }
       self._e8(kf);
       // Private Klasse: keine Felder (nie erreicht, ihre Typen waeren unbekannt).
-      if (self._npub(n) == 0) { self._e16le(0); }
+      if (verdeckt != 0) { self._e16le(0); }
       else if (self._eFelder(n) == 0) { return 0; }
       var nm: int64 := 0;
       var m: int64 := self._nc(n, 1);
@@ -2123,7 +2273,8 @@ pub type LyuWriter = class {
       var inm: int64 := 0;
       var im: int64 := self._nc(n, 1);
       while (im >= 0) { if (self._nk(im) == NK_FUNC_DECL) { inm := inm + 1; } im := self._nnx(im); }
-      self._e16le(inm);
+      // #4101: Bit 15 der Methodenzahl = privates Interface.
+      if (self._npub(n) == 0) { self._e16le(inm | 0x8000); } else { self._e16le(inm); }
       im := self._nc(n, 1);
       while (im >= 0) {
         if (self._nk(im) == NK_FUNC_DECL) {
@@ -2201,6 +2352,29 @@ pub type LyuWriter = class {
       self._p32le(vLenPos, self.len - vStart);
       n := n + 1;
       vi := vi + 1;
+    }
+    // #4105: Vermerk je num-Funktion (Art 19), Satz wie in num_pruefung.
+    var ni: int64 := 0;
+    while (ni < numSatzN) {
+      var sp: int64 := peek64(numSatzTab + ni * 16);
+      var sl: int64 := peek64(numSatzTab + ni * 16 + 8);
+      self._e8(LYU_DK_NUM);
+      self._e32le(sl);
+      var sj: int64 := 0;
+      while (sj < sl) { self._e8(peek8(sp + sj)); sj := sj + 1; }
+      n := n + 1;
+      ni := ni + 1;
+    }
+    var di: int64 := 0;   // #3701: Art 21
+    while (di < decTextN) {
+      var ds: int64 := peek64(decTextTab + di * 16);
+      var dl: int64 := peek64(decTextTab + di * 16 + 8);
+      self._e8(LYU_DK_DEC);
+      self._e32le(dl);
+      var dj: int64 := 0;
+      while (dj < dl) { self._e8(peek8(ds + dj)); dj := dj + 1; }
+      n := n + 1;
+      di := di + 1;
     }
     // #2783: der erzeugende Compilerstand, als letzter Eintrag. Haengt wie
     // Art 9 an KEINEM AST-Knoten, deshalb hier und nicht in der Schleife.

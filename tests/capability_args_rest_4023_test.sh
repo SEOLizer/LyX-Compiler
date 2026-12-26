@@ -84,7 +84,8 @@ v6prog a_m "$C(host: \"::ffff:127.0.0.1\":$P4)" $P4 0 $((0xffff0000 + (127<<32) 
 v6prog a_v4 "$C(host: \"127.0.0.1\":$P6)" $P6 0 $L1 && expect "IPv4-Regel oeffnet IPv6 nicht" 13 "$TMP/a_v4"
 v6prog a_sctp "$C(port: $P6)" $P6 0 $L1 132 && expect "SCTP bei eingeschraenktem connect verweigert" 13 "$TMP/a_sctp"
 printf '@capabilities([%s(host: "fe80::1%%eth0":80), system.exit])\nfn main(): int64 { return 0; }\n' $C > "$TMP/zo.lyx"
-comp zo && meldet "IPv6 mit Zone wird gemeldet" zo "NICHT durchgesetzt"
+"$LYXC" --std-path="$ROOT" "$TMP/zo.lyx" -o "$TMP/zo" >"$TMP/zo.log" 2>&1
+[ ! -f "$TMP/zo" ] && meldet "IPv6 mit Zone wird abgewiesen (#4116)" zo "nicht durchsetzbar" || nok "IPv6 mit Zone angenommen"
 
 # --- 2. port:/host: an udp.connect ---------------------------------------
 # Exit: 0 Echo zurueck, sonst errno.

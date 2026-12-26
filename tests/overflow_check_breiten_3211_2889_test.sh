@@ -62,7 +62,12 @@ done
 bricht u8_sub_ueber   "" "var a: u8 := 0; var b: u8 := a - 1; PrintLn(b as int64);"
 bricht i8_sub_ueber   "" "var a: i8 := -128; var b: i8 := a - 1; PrintLn(b as int64);"
 bricht u8_rueckgabe   "fn f(a: u8): u8 { return a + 1; }" "var x: int64 := f(255) as int64; PrintLn(x);"
-gut    u8_kuerzen_ist_kein_ueberlauf "" "var w: int64 := 300; var b: u8 := w; PrintLn(b as int64);" 44
+# #4088: die implizite Verengung, vor der #3405 warnt, bricht ab; `as` schneidet ab.
+bricht u8_implizite_verengung "" "var w: int64 := 300; var b: u8 := w; PrintLn(b as int64);"
+gut    u8_as_ist_kein_ueberlauf "" "var w: int64 := 300; var b: u8 := w as u8; PrintLn(b as int64);" 44
+bricht int8_minus_min    "" "var a: i8 := -128; var b: i8 := 0; b := -a; PrintLn(b as int64);"
+bricht int64_minus_min   "" "var a: int64 := 0x8000000000000000; PrintLn(-a);"
+gut    minus_literal_min "" "var a: int64 := -9223372036854775808; PrintLn(a);" -9223372036854775808
 
 # --- andere Speicherorte ------------------------------------------------
 bricht u64_compound   "" "var a: uint64 := 0xFFFFFFFFFFFFFFFF; a += 1; PrintLn(a);"

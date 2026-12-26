@@ -2,7 +2,7 @@
 # tests/num_mehrere_units_3660_test.sh — #3660: num in importierten Units. Je Unit
 # eigenes Profil (gleiche Knotennummern in allen), alle 2001 Eingaben gegen die
 # Referenz, alle -O-Stufen, arm64/riscv unter qemu, CLI-Profilwechsel ohne alte
-# Ergebnisse, .lyu mit num wird abgewiesen.
+# Ergebnisse. Vorkompilierte num-Units: num_lyu_4105_test.sh.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -95,12 +95,6 @@ bau main.lyx b "${P53[@]}" --numeric-report
 einheit ue dE '@numeric(mode: precision, bits: 24);'
 printf '%s\n' 'import ue;' 'fn main(): int64 { return 0; }' > "$TMP/e.lyx"
 bau e.lyx b; grep -q NUM003 "$TMP/log" && grep -q 'Unit ue' "$TMP/log" && ok "NUM003 nennt die Unit" || no "NUM003 Unit" "$(fehlt)"
-
-# .lyu: keine vorkompilierte Unit mit num (ihr Profil waere eingefroren).
-rm -f "$TMP"/*.lyu
-bau ua.lyx ua.lyu --compile-unit; grep -q NUM005 "$TMP/log" && [ ! -e "$TMP/ua.lyu" ] && ok ".lyu einer num-Unit abgewiesen" || no ".lyu" "$(fehlt)"
-printf '%s\n' 'unit uf;' 'import ua;' 'pub fn g(): f64 { return dA(5); }' > "$TMP/uf.lyx"
-bau uf.lyx uf.lyu --compile-unit; grep -q NUM005 "$TMP/log" && [ ! -e "$TMP/uf.lyu" ] && ok ".lyu mit importierter num-Unit abgewiesen" || no ".lyu Verbraucher" "$(fehlt)"
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

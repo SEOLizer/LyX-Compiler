@@ -39,8 +39,6 @@ con CC := 0.1 as f16;
 fn mk(): f64 { return 0.1; }
 fn tupV(): (f32, f16) { var t: (f32, f16) := (d(), d()); return t; }
 fn hv(a: f32[64], b: f32[64]) { var i: int64 := 0; while (i < 64) { var t: f32 := b[i] * b[i]; a[i] := t + 1.0; i += 1; } }
-// Tupelelemente sind fuer sema int64 und tragen die f64-Bits.
-fn zahl(b: int64): f64 { var m: int64 := alloc(8); poke64(m, b); return peekf64(m); }
 // auch die @fp_reassoc-Summe rundet einen f32-Akkumulator in jedem Schritt.
 @fp_reassoc(true)
 fn summe(a: f32[64]): f64 { var s: f32 := 0.0; var i: int64 := 0; while (i < 64) { s := s + a[i]; i += 1; } return s; }
@@ -132,7 +130,7 @@ fn main(): int64 {
   var bx: Box<f32>; bx.v := d(); r("boxFeld"c, bx.v, wf);
   var ra: f32[64]; var ri: int64 := 0; while (ri < 64) { ra[ri] := 16777216.0; if (ri % 2 == 1) { ra[ri] := 1.0; } ri += 1; }
   var rs: f64 := 0.0; ri := 0; while (ri < 64) { rs := (rs + ra[ri]) as f32; ri += 1; } r("reassoc"c, summe(ra), rs);
-  var tx, ty := tupV(); r("tupVar"c, zahl(tx), d() as f32); r("tupVar16"c, zahl(ty), d() as f16);
+  var tx, ty := tupV(); r("tupVar"c, tx as f64, d() as f32); r("tupVar16"c, ty as f64, d() as f16);
   var ha: f32[64]; var hb: f32[64]; var hi: int64 := 0; while (hi < 64) { hb[hi] := 4097.0; hi += 1; }
   hv(ha, hb); r("helfer"c, ha[5], 16785408.0);
   var ff: f64 := d(); r("f64bleibt"c, ff, 0.1);

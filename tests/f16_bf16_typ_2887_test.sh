@@ -158,14 +158,13 @@ nicht() { # marke, erwartete Meldung, Rumpf
 nicht zeigerfeld '(#2813)' 'var p: ^bf16[4] := null;'
 nicht zeigermuster 'f16 erwartet' 'var p: ^f16 := null; p^ := f32_to_f16(1.0);'
 nicht zeigerlocal 'schmalen Skalar' 'var h: f16 := 1.0; var p: ^f16 := @h;'
-# #3859: `T[2][2]` ist eindimensional; a[1][0] indiziert einen Gleitkomma-Skalar (#2131).
+# #4114: `T[2][2]` wird abgewiesen (vorher still `T[2]`, der Zugriff a[1][0] fiel erst als #2131 auf).
 for t in f16 bf16 f32 f64; do
   printf 'fn main(): int64 { var a: %s[2][2]; a[1][0] := 1; return 0; }\n' "$t" > "$TMP/n.lyx"
   for z in x86_64 arm64 riscv; do
     o="--target=$z"; [ "$z" = x86_64 ] && o=
     out=$("$LYXC" "$TMP/n.lyx" --std-path="$ROOT" $o -o "$TMP/n.out" 2>&1); rc=$?
-    if [ "$rc" -ne 0 ] && echo "$out" | grep -qF '(#2131)
-#2131' ; then ok "zweite_dimension.$t.$z"; elif [ "$rc" -ne 0 ] && echo "$out" | grep -q '#2131'; then ok "zweite_dimension.$t.$z"; else no "zweite_dimension.$t.$z (rc=$rc)"; fi
+    if [ "$rc" -ne 0 ] && echo "$out" | grep -q '#4114'; then ok "zweite_dimension.$t.$z"; else no "zweite_dimension.$t.$z (rc=$rc)"; fi
   done
 done
 abgewiesen map 'fn main(): int64 { var m: Map<int64, bf16>; return 0; }'
