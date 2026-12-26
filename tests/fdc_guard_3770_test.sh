@@ -113,6 +113,17 @@ diff_fall u64 1 u64 0 bool 'var x: u32 := 4294967295; x := x + a; return x == b;
 diff_fall u64 0 u64 0 bool 'return a == 0 || b / b == 1;'
 diff_fall u64 1 u64 0 bool 'return b != 0 && a / b > 0;'
 
+# Vergleiche im if (die Form der Schutzbedingungen) und lokales con
+diff_fall u32 0 u32 1 bool 'if (a - b < 100) { return true; } return false;'
+diff_fall u64 0 u64 1 bool 'if (a - b < 100) { return true; } return false;'
+diff_fall u32 0 u32 1 bool 'var k: u32 := 100; if (a - b < k) { return true; } return false;'
+diff_fall u32 0 u32 1 bool 'con K: u32 := 100; return a - b < K;'
+diff_fall u32 0 u32 1 bool 'con K: u32 := 100; if (a - b < K) { return true; } return false;'
+# `as bool` normalisiert zur Laufzeit; nicht nachgebildet, also abgewiesen
+rumpf 'fn w(a: u64): bool { return a as bool; }'
+modell w 'result == true' 'a:u64:[2 .. 2]'
+pruefe "as bool" UNSUPPORTED - "Cast auf diesen Typ"
+
 # ── Division ohne Ergebnis ist eine Verletzung ──────────────────────────────
 rumpf 'fn d(a: u32, b: u32): bool { return a / b <= a; }'
 modell d 'result == true' 'a:u32:[0 .. 3]' 'b:u32:[0 .. 3]'

@@ -196,6 +196,11 @@ resource platz state used capacity capacity take 0 put 1 accept result
 FDC
 pruefe "Merker bei Ablehnung gesetzt" UNPROVEN - "Ablehnung ohne Aenderung" fdc_resource_platz
 
+# ── int64-Ueberlauf im Pruefer (4 * n = 2^64) ist nie ein FAIL ──────────────
+printf 'var used: u64 := 0;\nfn gross(capacity: u64, n: u64): bool {\n  if (used > capacity) { return false; }\n  if (n > used / 4) { return false; }\n  if (used - 4 * n >= capacity) { return false; }\n  used := used - 4 * n;\n  used := used + 1;\n  return true;\n}\nfn main(): int64 { return 0; }\n' > g.lyx
+printf 'model m version 1\nsymbol g.gross\ninput capacity: u64 [8 .. 8]\ninput n: u64 [0 .. 4611686018427387904]\nglobal used: u64 [0 .. 8]\nresource opstack state used capacity capacity take 4 * n put 1 accept result\n' > m.fdc
+pruefe "Ueberlauf im Pruefer" PASS STATIC_PROOF ""
+
 # ── Fehler der Beschreibung ────────────────────────────────────────────────
 rumpf "$GUT"
 fehler() {
