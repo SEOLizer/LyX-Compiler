@@ -255,6 +255,9 @@ Danach verhält sich das Programm so, als stünden die Namen einzeln da.
 
 - Nur diese zwei Namen sind Gruppen. Es gibt keine Präfixregel.
 - Eine Gruppe nimmt keine Argumente und kein `@fastpath` (`CDC005`).
+- Ein Mitglied mit Argumenten neben seiner Gruppe ist ein Fehler (`CDC005`).
+- `@cap` nimmt keine Gruppe (`CDC005`).
+- Audit und `--effects` nennen die Gruppe mit Version, zum Beispiel `network@1`.
 - Neue Mitglieder bekommen eine neue Gruppenversion.
 
 #### Hardware
