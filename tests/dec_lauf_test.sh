@@ -140,5 +140,63 @@ for prof in 'mode: precision, bits: 24' 'mode: adaptive, bits: 24, max_bits: 53'
   else no "DEC007 $prof" "$(grep -E 'error|DEC|NUM' "$TMP/bau.log" | head -3)"; fi
 done
 
+# Weite Grenzen am Erzeugnis: int64 bis +-2^53 (mehr weist NUM002 ab)/uint32, Schwellen jenseits von 32 und 63 Bit,
+# Konstante ab 2^63 in der Funktion (steht als umgebrochenes int64 im Knoten).
+cat > "$TMP/w.lyx" <<'LYX'
+import std.io;
+type Weit = int64 range -9007199254740992..9007199254740992;
+@accuracy(abs: 0.000001, rel: 1.0)
+@numeric(mode: precision, bits: 53)
+fn gleich(x: Weit): f64 { var y: num := x as num; return y as f64; }
+@accuracy(abs: 0.000001, rel: 1.0)
+@numeric(mode: precision, bits: 53)
+fn minus(x: Weit): f64 { var y: num := x as num; var n: num := -y; return n as f64; }
+@accuracy(abs: 0.000001, rel: 1.0)
+@numeric(mode: precision, bits: 53)
+fn breit(x: uint32): f64 { var y: num := x as num; return (y / 10) as f64; }
+type Eins = int64 range -1..1;
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: precision, bits: 53)
+fn winzig(r: Eins): f64 { var y: num := r as num; return (y / 10000000000000000000) as f64; }
+fn a(x: Weit) {
+  @decision(exact) if (gleich(x) >= 2147483648) { PrintStr("1"c); } else { PrintStr("0"c); }
+  @decision(exact) if (gleich(x) >= 5000000000) { PrintStr("1"c); } else { PrintStr("0"c); }
+  @decision(exact) if (gleich(x) >= -5000000000) { PrintStr("1"c); } else { PrintStr("0"c); }
+  @decision(exact) if (gleich(x) >= 9007199254740992) { PrintStr("1"c); } else { PrintStr("0"c); }
+  @decision(exact) if (gleich(x) >= 9223372036854775808) { PrintStr("1"c); } else { PrintStr("0"c); }
+  @decision(exact) if (minus(x) >= 9223372036854775808) { PrintStr("1"c); } else { PrintStr("0"c); }
+  PrintStr(" "c);
+}
+fn u(v: uint32) { @decision(exact) if (breit(v) > 300000000.0) { PrintStr("1"c); } else { PrintStr("0"c); } }
+fn w(r: Eins) { @decision(exact) if (winzig(r) > 0) { PrintStr("1"c); } else { PrintStr("0"c); } }
+fn main(): int64 {
+  a(-9007199254740992); a(-5000000001); a(-5000000000); a(2147483647); a(2147483648); a(5000000000); a(9007199254740992);
+  var k: uint32 := 3000000000; u(k); k := 3000000001; u(k); k := 4294967295; u(k);
+  w(-1); w(0); w(1);
+  return 0;
+}
+LYX
+SOLL="000000 000000 001000 001000 101000 111000 111100 011001"
+for o in -O0 ""; do
+  if bau "$TMP/w.lyx" "$TMP/w" $o && [ "$("$TMP/w")" = "$SOLL" ]; then ok "weite Grenzen $o"
+  else no "weite Grenzen $o" "$(grep -E 'error|DEC|NUM' "$TMP/bau.log" | head -3) $("$TMP/w" 2>&1)"; fi
+done
+
+# Linter: die Stelle zaehlt als Verwendung; Warnungen im Zweig bleiben.
+cat > "$TMP/l.lyx" <<'LYX'
+import std.io;
+type Raw = int64 range -1000..1000;
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: precision, bits: 53)
+fn degrees(raw: Raw): f64 { var x: num := raw as num; return (x / 10) as f64; }
+fn main(): int64 {
+  var raw: Raw := 203;
+  @decision(exact) if (degrees(raw) >= 20.3) { var unbenutzt: int64 := 1; }
+  return 0;
+}
+LYX
+if bau "$TMP/l.lyx" "$TMP/l" --lint && grep -q "W001 unused variable 'unbenutzt'" "$TMP/bau.log" && ! grep -E "W00[12].*(raw|degrees)" "$TMP/bau.log"; then ok "Linter kennt die Stelle"
+else no "Linter" "$(grep -E 'W0|error' "$TMP/bau.log" | head -5)"; fi
+
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
