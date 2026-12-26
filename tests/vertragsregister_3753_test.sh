@@ -76,5 +76,17 @@ for n in forbid no_heap local_only safety_guard; do
   lauf "$(prog fn "@$n")"; [ $? != 0 ] && ok || no "@$n" "nicht durchgesetzt, also abweisen"
 done
 
+# Typregeln (min/max) aus dem Register: Rand gilt, eins darueber/darunter nicht.
+# Die Zahlen stehen hier unabhaengig vom Register.
+bereich() { # name deklaration min max
+  for v in "$3" "$4"; do lauf "@$1($v) $2"$'\n'"$MAIN"; if grep -qE 'must be|muss|expected' "$TMP/log"; then no "$1 $v gueltig" "$(grep -m1 error "$TMP/log")"; else ok; fi; done
+  for v in $(($3 - 1)) $(($4 + 1)); do [ "$v" -lt 0 ] && continue
+    lauf "@$1($v) $2"$'\n'"$MAIN"; if [ $? != 0 ] && grep -qiE 'must be|muss|expected' "$TMP/log"; then ok; else no "$1 $v ungueltig" "rc=0"; fi; done
+}
+bereich energy 'fn f(): int64 { return 1; }' 1 5
+bereich stack_limit 'fn f(): int64 { return 1; }' 1 16777215
+bereich wcet 'fn f(): int64 { return 1; }' 1 16777215
+bereich align 'var g: int64[4];' 1 4096
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
