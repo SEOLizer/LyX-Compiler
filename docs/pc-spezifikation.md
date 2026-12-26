@@ -117,7 +117,7 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | Code | Bedeutung | Zusatzangabe | ab |
 |---|---|---|---|
 | `LYX-PERF-001` | ungültiger oder auf diesem Ziel nicht unterstützter Vertrag | Schlüssel, Typ, Fundstelle | #3730 |
-| `LYX-PERF-002` | nachgewiesene Überschreitung | Pfad oder exakter Bereich, Differenz | #3736 |
+| `LYX-PERF-002` | Grenze nicht eingehalten: exakter Wert (`FAIL`) oder obere Schranke (`UNPROVEN`) liegt darüber | Pfad oder exakter Bereich, Differenz | #3732 |
 | `LYX-PERF-003` | unbekannter Ressourceneffekt | erste offene Aufrufkante | #3731 |
 | `LYX-PERF-004` | Zeitschranke fehlt oder ist zu grob | fehlendes Modell oder Obergrenze | #3730 |
 | `LYX-PERF-005` | keine passende Variante im Suchbudget | geprüfte und ausgelassene Pläne | #3739 |

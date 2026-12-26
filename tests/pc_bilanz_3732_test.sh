@@ -100,12 +100,15 @@ offen FFI           "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.
 $C fn f(x: int64): int64 { return getpid() as int64; }
 $M"
 offen geschachtelt  "fn main(): int64 { $C fn f(x: int64): int64 { return x; } return f(1) * 0; }"
-# Unit ohne Quelltext: auf x86 gar nicht aufrufbar, also erst recht kein PASS
+# Unit ohne Quelltext, mit Objektcode: aufrufbar, aber nie PASS
 printf 'unit hid;\npub fn h(x: int64): int64 { return x; }\n' > hid.lyx
-"$LYXC" --std-path="$ROOT" --compile-unit hid.lyx -o hid.lyu > log 2>&1; mv hid.lyx hid.weg
+"$LYXC" --std-path="$ROOT" --compile-unit --with-objcode hid.lyx -o hid.lyu > log 2>&1; mv hid.lyx hid.weg
 fehler "lyu ohne Quelle" "import hid;
 $C fn f(x: int64): int64 { return h(x); }
-$M" "error"
+$M" "unbekanntes Ziel 'h'"
+offen mehrfassung "@cpu(baseline, avx2)
+$C fn f(x: int64): int64 { return x; }
+$M"
 
 # ── max_heap: 0 (#3733) ───────────────────────────────────────────────────
 hp() { echo "${2:-}"$'\n'"@performance(max_heap: 0) fn f(x: int64): int64 { $1 }"$'\n'"$M"; }
@@ -149,6 +152,25 @@ LO=$(wert "$(cs $BIG ', scope: "local"')" .f/max_code_size)
 gut "local mit FFI" "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.6\";
 @performance(max_code_size: $BIG, scope: \"local\") fn f(x: int64): int64 { return getpid() as int64; }
 $M"
+
+# Heap-Stelle ohne Eintrag des Codegens: der Systemaufruf im Helfer zaehlt
+fehler "mmap im Helfer" "$(hp 'var s: pchar := StrSub("abc"c, 0, 1); return 0;' 'import std.io;')" "__lyx_h_bumpalloc"
+
+# ── Methode, Generik, importierte Unit: Wert besteht, Wert-1 scheitert ────
+beide() { # name, vorlage mit GRENZE, id-Endung
+  local w; w=$(wert "${2//GRENZE/$BIG}" "$3")
+  [ "$w" -gt 0 ] 2>/dev/null || { no "$1" "Wert $w: $(grep -m2 -E 'PERF|error' log)"; return; }
+  gut "$1 genau" "${2//GRENZE/$w}"
+  fehler "$1 -1" "${2//GRENZE/$((w-1))}" "LYX-PERF-002"
+}
+beide Methode 'type K = class { a: int64; @performance(max_stack: GRENZE) fn m(v: int64): int64 { var b: int64[8]; b[0] := v; return b[0] + self.a; } };
+fn main(): int64 { var k: K := new K(); return k.m(0); }' K.m/max_stack
+beide Generik 'type P = struct { a: int64; b: int64; c: int64; d: int64; };
+@performance(max_code_size: GRENZE) fn id<T>(x: T): T { var y: T := x; return y; }
+fn main(): int64 { var p: P; p.a := 1; var q: P := id<P>(p); return id<int64>(0) + q.a - 1; }' id/max_code_size
+printf 'unit iu;\n@performance(max_stack: 8) pub fn h(x: int64): int64 { return x; }\n' > iu.lyx
+fehler "importierte Unit" 'import iu;
+fn main(): int64 { return h(0); }' "iu.lyx:2: LYX-PERF-002: h: max_stack 8"
 
 # ── nur das statische Programm wird geprueft ──────────────────────────────
 printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
