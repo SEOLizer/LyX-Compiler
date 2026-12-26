@@ -76,6 +76,13 @@ UDP = """  var fd: int64 := sys_socket(2, 2, 0);
   var ad: int64 := alloc(16); poke64(ad, 0); poke64(ad + 8, 0);
   poke16(ad, 2); poke8(ad + 2, 0); poke8(ad + 3, 9); poke8(ad + 4, 127); poke8(ad + 7, 1);
 """
+UNX = """  var fd: int64 := sys_socket(1, 2, 0);
+  var ad: int64 := alloc(110); poke16(ad, 1); memcpy(ad + 2, "M1"c as int64, 9);
+"""
+IOV = """  var iov: int64 := alloc(16); poke64(iov, "M1"c as int64); poke64(iov + 8, 8);
+"""
+HDR = """  var hdr: int64 := alloc(64); poke64(hdr, ad); poke32(hdr + 8, 16); poke64(hdr + 16, iov); poke64(hdr + 24, 1); poke64(hdr + 32, 0); poke64(hdr + 40, 0);
+"""
 # (Titel, Imports, Rumpf, Parameterliste in Reihenfolge der Marken M1, M2, ...)
 SENKEN = [
     ("PrintStr", "", 'PrintStr("M1"c);', ["s"]),
@@ -121,8 +128,34 @@ SENKEN = [
     ("std.log log_section_enter", "import std.log;\n", 'log_section_enter("M1"c);', ["name"]),
     ("std.log log_app_start", "import std.log;\n", 'log_app_start("M1"c);', ["name"]),
     ("std.log log_set_file + log_info", "import std.log;\n", 'log_set_file("M1"c); log_info("M2"c);', ["path", "msg"]),
+    # Die frueher unbelegten sendenden Builtins (#3663).
+    ("PrintBool", "", 'PrintBool(true);', ["b=true"]),
+    ("EPrintBool", "", 'EPrintBool(true);', ["b=true"]),
+    ("EPrintInt", "", 'EPrintInt(424242);', ["n=424242"]),
+    ("EPrintFloat", "", 'EPrintFloat(424242.0);', ["x=424242"]),
+    ("PrintFloat", "", 'PrintFloat(424242.0);', ["x=424242"]),
+    ("PrintF64", "", 'PrintF64(424242.0, 2);', ["x=424242"]),
+    ("PrintChar", "", 'PrintChar(81);', ["c=Q"]),
+    ("trace", "", 'trace();', ["Text=TRACE"]),
+    ("trace_int", "", 'trace_int(424242);', ["n=424242"]),
+    ("sys_bind", "", UNX + 'sys_bind(fd, ad, 11);', ["addr (sun_path)"]),
+    ("sys_connect", "", UNX + 'sys_connect(fd, ad, 11);', ["addr (sun_path)"]),
+    ("sys_pwrite64", "", 'var fd: int64 := open("f"c, 66, 420); sys_pwrite64(fd, "M1"c, 8, 0);', ["buf"]),
+    ("sys_writev", "", IOV + 'sys_writev(1, iov, 1);', ["iov"]),
+    ("sys_sendmsg", "", UDP + IOV + HDR + 'sys_sendmsg(fd, hdr, 0);', ["iov"]),
+    ("sys_sendmmsg", "", UDP + IOV + HDR + 'sys_sendmmsg(fd, hdr, 1, 0);', ["iov"]),
+    ("sys_mkdir", "", 'sys_mkdir("M1"c, 493);', ["path"]),
+    ("sys_rename", "", 'sys_rename("M1"c, "M2"c);', ["alt", "neu"]),
+    ("sys_mount", "", 'sys_mount("M1"c, "M2"c, "M3"c, 0, 0);', ["source", "target", "fstype"]),
+    ("sys_setxattr", "", 'sys_setxattr("M1"c, "user.ZZMARKE2"c, "M3"c, 8, 0);', ["path", "name", "value"]),
+    ("sys_setsockopt", "", UDP + 'sys_setsockopt(fd, 1, 25, "M1"c, 8);', ["optval"]),
+    ("sys_msgsnd", "", 'var id: int64 := sys_msgget(0, 950); var p: int64 := alloc(64); poke64(p, 1); memcpy(p + 8, "M1"c as int64, 8); sys_msgsnd(id, p, 8, 0); sys_msgctl(id, 0, 0);', ["msgp"]),
+    ("sys_mq_timedsend", "", 'var q: int64 := sys_mq_open("lyxsonde"c, 65, 384, 0); sys_mq_timedsend(q, "M1"c, 8, 0, 0); sys_mq_unlink("lyxsonde"c);', ["msg"]),
+    ("sys_ptrace", "", 'sys_ptrace(5, 1, 424243, 424242);', ["data=0x67932"]),
+    ("sys_sendfile", "", 'var a: int64 := open("f"c, 0, 0); sys_sendfile(1, a, 0, 8);', ["Inhalt der Quelldatei"]),
+    ("sys_io_uring_enter", "", 'sys_io_uring_enter(424242, 1, 0, 0, 0, 0);', ["fd=424242"]),
 ]
-SPUR = "write,writev,pwrite64,sendto,sendmsg,open,openat,creat,mkdir,rmdir,unlink,rename,symlink,chmod,stat,lstat,newfstatat,readlink,execve"
+SPUR = "write,writev,pwrite64,sendto,sendmsg,open,openat,creat,mkdir,rmdir,unlink,rename,symlink,chmod,stat,lstat,newfstatat,readlink,execve,bind,connect,sendmmsg,sendfile,msgsnd,mq_timedsend,mount,ptrace,setsockopt,setxattr,io_uring_enter"
 
 
 def messeSenke(fall):
@@ -134,29 +167,39 @@ def messeSenke(fall):
     rc, z = uebersetze(d, "import std.alloc;\n%sfn main(): int64 {\n  %s\n  return 0;\n}\n" % (imp, rumpf))
     if rc:
         return titel, params, None, z
-    subprocess.run(["strace", "-f", "-v", "-s", "300", "-o", os.path.join(d, "spur"), "-e", "trace=" + SPUR, os.path.join(d, "p")],
-                   cwd=d, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    # sendfile kopiert im Kernel: die Marke steht in keiner Spur, nur in der Ausgabe.
+    open(os.path.join(d, "f"), "w").write("ZZMARKE1")
+    lauf = subprocess.run(["strace", "-f", "-v", "-s", "300", "-o", os.path.join(d, "spur"), "-e", "trace=" + SPUR, os.path.join(d, "p")],
+                          cwd=d, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     spur = open(os.path.join(d, "spur"), errors="replace").read().splitlines()[1:]  # erste Zeile: execve der Sonde
     erg = []
     for i, name in enumerate(params, 1):
-        marke = "424242" if name == "n=424242" else "ZZMARKE%d" % i
+        marke = name.split("=")[1] if "=" in name else "ZZMARKE%d" % i
         orte = []
         for zeile in spur:
             m = re.match(r"\d+\s+(\w+)\((.*)$", zeile)
             if not m or marke not in m.group(2):
                 continue
             call, args = m.group(1), m.group(2)
+            if marke == "Q" and '"Q"' not in args:
+                continue
             if call in ("write", "writev", "pwrite64"):
                 fd = args.split(",")[0]
                 orte.append(("uebertragen", "stdout") if fd == "1" else ("uebertragen", "stderr") if fd == "2" else ("gespeichert", "Dateiinhalt"))
-            elif call in ("sendto", "sendmsg"):
+            elif call in ("sendto", "sendmsg", "sendmmsg", "bind", "connect", "setsockopt"):
                 orte.append(("uebertragen", "Netz"))
+            elif call in ("msgsnd", "mq_timedsend"):
+                orte.append(("uebertragen", "anderes Programm"))
+            elif call == "setxattr":
+                orte.append(("gespeichert", "Dateiattribut"))
             elif call == "execve":
                 orte.append(("uebertragen", "anderes Programm"))
             elif call in ("mkdir", "rename", "symlink", "creat") or "O_CREAT" in args:
                 orte.append(("gespeichert", "Dateiname (%s)" % call))
             else:
-                orte.append(("an Kernel", "Pfad in %s" % call))
+                orte.append(("an Kernel", "Argument in %s" % call if call.startswith(("io_uring", "ptrace")) else "Pfad in %s" % call))
+        if titel == "sys_sendfile" and marke.encode() in lauf.stdout:
+            orte.append(("uebertragen", "stdout"))
         erg.append(sorted(set(orte)))
     shutil.rmtree(d)
     return titel, params, erg, ""

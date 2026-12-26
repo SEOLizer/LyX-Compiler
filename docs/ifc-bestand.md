@@ -121,15 +121,44 @@ Je Zeile wurde ein Markerwert übergeben und in der `strace`-Spur gesucht.
 | `std.log log_app_start` | name | uebertragen | stdout |
 | `std.log log_set_file + log_info` | path | gespeichert | Dateiname (open) |
 | `std.log log_set_file + log_info` | msg | gespeichert | Dateiinhalt |
+| `PrintBool` | b=true | uebertragen | stdout |
+| `EPrintBool` | b=true | uebertragen | stderr |
+| `EPrintInt` | n=424242 | uebertragen | stderr |
+| `EPrintFloat` | x=424242 | uebertragen | stderr |
+| `PrintFloat` | x=424242 | uebertragen | stdout |
+| `PrintF64` | x=424242 | uebertragen | stdout |
+| `PrintChar` | c=Q | uebertragen | stdout |
+| `trace` | Text=TRACE | uebertragen | stderr |
+| `trace_int` | n=424242 | uebertragen | stderr |
+| `sys_bind` | addr (sun_path) | uebertragen | Netz |
+| `sys_connect` | addr (sun_path) | uebertragen | Netz |
+| `sys_pwrite64` | buf | gespeichert | Dateiinhalt |
+| `sys_writev` | iov | uebertragen | stdout |
+| `sys_sendmsg` | iov | uebertragen | Netz |
+| `sys_sendmmsg` | iov | uebertragen | Netz |
+| `sys_mkdir` | path | gespeichert | Dateiname (mkdir) |
+| `sys_rename` | alt | gespeichert | Dateiname (rename) |
+| `sys_rename` | neu | gespeichert | Dateiname (rename) |
+| `sys_mount` | source | an Kernel | Pfad in mount |
+| `sys_mount` | target | an Kernel | Pfad in mount |
+| `sys_mount` | fstype | an Kernel | Pfad in mount |
+| `sys_setxattr` | path | gespeichert | Dateiattribut |
+| `sys_setxattr` | name | gespeichert | Dateiattribut |
+| `sys_setxattr` | value | gespeichert | Dateiattribut |
+| `sys_setsockopt` | optval | uebertragen | Netz |
+| `sys_msgsnd` | msgp | uebertragen | anderes Programm |
+| `sys_mq_timedsend` | msg | uebertragen | anderes Programm |
+| `sys_ptrace` | data=0x67932 | an Kernel | Argument in ptrace |
+| `sys_sendfile` | Inhalt der Quelldatei | uebertragen | stdout |
+| `sys_io_uring_enter` | fd=424242 | an Kernel | Argument in io_uring_enter |
 
 ## Abgleich der Senkenliste gegen den Baum
 
-Sendende Builtins laut Baum: 50, davon mit Markersonde: 25.
+Sendende Builtins laut Baum: 50, davon mit Markersonde: 50.
 
-Ohne Markersonde: `EPrintBool` `EPrintFloat` `EPrintInt` `PrintBool` `PrintChar` `PrintF64` `PrintFloat` `sys_bind` `sys_connect` `sys_io_uring_enter` `sys_mkdir` `sys_mount` `sys_mq_timedsend` `sys_msgsnd` `sys_ptrace` `sys_pwrite64` `sys_rename` `sys_sendfile` `sys_sendmmsg` `sys_sendmsg` `sys_setsockopt` `sys_setxattr` `sys_writev` `trace` `trace_int`
-
-Die Builtins ohne Markersonde sind nach ihrem Syscall als Senke zu behandeln.
-Ihr Parameter ist nicht einzeln belegt.
+Die Markersonde belegt je Parameter, wohin der Wert geht. Zwei Grenzen:
+`trace` hat keinen Parameter, und `sys_sendfile` kopiert im Kernel
+(Nachweis an der Ausgabe, nicht an der Spur).
 
 ## Quellen
 
