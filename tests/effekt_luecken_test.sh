@@ -46,6 +46,20 @@ if cmp -s "$TMP/h_system.exit" "$TMP/h_system.memory.heap" && ! cmp -s "$TMP/h_s
   ok "system.memory.heap aendert den Filter nicht"
 else nok "system.memory.heap: Erzeugnis weicht ab oder Gegenprobe greift nicht"; fi
 
+# path: beschraenkt auch das Kuerzen (Landlock TRUNCATE, ABI 3).
+mkdir -p "$TMP/ok" "$TMP/nein"; echo hallo > "$TMP/ok/a"; echo hallo > "$TMP/nein/a"
+bau kuerzen "@capabilities([fs.read, fs.write(path: \"$TMP/ok\")])
+fn main(): int64 {
+  var r: int64 := truncate(\"$TMP/ok/a\"c, 1);
+  var s: int64 := truncate(\"$TMP/nein/a\"c, 1);
+  return 0;
+}"
+"$TMP/kuerzen" 2>/dev/null
+if [ "$(wc -c < "$TMP/ok/a")" -eq 1 ] && [ "$(wc -c < "$TMP/nein/a")" -eq 6 ]; then
+  ok "truncate wirkt nur unter path:"
+elif [ "$(uname -r | cut -d. -f1)" -lt 6 ]; then echo "HINWEIS Kernel ohne Landlock-ABI 3: truncate nicht pruefbar"
+else nok "truncate: ok=$(wc -c < "$TMP/ok/a") nein=$(wc -c < "$TMP/nein/a")"; fi
+
 # Zweites @capabilities an derselben Deklaration: Fehler statt still verworfen.
 for fall in '@capabilities([fs.read])
 @capabilities([system.exit])

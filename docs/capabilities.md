@@ -267,6 +267,12 @@ Ohne Landlock bricht das Programm beim Start ab.
 Der Compiler meldet das.
 Die Messwerte je Capability stehen in [cdc-registry.md](cdc-registry.md).
 
+##### `path:` und Kürzen (Linux x86-64)
+
+`fs.write(path:)` beschränkt auch `truncate`. Das braucht Landlock-ABI 3.
+Auf einem Kernel mit älterem ABI bleibt das Kürzen außerhalb des Pfads möglich;
+das Programm startet trotzdem (`--capability-profile=strict` gibt es noch nicht).
+
 ##### Was davon im LBF-Ziel ankommt (#1755)
 
 `--target=lyxos` schreibt die Capabilities als Bitmaske in die CAPS-TLV des

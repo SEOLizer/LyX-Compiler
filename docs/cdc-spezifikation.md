@@ -121,7 +121,8 @@ Heute bricht nur ein Programm mit `path:` oder Hardwarerecht beim Start ab (#381
 `/usr/include/linux/landlock.h` sagt zu `LANDLOCK_ACCESS_FS_TRUNCATE`:
 „available since the third version of the Landlock ABI“.
 Welche Kernelversion ABI 3 liefert, ist hier nicht geprüft. Auf einem alten Kernel ist nichts gemessen.
-Die heutigen Zugriffsmasken enden bei ABI 1. `strict` muss `TRUNCATE` in die Maske aufnehmen.
+Die Masken führen `TRUNCATE` inzwischen; unter ABI 3 nimmt der Startcode das Bit heraus.
+Die Mindestversion selbst (Abbruch unter ABI 3) gehört zu `strict` und fehlt noch.
 
 ## 7. `grant` und `restrict`
 
