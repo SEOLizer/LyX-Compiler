@@ -2,6 +2,42 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.15B — Sammeländerung Tanz A
+
+**Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
+
+- `@capabilities`, `grant` und `restrict` nehmen keinen Rechnernamen als `host` und kein `pin:` mehr an (#4116).
+  Abhilfe: eine IP-Adresse, ein Netz oder `*` angeben.
+- `@flight_crit` lehnt die Verkettung `pchar + pchar` ab (#4085).
+- `@wcet` lehnt erzeugte Allokationen ab, zum Beispiel `new`, Closures, Map und Set (#4089).
+- `@stack_limit` prüft jetzt auch arm64, riscv64, lyxos, macOS und Windows (#4087).
+- `T[N][M]` ist nicht erlaubt (#4114).
+- Importierte Methoden prüfen `pchar`, `int64` und Einheiten wie lokale (#4095).
+- `new D()` ohne die verlangte Methode passt nicht an ein Interface (#4110).
+- `PdfSave` liefert bei PDF/A mit Verschlüsselung den Fehler -8 (#4094).
+
+**Geändertes Verhalten**
+
+- `@overflow_check(true)` bricht bei unärem Minus und verlustbehafteter Verengung ab (#4088).
+  Der Cast mit `as` schneidet weiter ab.
+- Bereichstypen werden auch auf arm64 und riscv64 geprüft (#4107).
+- Aliasse auf schmale Ganzzahlen und Map-Werte werden gekürzt oder gerundet (#4112).
+- Der direkte Import gewinnt bei gleichnamigen Funktionen (#4090).
+- Dezimalliterale ab 2^63 in `num`-Funktionen haben den geschriebenen Wert (#3692).
+- `dispose` gibt den Block der tatsächlichen Klasse frei (#4101).
+
+**Neu**
+
+- `@decision(exact) if (...)` entscheidet eine Schwelle mit dem exakten Wert einer `num`-Funktion (#3688).
+  Beschreibung: `docs/ebnf.md` und `docs/num-praezision.md`.
+- `num`-Units lassen sich vorkompilieren (#4105).
+- `num`-Funktionen tragen `@integrity` und `@redundant` (#4104).
+- Modul-Arrays und Modul-Structs ohne Region auf arm-cm und xtensa (#4115).
+- `PolyRealRootsTol` in `std.poly` (#4093).
+- Die `.lyu` beschreibt `range`, `wraps`, `saturates` und private Klassen (#4096, #4101).
+
+**Hinweis:** Vorkompilierte Units (`.lyu`) älterer Stände müssen neu erzeugt werden.
+
 ### 1.3.15A — Sammeländerung #4084
 
 **Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
