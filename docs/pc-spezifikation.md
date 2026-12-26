@@ -63,11 +63,14 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 | `evidence: "measured"` | keine | #3742 |
 | `max_cycles` | kein Zeitnachweis | noch keines: braucht ein Maschinenmodell (PC-10, PC-11 im Konzept) |
 
-Stand: `max_stack`, `max_heap: 0`, `max_code_size` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
+Stand: `max_stack`, `max_heap: 0`, `max_code_size`, `max_rodata`, `max_static` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
 Grenzen dieser Prüfung:
 - Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
 - Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
 - Der Stack von Signalbehandlern zählt nicht mit.
+- `max_rodata` und `max_static` zählen die Datenobjekte, auf die der Code verweist, als obere Schranke.
+  `con`, `let` und Literale sind rodata, `var` und Laufzeitzellen static. Objekte unbekannter Herkunft zählen in beiden.
+  Ohne Beleg bleiben Tabellen, deren Anfangswerte erst der Programmstart schreibt.
 - Der Wert von `max_stack` enthält die Rücksprungadresse der Vertragsfunktion (8 Byte).
   Konzept 3.2 rechnet sie dem Aufrufer zu. Der Beleg nennt sie und die Stapelargumente des Aufrufers getrennt.
   Das Beispiel mit 216 Byte ergibt darum 224 Byte.

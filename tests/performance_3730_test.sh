@@ -45,8 +45,6 @@ gate() { # name, argumente, code, issue
   else no "$1" "$(grep -m3 -E 'error' "$TMP/log")"; fi
 }
 gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
-gate rodata        'max_rodata: 1'         "max_rodata noch nicht" '#3735'
-gate static        'max_static: 1'         "max_static noch nicht" '#3735'
 gate target        'target_cycles: 5, evidence: "estimate"' "target_cycles noch nicht" '#3739, #3740'
 gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
 gate prefer        'prefer: ["stack"]'     "prefer noch nicht" '#3739, #3740'
@@ -57,15 +55,15 @@ lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'
 [ $? = 0 ] && ok || no hex_max "$(grep -m2 error "$TMP/log")"
 
 # Methode, geschachtelte Funktion, generische Funktion, importierte Unit
-lauf 'type K = class { x: int64; @performance(max_rodata: 8) fn m(): int64 { return 0; } };
+lauf 'type K = class { x: int64; @performance(target_cycles: 8, evidence: "estimate") fn m(): int64 { return 0; } };
 fn main(): int64 { return 0; }'
-grep -q 'an K.m: max_rodata noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
-lauf 'fn main(): int64 { @performance(max_rodata: 8) fn g(): int64 { return 0; } return g(); }'
-grep -q 'an main.g: max_rodata noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
-lauf '@performance(max_rodata: 8) fn id<T>(x: T): T { return x; }
+grep -q 'an K.m: target_cycles noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
+lauf 'fn main(): int64 { @performance(target_cycles: 8, evidence: "estimate") fn g(): int64 { return 0; } return g(); }'
+grep -q 'an main.g: target_cycles noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
+lauf '@performance(target_cycles: 8, evidence: "estimate") fn id<T>(x: T): T { return x; }
 fn main(): int64 { return id<int64>(0); }'
-grep -q 'an id: max_rodata noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
-printf 'unit u;\n@performance(max_rodata: 0) pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
+grep -q 'an id: target_cycles noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
+printf 'unit u;\n@performance(target_cycles: 0, evidence: "estimate") pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
 lauf 'import u;
 fn main(): int64 { return h(); }' "-I $TMP"
 grep -q 'u.lyx:2: LYX-PERF-001: @performance an h' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 error "$TMP/log")"
