@@ -7,6 +7,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$ROOT/tests/lib/qemu.sh"   # QEMU_ARM64, QEMU_RISCV64 (#2048)
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -76,8 +77,8 @@ bau main.lyx b.lbf "${P53[@]}" --target=lyxos && ok "lyxos baut mit num-Units" |
 # ohne CLI-Profil haben ud und dM keines: das Profil von ua gilt nicht fuer ud.
 bau main.lyx b; grep -q NUM001 "$TMP/log" && ok "Unit-Direktive gilt nur in ihrer Unit (NUM001)" || no "Geltung" "$(fehlt)"
 
-if command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null; then
-  for z in "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+if [ -n "$QEMU_ARM64" ] && [ -n "$QEMU_RISCV64" ]; then
+  for z in "arm64 $QEMU_ARM64" "riscv $QEMU_RISCV64"; do
     set -- $z
     for o in --no-opt -O1 -O2 -O3; do
       if bau main.lyx b "${P53[@]}" --target=$1 $o; then out="$($2 "$TMP/b" "$CSV" 2>&1)"; [[ $out == "$soll53 fx "* ]] && ok "$1 $o" || no "$1 $o" "$out"
