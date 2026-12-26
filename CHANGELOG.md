@@ -2,6 +2,29 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.15A — Sammeländerung #4084
+
+**Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
+
+- Methodenparameter nehmen `pchar` und `int64` nicht mehr wechselweise an (#4068).
+  Abhilfe: den Wert ausdrücklich wandeln, zum Beispiel `name as int64`.
+- Eine `con` mit Einheit lässt sich nicht mehr mit einer Zahl ohne Einheit verrechnen (#4076).
+- `var y :=` aus einem Wert mit Einheit braucht eine Typangabe (#4042).
+- `push` und `append` nehmen nicht mehr dasselbe Array als Ziel und Quelle (#4078).
+- Rechnen mit Werten eines Enums mit Nutzlast ist nicht erlaubt (#4063).
+- `@flight_crit` darf keine adaptive `num`-Funktion rufen (#3661).
+- `ro`-Regionen mit `--emit=obj` oder `--shared` sind auf arm64 und riscv64 nicht erlaubt (#4021).
+
+**Geändertes Verhalten**
+
+- `dispose` ruft ein virtuelles `Destroy` der tatsächlichen Klasse (#4069).
+- `region … base=` legt unter Linux eine virtuelle Adresse an (#4021).
+  Ein `ro`-Programm startet auf arm64 mit 16K- oder 64K-Seiten nicht (#4115).
+
+**Neu**
+
+- `num`: Profile `precision`, `fixed` und `adaptive`, Beschreibung in `docs/num-praezision.md` (#3646).
+
 ### NEU — Properties für Klassen (#4056)
 
 `property Name: Typ read X write Y;` spricht ein Feld oder eine Getter- und
