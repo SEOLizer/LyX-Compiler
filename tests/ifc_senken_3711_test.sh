@@ -111,6 +111,48 @@ type Lokal = pchar;
 fn main(): int64 { var p: Lokal := \"g\"c; var r := HTTPPost(\"h\"c, \"/\"c, p as int64, 1); return 0; }"
 if [ $RC != 0 ] && grep -q "^LYX-FLOW-002" "$TMP/p.log" && grep -q "^  Senke:  HTTPPost, Parameter 2 (Netz)" "$TMP/p.log"; then ok "std.net HTTPPost"; else nok "std.net HTTPPost: $(head -8 "$TMP/p.log")"; fi
 
+# std-Dateifunktionen, und Aufrufe ueber Modulalias bzw. `::`.
+for s in 'import std.fs;|WriteFile("f"c, p, 1);|WriteFile' 'import std.fs;|AppendFile("f"c, p, 1);|AppendFile' \
+         'import std.log as L;|L.log_info(p);|log_info' 'import std.log;|log::log_info(p);|log_info' \
+         'import std.fs as F;|F.WriteFile("f"c, p, 1);|WriteFile'; do
+  IFS='|' read -r imp ruf nm <<<"$s"
+  bau "$imp
+$T
+fn main(): int64 { var p: Geheim := \"g\"c; $ruf return 0; }"
+  if [ $RC != 0 ] && grep -q "^  Senke:  $nm, Parameter . (Log)" "$TMP/p.log"; then ok "std $ruf"; else nok "std $ruf: $(head -5 "$TMP/p.log")"; fi
+done
+bau "import std.net.http as H;
+@local_only
+type Lokal = pchar;
+fn main(): int64 { var p: Lokal := \"g\"c; var r := H.HTTPPost(\"h\"c, \"/\"c, p as int64, 1); return 0; }"
+if [ $RC != 0 ] && grep -q "^LYX-FLOW-002" "$TMP/p.log"; then ok "alias HTTPPost"; else nok "alias HTTPPost: $(head -5 "$TMP/p.log")"; fi
+# eigene Funktion mit dem Namen einer geladenen std-Senke verdeckt sie nicht.
+printf '%s\n' 'unit helfer;' '@confidential' 'pub type H = pchar;' 'pub fn log_info(s: H) { }' > "$TMP/helfer.lyx"
+printf '%s\n' 'import std.log;' 'import helfer;' "$T" 'fn main(): int64 { var p: Geheim := "g"c; log_info(p); return 0; }' > "$TMP/p.lyx"
+timeout 120 "$LYXC" "$TMP/p.lyx" --std-path="$ROOT" -I "$TMP" --flow=explicit -o "$TMP/p" > "$TMP/p.log" 2>&1; RC=$?
+if [ $RC != 0 ]; then ok "schatten std.log"; else nok "schatten std.log: $(head -5 "$TMP/p.log")"; fi
+
+# Waechter: jeder Builtin mit Konsolen-, Datei- oder Netzwirkung in der
+# Effekttabelle meldet bei gekennzeichneten Argumenten etwas (Senke oder
+# LYX-FLOW-004), nie "0 ungeprueft". Ausgenommen: ohne Datenweg nach aussen.
+# Liste gemessen: diese geben kein Argument nach aussen (nur Speicher, Rechnung,
+# Abbruch ohne Argumenttext); das Ergebnis traegt die Kennzeichnung weiter.
+NUR_DATEN="profile_report StrCopy StrFree StrTrim assert crc32cb crc32cx dot_us8 append push StrSplit StrSub IntToStr StrAppend StrAppendStr StrConcat StrFromInt StrNew assertBounds assertNotNull assertNotZero assertTrue bf_cvt clmul clmulh crc32b crc32x divrem128 dot_s8 dot_u8 fpcr_get fpcr_set fpsr_get fpsr_set riscv_hwprobe sha256_sig0 sha256_sig1 sha256_sum0 sha256_sum1 sha512_sig0 sha512_sig1 sha512_sum0 sha512_sum1 xperm8"
+STILL=""; N=0
+for nm in $(grep -E '_efIn\(" .*(EFF_KONSOLE|CAP_FS_|CAP_NETWORK|netz|verb|binde)' "$ROOT/src/security/effekte.lyx" | sed 's/.*_efIn(" \([^"]*\) "c.*/\1/'); do
+  for ar in 6 5 4 3 2 1 0; do
+    args=""; for ((i=0; i<ar; i++)); do args="$args${args:+, }p as int64"; done
+    bau "$T
+fn main(): int64 { var p: Geheim := \"g\"c; $nm($args); return 0; }"
+    if grep -q '^IFC-Profil' "$TMP/p.log"; then
+      N=$((N+1)); [ "$ar" = 0 ] || grep -q '^LYX-FLOW' "$TMP/p.log" || STILL="$STILL $nm"; break
+    fi
+  done
+done
+echo "INFO Waechter: $N Builtins gemessen; ohne Meldung:$STILL"
+STILL="$(for s in $STILL; do case " $NUR_DATEN " in *" $s "*) ;; *) printf ' %s' "$s" ;; esac; done)"
+if [ "$N" -ge 100 ] && [ -z "$STILL" ]; then ok "waechter effekttabelle ($N)"; else nok "waechter effekttabelle ($N):$STILL"; fi
+
 # @flow_sink: verschaerft, ersetzt die Grenzpruefung nicht; Index zaehlt.
 S='@local_only
 type Lokal = pchar;
