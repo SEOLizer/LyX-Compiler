@@ -26,7 +26,7 @@ con EFX_NF_GLOBAL:  int64 := 32;  // Modulvariable
 con EFX_NF_FN:      int64 := 64;  // Funktion mit Rumpf (auch innere)
 
 con EFX_W: int64 := 9;            // Wertemenge: [0] = Anzahl (-1 unbekannt), bis 8 Werte
-con EFX_MAXOFFEN: int64 := 200;   // gemeldete UNPROVEN-Stellen
+con EFX_MAXOFFEN: int64 := 200;   // im --effects-Bericht gedruckte UNPROVEN-Stellen
 
 var efxTab:   int64 := 0;         // {name, len, flags, con-Knoten, con-Unit} = 40 B
 var efxAnz:   int64 := 0;
@@ -39,6 +39,14 @@ var efxE:      int64 := 0;        // Effektmenge
 var efxOrt:    int64 := 0;        // je Bit {Eintrag, Knoten, Name, Laenge}
 var efxOffen:  int64 := 0;        // {Eintrag, Knoten, Grund, Name, Laenge}
 var efxOffenN: int64 := 0;
+var efxOffenC: int64 := 0;
+// #3731: je Funktion (erTab-Eintrag) die direkten Effekte und ihre Aufrufkanten.
+// Grundlage der Bilanzen: dieselbe Einordnung wie fuer die Effektmenge, keine
+// zweite Aufzaehlung.
+var efxDirekt:  int64 := 0;       // int64 je Eintrag
+var efxKanten:  int64 := 0;       // {von, nach} = 16 B
+var efxKantenN: int64 := 0;
+var efxKantenC: int64 := 0;
 
 var efxLokal:   int64 := 0;       // {name, len} der Parameter/Lokalen des Rumpfs
 var efxLokalN:  int64 := 0;
@@ -377,6 +385,8 @@ fn _efxArgEffekt(art: int64, arg: int64): int64 {
 // ── Effekte sammeln ───────────────────────────────────────────────────────
 
 fn _efxNimm(e: int64, n: int64, nm: int64, nl: int64) {
+  var d: int64 := efxDirekt + efxEintrag * 8;
+  poke64(d, peek64(d) | e);
   var neu: int64 := e & (~efxE);
   if (neu == 0) { return; }
   var b: int64 := 0;
@@ -394,7 +404,13 @@ fn _efxNimm(e: int64, n: int64, nm: int64, nl: int64) {
 // Zeiger, 5 Assembler, 6 unbekanntes Ziel, 7 Builtin ohne bestimmten Effekt.
 fn _efxUnbewiesen(grund: int64, n: int64, nm: int64, nl: int64) {
   efxE := efxE | EFF_UNBEKANNT;
-  if (efxOffenN >= EFX_MAXOFFEN) { return; }
+  // #3731: nie verwerfen -- eine fehlende Stelle machte aus UNKNOWN "bekannt".
+  if (efxOffenN >= efxOffenC) {
+    var nb: int64 := alloc(efxOffenC * 2 * 40);
+    memcpy(nb, efxOffen, efxOffenN * 40);
+    efxOffen := nb;
+    efxOffenC := efxOffenC * 2;
+  }
   var o: int64 := efxOffen + efxOffenN * 40;
   poke64(o, efxEintrag); poke64(o + 8, n); poke64(o + 16, grund); poke64(o + 24, nm); poke64(o + 32, nl);
   efxOffenN := efxOffenN + 1;
@@ -414,6 +430,71 @@ fn _efxEigene(nm: int64, nl: int64): int64 {
   return 0;
 }
 
+// ── Aufrufkanten (#3731) ──────────────────────────────────────────────────
+fn _efxKante(nach: int64) {
+  var i: int64 := efxKantenN - 1;
+  while (i >= 0 && peek64(efxKanten + i * 16) == efxEintrag) {
+    if (peek64(efxKanten + i * 16 + 8) == nach) { return; }
+    i := i - 1;
+  }
+  if (efxKantenN >= efxKantenC) {
+    var nb: int64 := alloc(efxKantenC * 2 * 16);
+    memcpy(nb, efxKanten, efxKantenN * 16);
+    efxKanten := nb;
+    efxKantenC := efxKantenC * 2;
+  }
+  poke64(efxKanten + efxKantenN * 16, efxEintrag);
+  poke64(efxKanten + efxKantenN * 16 + 8, nach);
+  efxKantenN := efxKantenN + 1;
+}
+
+// Name (in der Unit des Eintrags) der Funktion oder Methode von Eintrag i.
+fn _efxEintragName(i: int64, len: int64): int64 {
+  var e: int64 := erTab + i * ER_SZ;
+  var fl: int64 := peek64(e + ER_OFF_FLAGS);
+  if ((fl & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) != 0) { poke64(len, 0); return 0; }
+  var u: int64 := peek64(e + ER_OFF_UNIT);
+  var nodes: int64 := erWNodes; var src: int64 := erWSrc;
+  if (u >= 0) { nodes := pcNodes(u); src := pcSrc(u) as int64; }
+  var d: int64 := peek64(e + ER_OFF_DEKL);
+  poke64(len, erNslen(nodes, d));
+  return src + erNsval(nodes, d);
+}
+
+// Kanten zu allen Funktionen/Methoden dieses Namens (Ueberapproximation:
+// die Klasse ist am Baum nicht bekannt). `nurUnit` != -2: nur diese Unit.
+// Rueckgabe: Zahl der Ziele.
+fn _efxKantenName(nm: int64, nl: int64, nurUnit: int64): int64 {
+  var len: int64 := alloc(8);
+  var z: int64 := 0;
+  var i: int64 := 0;
+  while (i < erAnz) {
+    if (nurUnit == 0 - 2 || peek64(erTab + i * ER_SZ + ER_OFF_UNIT) == nurUnit) {
+      var m: int64 := _efxEintragName(i, len);
+      if (peek64(len) == nl && m != 0 && _efxGleich(m, nm, nl) != 0) { _efxKante(i); z := z + 1; }
+    }
+    i := i + 1;
+  }
+  free(len, 8);
+  return z;
+}
+
+// Vorgaben der Felder eines Typs laufen beim Anlegen.
+fn _efxKantenFelder() {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if ((peek64(e + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) != 0) {
+      var u: int64 := peek64(e + ER_OFF_UNIT);
+      var nodes: int64 := erWNodes;
+      if (u >= 0) { nodes := pcNodes(u); }
+      var k: int64 := erNk(nodes, peek64(e + ER_OFF_RUMPF));
+      if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) { _efxKante(i); }
+    }
+    i := i + 1;
+  }
+}
+
 fn _efxRuf(n: int64) {
   var nl: int64 := erNslen(efxNodes, n);
   var iv: int64 := erNival(efxNodes, n) & 255;
@@ -425,10 +506,14 @@ fn _efxRuf(n: int64) {
     else if ((fl & EFX_NF_FELDFN) != 0) { _efxUnbewiesen(2, n, nm, nl); }
     else if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); }
     else if ((fl & (EFX_NF_METHODE | EFX_NF_FN | EFX_NF_TYP)) == 0) { _efxUnbewiesen(6, n, nm, nl); }
+    else if (_efxKantenName(nm, nl, 0 - 2) == 0 && (fl & EFX_NF_TYP) == 0) { _efxUnbewiesen(8, n, nm, nl); }
     return;
   }
   if (_efxIstLokal(nm, nl) != 0 || (fl & EFX_NF_GLOBAL) != 0) { _efxUnbewiesen(2, n, nm, nl); return; }
-  if ((fl & EFX_NF_FN) != 0 && _efxEigene(nm, nl) != 0) { return; }   // Kante in cg_erreichbar
+  if ((fl & EFX_NF_FN) != 0 && _efxEigene(nm, nl) != 0) {
+    _efxKantenName(nm, nl, peek64(erTab + efxEintrag * ER_SZ + ER_OFF_UNIT));
+    return;
+  }
   if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); return; }
   var e: int64 := EffektBuiltin(nm, nl);
   if (e != EFF_KEIN_EINTRAG) {
@@ -443,7 +528,12 @@ fn _efxRuf(n: int64) {
     }
     return;
   }
-  if ((fl & (EFX_NF_FN | EFX_NF_TYP)) != 0) { return; }
+  if ((fl & (EFX_NF_FN | EFX_NF_TYP)) != 0) {
+    // Eine geschachtelte Funktion hat keinen Eintrag: offen, sonst bliebe ihre
+    // Rekursion unsichtbar.
+    if (_efxKantenName(nm, nl, 0 - 2) == 0 && (fl & EFX_NF_TYP) == 0) { _efxUnbewiesen(8, n, nm, nl); }
+    return;
+  }
   _efxUnbewiesen(6, n, nm, nl);
 }
 
@@ -473,6 +563,13 @@ fn _efxLauf(ni: int64, tiefe: int64, sammelLokale: int64) {
       _efxUnbewiesen(5, cur, 0, 0);
     } else if (k == NK_NEW || k == NK_DISPOSE) {
       _efxNimm(1 << CAP_SYSTEM_MEMORY_HEAP, cur, "new/dispose"c as int64, 11);
+      // #3731: vom Codegen eingefuegte Aufrufe.
+      if (k == NK_NEW) { _efxKantenName("Create"c as int64, 6, 0 - 2); _efxKantenFelder(); }
+      else { _efxKantenName("Destroy"c as int64, 7, 0 - 2); }
+    } else if (k == NK_POOL) {
+      _efxKantenName("alloc"c as int64, 5, 0 - 2);
+      _efxKantenName("AllocPoolBeginn"c as int64, 15, 0 - 2);
+      _efxKantenName("AllocPoolEnde"c as int64, 13, 0 - 2);
     } else if (k == NK_PANIC || k == NK_ASSERT) {
       _efxNimm(EFF_KONSOLE | (1 << CAP_SYSTEM_EXIT), cur, "panic/assert"c as int64, 12);
     }
@@ -497,8 +594,13 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
   efxHash := alloc(65536 * 8);
   efxE := 0;
   efxOrt := alloc(64 * 32);
-  efxOffen := alloc(EFX_MAXOFFEN * 40);
+  efxOffenC := EFX_MAXOFFEN;
+  efxOffen := alloc(efxOffenC * 40);
   efxOffenN := 0;
+  efxDirekt := alloc(erAnz * 8 + 8);
+  efxKantenC := 1024;
+  efxKantenN := 0;
+  efxKanten := alloc(efxKantenC * 16);
   efxLokalC := 256;
   efxLokal := alloc(efxLokalC * 16);
   var u: int64 := 0 - 1;
@@ -532,6 +634,98 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
     _efxNimm(1 << CAP_FS_WRITE, peek64(o + 8), peek64(o + 16), peek64(o + 24));
   }
   if (erUnsicher != 0) { efxE := efxE | EFF_UNBEKANNT; }
+}
+
+// ── Bilanz je Funktion (#3731) ────────────────────────────────────────────
+fn _efxGrund(g: int64): pchar {
+  if (g == 1) { return "extern-Aufruf (FFI)"c; }
+  if (g == 2) { return "Aufruf ueber Funktionszeiger/Callback"c; }
+  if (g == 3) { return "virtueller oder Interface-Aufruf"c; }
+  if (g == 4) { return "Aufruf ueber berechneten Zeiger"c; }
+  if (g == 5) { return "Inline-Assembler"c; }
+  if (g == 7) { return "Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...)"c; }
+  if (g == 8) { return "Ziel ohne Zusammenfassung (geschachtelte Funktion oder Unit ohne Quelltext)"c; }
+  return "unbekanntes Ziel"c;
+}
+
+pub var efxBilMaske:     int64 := 0;       // Effekte der Huelle
+pub var efxBilRekursion: int64 := 0 - 1;   // Eintrag auf einem Zyklus, sonst -1
+var efxBilOffen:         int64 := 0 - 1;   // erste offene Kante (Index in efxOffen)
+
+// Eintrag der Funktion/Methode, deren Deklarationsknoten `dekl` in Unit u ist.
+pub fn BilanzEintrag(u: int64, dekl: int64): int64 {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e + ER_OFF_UNIT) == u && peek64(e + ER_OFF_DEKL) == dekl
+        && (peek64(e + ER_OFF_FLAGS) & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) == 0) { return i; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+// Tiefensuche ueber die Kanten; farbe: 0 neu, 1 auf dem Stapel, 2 fertig.
+fn _efxBesuch(i: int64, farbe: int64) {
+  poke64(farbe + i * 8, 1);
+  efxBilMaske := efxBilMaske | peek64(efxDirekt + i * 8);
+  if (efxBilOffen < 0) {
+    var o: int64 := 0;
+    while (o < efxOffenN && efxBilOffen < 0) {
+      if (peek64(efxOffen + o * 40) == i) { efxBilOffen := o; }
+      o := o + 1;
+    }
+  }
+  var k: int64 := 0;
+  while (k < efxKantenN) {
+    if (peek64(efxKanten + k * 16) == i) {
+      var z: int64 := peek64(efxKanten + k * 16 + 8);
+      var f: int64 := peek64(farbe + z * 8);
+      if (f == 1) { efxBilRekursion := z; }
+      else if (f == 0) { _efxBesuch(z, farbe); }
+    }
+    k := k + 1;
+  }
+  poke64(farbe + i * 8, 2);
+}
+
+// Huelle von Eintrag i. 1 = vollstaendig bekannt, 0 = UNKNOWN (BilanzText).
+pub fn BilanzVon(i: int64): int64 {
+  efxBilMaske := 0;
+  efxBilRekursion := 0 - 1;
+  efxBilOffen := 0 - 1;
+  if (i < 0) { return 0; }
+  var farbe: int64 := alloc(erAnz * 8 + 8);
+  _efxBesuch(i, farbe);
+  free(farbe, erAnz * 8 + 8);
+  if (efxBilOffen >= 0 || efxBilRekursion >= 0 || erUnsicher != 0) { return 0; }
+  return 1;
+}
+
+fn _efxStrKopie(p: int64, l: int64): pchar {
+  var z: int64 := alloc(l + 1);
+  memcpy(z, p, l);
+  poke8(z + l, 0);
+  return z as pchar;
+}
+
+// Die erste offene Kante (bzw. die Rekursion) der zuletzt gezogenen Bilanz.
+pub fn BilanzText(i: int64): pchar {
+  if (i < 0) { return "Funktion nicht im Aufrufgraphen (geschachtelt)"c; }
+  var len: int64 := alloc(8);
+  if (efxBilOffen >= 0) {
+    var q: int64 := efxOffen + efxBilOffen * 40;
+    var t: pchar := _efxGrund(peek64(q + 16));
+    if (peek64(q + 32) > 0) { t := StrConcat(StrConcat(StrConcat(t, " '"c), _efxStrKopie(peek64(q + 24), peek64(q + 32))), "'"c); }
+    var m: int64 := _efxEintragName(peek64(q), len);
+    if (m != 0) { t := StrConcat(StrConcat(t, " in "c), _efxStrKopie(m, peek64(len))); }
+    return t;
+  }
+  if (efxBilRekursion >= 0) {
+    var r: int64 := _efxEintragName(efxBilRekursion, len);
+    if (r != 0) { return StrConcat("Rekursion ueber "c, _efxStrKopie(r, peek64(len))); }
+    return "Rekursion"c;
+  }
+  return "Baum zu tief verschachtelt"c;
 }
 
 // ── Bericht ───────────────────────────────────────────────────────────────
@@ -600,7 +794,7 @@ pub fn EffektBericht() {
     b := b + 1;
   }
   var j: int64 := 0;
-  while (j < efxOffenN) {
+  while (j < efxOffenN && j < EFX_MAXOFFEN) {
     var q: int64 := efxOffen + j * 40;
     var g: int64 := peek64(q + 16);
     PrintStr("  UNPROVEN "c);
@@ -609,8 +803,7 @@ pub fn EffektBericht() {
     else if (g == 3) { PrintStr("virtueller oder Interface-Aufruf"c); }
     else if (g == 4) { PrintStr("Aufruf ueber berechneten Zeiger"c); }
     else if (g == 5) { PrintStr("Inline-Assembler"c); }
-    else if (g == 7) { PrintStr("Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...)"c); }
-    else { PrintStr("unbekanntes Ziel"c); }
+    else { PrintStr(_efxGrund(g)); }
     if (peek64(q + 32) > 0) { PrintStr(" '"c); _efxStr(peek64(q + 24), peek64(q + 32)); PrintStr("'"c); }
     PrintStr(": "c);
     var i2: int64 := peek64(q);

@@ -64,6 +64,21 @@ Callback) macht die Funktion erreichbar.
 - Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
   macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
 
+## Hülle je Vertragsfunktion (#3731)
+
+Trägt eine Funktion oder Methode `@performance`, `@stack_limit`, `@wcet` oder einen anderen
+Funktionsvertrag, berechnet `src/cg_effekte.lyx` zusätzlich ihre Hülle: alle von ihr aus
+erreichbaren Funktionen und Methoden, deren Effekte und die erste offene Kante.
+Die Einordnung ist dieselbe wie für die Effektmenge; ein zweiter Graph ist nicht entstanden.
+
+- Offen ist alles aus dem Abschnitt „Offene Ziele“, dazu der Aufruf einer geschachtelten Funktion.
+- Rekursion, auch indirekte, macht die Hülle unbekannt.
+- Methodenaufrufe und `new`/`dispose` zählen zu jeder Methode des Namens (`Create`, `Destroy`).
+  Das kann eine Rekursion oder offene Kante melden, die der Lauf nie nimmt.
+- Von `@performance`-Funktionen mit unbekannter Hülle meldet `lyxc` `LYX-PERF-003`
+  mit der ersten offenen Kante.
+- Nicht erfasst: die Laufzeithelfer, die der Codegen als Maschinencode einsetzt.
+
 ## Offene Ziele: UNPROVEN (#3676)
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
