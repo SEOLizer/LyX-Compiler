@@ -1,0 +1,293 @@
+// src/dec_pruefung.lyx — Epic #3688 (DEC): `@decision(exact) if`. Laeuft nach
+// sema und nach NumPruefen, VOR der x86/IR-Gabelung. Der Parser merkt sich die
+// Stellen (DS_*), sema die aufgeloesten Deklarationen; hier werden Herkunft,
+// Bereich und Referenz geprueft. Freigegeben ist nur linux-x86_64 mit
+// NUM-Profil precision 53; jeder andere Weg endet in DECxxx.
+unit src.dec_pruefung;
+
+import src.parser;
+import src.num_pruefung;
+import src.std.alloc;
+import src.std.io;
+
+con DEC_P53: int64 := 13569;          // NumProfilBau: 1 | (53 << 8)
+con DEC_ZIFFERN_MAX: int64 := 400;    // Schwellenliteral; 10^400 = 1329 Bit
+
+var _p: Parser;
+var _site: int64 := 0;                // laufender Stellensatz
+var _fehler: int64 := 0;
+
+pub fn DecMeld(code: pchar, tok: int64, was: pchar) {
+  if (_fehler != 0) { return; }
+  _fehler := 1;
+  EPrintStr("error(line "c); EPrintInt(_p.TokLine(tok)); EPrintStr("): "c);
+  EPrintStr(code); EPrintStr(": @decision: "c); EPrintStr(was); EPrintStr("\n"c);
+}
+
+fn _feld(off: int64): int64 { return peek64(_site + off); }
+fn _meld(code: pchar, was: pchar) { DecMeld(code, _feld(DS_RUF), was); }
+
+fn _druckeTok(t: int64) {
+  var off: int64 := _p.TokStart(t);
+  var i: int64 := 0;
+  while (i < _p.TokLen(t)) { EPrintStr(StrSub((_p.QuellText() + off + i) as pchar, 0, 1)); i := i + 1; }
+}
+
+fn _istOberste(wurzel: int64, node: int64): bool {
+  var d: int64 := wurzel;
+  while (d >= 0) {
+    if (d == node) { return true; }
+    d := _p.NNext(d);
+  }
+  return false;
+}
+
+// Zeigt Token t denselben Namen wie Token a?
+fn _tokGleich(t: int64, a: int64): bool {
+  var n: int64 := _p.TokLen(t);
+  if (n != _p.TokLen(a)) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    if (peek8(_p.QuellText() + _p.TokStart(t) + i) != peek8(_p.QuellText() + _p.TokStart(a) + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+fn _textIst(t: int64, w: pchar): bool {
+  var i: int64 := 0;
+  while (i < _p.TokLen(t)) {
+    if (peek8(_p.QuellText() + _p.TokStart(t) + i) != peek8(w as int64 + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Die Zusage "Wert liegt im Bereich" haelt an jedem gewoehnlichen Speichern
+// (Laufzeitpruefung). Vorbei kommen nur `@name`, asm und ein Lambda-Parameter;
+// all das wird im Gueltigkeitsbereich des Arguments abgewiesen.
+fn _bereichUmgehbar(decl: int64, istParam: bool): pchar {
+  var argTok: int64 := _feld(DS_ARG);
+  var t: int64 := _p.NTokIdx(decl);
+  if (istParam) {
+    var tiefe: int64 := 0;
+    var j: int64 := t - 1;
+    while (j > 0) {
+      var k: int64 := _p.TokKind(j);
+      if (k == TK_RPAREN) { tiefe := tiefe + 1; }
+      else if (k == TK_LPAREN) {
+        if (tiefe == 0) {
+          if (_p.TokKind(j - 1) == TK_FN) { return "der Parameter gehoert zu einem Lambda; dessen Bereich prueft niemand"c; }
+          break;
+        }
+        tiefe := tiefe - 1;
+      }
+      j := j - 1;
+    }
+  }
+  var klammer: int64 := 0;
+  var offen: bool := false;
+  while (_p.TokKind(t) != TK_EOF) {
+    var k2: int64 := _p.TokKind(t);
+    if (k2 == TK_LBRACE) { klammer := klammer + 1; offen := true; }
+    if (k2 == TK_RBRACE) {
+      klammer := klammer - 1;
+      if (istParam && offen && klammer == 0) { break; }
+      if (!istParam && klammer < 0) { break; }
+    }
+    if (k2 == TK_IDENT && _p.TokLen(t) == 3 && _p.TokKind(t + 1) == TK_LBRACE && _textIst(t, "asm"c)) { return "asm im Gueltigkeitsbereich des Arguments kann am Bereich vorbei schreiben"c; }
+    if (k2 == TK_FN) { return "verschachtelte Funktion oder Lambda im Gueltigkeitsbereich des Arguments"c; }
+    if (k2 == TK_AT && (_p.TokKind(t + 1) == TK_LPAREN || (_p.TokKind(t + 1) == TK_IDENT && _tokGleich(t + 1, argTok)))) {
+      return "die Adresse des Arguments wird genommen; ueber den Zeiger kommt jeder Wert hinein"c;
+    }
+    t := t + 1;
+  }
+  return 0 as pchar;
+}
+
+fn _attributSperrt(fnNode: int64): bool {
+  var iv: int64 := _p.NIVal(fnNode);
+  if ((iv & (ANNO_FLIGHTCRIT | ANNO_REDUNDANT | (ANNO_INTEGRITY_MASK << ANNO_INTEGRITY_SHIFT))) != 0) { return true; }
+  return _p.DalStufe(fnNode) != 0;
+}
+
+// ── Referenz Y(x) = (a*x + b) / d ─────────────────────────────────────────
+
+var _ref: int64 := 0;       // je Operation a, b, d (Zahlen der Analyse-Arena)
+var _a: int64 := 0;         // Ergebnis
+var _b: int64 := 0;
+var _d: int64 := 0;
+
+// Alle Operationen, auch die fuer den Rueckgabewert unbenutzten: eine
+// unbenutzte Division kann zur Laufzeit trotzdem abbrechen.
+fn _referenz(satz: int64, lo: int64, hi: int64): int64 {
+  if (_ref == 0) { _ref := alloc(NUM_OPS_MAX * 24); }
+  var n: int64 := peek64(satz + NF_NOPS);
+  var i: int64 := 0;
+  while (i < n) {
+    var o: int64 := satz + NF_OPS + i * NO_SZ;
+    var art: int64 := peek64(o + NO_ART);
+    var x: int64 := peek64(o + NO_A);
+    var y: int64 := peek64(o + NO_B);
+    var a: int64 := 0; var b: int64 := 0; var d: int64 := 0;
+    if (art == NOP_PARAM) { a := nbInt(1); b := nbInt(0); d := nbInt(1); }
+    else if (art == NOP_KONST) {
+      var q: int64 := NumLit(peek64(o + NO_NODE));
+      a := nbInt(0); b := qZ(q); d := qN(q);
+    } else {
+      var a1: int64 := peek64(_ref + x * 24);
+      var b1: int64 := peek64(_ref + x * 24 + 8);
+      var d1: int64 := peek64(_ref + x * 24 + 16);
+      if (art == NOP_NEG) { a := nbNeg(a1); b := nbNeg(b1); d := d1; }
+      else {
+        var a2: int64 := peek64(_ref + y * 24);
+        var b2: int64 := peek64(_ref + y * 24 + 8);
+        var d2: int64 := peek64(_ref + y * 24 + 16);
+        if (art == NOP_ADD) { a := nbAdd(nbMul(a1, d2), nbMul(a2, d1)); b := nbAdd(nbMul(b1, d2), nbMul(b2, d1)); d := nbMul(d1, d2); }
+        else if (art == NOP_SUB) { a := nbSub(nbMul(a1, d2), nbMul(a2, d1)); b := nbSub(nbMul(b1, d2), nbMul(b2, d1)); d := nbMul(d1, d2); }
+        else if (art == NOP_MUL) {
+          if (NbVz(a1) == 0) { a := nbMul(b1, a2); b := nbMul(b1, b2); }
+          else if (NbVz(a2) == 0) { a := nbMul(a1, b2); b := nbMul(b1, b2); }
+          else { _meld("DEC003"c, "Produkt zweier veraenderlicher Werte"c); return 0; }
+          d := nbMul(d1, d2);
+        } else if (art == NOP_DIV) {
+          if (NbVz(a2) != 0) {
+            // Nullstelle -b2/a2 ganzzahlig im Bereich? Dann ist die Referenz dort undefiniert.
+            var r: int64 := DecErste(a2, nbNeg(b2), 0, lo, hi);
+            if (NbVz(a2) < 0) { r := DecErste(nbNeg(a2), b2, 0, lo, hi); }
+            if (NbStelle() != 0 && NbVz(nbAdd(nbMul(a2, nbInt(r)), b2)) == 0) {
+              _meld("DEC005"c, "der Divisor wird fuer eine zulaessige Eingabe null"c);
+              EPrintStr("  Eingabe: "c); EPrintInt(r); EPrintStr("\n"c);
+              return 0;
+            }
+            _meld("DEC003"c, "Division durch einen veraenderlichen Wert"c);
+            return 0;
+          }
+          if (NbVz(b2) == 0) { _meld("DEC005"c, "Division durch die Konstante 0"c); return 0; }
+          a := nbMul(a1, d2); b := nbMul(b1, d2); d := nbMul(d1, b2);
+          if (NbVz(d) < 0) { a := nbNeg(a); b := nbNeg(b); d := nbNeg(d); }
+        } else { _meld("DEC003"c, "unbekannte Operation in der num-Funktion"c); return 0; }
+      }
+    }
+    poke64(_ref + i * 24, a); poke64(_ref + i * 24 + 8, b); poke64(_ref + i * 24 + 16, d);
+    if (NbUeber() != 0) { _meld("DEC006"c, "die exakten Koeffizienten brauchen mehr als 6000 Bit"c); return 0; }
+    i := i + 1;
+  }
+  var e: int64 := peek64(satz + NF_ERGEBNIS);
+  _a := peek64(_ref + e * 24); _b := peek64(_ref + e * 24 + 8); _d := peek64(_ref + e * 24 + 16);
+  return 1;
+}
+
+// ── Ganzzahlsuche ─────────────────────────────────────────────────────────
+
+var _gefunden: int64 := 0;
+fn NbStelle(): int64 { return _gefunden; }
+
+// Kleinstes x in [lo, hi] mit Vorzeichen(A*x - B) >= strikt, A > 0. Ohne
+// Division; die Mitte so, dass auch ueber den ganzen int64-Bereich nichts
+// ueberlaeuft. NbStelle() = 0: keines.
+pub fn DecErste(A: int64, B: int64, strikt: int64, lo: int64, hi: int64): int64 {
+  _gefunden := 0;
+  if (NbVz(nbSub(nbMul(A, nbInt(hi)), B)) < strikt) { return 0; }
+  _gefunden := 1;
+  var l: int64 := lo;
+  var h: int64 := hi;
+  while (l < h) {
+    var m: int64 := (l >> 1) + (h >> 1) + (l & h & 1);
+    var merk: int64 := NbMarke();
+    var vz: int64 := NbVz(nbSub(nbMul(A, nbInt(m)), B));
+    NbZurueck(merk);
+    if (vz >= strikt) { h := m; } else { l := m + 1; }
+  }
+  return l;
+}
+
+// ── Eine Stelle ───────────────────────────────────────────────────────────
+
+fn _stelle(wurzel: int64): int64 {
+  NbStart();
+  var fd: int64 := _feld(DS_FNDECL);
+  if (fd < 0 || _p.NKind(fd) != NK_FUNC_DECL || !_istOberste(wurzel, fd)) {
+    _meld("DEC002"c, "links muss eine in dieser Unit definierte num-Funktion direkt aufgerufen werden (kein Import, keine Methode, keine Variable)"c);
+    return 1;
+  }
+  var satz: int64 := NumFnSatz(_p.QuellText(), fd);
+  if (satz == 0) { _meld("DEC002"c, "die aufgerufene Funktion ist keine num-Funktion (keine mathematische Referenz)"c); return 1; }
+
+  var ad: int64 := _feld(DS_ARGDECL);
+  if (_feld(DS_ARGART) == 0 || ad < 0 || _istOberste(wurzel, ad)) {
+    _meld("DEC002"c, "das Argument muss ein lokaler Wert oder Parameter sein (kein globaler Zustand, keine Konstante)"c);
+    return 1;
+  }
+  var istParam: bool := _p.NKind(ad) == NK_PARAM;
+  if (!istParam && _p.NKind(ad) != NK_VAR_DECL) { _meld("DEC002"c, "das Argument muss ein lokaler Wert oder Parameter sein"c); return 1; }
+  if (!istParam) {
+    if ((_p.NIVal(ad) & VAR_FLAG_VOLATILE) != 0) { _meld("DEC004"c, "@volatile Argument: jeder Zugriff ist eine Wirkung"c); return 1; }
+    if ((_p.NIVal(ad) & (VAR_FLAG_REDUNDANT | VAR_FLAG_REDUNDANT_REG)) != 0) { _meld("DEC007"c, "@redundant Argument ist nicht freigegeben"c); return 1; }
+  }
+
+  var um: int64 := _feld(DS_UMGEBUNG);
+  if (um < 0 || _p.NChild3(um) >= 0) { _meld("DEC007"c, "nur in gewoehnlichen Funktionen (nicht in Lambdas oder generischen Funktionen)"c); return 1; }
+  if (_attributSperrt(um) || _attributSperrt(fd)) { _meld("DEC007"c, "Attributkombination nicht freigegeben (@flight_crit, @redundant, @integrity, @dal)"c); return 1; }
+
+  var prof: int64 := peek64(satz + NF_PROF);
+  if (prof != DEC_P53) {
+    if ((prof & 255) == 2) { _meld("DEC007"c, "adaptives Profil ist nicht freigegeben (moegliches panic NUM_ACCURACY_UNPROVEN)"c); }
+    else { _meld("DEC007"c, "freigegeben ist nur @numeric(mode: precision, bits: 53)"c); }
+    return 1;
+  }
+  var ps: int64 := satz + NF_PARAMS;
+  if (peek64(satz + NF_NPAR) != 1 || peek64(ps + NP_BEREICH) == 0) {
+    _meld("DEC003"c, "die Funktion braucht genau einen ganzzahligen Parameter"c);
+    return 1;
+  }
+
+  // Bereich AN DER STELLE: der Aufruf entfaellt und mit ihm die Pruefung im Aufgerufenen.
+  var tn: int64 := _p.NChild0(ad);
+  if (tn < 0 || _p.NKind(tn) != NK_TYPE_NAME || (!istParam && (_p.NChild1(ad) < 0 || _p.NChild2(ad) >= 0))) {
+    _meld("DEC004"c, "Bereich nicht an der Stelle bewiesen: das Argument braucht einen ausdruecklichen Typ und einen Startwert"c);
+    return 1;
+  }
+  var arg: int64 := alloc(NP_SZ);
+  if (NumBereich(tn, arg) == 0) {
+    _meld("DEC006"c, "der Bereich des Argumenttyps ist unbekannt (importierter Typ, `wraps`, kein Ganzzahltyp)"c);
+    return 1;
+  }
+  var lo: int64 := peek64(arg + NP_LO);
+  var hi: int64 := peek64(arg + NP_HI);
+  if (lo < peek64(ps + NP_LO) || hi > peek64(ps + NP_HI)) {
+    _meld("DEC004"c, "Bereich nicht an der Stelle bewiesen: der Typ des Arguments erlaubt mehr als der Parameter"c);
+    EPrintStr("  Abhilfe: `var r: <Parametertyp> := x;` davor -- dort prueft die Zuweisung zur Laufzeit.\n"c);
+    return 1;
+  }
+  var umgehbar: pchar := _bereichUmgehbar(ad, istParam);
+  if (umgehbar != 0 as pchar) { _meld("DEC004"c, umgehbar); return 1; }
+
+  if (_referenz(satz, lo, hi) == 0) { return 1; }
+
+  _meld("DEC007"c, "die Codeerzeugung fuer die gepruefte Stelle ist noch nicht freigegeben"c);
+  return 1;
+}
+
+// Scheitert NUM, bleibt dessen Meldung; DEC nennt nur die betroffenen Stellen.
+pub fn DecStellenNennen(p: Parser) {
+  var i: int64 := 0;
+  while (i < p.decAnzahl) {
+    EPrintStr("  @decision-Vergleich in Zeile "c); EPrintInt(p.TokLine(peek64(p.decTab + i * DS_SZ + DS_RUF))); EPrintStr("\n"c);
+    i := i + 1;
+  }
+}
+
+// Alle von sema besuchten Stellen der Wurzel-Unit. 0 = in Ordnung. Nicht
+// besuchte Stellen behalten NK_DECISION; erreicht die Codeerzeugung eine, bricht sie ab.
+pub fn DecPruefen(p: Parser, wurzel: int64): int64 {
+  _p := p;
+  _fehler := 0;
+  var i: int64 := 0;
+  while (i < p.decAnzahl) {
+    _site := p.decTab + i * DS_SZ;
+    if (_feld(DS_GESEHEN) != 0 && _stelle(wurzel) != 0) { return 1; }
+    i := i + 1;
+  }
+  return 0;
+}
