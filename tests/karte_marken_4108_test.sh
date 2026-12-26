@@ -25,6 +25,7 @@ if ! "$LYXC" --std-path="$ROOT" "$TMP/p.lyx" --map-file -o "$TMP/p" > "$TMP/o" 2
   echo "FAIL Uebersetzung: $(cat "$TMP/o")"; exit 1; fi
 "$TMP/p"; rc=$?
 if [ $rc -eq 40 ]; then echo "PASS Lauf = 40"; else echo "FAIL Lauf rc=$rc statt 40"; FAIL=1; fi
+if LC_ALL=C grep -qP '[^\x20-\x7e]' "$TMP/p.map"; then echo "FAIL Karte enthaelt Steuerbytes"; FAIL=1; else echo "PASS Karte ist reiner Text"; fi
 python3 -I "$ROOT/tools/effekt_scan.py" stellen "$TMP/p" "$TMP/p.map" > "$TMP/s" || { echo "FAIL effekt_scan"; exit 1; }
 # Funktion je Syscall-Nummer: genau diese Menge.
 prueft() { # NUMMER ERWARTETE-FUNKTIONEN
@@ -37,4 +38,11 @@ prueft 318 "__lyx_canary_init"
 if grep -qE '^(__lyx_f64_to_str_chk|<startblock>|__anon)' "$TMP/s"; then
   echo "FAIL Syscall unter fremder Marke:"; cat "$TMP/s"; FAIL=1
 else echo "PASS keine Stelle unter f64_to_str_chk/startblock/__anon"; fi
+# DWARF: der Code HINTER dem Lambda gehoert zur aeusseren Funktion.
+if command -v addr2line >/dev/null; then
+  "$LYXC" --std-path="$ROOT" "$TMP/p.lyx" --debug --map-file -o "$TMP/d" > "$TMP/o" 2>&1 || { echo "FAIL --debug"; exit 1; }
+  adr="$(awk '$4=="aussen" && $3==0 {print $1}' "$TMP/d.map")"
+  fn="$(addr2line -f -e "$TMP/d" "$(printf '0x%x' $((adr + 4)))" | head -1)"
+  if [ "$fn" = "aussen" ]; then echo "PASS addr2line hinter dem Lambda: aussen"; else echo "FAIL addr2line hinter dem Lambda: $fn"; FAIL=1; fi
+else echo "FAIL addr2line fehlt -- NICHT gemessen"; FAIL=1; fi
 exit $FAIL

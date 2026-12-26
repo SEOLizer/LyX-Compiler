@@ -53,7 +53,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | leeres main | `__lyx_h_eprint_str` | write (1) x1 |
 | leeres main | `__lyx_h_eprint_int` | write (1) x1 |
 | leeres main | `__lyx_h_map_new` | mmap (9) x2 |
-| leeres main | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| leeres main | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | leeres main | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | leeres main | `__lyx_canary_init` | getrandom (318) x1 |
 | leeres main | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -64,7 +64,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | @capabilities([system.exit]) | `__lyx_h_eprint_str` | write (1) x1 |
 | @capabilities([system.exit]) | `__lyx_h_eprint_int` | write (1) x1 |
 | @capabilities([system.exit]) | `__lyx_h_map_new` | mmap (9) x2 |
-| @capabilities([system.exit]) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| @capabilities([system.exit]) | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | @capabilities([system.exit]) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([system.exit]) | `__lyx_canary_init` | getrandom (318) x1 |
 | @capabilities([system.exit]) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -76,7 +76,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | @capabilities([fs.read]) | `__lyx_h_eprint_str` | write (1) x1 |
 | @capabilities([fs.read]) | `__lyx_h_eprint_int` | write (1) x1 |
 | @capabilities([fs.read]) | `__lyx_h_map_new` | mmap (9) x2 |
-| @capabilities([fs.read]) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| @capabilities([fs.read]) | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | @capabilities([fs.read]) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([fs.read]) | `__lyx_canary_init` | getrandom (318) x1 |
 | @capabilities([fs.read]) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -88,7 +88,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_eprint_str` | write (1) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_eprint_int` | write (1) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_new` | mmap (9) x2 |
-| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_canary_init` | getrandom (318) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -102,7 +102,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | Allokator: StrConcat | `__lyx_h_eprint_str` | write (1) x1 |
 | Allokator: StrConcat | `__lyx_h_eprint_int` | write (1) x1 |
 | Allokator: StrConcat | `__lyx_h_map_new` | mmap (9) x2 |
-| Allokator: StrConcat | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| Allokator: StrConcat | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | Allokator: StrConcat | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Allokator: StrConcat | `__lyx_canary_init` | getrandom (318) x1 |
 | Allokator: StrConcat | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -114,7 +114,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | Allokator: Klasse mit new | `__lyx_h_eprint_str` | write (1) x1 |
 | Allokator: Klasse mit new | `__lyx_h_eprint_int` | write (1) x1 |
 | Allokator: Klasse mit new | `__lyx_h_map_new` | mmap (9) x2 |
-| Allokator: Klasse mit new | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| Allokator: Klasse mit new | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | Allokator: Klasse mit new | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Allokator: Klasse mit new | `__lyx_canary_init` | getrandom (318) x1 |
 | Allokator: Klasse mit new | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -126,7 +126,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | Initialisierer: globale Variable aus Aufruf | `__lyx_h_eprint_str` | write (1) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_h_eprint_int` | write (1) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_new` | mmap (9) x2 |
-| Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_canary_init` | getrandom (318) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -137,7 +137,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | --runtime-checks: Feldzugriff | `__lyx_h_eprint_str` | write (1) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_h_eprint_int` | write (1) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_h_map_new` | mmap (9) x2 |
-| --runtime-checks: Feldzugriff | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_canary_init` | getrandom (318) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
@@ -149,7 +149,7 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 | --profile | `__lyx_h_eprint_str` | write (1) x1 |
 | --profile | `__lyx_h_eprint_int` | write (1) x1 |
 | --profile | `__lyx_h_map_new` | mmap (9) x2 |
-| --profile | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
+| --profile | `__lyx_h_oom` | write (1) x1, exit_group (231) x1 |
 | --profile | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | --profile | `__lyx_canary_init` | getrandom (318) x1 |
 | --profile | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |

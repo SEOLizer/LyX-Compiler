@@ -18,22 +18,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import effekt_scan
 from cap_inventur import ROOT, LYXC
 
-# Der Helferblock und der Proxy tragen keine Symbole; die Karte schlaegt sie
-# diesem Namen zu (docs/cdc-effektquellen.md).
-OHNE_SYMBOL = "__lyx_f64_to_str_chk"
-
-
-def karte(mapdatei):
-    """Wie effekt_scan.karte, ohne die Platzhalter: cg_collectImportLabels traegt
-    jeden Import erst mit Zeile 0 an der Sammelstelle ein. Die Stelle gehoert der
-    Funktion, die dort wirklich beginnt."""
-    z = [m.groups() for m in (re.match(r"\s+0x([0-9a-f]+)\s+0x[0-9a-f]+\s+(\d+)\s+(\S+)", x)
-                              for x in open(mapdatei, errors="replace")) if m]
-    echt = {n for _, zeile, n in z if zeile != "0"}
-    return sorted((int(a, 16), n) for a, zeile, n in z if zeile != "0" or n not in echt)
-
-
-effekt_scan.karte = karte
+# Laufzeithelfer tragen Marken `__lyx_h_*` (#4108); innerhalb eines Helfers
+# liegen unbenannte Unterprogramme, die als Aufrufziel erlaubt sind.
+HELFER = "__lyx_h_"
 
 
 def befehle(binaer, mapdatei):
@@ -82,16 +69,15 @@ def pruefen(binaer, mapdatei, bericht):
     aufrufe = 0
     for f, adr, u in code:
         t = re.match(r"call\s+0x([0-9a-f]+)$", u)
-        if not t or f == OHNE_SYMBOL:
+        if not t or f.startswith(HELFER):
             continue
         ziel = int(t.group(1), 16)
         if not a <= ziel < b:
             continue
         aufrufe += 1
-        # in den symbollosen Block hinein ist erlaubt
+        # in einen Helfer hinein ist erlaubt
         davor = [n for x, n in sym if x <= ziel]
-        # Der Startblock traegt vor dem ersten Symbol eigene Helfer.
-        if ziel not in starts and not (davor and davor[-1] == OHNE_SYMBOL) and not (not davor and f == "<startblock>"):
+        if ziel not in starts and not (davor and davor[-1].startswith(HELFER)):
             befund.append("unerwartetes Aufrufziel 0x%x aus %s" % (ziel, f))
     for x in befund:
         print(x)
