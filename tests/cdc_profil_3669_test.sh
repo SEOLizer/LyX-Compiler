@@ -28,6 +28,7 @@ schlecht p_compat   "nicht --capabilities=compat"     "$M" $S --capabilities=com
 schlecht p_compat2  "nicht --capabilities=compat"     "$M" --capabilities=compat $S
 schlecht p_arm      "CDC006"                          "$M" $S --target=arm64
 schlecht p_forbid_arm "CDC006"                        "@forbid([fs.write])\n$M" --target=arm64
+for t in lyxos win64 riscv64 wasm32; do schlecht p_forbid_$t "CDC006" "@forbid([fs.write])\n$M" --target=$t; done
 # Widerspruch nach Gruppenexpansion, in jedem Profil
 schlecht w_direkt   "CDC002: fs.write"                "@capabilities([fs.write])\n@forbid([fs.write])\n$M"
 schlecht w_gruppe   "CDC002: network.raw"             "@capabilities([network.raw])\n@forbid([network])\n$M"

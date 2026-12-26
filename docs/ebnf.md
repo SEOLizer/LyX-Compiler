@@ -283,7 +283,7 @@ eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 # 3. Program Structure
 
 ```ebnf
-Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
+Program             = { ModuleDocAttr } [ UnitDecl ] [ ForbidAttr ] { TopDecl } EOF ;
 (* #3667: ForbidAttr (Abschnitt 22) steht nach UnitDecl, vor dem ersten
    ImportDecl und der ersten anderen TopDecl, hoechstens einmal je Datei. *)
 

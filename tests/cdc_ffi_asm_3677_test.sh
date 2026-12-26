@@ -32,5 +32,18 @@ if command -v readelf >/dev/null 2>&1; then
 fi
 # @capabilities an der Deklaration ist kein Beweis
 schlecht x_annot "CDC004" '@capabilities([system.time]) extern fn getpid(): int64 link "libc.so.6";\nfn main(): int64 { getpid(); return 0; }' $S
+# extern fn aus dem vertrauten Baum: angenommen und genannt
+gut v_std '@capabilities([fs.read])\nimport std.hash;\nfn main(): int64 { crypt("a"c as int64, "ab"c as int64); return 0; }' $S
+hat v_std "ASSUMED extern 'crypt'"; hat v_std "CDC-Ergebnis: PASS (ASSUMED)"
+# Vertrauen nach Herkunft, nicht nach Unitnamen
+mkdir -p "$TMP/std"
+printf 'unit std.xyz;\n@cap(system.ffi) extern fn getpid(): int64 link "libc.so.6";\npub fn P(): int64 { return getpid(); }\n' > "$TMP/std/xyz.lyx"
+schlecht v_lokal "UNPROVEN extern-Aufruf (FFI) 'getpid'" 'import std.xyz;\nfn main(): int64 { P(); return 0; }' $S
+cp "$ROOT/std/alloc.lyx" "$TMP/std/alloc.lyx"
+schlecht v_alloc "error: CDC001" '@forbid([memory.mmap])\nimport std.alloc;\nfn main(): int64 { alloc(64); return 0; }'
+# Exporte sind Wurzeln, auch ohne lokalen Aufruf und in jedem Ausgabemodus
+for m in --compile-unit --emit=obj --shared; do
+  schlecht "ex${m//[^a-z]/}" "error: CDC001" '@forbid([fs.write])\nimport std.fs;\npub fn F() { var b: int64 := alloc(64); WriteFile("cdc.tmp"c, b as pchar, 1); }\n'"$M" $m
+done
 [ "$FAIL" = 0 ] && echo "ALL PASS"
 exit $FAIL
