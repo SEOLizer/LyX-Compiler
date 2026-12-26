@@ -169,4 +169,13 @@ bau "$L
 fn main(): int64 { var p: Lokal := "g"c; var c: C := new C(); c.raus(p); return 0; }'
 if [ $RC != 0 ] && grep -q '^LYX-FLOW-002' "$TMP/p.log"; then ok flow_sink_methode; else nok "flow_sink_methode: $(head -12 "$TMP/p.log")"; fi
 
+# Ausgabefunktionen der std aus docs/ifc-bestand.md: abgewiesen, nicht nur offen.
+for c in 'std.fs|StdoutWrite(p, 1)' 'std.fs|StderrWrite(p, 1)' 'std.fs|PutChar(p as int64)' 'std.fs|Chmod(p, 1)' \
+         'std.fs_ext|PWrite(3, p as int64, 1, 0)' 'std.fs_ext|WriteV(3, p as int64, 1)' 'std.io|PrintStrLn(p)' \
+         'std.io|PrintIntLn(p as int64)' 'std.io|PrintfS("%s"c, p)' 'std.io|PrintfSS("%s"c, "a"c, p)' 'std.log|log_app_end(p as int64)'; do
+  bau "import ${c%%|*};
+$T
+fn main(): int64 { var p: Geheim := \"g\"c; ${c#*|}; return 0; }"
+  if [ $RC != 0 ] && grep -q '^LYX-FLOW-001' "$TMP/p.log"; then ok "std ${c#*|}"; else nok "std ${c#*|}: rc $RC $(grep -m2 -e LYX -e rror "$TMP/p.log")"; fi
+done
 exit $FAIL

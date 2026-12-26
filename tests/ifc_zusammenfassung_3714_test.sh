@@ -44,4 +44,11 @@ for i in $(seq 1 40); do kette="fn h$i(s: pchar) { h$((i-1))(s); }
 $kette"; done
 leck kette40 "$kette
 fn main(): int64 { var p: Geheim := \"g\"c; h40(p); return 0; }"
+# Benannte Argumente: die Stelle ist nicht der Parameter.
+leck benannt 'fn f(a: pchar, b: pchar) { PrintLn(a); }
+fn main(): int64 { var p: Geheim := "g"c; f(b: "x"c, a: p); return 0; }'
+# Eine Interface-Signatur ohne Rumpf erklaert nichts fuer wirkungslos.
+offen nur_signatur 'type I = interface { fn sag(s: pchar); };
+fn ruf(i: I, s: pchar) { i.sag(s); }
+fn main(): int64 { var p: Geheim := "g"c; var i: I; ruf(i, p); return 0; }'
 exit $FAIL

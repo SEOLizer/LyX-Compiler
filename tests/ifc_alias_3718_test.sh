@@ -28,9 +28,13 @@ fn main(): int64 { var z: Zahl := 7; var c: C := new C(); c.setze(z); PrintInt(c
 offen uebergabe 'import std.thread;
 fn arbeit(a: int64): int64 { return 0; }
 fn main(): int64 { var p: Geheim := "g"c; ThreadCreate(arbeit as int64, p as int64); return 0; }'
-leck gemeinsam 'var kanal: pchar := "x"c;
+leck gemeinsam 'import std.thread;
+var kanal: pchar := "x"c;
 fn lies(a: int64): int64 { PrintLn(kanal); return 0; }
-fn main(): int64 { var p: Geheim := "g"c; kanal := p; return 0; }'
+fn main(): int64 { var p: Geheim := "g"c; kanal := p; ThreadCreate(lies as int64, 0); return 0; }'
+# Nachricht an eine Warteschlange, und was aus ihr kommt, ist nicht oeffentlich.
+offen warteschlange 'import std.mqueue;
+fn main(): int64 { var p: Geheim := "g"c; MqSend(3, p as int64, 1, 0); return 0; }'
 rein kopie_wert "$(m 'var a: int64 := 1; var b: int64 := a; b := z; PrintInt(a);')"
 rein getrennt   "$(m 'var f: int64[4]; var g: int64[4]; g[1] := z; PrintInt(f[0]);')"
 exit $FAIL

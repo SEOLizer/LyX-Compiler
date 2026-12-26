@@ -44,4 +44,19 @@ unit_bau netz; rm "$TMP/netz.lyx" "$TMP/mitte.lyx"
 bau "$ZWEI"
 if grep -q '^LYX-FLOW-004' "$TMP/p.log" && grep -q 'UNPROVEN' "$TMP/p.log"; then ok ohne_angaben; else nok "ohne_angaben: $(zeig)"; fi
 im_bericht ohne_angaben_genannt 'IFC: Unit ohne IFC-Angaben (nur .lyu) -- unbekannt: netz'
+# Ohne `as`: erklaerter Rueckgabetyp, gekennzeichnetes Feld, Modulvariable,
+# und eine Grenze in der Unit bleibt als Annahme sichtbar.
+printf '%s\n' 'unit fern;' '@confidential' 'pub type Kennwort = pchar;' 'pub type W = struct { a: Kennwort; };' \
+  'pub var g: Kennwort := "g"c;' 'pub fn holen(): Kennwort { return "g"c; }' \
+  '@cap(system.exit)' 'extern fn puts(s: pchar): int64 link "libc.so.6";' 'pub fn roh(s: pchar) { puts("x"c); }' > "$TMP/fern.lyx"
+unit_bau fern --flow=explicit; rm "$TMP/fern.lyx"
+leck lyu_ret_typ 'import fern;
+fn main(): int64 { PrintLn(holen()); return 0; }'
+leck lyu_feld 'import fern;
+fn main(): int64 { var w: W; PrintLn(w.a); return 0; }'
+leck lyu_pubvar 'import fern;
+fn main(): int64 { PrintLn(g); return 0; }'
+bau 'import fern;
+fn main(): int64 { var p: Geheim := "g"c; roh("x"c); return 0; }'
+im_bericht lyu_annahme 'IFC-Vertrauensannahme: Grenze in importierter Funktion roh'
 exit $FAIL

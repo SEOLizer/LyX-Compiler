@@ -28,4 +28,9 @@ fn main(): int64 { var z: Zahl := 7; var b: bool := z == 7 && sag(); return 0; }
 leck wahl       "$(s 'switch (z) { case 1: { PrintLn("eins"c); break; } default: { PrintLn("x"c); break; } }')"
 rein oeffentlich_verzweigt "$(s 'var i: int64 := 3; if (i == 3) { PrintLn("j"c); } while (i > 0) { i := i - 1; } PrintInt(i);')"
 rein davor      "$(s 'PrintLn("vorher"c); if (z == 7) { z := 8; }')"
+# Abbruch im Aufgerufenen: der Aufrufer laeuft nur bedingt weiter.
+leck wirft_im_helfer 'fn t(z: Zahl) { if (z == 7) { throw 1; } }
+fn main(): int64 { var z: Zahl := 7; try { t(z); PrintLn("x"c); } catch (e: int64) { } return 0; }'
+leck exit_im_helfer 'fn t(z: Zahl) { if (z == 7) { exit(1); } }
+fn main(): int64 { var z: Zahl := 7; t(z); PrintLn("x"c); return 0; }'
 exit $FAIL
