@@ -59,4 +59,21 @@ fn main(): int64 { PrintLn(g); return 0; }'
 bau 'import fern;
 fn main(): int64 { var p: Geheim := "g"c; roh("x"c); return 0; }'
 im_bericht lyu_annahme 'IFC-Vertrauensannahme: Grenze in importierter Funktion roh'
+# Falsche Policy-Version: die Angaben gelten nicht. Abgeschnittener Satz: Abbruch.
+printf '%s\n' 'unit alt;' 'pub fn nichts(s: pchar) { }' > "$TMP/alt.lyx"; unit_bau alt --flow=explicit; rm "$TMP/alt.lyx"
+flick() { python3 -I -c 'import sys
+p,wie=sys.argv[1],sys.argv[2]
+d=bytearray(open(p,"rb").read())
+i=d.find(bytes([26,6,0,0,0,0,0,1,0,0,0]))
+assert i>=0
+if wie=="version": d[i+7]=2
+else: d[i+11+1+4+2+len("nichts")+1]=200   # Zahl der Felder im Satz
+open(p,"wb").write(d)' "$TMP/alt.lyu" "$1"; }
+cp "$TMP/alt.lyu" "$TMP/alt.gut"
+ALT='import alt;
+fn main(): int64 { var p: Geheim := "g"c; nichts(p); return 0; }'
+flick version; bau "$ALT"
+if grep -q 'unbekannt: alt' "$TMP/p.log" && grep -q '^LYX-FLOW-004' "$TMP/p.log"; then ok policy_version; else nok "policy_version: $(zeig)"; fi
+cp "$TMP/alt.gut" "$TMP/alt.lyu"; flick kurz; bau "$ALT"
+if [ $RC != 0 ] && grep -q 'LYX-IFC-010' "$TMP/p.log"; then ok kaputt; else nok "kaputt: rc $RC $(zeig)"; fi
 exit $FAIL
