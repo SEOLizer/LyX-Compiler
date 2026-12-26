@@ -46,7 +46,7 @@ cap|@cap(system.exit)|extern
 jni|@jni(class="t.K", method="a")|fn
 lifecycle|@lifecycle(x)|fn
 operation|@operation(id: "a.b", version: "1.0.0")|fn
-energy|@energy(3)|fn nested extern klasse struct var alias konst import unit
+energy|@energy(3)|fn nested
 accuracy|@numeric(mode: precision, bits: 53) @accuracy(abs: 1.0)|fn
 numeric|@numeric(mode: precision, bits: 53)|fn
 confidential|@confidential|struct alias
@@ -67,11 +67,11 @@ while IFS='|' read -r name attr ziele; do
       *" $z "*)
         if grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion|Parse error' "$TMP/log"; then no "$name an $z (erlaubt)" "$(grep -m1 -E 'gilt nur|unbekannt' "$TMP/log")"; else ok; fi ;;
       *)
-        if [ "$rc" != 0 ] && grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion|nur an einer freien Funktion|gilt nur an einer FUNKTION|link-Klausel|LYX-IFC-002' "$TMP/log"; then ok; else no "$name an $z (verboten)" "rc=$rc $(grep -m1 -i error "$TMP/log")"; fi ;;
+        if [ "$rc" != 0 ] && grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion|nur an einer freien Funktion|gilt nur an einer FUNKTION|gilt nur fuer Funktionen|link-Klausel|LYX-IFC-002' "$TMP/log"; then ok; else no "$name an $z (verboten)" "rc=$rc $(grep -m1 -i error "$TMP/log")"; fi ;;
     esac
   done
   # Doppelung an derselben Deklaration; reine Marken ohne Wert sind harmlos doppelt
-  case "$name" in critical|flight_crit|energy) continue ;; esac   # energy: Direktive
+  case "$name" in critical|flight_crit|energy) continue ;; esac   # energy: zweimal = zwei Bereichsvorgaben
   lauf "$(prog "${ziele%% *}" "$attr $attr")"; rc=$?
   if [ "$rc" != 0 ] && grep -qE "steht doppelt|zweites @" "$TMP/log"; then ok; else no "$name doppelt" "rc=$rc"; fi
 done <<< "$TABELLE"
@@ -109,6 +109,10 @@ bereich energy 'fn f(): int64 { return 1; }' 1 5
 bereich stack_limit 'fn f(): int64 { return 1; }' 1 16777215
 bereich wcet 'fn f(): int64 { return 1; }' 1 16777215
 bereich align 'var g: int64[4];' 1 4096
+
+# die Bereichsvorgabe mit `;` bleibt
+lauf "$(printf '@energy(3);\nvar g: int64 := 1;\n%s' "$MAIN")"
+[ $? = 0 ] && ok || no "@energy(N); als Vorgabe" "$(grep -m1 error "$TMP/log")"
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
