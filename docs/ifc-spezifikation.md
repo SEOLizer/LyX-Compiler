@@ -153,7 +153,9 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Funktionsgrenze | Parameter- oder Rückgabetyp muss die Kennzeichnung tragen, sonst `LYX-FLOW-004` |
 | `LYX-FLOW-004` | Hinweis, der Build läuft weiter; das Ergebnis heißt `UNPROVEN` |
 | Nicht erfasst | Aliasing zweier Namen auf denselben Speicher (#3718), implizite Flüsse (#3717) |
-| `std` | registrierte Funktionen aus `std.log` und `std.net` sind Senken; jeder andere Aufruf mit gekennzeichneten Daten ist ungeprüft |
+| `std` | registrierte Funktionen sind Senken: Ausgaben aus `std.log`, Netzfunktionen aus `std.net`, Funktionen, die Dateien schreiben oder anlegen |
+| Andere `std`-Aufrufe | mit gekennzeichneten Daten ungeprüft (`LYX-FLOW-004`), auch Klassenmethoden |
+| Exitcode | nur `LYX-FLOW-001`, `002` und `003` brechen ab; `004` allein endet mit 0 |
 | `.lyu` | trägt keine Kennzeichnungen; `--compile-unit` weist sie ab (`LYX-IFC-007`, Export: #3715) |
 | Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur in `explicit` ohne Befund und ohne Hinweis |
 

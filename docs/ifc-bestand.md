@@ -27,10 +27,12 @@ Ein Typalias eines Grundtyps ist durchsichtig. Darauf kann ein Label nicht aufba
 
 ## Sonden zur Typidentität und zu Umgehungen
 
+Stand nach #3712. Vor #3708 waren T1 und T2 ein „unbekanntes Attribut“.
+
 | Nr. | Gruppe | Sonde | Ergebnis | Meldung |
 |---:|---|---|---|---|
-| T1 | Attribute | `@confidential` vor `type` | abgewiesen | Parse error at line 1: unbekanntes Attribut |
-| T2 | Attribute | `@confidential` vor `fn` | abgewiesen | Parse error at line 1: unbekanntes Attribut |
+| T1 | Attribute | `@confidential` vor `type` | uebersetzt |  |
+| T2 | Attribute | `@confidential` vor `fn` | abgewiesen | Parse error at line 1: LYX-IFC-002: @confidential gilt nur fuer struct type-Aliase, nicht fuer eine Funktion (#3706) |
 | T3 | Attribute | Attribut an einem Struct-Feld | abgewiesen | Parse error at line 1: expected IDENT, got @ '@' |
 | T4 | Attribute | Parametertyp `string` | abgewiesen | sema error (line 1): unknown param type 'string' |
 | T5 | Alias | Alias `Password` an `var s: pchar` | uebersetzt |  |
