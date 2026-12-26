@@ -1653,6 +1653,13 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    erzeugte Programm, @energy aendert am Vergleich nichts. Profile: `precision, bits: 53`, `fixed, width: 32, frac: F`
    und `adaptive, bits: 24, max_bits: 53`. `precision, bits: 24` ist DEC007.
 
+   Grad 2 (x*x, konstante Divisoren): keine einzelne Grenze. lyxc setzt
+   `f(x) >= T_hi || (f(x) >= T_lo && P(x) >= 0)` (je Operator entsprechend)
+   ein; T folgt aus @accuracy und dem Bereich, P ist das Ganzzahlpolynom mit
+   dem Vorzeichen von Y - t, in int64 belegt (sonst DEC006). Grad ueber 2 und
+   veraenderliche Divisoren sind DEC003; unter @wcet ist es DEC007. Fuer die
+   Abbruchfreiheit gilt der folgende Absatz unveraendert.
+
    Abbruchfreiheit: der Aufruf entfaellt und mit ihm seine Abbrueche. Kann die
    Wertfunktion fuer eine Eingabe des Bereichs abbrechen (Divisor null,
    int32-Ueberlauf bei fixed, NUM_ACCURACY_UNPROVEN bei adaptive), meldet die

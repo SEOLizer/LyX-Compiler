@@ -187,6 +187,24 @@ Bei jeder Übersetzung berechnet `lyxc` die Grenze neu aus der Funktion.
 Eine `.lyu` enthält dafür die Funktion samt Profil und Bereichstyp als Quelltext.
 Liegt die Quelle neben der `.lyu`, gilt die Quelle.
 
+### Grad 2
+
+Die `num`-Funktion darf den Parameter auch quadrieren, etwa `x * x / 10`.
+Höhere Grade und veränderliche Divisoren bleiben `DEC003`.
+Dann gibt es keine einzelne Grenze für `x`.
+`lyxc` baut stattdessen eine Vorprüfung mit exaktem Abschluss:
+
+1. Die Funktion rechnet den Näherungswert.
+2. Liegt er außerhalb zweier fester Schwellen, ist die Antwort sicher.
+3. Sonst entscheidet ein Ganzzahlpolynom `P(x)`, ohne Rundung.
+
+Die Schwellen folgen aus `@accuracy(abs:, rel:)` und dem größten Wert im Bereich.
+`P(x)` muss im ganzen Bereich in `int64` passen, sonst `DEC006`.
+Die Vorprüfung ruft die Funktion zweimal auf.
+Deshalb ist eine solche Stelle in einer Funktion mit `@wcet` `DEC007`.
+
+Die Vorprüfung ist nicht schneller als das Polynom allein (Messwerte unten).
+
 ### Schutzattribute
 
 | Attribut | Verhalten mit `@decision(exact)` |
@@ -289,4 +307,16 @@ Die Latenzmessung mit abhängiger Eingabekette zeigt dasselbe.
 
 Die Programmgröße ist durch Seitenausrichtung gleich.
 Die Übersetzungszeit schwankt mit der Last stärker als zwischen den Varianten.
+
+Grad 2 (`x * x / 10 >= 4.9`), gleiche Methode, 7 Läufe, Last 4 bis 7:
+
+| Variante, gleichverteilte Eingaben | Befehle | ns: Median (min bis max) |
+| --- | --- | --- |
+| nur `P(x)` von Hand | 39,5 | 8,3 (7,8 bis 11,5) |
+| markiert (Vorprüfung) | 101,8 | 25,2 (24,2 bis 26,7) |
+| Wert berechnen und vergleichen | 97,0 | 24,9 (23,9 bis 25,9) |
+
+Der ungünstigste Pfad liegt bei `x = 7`, also bei Gleichheit.
+Dort laufen beide Aufrufe und `P(x)`: 180,5 Befehle, 43,5 ns.
+Das Polynom allein braucht dort 33,5 Befehle.
 

@@ -22,9 +22,15 @@ VARIANTEN=(
   "dec+anzeige|precision, bits: 53|@decision(exact) if (degrees(raw) >= 20.3)|anzeige := anzeige + degrees(raw);"
   "adaptiv-unmarkiert(falsch)|adaptive, bits: 24, max_bits: 53|if (degrees(raw) >= 20.3)|"
   "adaptiv-markiert|adaptive, bits: 24, max_bits: 53|@decision(exact) if (degrees(raw) >= 20.3)|"
+  # #3703: Grad 2. "hand-p" ist allein der exakte Ersatzweg.
+  "quadrat-hand-p|precision, bits: 53|if (10 * raw * raw >= 490)|"
+  "quadrat-filter|precision, bits: 53|@decision(exact) if (quadrat(raw) >= 4.9)|"
+  "quadrat-wert|precision, bits: 53|if (quadrat(raw) >= 4.9)|"
 )
 # Eingabeklassen: Ausdruck fuer die Eingabe aus dem Zustand s
-declare -A EINGABE=( [gleich]='(s % 2001) - 1000' [schwellennah]='202 + (s % 3)' [gleichheit]='basis + (s % 1)' )
+# "filtergleich" (x = 7, 7*7/10 = 4.9) ist der unguenstigste Pfad des Filters:
+# zwei Aufrufe und danach P(x).
+declare -A EINGABE=( [gleich]='(s % 2001) - 1000' [schwellennah]='202 + (s % 3)' [gleichheit]='basis + (s % 1)' [filtergleich]='7 + (s % 1)' )
 
 prog() { # datei profil bedingung zusatz eingabe kette
   local schritt='s := (s * 1103515245 + 12345) & 2147483647;'
@@ -35,6 +41,9 @@ type Raw = int64 range -1000..1000;
 @accuracy(abs: 0.000001, rel: 0.0)
 @numeric(mode: $2)
 fn degrees(raw: Raw): f64 { var x: num := raw as num; return (x / 10) as f64; }
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: $2)
+fn quadrat(raw: Raw): f64 { var x: num := raw as num; return (x * x / 10) as f64; }
 fn lauf(n: int64, basis: int64): int64 {
   var i: int64 := 0; var s: int64 := 1; var treffer: int64 := 0; var alt: int64 := 0;
   var anzeige: f64 := 0.0;
@@ -70,7 +79,7 @@ for v in "${VARIANTEN[@]}"; do
 done
 
 for kette in durchsatz latenz; do
-  for kl in gleich schwellennah gleichheit; do
+  for kl in gleich schwellennah gleichheit filtergleich; do
     echo; echo "== $kette, Eingaben $kl: Befehle je Entscheidung; ns je Entscheidung Median [min..max]"
     k=0
     for v in "${VARIANTEN[@]}"; do

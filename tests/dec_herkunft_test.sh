@@ -37,11 +37,12 @@ abgewiesen "Zwischenrundung f32"      NUM006 "$P53" '  var x: num := raw as num;
   return y as f64;' "$MAIN"
 abgewiesen "Zwischenrundung: DEC nennt die Stelle" '@decision-Vergleich' "$P53" '  var y: f32 := (raw as num) as f32;
   return y as f64;' "$MAIN"
-abgewiesen "Produkt zweier Variablen" DEC003 "$P53" '  var x: num := raw as num;
-  return (x * x / 10) as f64;' "$MAIN"
-abgewiesen "unbenutztes Produkt"      DEC003 "$P53" '  var x: num := raw as num;
-  var u: num := x * x;
+abgewiesen "Grad drei"                DEC003 "$P53" '  var x: num := raw as num;
+  return (x * x * x / 10) as f64;' "$MAIN"
+abgewiesen "unbenutzter Grad drei"    DEC003 "$P53" '  var x: num := raw as num;
+  var u: num := x * x * x;
   return (x / 10) as f64;' "$MAIN"
+# Grad zwei geht seit #3703 ueber den Filter (tests/dec_filter_test.sh).
 abgewiesen "Divisor wird null"        DEC005 "$P53" '  var x: num := raw as num;
   var u: num := 1 / (x - 5);
   return (x / 10) as f64;' "$MAIN"

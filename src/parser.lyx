@@ -54,7 +54,9 @@ pub con DS_ARGART:    int64 := 80;   // 1 = lokale Variable oder Parameter
 pub con DS_UMGEBUNG:  int64 := 88;   // umgebende Funktion (-1 = keine)
 pub con DS_PLAN:      int64 := 96;   // gepruefter Plan (src/dec_pruefung), 0 = keiner
 pub con DS_MODELL:    int64 := 104;  // #3701: importierte Wertfunktion (Nr. in dec_pruefung), 0 = keine
-pub con DS_SZ:        int64 := 112;
+pub con DS_RESERVE:   int64 := 112;  // #3703: erster reservierter Knoten fuer den Filter
+pub con DS_SZ:        int64 := 120;
+con DEC_KNOTEN:       int64 := 24;   // so viele baut DecErsetzeFilter hoechstens
 pub con DK_SZ:        int64 := 24;   // #3698: Funktion, Argumentdeklaration, Vergleich
 pub con NK_WHILE:     int64 := 22;
 pub con NK_RETURN:    int64 := 23;
@@ -6071,6 +6073,11 @@ pub type Parser = class {
     var w: int64 := self._alloc(NK_DECISION, ruf);
     self._sc0(w, self.NChild0(n));
     self._sc0(n, w);
+    // #3703: Knoten fuer den Filter JETZT holen -- nach sema darf der Puffer
+    // nicht mehr wachsen (der Parse-Cache haelt den Zeiger).
+    var reserve: int64 := self.nodeCount;
+    var rk: int64 := 0;
+    while (rk < DEC_KNOTEN) { self._alloc(NK_LIT_INT, ruf); rk := rk + 1; }
     if (self.decAnzahl >= self.decCap) {
       var nc: int64 := self.decCap * 2 + 8;
       var nb: int64 := alloc(nc * DS_SZ);
@@ -6083,6 +6090,7 @@ pub type Parser = class {
     poke64(s + DS_OP, op); poke64(s + DS_ARG, ruf + 2); poke64(s + DS_RUF, ruf);
     poke64(s + DS_GESEHEN, 0); poke64(s + DS_FNDECL, -1); poke64(s + DS_ARGDECL, -1);
     poke64(s + DS_ARGART, 0); poke64(s + DS_UMGEBUNG, -1); poke64(s + DS_PLAN, 0); poke64(s + DS_MODELL, 0);
+    poke64(s + DS_RESERVE, reserve);
     self._siv(w, self.decAnzahl);
     self.decAnzahl := self.decAnzahl + 1;
     return n;
@@ -6121,6 +6129,81 @@ pub type Parser = class {
       self._sc0(lit, -1);
     }
     self._sc0(peek64(s + DS_IF), vgl);
+  }
+
+  // #3703: Filter mit exaktem Abschluss. r = f(x), P = c2*x*x + c1*x + c0.
+  //   >= :  r >= thi || (r >= tlo && P >= 0)      <  :  r < tlo || (r <= thi && P < 0)
+  //   >  :  r >  thi || (r >= tlo && P >  0)      <= :  r < tlo || (r <= thi && P <= 0)
+  //   == :  (r >= tlo && r <= thi) && P == 0      != :  (r < tlo || r > thi) || P != 0
+  // Jeder Knoten ausser dem ersten Aufruf kommt aus der Reserve.
+  pub fn DecErsetzeFilter(site: int64, op: int64, c2: int64, c1: int64, c0: int64, thi: int64, thiLen: int64, tlo: int64, tloLen: int64) {
+    var s: int64 := self.decTab + site * DS_SZ;
+    var vgl: int64 := self.NChild0(peek64(s + DS_NODE));
+    var ruf: int64 := self.NChild0(vgl);
+    var arg: int64 := self.NChild0(ruf);
+    var frei: int64 := peek64(s + DS_RESERVE);
+    var x1: int64 := frei;
+    var x2: int64 := frei + 1;
+    var ruf2: int64 := frei + 2;
+    memcpy(self._noff(x1), self._noff(arg), PARSER_NODE_SIZE);
+    memcpy(self._noff(x2), self._noff(arg), PARSER_NODE_SIZE);
+    memcpy(self._noff(ruf2), self._noff(ruf), PARSER_NODE_SIZE);
+    self._sc0(ruf2, x1);
+    frei := frei + 3;
+    // Horner: (c2*x + c1)*x + c0
+    var k2: int64 := self._decZahlKnoten(frei, NK_LIT_INT, c2);
+    var m1: int64 := self._decBin(frei + 1, TK_STAR, k2, x2);
+    var k1: int64 := self._decZahlKnoten(frei + 2, NK_LIT_INT, c1);
+    var a1: int64 := self._decBin(frei + 3, TK_PLUS, m1, k1);
+    var x3: int64 := frei + 4;
+    memcpy(self._noff(x3), self._noff(arg), PARSER_NODE_SIZE);
+    var m2: int64 := self._decBin(frei + 5, TK_STAR, a1, x3);
+    var k0: int64 := self._decZahlKnoten(frei + 6, NK_LIT_INT, c0);
+    var poly: int64 := self._decBin(frei + 7, TK_PLUS, m2, k0);
+    var null0: int64 := self._decZahlKnoten(frei + 8, NK_LIT_INT, 0);
+    var exakt: int64 := self._decBin(frei + 9, op, poly, null0);
+    frei := frei + 10;
+    var lHi: int64 := self._decZahlKnoten(frei, NK_LIT_FLOAT, 0);
+    // SVal ist ein Versatz gegen den Quelltext, auch wenn der Text woanders liegt.
+    self._ssv(lHi, thi - (self.src as int64), thiLen);
+    var lLo: int64 := self._decZahlKnoten(frei + 1, NK_LIT_FLOAT, 0);
+    self._ssv(lLo, tlo - (self.src as int64), tloLen);
+    frei := frei + 2;
+    var wurzel: int64 := 0;
+    if (op == TK_EQ2 || op == TK_NEQ) {
+      var cLo: int64 := TK_GE; var cHi: int64 := TK_LE; var v1: int64 := TK_AND;
+      if (op == TK_NEQ) { cLo := TK_LT; cHi := TK_GT; v1 := TK_OR; }
+      var u: int64 := self._decBin(frei, cLo, ruf, lLo);
+      var o: int64 := self._decBin(frei + 1, cHi, ruf2, lHi);
+      var uo: int64 := self._decBin(frei + 2, v1, u, o);
+      wurzel := self._decBin(frei + 3, v1, uo, exakt);
+    } else {
+      var sicher: int64 := 0;
+      var moeglich: int64 := 0;
+      if (op == TK_GE || op == TK_GT) {
+        sicher := self._decBin(frei, op, ruf, lHi);
+        moeglich := self._decBin(frei + 1, TK_GE, ruf2, lLo);
+      } else {
+        sicher := self._decBin(frei, TK_LT, ruf, lLo);
+        moeglich := self._decBin(frei + 1, TK_LE, ruf2, lHi);
+      }
+      var rest: int64 := self._decBin(frei + 2, TK_AND, moeglich, exakt);
+      wurzel := self._decBin(frei + 3, TK_OR, sicher, rest);
+    }
+    self._sc0(peek64(s + DS_IF), wurzel);
+  }
+
+  fn _decZahlKnoten(k: int64, art: int64, wert: int64): int64 {
+    poke64(self._noff(k), art);
+    self._siv(k, wert);
+    return k;
+  }
+
+  fn _decBin(k: int64, op: int64, a: int64, b: int64): int64 {
+    poke64(self._noff(k), NK_BINOP);
+    self._siv(k, op);
+    self._sc0(k, a); self._sc1(k, b);
+    return k;
   }
 
   fn _parseWhile(): int64 {
