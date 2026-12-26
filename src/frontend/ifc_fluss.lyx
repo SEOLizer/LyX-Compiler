@@ -1,0 +1,1066 @@
+// #3710/#3712 (IFC): explizite Fluesse innerhalb einer Funktion und die
+// Pruefung an den Senken. Laeuft nach sema, vor der Codeerzeugung, ueber die
+// Wurzel-Unit und jede Quelltext-Unit ausserhalb des std-Baums. Regeln:
+// docs/ifc-spezifikation.md.
+//
+// shortcut: flussunempfindlich -- eine Variable traegt die Vereinigung aller
+// Zuweisungen (Schleifen ohne Ablaufgraph erledigt; eine Neubelegung mit
+// oeffentlichem Wert loescht nichts). Praeziser erst mit #3717.
+// shortcut: kein Aliasing (#3718), keine impliziten Fluesse (#3717), keine
+// Zusammenfassungen ueber Funktionsgrenzen (#3714): was die Grenze verlaesst,
+// ohne dass Parameter- oder Rueckgabetyp die Kennzeichnung tragen, wird als
+// LYX-FLOW-004 gemeldet.
+
+unit src.frontend.ifc_fluss;
+
+import src.std.alloc;
+import src.std.io;
+import src.parser;
+import src.parse_cache;
+import src.herkunft;
+import src.security.effekte;
+import src.security.capabilities;
+import src.frontend.ifc;
+
+// {name, len, bits, vonName, vonLen, zeile, offen (0 keine Belegung, 1 nur
+// `open`, 2 anderes), ref, typName, typLen}
+con IV_SZ: int64 := 80;
+
+var ifvL:  int64 := 0;  var ifvLN: int64 := 0;  var ifvLC: int64 := 0;   // lokal
+var ifvG:  int64 := 0;  var ifvGN: int64 := 0;  var ifvGC: int64 := 0;   // Module
+var ifvF:  int64 := 0;  var ifvFN: int64 := 0;  var ifvFC: int64 := 0;   // Felder
+var ifvImFn:   int64 := 0;
+var ifvGNeu:   int64 := 0;   // Modul-/Feldtabelle gewachsen
+var ifvLNeu:   int64 := 0;
+var ifvMelden: int64 := 0;
+var ifvWurf:   int64 := 0;   // Kennzeichnungen aller `throw`
+var ifvRep:    int64 := 0;   // repraesentative Quellvariable der letzten Rechnung
+var ifvRepL:   int64 := 0;
+var ifvFall:   int64 := 0;   // Kennzeichnung des match-Werts
+var ifvRetBits: int64 := 0;
+
+var ifvNodes: int64 := 0;
+var ifvSrc:   int64 := 0;
+var ifvNc:    int64 := 0;
+var ifvSrcLen: int64 := 0;
+var ifvDatei: pchar := 0 as pchar;
+var ifvMarke: int64 := 0;    // Besuchsmarken je Knoten
+var ifvGesehen: int64 := 0;  // gemeldete Stellen {code, src, off}
+var ifvGsN: int64 := 0;
+var ifvGsC: int64 := 0;
+pub var ifvVerstoesse: int64 := 0;
+pub var ifvUngeprueft: int64 := 0;
+var ifvStd: pchar := 0 as pchar;
+var ifvRootNodes: int64 := 0;
+var ifvRootSrc: int64 := 0;
+var ifvRootNc: int64 := 0;
+
+// ── Knotenarten ───────────────────────────────────────────────────────────
+// 1 = Wert entsteht aus den Kindern, 2 = Anweisung/Struktur, 3 = Deklaration,
+// Typ oder Uebersetzungsangabe. 0 = NICHT modelliert: das Ergebnis ist
+// "unbekannt". tests/ifc_fluss_3710_test.sh verlangt jeden NK_-Namen hier.
+fn _ifArt(k: int64): int64 {
+  if (k == NK_LIT_INT || k == NK_LIT_FLOAT || k == NK_LIT_STR || k == NK_LIT_CHAR || k == NK_LIT_BOOL
+      || k == NK_LIT_NULL || k == NK_REGEX_LIT || k == NK_IDENT || k == NK_BINOP || k == NK_UNOP
+      || k == NK_CALL || k == NK_CALL_PTR || k == NK_INDEX || k == NK_SAFE_INDEX || k == NK_FIELD
+      || k == NK_NEW || k == NK_CAST || k == NK_SAFE_CAST || k == NK_NOT_NULL || k == NK_TRY_PROP
+      || k == NK_STRUCT_LIT || k == NK_ARRAY_LIT || k == NK_MAP_LIT || k == NK_MAP_ENTRY || k == NK_SET_LIT
+      || k == NK_IN_EXPR || k == NK_FORMAT_EXPR || k == NK_NULL_COAL || k == NK_RANGE || k == NK_IS_EXPR
+      || k == NK_NAMED_ARG || k == NK_SUPER_CALL || k == NK_MATCH || k == NK_MATCH_CASE || k == NK_SIMD_NEW) { return 1; }
+  if (k == NK_BLOCK || k == NK_IF || k == NK_DECISION || k == NK_WHILE || k == NK_RETURN || k == NK_EXPR_STMT
+      || k == NK_ASSIGN || k == NK_FOR || k == NK_FOR_C || k == NK_FOR_RANGE || k == NK_SWITCH || k == NK_CASE
+      || k == NK_BREAK || k == NK_CONTINUE || k == NK_DISPOSE || k == NK_ASSERT || k == NK_TRY || k == NK_CATCH
+      || k == NK_FINALLY || k == NK_THROW || k == NK_PANIC || k == NK_DEFER || k == NK_REPEAT_UNTIL
+      || k == NK_POOL || k == NK_TUPLE_VAR_DECL || k == NK_VAR_DECL || k == NK_CON_DECL
+      || k == NK_PATTERN_RANGE || k == NK_PATTERN_TUPLE || k == NK_PATTERN_LIT || k == NK_PATTERN_WILD
+      || k == NK_PATTERN_BIND || k == NK_PATTERN_ENUM || k == NK_PATTERN_STRUCT || k == NK_PATTERN_OR
+      || k == NK_AT_IF) { return 2; }
+  if (k == NK_INVALID || k == NK_IMPORT || k == NK_FUNC_DECL || k == NK_PARAM || k == NK_STRUCT_DECL
+      || k == NK_FIELD_DECL || k == NK_ENUM_DECL || k == NK_ENUM_MEM || k == NK_TYPE_DECL || k == NK_CLASS_DECL
+      || k == NK_IFACE_DECL || k == NK_PROPERTY_DECL || k == NK_PROP_ACC || k == NK_TYPE_PARAM
+      || k == NK_GENERIC_DECL || k == NK_DIM_DECL || k == NK_UTYPE_DECL || k == NK_TYPE_NAME || k == NK_TYPE_ARRAY
+      || k == NK_TYPE_ARRAY_FIXED || k == NK_TYPE_RINGBUF || k == NK_TYPE_PARALLEL || k == NK_TYPE_TUPLE
+      || k == NK_TYPE_TENSOR || k == NK_FN_PTR || k == NK_METHOD_PTR || k == NK_LFD_FORM || k == NK_LFD_WIDGET
+      || k == NK_LFD_LAYOUT || k == NK_LFD_PROPERTY || k == NK_LFD_SIGNAL || k == NK_AT_DIRECTIVE
+      || k == NK_AT_ENERGY || k == NK_AT_CPU || k == NK_CAPABILITY_ATTR || k == NK_CAPABILITY_DECL
+      || k == NK_CAPABILITY_ARG || k == NK_NETWORK_TARGET || k == NK_GRANT_CLAUSE || k == NK_RESTRICT_CLAUSE
+      || k == NK_USES_CALLER_CAP || k == NK_PERFORMANCE || k == NK_FORBID_ATTR || k == NK_EXTERN_DATA) { return 3; }
+  // NK_CLOSURE, NK_ASM, NK_ASM_OPERAND, NK_EMBED, NK_RESOURCE: unbekannt
+  return 0;
+}
+
+// ── Knotenzugriff ─────────────────────────────────────────────────────────
+fn _ifK(n: int64): int64 { return peek64(ifvNodes + n * PARSER_NODE_SIZE); }
+fn _ifOk(n: int64): bool { return n >= 0 && n < ifvNc; }
+fn _ifC(n: int64, c: int64): int64 {
+  var v: int64 := peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_C0 + c * 8);
+  if (!_ifOk(v)) { return 0 - 1; }
+  return v;
+}
+fn _ifNext(n: int64): int64 {
+  var v: int64 := peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_NEXT);
+  if (!_ifOk(v)) { return 0 - 1; }
+  return v;
+}
+fn _ifIVal(n: int64): int64 { return peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_IVAL); }
+fn _ifNL(n: int64): int64 { return peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_SLEN); }
+fn _ifNm(n: int64): int64 { return ifvSrc + peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_SVAL); }
+
+fn _ifGl(a: int64, al: int64, b: int64, bl: int64): bool {
+  if (al != bl) { return false; }
+  var i: int64 := 0;
+  while (i < al) {
+    if (peek8(a + i) != peek8(b + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+fn _ifIst(nm: int64, nl: int64, s: pchar): bool { return _ifGl(nm, nl, s as int64, StrLen(s)); }
+// Steht " nm " in der Liste?
+fn _ifIn(liste: pchar, nm: int64, nl: int64): bool {
+  var p: int64 := liste as int64;
+  var i: int64 := 0;
+  while (peek8(p + i) != 0) {
+    if (peek8(p + i) == 32 && peek8(p + i + 1) != 0) {
+      var k: int64 := 0;
+      while (k < nl && peek8(p + i + 1 + k) == peek8(nm + k)) { k := k + 1; }
+      if (k == nl && peek8(p + i + 1 + nl) == 32) { return true; }
+    }
+    i := i + 1;
+  }
+  return false;
+}
+
+// ── Tabellen ──────────────────────────────────────────────────────────────
+fn _ifSuch(tab: int64, n: int64, nm: int64, nl: int64): int64 {
+  var i: int64 := 0;
+  while (i < n) {
+    var e: int64 := tab + i * IV_SZ;
+    if (_ifGl(peek64(e), peek64(e + 8), nm, nl)) { return e; }
+    i := i + 1;
+  }
+  return 0;
+}
+
+fn _ifFeld(nm: int64, nl: int64): int64 {
+  var e: int64 := _ifSuch(ifvF, ifvFN, nm, nl);
+  if (e != 0) { return e; }
+  if (ifvFN >= ifvFC) {
+    var nc: int64 := ifvFC * 2 + 64;
+    var nb: int64 := alloc(nc * IV_SZ);
+    memcpy(nb, ifvF, ifvFN * IV_SZ);
+    ifvF := nb; ifvFC := nc;
+  }
+  e := ifvF + ifvFN * IV_SZ;
+  memset(e, 0, IV_SZ);
+  poke64(e, nm); poke64(e + 8, nl);
+  ifvFN := ifvFN + 1;
+  return e;
+}
+
+fn _ifGlob(nm: int64, nl: int64): int64 {
+  var e: int64 := _ifSuch(ifvG, ifvGN, nm, nl);
+  if (e != 0) { return e; }
+  if (ifvGN >= ifvGC) {
+    var nc: int64 := ifvGC * 2 + 64;
+    var nb: int64 := alloc(nc * IV_SZ);
+    memcpy(nb, ifvG, ifvGN * IV_SZ);
+    ifvG := nb; ifvGC := nc;
+  }
+  e := ifvG + ifvGN * IV_SZ;
+  memset(e, 0, IV_SZ);
+  poke64(e, nm); poke64(e + 8, nl);
+  ifvGN := ifvGN + 1;
+  return e;
+}
+
+fn _ifLokal(nm: int64, nl: int64): int64 {
+  var e: int64 := _ifSuch(ifvL, ifvLN, nm, nl);
+  if (e != 0) { return e; }
+  if (ifvLN >= ifvLC) {
+    var nc: int64 := ifvLC * 2 + 64;
+    var nb: int64 := alloc(nc * IV_SZ);
+    memcpy(nb, ifvL, ifvLN * IV_SZ);
+    ifvL := nb; ifvLC := nc;
+  }
+  e := ifvL + ifvLN * IV_SZ;
+  memset(e, 0, IV_SZ);
+  poke64(e, nm); poke64(e + 8, nl);
+  ifvLN := ifvLN + 1;
+  return e;
+}
+
+// Lokal deklariert? Sonst Modulvariable (nur wenn bekannt), sonst 0.
+fn _ifVar(nm: int64, nl: int64): int64 {
+  var e: int64 := _ifSuch(ifvL, ifvLN, nm, nl);
+  if (e != 0) { return e; }
+  return _ifSuch(ifvG, ifvGN, nm, nl);
+}
+
+fn _ifJoin(e: int64, bits: int64, vonNm: int64, vonL: int64, zeile: int64) {
+  var alt: int64 := peek64(e + 16);
+  if ((alt | bits) == alt) { return; }
+  if ((alt & IFC_GEHEIM) == 0 && (bits & IFC_GEHEIM) != 0) {
+    if (vonL > 0 && !_ifGl(vonNm, vonL, peek64(e), peek64(e + 8))) { poke64(e + 24, vonNm); poke64(e + 32, vonL); }
+    poke64(e + 40, zeile);
+  }
+  poke64(e + 16, alt | bits);
+  if (e >= ifvL && e < ifvL + ifvLC * IV_SZ) { ifvLNeu := 1; } else { ifvGNeu := 1; }
+}
+
+// Belegung einer Variablen im laufenden Rumpf: auf Modulebene bzw. wenn der
+// Name nicht lokal ist, in die Modultabelle.
+fn _ifZiel(nm: int64, nl: int64): int64 {
+  if (ifvImFn == 0) { return _ifGlob(nm, nl); }
+  var e: int64 := _ifSuch(ifvL, ifvLN, nm, nl);
+  if (e != 0) { return e; }
+  e := _ifSuch(ifvG, ifvGN, nm, nl);
+  if (e != 0) { return e; }
+  return _ifLokal(nm, nl);
+}
+
+// ── Typen und Deklarationen ───────────────────────────────────────────────
+// Verzeichnis aller Funktions-, Feld- und Typdeklarationen
+// {name, len, unit, knoten, Zustand: 0 offen, -1 in Arbeit, sonst bits + 1}.
+var ifvX:  int64 := 0;
+var ifvXN: int64 := 0;
+var ifvXC: int64 := 0;
+con IX_SZ: int64 := 40;
+var ifvTief: int64 := 0;      // Schachtelung der Typaufloesung
+var ifvKlasse: int64 := 0;    // Kennzeichnung der Klasse, deren Methoden laufen
+
+fn _ifDeklBits(n: int64, tiefe: int64): int64 {
+  var bits: int64 := 0;
+  var c: int64 := 0;
+  while (c < 4) {
+    var m: int64 := _ifC(n, c);
+    while (m >= 0 && _ifArt(_ifK(m)) == 3) {
+      var k: int64 := _ifK(m);
+      if (k == NK_FIELD_DECL) { bits := bits | _ifTyp(_ifC(m, 0), tiefe + 1); }
+      else if (k == NK_TYPE_NAME) { bits := bits | _ifTyp(m, tiefe + 1); }
+      else if (k != NK_FUNC_DECL && tiefe < 64) { bits := bits | _ifDeklBits(m, tiefe + 1); }
+      m := _ifNext(m);
+    }
+    c := c + 1;
+  }
+  return bits;
+}
+
+// Ein Typ traegt auch die Kennzeichnungen aller seiner Felder (Gesamtobjekt),
+// geerbte und verschachtelte eingeschlossen.
+fn _ifTypName(nm: int64, nl: int64): int64 {
+  var bits: int64 := IfcTypBits(nm, nl);
+  var sn: int64 := ifvNodes;
+  var ss: int64 := ifvSrc;
+  var sc: int64 := ifvNc;
+  var x: int64 := 0;
+  while (x < ifvXN) {
+    var e: int64 := ifvX + x * IX_SZ;
+    x := x + 1;
+    if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
+    var stand: int64 := peek64(e + 32);
+    if (stand > 0) { bits := bits | (stand - 1); continue; }
+    if (stand < 0) { continue; }   // Typ verweist auf sich selbst
+    _ifBaum(peek64(e + 16));
+    var n: int64 := peek64(e + 24);
+    var k: int64 := _ifK(n);
+    if (k == NK_TYPE_DECL || k == NK_STRUCT_DECL) {
+      poke64(e + 32, 0 - 1);
+      ifvTief := ifvTief + 1;
+      var b: int64 := _ifDeklBits(n, 0);
+      ifvTief := ifvTief - 1;
+      // Nur das aeusserste Ergebnis ist vollstaendig (Zyklen).
+      if (ifvTief == 0) { poke64(e + 32, b + 1); } else { poke64(e + 32, 0); }
+      bits := bits | b;
+      ifvNodes := sn; ifvSrc := ss; ifvNc := sc;
+    }
+  }
+  ifvNodes := sn; ifvSrc := ss; ifvNc := sc;
+  return bits;
+}
+
+fn _ifTyp(t: int64, tiefe: int64): int64 {
+  if (t < 0) { return 0; }
+  if (tiefe > 64) { return IFC_UNBEK; }
+  var k: int64 := _ifK(t);
+  var bits: int64 := 0;
+  if (k == NK_TYPE_NAME && _ifNL(t) > 0) { bits := _ifTypName(_ifNm(t), _ifNL(t)); }
+  var c: int64 := 0;
+  while (c < 4) {
+    var m: int64 := _ifC(t, c);
+    var z: int64 := 0;
+    while (m >= 0 && _ifArt(_ifK(m)) == 3) {
+      bits := bits | _ifTyp(m, tiefe + 1);
+      m := _ifNext(m);
+      z := z + 1;
+    }
+    c := c + 1;
+  }
+  return bits;
+}
+
+// Ein Funktionsziel: Knoten samt Unit. u = -1: Wurzel.
+var ifzU:     int64 := 0;
+var ifzN:     int64 := 0;
+var ifzAnz:   int64 := 0;   // Deklarationen ausserhalb des std-Baums
+var ifzStd:   int64 := 0;   // ... im std-Baum
+var ifzParam: int64 := 0;   // je Parameter 0..61: Schnitt der Typkennzeichnungen
+var ifzRef:   int64 := 0;   // Maske der ref-Parameter
+var ifzRet:   int64 := 0;
+
+fn _ifVertraut(u: int64): int64 {
+  if (u < 0) { return 0; }
+  var nm: int64 := pcName(u) as int64;
+  var nl: int64 := pcNameLen(u);
+  if (nl < 4 || (!_ifIst(nm, 4, "std."c) && !_ifIst(nm, 4, "src."c))) { return 0; }
+  var fd: int64 := open(pcPfad(u) as pchar, 0, 0);
+  if (fd < 0) { return 0; }
+  var v: int64 := HerkunftImBaum(fd, ifvStd);
+  close(fd);
+  return v;
+}
+
+fn _ifBaum(u: int64) {
+  if (u < 0) { ifvNodes := ifvRootNodes; ifvSrc := ifvRootSrc; ifvNc := ifvRootNc; }
+  else { ifvNodes := pcNodes(u); ifvSrc := pcSrc(u) as int64; ifvNc := pcNodeCount(u); }
+}
+
+fn _ifIndex() {
+  var u: int64 := 0 - 1;
+  while (u < pcAnz) {
+    _ifBaum(u);
+    var n: int64 := 0;
+    while (n < ifvNc) {
+      var k: int64 := _ifK(n);
+      if ((k == NK_FUNC_DECL || k == NK_FIELD_DECL || k == NK_TYPE_DECL || k == NK_STRUCT_DECL) && _ifNL(n) > 0) {
+        if (ifvXN >= ifvXC) {
+          var nc: int64 := ifvXC * 2 + 1024;
+          var nb: int64 := alloc(nc * IX_SZ);
+          memcpy(nb, ifvX, ifvXN * IX_SZ);
+          ifvX := nb; ifvXC := nc;
+        }
+        var e: int64 := ifvX + ifvXN * IX_SZ;
+        poke64(e, _ifNm(n)); poke64(e + 8, _ifNL(n)); poke64(e + 16, u); poke64(e + 24, n); poke64(e + 32, 0);
+        ifvXN := ifvXN + 1;
+      }
+      n := n + 1;
+    }
+    u := u + 1;
+  }
+}
+
+// Alle Funktionen dieses Namens in allen Quelltext-Units.
+fn _ifSuchFn(nm: int64, nl: int64) {
+  var sn: int64 := ifvNodes;
+  var ss: int64 := ifvSrc;
+  var sc: int64 := ifvNc;
+  ifzAnz := 0; ifzStd := 0; ifzRef := 0; ifzRet := 0;
+  var i: int64 := 0;
+  while (i < 62) { poke64(ifzParam + i * 8, IFC_GEHEIM); i := i + 1; }
+  var x: int64 := 0;
+  while (x < ifvXN) {
+    var e: int64 := ifvX + x * IX_SZ;
+    x := x + 1;
+    if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
+    var u: int64 := peek64(e + 16);
+    var n: int64 := peek64(e + 24);
+    _ifBaum(u);
+    if (_ifK(n) != NK_FUNC_DECL) { continue; }
+    if (_ifVertraut(u) != 0) { ifzStd := ifzStd + 1; }
+    else { ifzAnz := ifzAnz + 1; }
+    ifzRet := ifzRet | _ifTyp(_ifC(n, 1), 0);
+    var p: int64 := _ifC(n, 0);
+    var z: int64 := 0;
+    while (z < 62) {
+      var b: int64 := 0;
+      if (p >= 0 && _ifK(p) == NK_PARAM) {
+        b := _ifTyp(_ifC(p, 0), 0);
+        if ((_ifIVal(p) & PARAM_FLAG_REF) != 0) { ifzRef := ifzRef | (1 << z); }
+        p := _ifNext(p);
+      }
+      poke64(ifzParam + z * 8, peek64(ifzParam + z * 8) & b);
+      z := z + 1;
+    }
+    if (p >= 0 && _ifK(p) == NK_PARAM) { ifzRef := 0 - 1; }   // mehr als 62: alles beschreibbar
+  }
+  ifvNodes := sn; ifvSrc := ss; ifvNc := sc;
+}
+
+// Kennzeichnung der Felddeklarationen dieses Namens (alle Units).
+fn _ifFeldTypBits(nm: int64, nl: int64): int64 {
+  var sn: int64 := ifvNodes;
+  var ss: int64 := ifvSrc;
+  var sc: int64 := ifvNc;
+  var bits: int64 := 0;
+  var x: int64 := 0;
+  while (x < ifvXN) {
+    var e: int64 := ifvX + x * IX_SZ;
+    x := x + 1;
+    if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
+    _ifBaum(peek64(e + 16));
+    if (_ifK(peek64(e + 24)) == NK_FIELD_DECL) { bits := bits | _ifTyp(_ifC(peek64(e + 24), 0), 0); }
+  }
+  ifvNodes := sn; ifvSrc := ss; ifvNc := sc;
+  return bits;
+}
+
+// ── Werte ─────────────────────────────────────────────────────────────────
+fn _ifKette(n: int64, tiefe: int64): int64 {
+  var bits: int64 := 0;
+  while (n >= 0) {
+    bits := bits | _ifWert(n, tiefe);
+    n := _ifNext(n);
+  }
+  return bits;
+}
+
+fn _ifKinder(n: int64, tiefe: int64): int64 {
+  var bits: int64 := 0;
+  var c: int64 := 0;
+  while (c < 4) { bits := bits | _ifKette(_ifC(n, c), tiefe + 1); c := c + 1; }
+  return bits;
+}
+
+fn _ifOhneCast(n: int64): int64 {
+  while (n >= 0 && _ifK(n) == NK_CAST) { n := _ifC(n, 0); }
+  return n;
+}
+
+fn _ifIstOpen(n: int64): bool {
+  n := _ifOhneCast(n);
+  if (n < 0 || _ifK(n) != NK_CALL || (_ifIVal(n) & 255) != 0) { return false; }
+  return _ifIst(_ifNm(n), _ifNL(n), "open"c) || _ifIst(_ifNm(n), _ifNL(n), "sys_open"c);
+}
+
+// Nur Effekte ohne Datenweg nach aussen (Speicher, Abbruchmeldung).
+fn _ifModelliert(e: int64): bool {
+  var harmlos: int64 := (1 << CAP_SYSTEM_MEMORY_HEAP) | (1 << CAP_SYSTEM_EXIT) | EFF_KONSOLE;
+  return e >= 0 && (e & (0 - 1 - harmlos)) == 0;
+}
+
+fn _ifRufWert(n: int64, tiefe: int64): int64 {
+  var art: int64 := _ifIVal(n) & 255;
+  var u: int64 := IFC_UNBEK;
+  if (art != 0 && art != 1) { return _ifKinder(n, tiefe); }   // Varianten-/Tupelbau
+  var nm: int64 := _ifNm(n);
+  var nl: int64 := _ifNL(n);
+  var bits: int64 := _ifKinder(n, tiefe);
+  _ifSuchFn(nm, nl);
+  if (ifzAnz > 0) { return bits | ifzRet | u; }
+  var e: int64 := EffektBuiltin(nm, nl);
+  if (art == 0 && e != EFF_KEIN_EINTRAG) {
+    if (_ifModelliert(e) && !_ifIn(" peek8 peek16 peek32 peek32f peek64 peekf64 atomic_load "c, nm, nl)) { return bits; }
+    return bits | u;
+  }
+  return bits | ifzRet | u;
+}
+
+fn _ifWert(n: int64, tiefe: int64): int64 {
+  if (n < 0) { return 0; }
+  if (tiefe > 200) { return IFC_UNBEK; }
+  var k: int64 := _ifK(n);
+  if (k == NK_IDENT) {
+    var e: int64 := _ifVar(_ifNm(n), _ifNL(n));
+    if (e == 0) { return 0; }
+    var b: int64 := peek64(e + 16);
+    if (ifvRepL == 0 && (b & IFC_GEHEIM) != 0) { ifvRep := peek64(e); ifvRepL := peek64(e + 8); }
+    return b;
+  }
+  if (k == NK_FIELD) {
+    var bf: int64 := _ifWert(_ifC(n, 0), tiefe + 1);
+    var f: int64 := _ifSuch(ifvF, ifvFN, _ifNm(n), _ifNL(n));
+    if (f != 0) { bf := bf | peek64(f + 16); }
+    bf := bf | _ifFeldTypBits(_ifNm(n), _ifNL(n));
+    if (ifvRepL == 0 && (bf & IFC_GEHEIM) != 0) { ifvRep := _ifNm(n); ifvRepL := _ifNL(n); }
+    return bf;
+  }
+  if (k == NK_CAST || k == NK_SAFE_CAST) { return _ifKinder(n, tiefe) | _ifTyp(_ifC(n, 1), 0); }
+  if (k == NK_CALL) { return _ifRufWert(n, tiefe); }
+  if (k == NK_CALL_PTR) { return _ifKinder(n, tiefe) | IFC_UNBEK; }
+  if (k == NK_NEW && _ifNL(n) > 0) { return _ifKinder(n, tiefe) | _ifTypName(_ifNm(n), _ifNL(n)); }
+  var a: int64 := _ifArt(k);
+  if (a == 1 || a == 2) { return _ifKinder(n, tiefe); }
+  if (a == 3) { return _ifTyp(n, 0); }
+  return _ifKinder(n, tiefe) | IFC_UNBEK;
+}
+
+// Wert samt repraesentativer Quelle.
+fn _ifW(n: int64): int64 {
+  ifvRep := 0; ifvRepL := 0;
+  return _ifWert(n, 0);
+}
+
+// Grundvariable eines Schreibziels, -1 = keine.
+fn _ifBasis(n: int64): int64 {
+  while (n >= 0) {
+    var k: int64 := _ifK(n);
+    if (k == NK_IDENT) { return n; }
+    if (k != NK_CAST && k != NK_FIELD && k != NK_INDEX && k != NK_SAFE_INDEX && k != NK_NOT_NULL
+        && k != NK_BINOP && k != NK_UNOP && k != NK_CALL) { return 0 - 1; }
+    n := _ifC(n, 0);
+  }
+  return 0 - 1;
+}
+
+// ── Meldungen ─────────────────────────────────────────────────────────────
+fn _ifOff(n: int64, tiefe: int64): int64 {
+  if (n < 0 || tiefe > 64) { return 0 - 1; }
+  var off: int64 := peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_SVAL);
+  if (_ifNL(n) > 0 && off >= 0 && off < ifvSrcLen) { return off; }
+  var c: int64 := 0;
+  while (c < 4) {
+    var r: int64 := _ifOff(_ifC(n, c), tiefe + 1);
+    if (r >= 0) { return r; }
+    c := c + 1;
+  }
+  return 0 - 1;
+}
+
+// Zeilenanfaenge der laufenden Unit, aufsteigend.
+var ifvZ:  int64 := 0;
+var ifvZN: int64 := 0;
+
+fn _ifZeilenTab() {
+  ifvZ := alloc((ifvSrcLen + 2) * 8);
+  ifvZN := 1;
+  poke64(ifvZ, 0);
+  var i: int64 := 0;
+  while (i < ifvSrcLen) {
+    if (peek8(ifvSrc + i) == 10) { poke64(ifvZ + ifvZN * 8, i + 1); ifvZN := ifvZN + 1; }
+    i := i + 1;
+  }
+}
+
+fn _ifZeile(off: int64): int64 {
+  var lo: int64 := 0;
+  var hi: int64 := ifvZN;
+  while (hi - lo > 1) {
+    var m: int64 := (lo + hi) / 2;
+    if (peek64(ifvZ + m * 8) <= off) { lo := m; } else { hi := m; }
+  }
+  return lo + 1;
+}
+
+fn _ifZeileVon(n: int64): int64 {
+  var off: int64 := _ifOff(n, 0);
+  if (off < 0) { return 0; }
+  return _ifZeile(off);
+}
+
+fn _ifAus(nm: int64, nl: int64) { if (nl > 0) { sys_write(2, nm, nl); } }
+
+fn _ifSchonGemeldet(code: int64, off: int64): bool {
+  var i: int64 := 0;
+  while (i < ifvGsN) {
+    var p: int64 := ifvGesehen + i * 24;
+    if (peek64(p) == code && peek64(p + 8) == ifvSrc && peek64(p + 16) == off) { return true; }
+    i := i + 1;
+  }
+  if (ifvGsN >= ifvGsC) {
+    var nc: int64 := ifvGsC * 2 + 64;
+    var nb: int64 := alloc(nc * 24);
+    memcpy(nb, ifvGesehen, ifvGsN * 24);
+    ifvGesehen := nb; ifvGsC := nc;
+  }
+  var q: int64 := ifvGesehen + ifvGsN * 24;
+  poke64(q, code); poke64(q + 8, ifvSrc); poke64(q + 16, off);
+  ifvGsN := ifvGsN + 1;
+  return false;
+}
+
+// Kopfzeile "LYX-FLOW-00x datei:zeile:spalte:laenge: text". Nie Werte.
+fn _ifKopf(code: int64, n: int64, text: pchar): bool {
+  if (ifvMelden == 0) { return false; }
+  var off: int64 := _ifOff(n, 0);
+  if (_ifSchonGemeldet(code, off)) { return false; }
+  if (code == 4) { ifvUngeprueft := ifvUngeprueft + 1; } else { ifvVerstoesse := ifvVerstoesse + 1; }
+  var zeile: int64 := 0;
+  var spalte: int64 := 0;
+  if (off >= 0) {
+    zeile := _ifZeile(off);
+    spalte := off - peek64(ifvZ + (zeile - 1) * 8) + 1;
+  }
+  EPrintStr("LYX-FLOW-00"c); EPrintInt(code); EPrintStr(" "c);
+  EPrintStr(ifvDatei); EPrintStr(":"c); EPrintInt(zeile); EPrintStr(":"c); EPrintInt(spalte);
+  EPrintStr(":"c); if (n >= 0) { EPrintInt(_ifNL(n)); } else { EPrintInt(0); }
+  EPrintStr(": "c); EPrintStrLn(text);
+  return true;
+}
+
+// Quelle und repraesentativer Pfad ab ifvRep.
+fn _ifPfad(senke: int64, senkeL: int64, zeile: int64) {
+  if (ifvRepL == 0) { return; }
+  var kette: int64 := alloc(8 * 16);
+  var n: int64 := 0;
+  var nm: int64 := ifvRep;
+  var nl: int64 := ifvRepL;
+  while (n < 8) {
+    var e: int64 := _ifVar(nm, nl);
+    poke64(kette + n * 16, nm); poke64(kette + n * 16 + 8, nl);
+    n := n + 1;
+    if (e == 0 || peek64(e + 32) == 0) { break; }
+    nm := peek64(e + 24); nl := peek64(e + 32);
+  }
+  var q: int64 := _ifVar(peek64(kette + (n - 1) * 16), peek64(kette + (n - 1) * 16 + 8));
+  EPrintStr("  Quelle: "c); _ifAus(peek64(kette + (n - 1) * 16), peek64(kette + (n - 1) * 16 + 8));
+  if (q != 0 && peek64(q + 72) > 0) { EPrintStr(" (Typ "c); _ifAus(peek64(q + 64), peek64(q + 72)); EPrintStr(")"c); }
+  EPrintStr("\n  Pfad:   "c);
+  var i: int64 := n - 1;
+  while (i >= 0) {
+    var e2: int64 := _ifVar(peek64(kette + i * 16), peek64(kette + i * 16 + 8));
+    _ifAus(peek64(kette + i * 16), peek64(kette + i * 16 + 8));
+    if (e2 != 0 && peek64(e2 + 40) > 0) { EPrintStr(" (Zeile "c); EPrintInt(peek64(e2 + 40)); EPrintStr(")"c); }
+    EPrintStr(" -> "c);
+    i := i - 1;
+  }
+  _ifAus(senke, senkeL); EPrintStr(" (Zeile "c); EPrintInt(zeile); EPrintStr(")\n"c);
+  free(kette, 8 * 16);
+}
+
+fn _ifUngeprueft(n: int64, grund: pchar, senke: int64, senkeL: int64) {
+  if (!_ifKopf(4, n, grund)) { return; }
+  _ifPfad(senke, senkeL, _ifZeileVon(n));
+}
+
+// bits an eine Senke der Klasse `klasse` (ESK_-Maske). Vorrang 002, 003, 001.
+fn _ifPruef(bits: int64, klasse: int64, n: int64, senke: int64, senkeL: int64, idx: int64) {
+  var code: int64 := 0;
+  var text: pchar := ""c;
+  var regel: pchar := ""c;
+  if ((klasse & ESK_NETZ) != 0 && (bits & IFC_LOKAL) != 0) {
+    code := 2; text := "Netzverbot verletzt"c; regel := "@local_only verbietet Netz"c;
+  } else if ((klasse & ESK_LOG) != 0 && (bits & IFC_NOLOG) != 0) {
+    code := 3; text := "verbotene Logausgabe"c; regel := "@no_log verbietet Log"c;
+  } else if ((bits & IFC_CONF) != 0) {
+    code := 1; text := "vertrauliche Daten erreichen eine oeffentliche Ausgabe"c; regel := "@confidential verbietet Log und Netz"c;
+  } else {
+    if ((bits & IFC_UNBEK) != 0) { _ifUngeprueft(n, "Wert unbekannter Herkunft erreicht eine Senke"c, senke, senkeL); }
+    return;
+  }
+  if (!_ifKopf(code, n, text)) { return; }
+  _ifPfad(senke, senkeL, _ifZeileVon(n));
+  EPrintStr("  Senke:  "c); _ifAus(senke, senkeL);
+  EPrintStr(", Parameter "c); EPrintInt(idx);
+  if (klasse == ESK_LOG) { EPrintStrLn(" (Log)"c); }
+  else if (klasse == ESK_NETZ) { EPrintStrLn(" (Netz)"c); }
+  else { EPrintStrLn(" (Log oder Netz)"c); }
+  EPrintStr("  Regel:  "c); EPrintStrLn(regel);
+}
+
+// ── Register der std-Funktionen (#3711) ───────────────────────────────────
+// Exakte Namen; gilt nur, wenn keine eigene Funktion des Namens existiert.
+// Alle Parameter geben Daten an die Senke.
+fn _ifStdLog(nm: int64, nl: int64): bool {
+  return _ifIn(" log_debug log_info log_warn log_error log_fatal log_debugf log_infof log_warnf log_errorf log_debug_if log_info_if log_warn_if log_error_if log_info_kv log_section_enter log_section_exit log_app_start log_set_file log_emit invoke_log_callback "c, nm, nl);
+}
+
+// Netzfunktionen der std; was hier fehlt, bleibt ungeprueft (LYX-FLOW-004).
+fn _ifStdNetz(nm: int64, nl: int64): bool {
+  if (_ifIn(" HTTPSend HTTPSendWithRedirects HTTPGet HTTPGetH HTTPGetWithRedirects HTTPPost HTTPPostH HTTPPut HTTPDelete HTTPDeleteH HTTPPatch HTTPHead HTTPSGet HTTPSPost HTTPSSend RestGet RestPost RestPut RestJsonPost RestJsonPut "c, nm, nl)) { return true; }
+  if (_ifIn(" TCPConnWrite UDPSocketSendTo UDPSocketSendToAddr UDPSocketSendToIPv6 RawSocketSendTo UnixSocketWrite SendMmsg TLSWrite Tls12Schreibe TlsSchreibe TlsSchreibeFrueh DtlsSchreibe DtlsSchreibeFrueh QUICStreamWrite "c, nm, nl)) { return true; }
+  return _ifIn(" SMTPSend SMTPSendMessage SMTPSendCmd SMTPAuth IMAPSendCmd MQTTConnect MQTTPublish MQTTPublishMsg MQTTSend SIPSend SIPSendMessage MongoSend SSHAuth SSHExec SSHWrite TelnetWrite TelnetSendLine LDAPBind LDAPSearch LDAPSendRecv WhoisQuery WhoisLookup WhoisLookupIP DNSResolve ResolveHost "c, nm, nl);
+}
+
+// Funktionen der std, die Dateien schreiben oder anlegen (Dateien sind Logsenken).
+fn _ifStdDatei(nm: int64, nl: int64): bool {
+  if (_ifIn(" WriteFile AppendFile SaveFile Mkdir MkdirAll MkDirAll Rmdir Remove DeleteFile Rename Symlink FileCopy FileMove "c, nm, nl)) { return true; }
+  return _ifIn(" IsoWriterSave TarWriterSave ZipWriterSave ZipWriterSaveStore CsvWriterSave FastTextSaveModel qt_pixmap_save DOConfigSave CFConfigSave K8sKubeconfigSave GraphFileSave WAVSaveFile MeshSaveVtk SvgSave PdfSave NnIoSaveFile "c, nm, nl);
+}
+
+// ── Aufrufe ───────────────────────────────────────────────────────────────
+fn _ifArg(a: int64, i: int64): int64 {
+  while (a >= 0 && i > 0) { a := _ifNext(a); i := i - 1; }
+  return a;
+}
+
+fn _ifSchreib(ziel: int64, bits: int64, zeile: int64) {
+  var b: int64 := _ifBasis(ziel);
+  if (b < 0) { return; }
+  _ifJoin(_ifZiel(_ifNm(b), _ifNL(b)), bits, ifvRep, ifvRepL, zeile);
+}
+
+fn _ifFdKlasse(fd: int64): int64 {
+  var a: int64 := _ifOhneCast(fd);
+  if (a < 0) { return ESK_LOG | ESK_NETZ; }
+  if (_ifK(a) == NK_LIT_INT && (_ifIVal(a) == 1 || _ifIVal(a) == 2)) { return ESK_LOG; }
+  if (_ifIstOpen(a)) { return ESK_LOG; }
+  if (_ifK(a) == NK_IDENT) {
+    var e: int64 := _ifVar(_ifNm(a), _ifNL(a));
+    if (e != 0 && peek64(e + 48) == 1) { return ESK_LOG; }
+  }
+  return ESK_LOG | ESK_NETZ;
+}
+
+fn _ifBuiltin(n: int64, nm: int64, nl: int64, e: int64) {
+  var args: int64 := _ifC(n, 0);
+  var zeile: int64 := _ifZeileVon(n);
+  var mLog: int64 := EffektSenke(nm, nl, ESK_LOG);
+  var mNetz: int64 := EffektSenke(nm, nl, ESK_NETZ);
+  var fd: int64 := EffektSenkeFd(nm, nl);
+  var alle: int64 := 0;
+  var a: int64 := args;
+  var i: int64 := 0;
+  while (a >= 0) {
+    var b: int64 := _ifW(a);
+    alle := alle | b;
+    var klasse: int64 := 0;
+    if (((mLog >> i) & 1) != 0) { klasse := klasse | ESK_LOG; }
+    if (((mNetz >> i) & 1) != 0) { klasse := klasse | ESK_NETZ; }
+    if (fd != 0 && i == 1) { klasse := _ifFdKlasse(args); }
+    if (klasse != 0) { _ifPruef(b, klasse, n, nm, nl, i); }
+    a := _ifNext(a);
+    i := i + 1;
+  }
+  // Schreiben in Speicher: das Ziel traegt danach die Kennzeichnung.
+  // Gekennzeichnete Daten an einem NICHT registrierten Parameter einer Senke
+  // (Laenge, Flags, Adresse): gemeldet, wenn die Klasse der Senke sie verbietet.
+  if (mLog != 0 || mNetz != 0 || fd != 0) {
+    var senke: int64 := 0;
+    if (mLog != 0) { senke := senke | ESK_LOG; }
+    if (mNetz != 0) { senke := senke | ESK_NETZ; }
+    if (fd != 0) { senke := senke | _ifFdKlasse(args); }
+    var verboten: int64 := 0;
+    if ((senke & ESK_LOG) != 0) { verboten := verboten | IFC_CONF | IFC_NOLOG; }
+    if ((senke & ESK_NETZ) != 0) { verboten := verboten | IFC_CONF | IFC_LOKAL; }
+    var y2: int64 := args;
+    var i2: int64 := 0;
+    while (y2 >= 0) {
+      var reg: bool := i2 < 62 && ((((mLog | mNetz) >> i2) & 1) != 0 || (fd != 0 && i2 == 1));
+      if (!reg && (_ifW(y2) & verboten) != 0) {
+        _ifUngeprueft(n, "gekennzeichnete Daten an einem nicht registrierten Parameter einer Senke"c, nm, nl);
+      }
+      y2 := _ifNext(y2);
+      i2 := i2 + 1;
+    }
+  }
+  if (_ifIn(" exit sys_exit sys_exit_group "c, nm, nl) && (alle & IFC_GEHEIM) != 0) {
+    _ifUngeprueft(n, "gekennzeichnete Daten als Exitcode"c, nm, nl);
+  }
+  var roh: bool := _ifIn(" poke8 poke16 poke32 poke32f poke64 pokef64 atomic_store atomic_cas __lyx_move memcpy MemCopy buf_put_byte "c, nm, nl);
+  // Builtins, die ueber einen Zeiger schreiben und deren Fluss nicht modelliert ist.
+  if (!roh) { roh := _ifIn(" aes_dec2_block aes_dec4_block aes_dec_block aes_enc2_block aes_enc4_block aes_enc_block ghash_blocks sha256_compress sha512_compress mp_add mp_sub mp_mul_add v_add_i16s v_add_u16s v_add_u8s v_sub_i16s v_sub_u16s v_sub_u8s v_atan2_kern_f64 v_exp_kern_f64 v_log_kern_f64 v_pow_kern_f64 v_tanh_kern_f64 v_trig_kern_f64 bf_cvtn bf_dot bf_mmla mmla_s8 mmla_u8 mmla_us8 atomic_fetch_add "c, nm, nl); }
+  if (roh || _ifIn(" memset MemSet push append StrSetChar StrAppend StrAppendStr "c, nm, nl)) {
+    var j: int64 := 1;
+    var rest: int64 := 0;
+    while (j < 8) { var x: int64 := _ifArg(args, j); if (x >= 0) { rest := rest | _ifW(x); } j := j + 1; }
+    if (args >= 0) { _ifSchreib(args, rest, zeile); }
+    if (roh && (rest & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichnete Daten in Rohspeicher"c, nm, nl); }
+  } else if (_ifIn(" read sys_read sys_recv sys_recvfrom sys_pread64 "c, nm, nl)) {
+    var buf: int64 := _ifArg(args, 1);
+    if (buf >= 0) { _ifSchreib(buf, IFC_UNBEK, zeile); }
+  }
+  if (mLog == 0 && mNetz == 0 && fd == 0 && !_ifModelliert(e) && (alle & IFC_GEHEIM) != 0) {
+    ifvRep := 0; ifvRepL := 0;
+    var y: int64 := args;
+    while (y >= 0) { _ifWert(y, 0); y := _ifNext(y); }
+    _ifUngeprueft(n, "gekennzeichnete Daten an einem Builtin ohne Datenflussmodell"c, nm, nl);
+  }
+}
+
+fn _ifRuf(n: int64) {
+  var art: int64 := _ifIVal(n) & 255;
+  if (art != 0 && art != 1) { return; }
+  var nm: int64 := _ifNm(n);
+  var nl: int64 := _ifNL(n);
+  var args: int64 := _ifC(n, 0);
+  var empf: int64 := 0 - 1;
+  if (art == 1) { empf := args; args := _ifC(n, 1); }
+  // `alias.f(...)` eines Modulimports: der Empfaenger ist keine Variable. Dann
+  // gelten die Register wie beim unqualifizierten Aufruf.
+  var frei: bool := art == 0;
+  if (art == 1 && empf >= 0 && _ifK(empf) == NK_IDENT && _ifVar(_ifNm(empf), _ifNL(empf)) == 0) {
+    frei := true;
+    empf := 0 - 1;
+  }
+  _ifSuchFn(nm, nl);
+  var eigen: int64 := ifzAnz;
+  var e: int64 := EffektBuiltin(nm, nl);
+  if (art == 0 && eigen == 0 && e != EFF_KEIN_EINTRAG) { _ifBuiltin(n, nm, nl, e); return; }
+  // Eine eigene Funktion gleichen Namens verdraengt den Eintrag nur, wenn keine
+  // std-Funktion dieses Namens geladen ist (sonst unentscheidbar: strenger).
+  var std: bool := frei && (eigen == 0 || ifzStd > 0);
+  var stdLog: bool := std && (_ifStdLog(nm, nl) || _ifStdDatei(nm, nl));
+  var stdNetz: bool := std && _ifStdNetz(nm, nl);
+  var mLog: int64 := IfcSenkeVon(nm, nl, ESK_LOG);
+  var mNetz: int64 := IfcSenkeVon(nm, nl, ESK_NETZ);
+  var ref: int64 := ifzRef;
+  var deckung: int64 := alloc(8 * 62);
+  memcpy(deckung, ifzParam, 8 * 62);
+  if (eigen == 0 && ifzStd == 0) { memset(deckung, 0, 8 * 62); }
+  var alle: int64 := 0;
+  var zeile: int64 := _ifZeileVon(n);
+  if (empf >= 0) {
+    var eb: int64 := _ifW(empf);
+    alle := eb;
+    if ((eb & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichneter Empfaenger eines Methodenaufrufs"c, nm, nl); }
+  }
+  var a: int64 := args;
+  var i: int64 := 0;
+  while (a >= 0) {
+    var b: int64 := _ifW(a);
+    alle := alle | b;
+    var klasse: int64 := 0;
+    if (stdLog || (i < 62 && ((mLog >> i) & 1) != 0)) { klasse := klasse | ESK_LOG; }
+    if (stdNetz || (i < 62 && ((mNetz >> i) & 1) != 0)) { klasse := klasse | ESK_NETZ; }
+    if (klasse != 0) { _ifPruef(b, klasse, n, nm, nl, i); }
+    var gedeckt: int64 := 0;
+    if (i < 62) { gedeckt := peek64(deckung + i * 8); }
+    if (!stdLog && (b & IFC_GEHEIM & (0 - 1 - gedeckt)) != 0) {
+      _ifUngeprueft(n, "Aufruf ohne Datenflusszusammenfassung: der Parametertyp traegt die Kennzeichnung nicht"c, nm, nl);
+    }
+    a := _ifNext(a);
+    i := i + 1;
+  }
+  free(deckung, 8 * 62);
+  // ref-Parameter und Empfaenger koennen beschrieben werden.
+  var j: int64 := 0;
+  var x: int64 := args;
+  while (x >= 0) {
+    if (j >= 62 || ((ref >> j) & 1) != 0) { _ifSchreib(x, alle | IFC_UNBEK, zeile); }
+    x := _ifNext(x);
+    j := j + 1;
+  }
+  if (empf >= 0 && (alle & IFC_GEHEIM) != 0) { _ifSchreib(empf, alle, zeile); }
+}
+
+// ── Lauf ueber einen Rumpf ────────────────────────────────────────────────
+fn _ifSetzTyp(e: int64, t: int64) {
+  if (t >= 0 && _ifK(t) == NK_TYPE_NAME && IfcTypBits(_ifNm(t), _ifNL(t)) != 0) { poke64(e + 64, _ifNm(t)); poke64(e + 72, _ifNL(t)); }
+}
+
+fn _ifDekl(n: int64) {
+  var t: int64 := _ifC(n, 0);
+  var ini: int64 := _ifC(n, 1);
+  var zeile: int64 := _ifZeileVon(n);
+  var w: int64 := 0;
+  if (ini >= 0) { w := _ifW(ini); } else { ifvRep := 0; ifvRepL := 0; }
+  var e: int64 := 0;
+  if (ifvImFn != 0) { e := _ifLokal(_ifNm(n), _ifNL(n)); } else { e := _ifGlob(_ifNm(n), _ifNL(n)); }
+  _ifSetzTyp(e, t);
+  _ifJoin(e, w | _ifTyp(t, 0), ifvRep, ifvRepL, zeile);
+  if (ini >= 0) {
+    if (_ifIstOpen(ini) && peek64(e + 48) != 2) { poke64(e + 48, 1); } else { poke64(e + 48, 2); }
+  }
+}
+
+fn _ifKnoten(n: int64) {
+  var k: int64 := _ifK(n);
+  if (k == NK_VAR_DECL || k == NK_CON_DECL) { _ifDekl(n); }
+  else if (k == NK_PARAM) {
+    var e: int64 := _ifLokal(_ifNm(n), _ifNL(n));
+    _ifSetzTyp(e, _ifC(n, 0));
+    if ((_ifIVal(n) & PARAM_FLAG_REF) != 0) { poke64(e + 56, 1); }
+    _ifJoin(e, _ifTyp(_ifC(n, 0), 0), 0, 0, _ifZeileVon(n));
+  }
+  else if (k == NK_ASSIGN) {
+    var ziel: int64 := _ifC(n, 0);
+    var v: int64 := _ifW(_ifC(n, 1));
+    if (ziel >= 0 && _ifK(ziel) == NK_FIELD) {
+      var f: int64 := _ifFeld(_ifNm(ziel), _ifNL(ziel));
+      _ifJoin(f, v, ifvRep, ifvRepL, _ifZeileVon(n));
+    }
+    var b: int64 := _ifBasis(ziel);
+    if (b >= 0) {
+      var z: int64 := _ifZiel(_ifNm(b), _ifNL(b));
+      _ifJoin(z, v, ifvRep, ifvRepL, _ifZeileVon(ziel));
+      if (b == ziel && !_ifIstOpen(_ifC(n, 1))) { poke64(z + 48, 2); }
+      if (peek64(z + 56) != 0 && (v & IFC_GEHEIM) != 0) {
+        _ifUngeprueft(n, "gekennzeichnete Daten verlassen die Funktion ueber einen ref-Parameter"c, _ifNm(b), _ifNL(b));
+      }
+    } else if ((v & IFC_GEHEIM) != 0) {
+      _ifUngeprueft(n, "gekennzeichnete Daten an ein nicht verfolgbares Schreibziel"c, 0, 0);
+    }
+  }
+  else if (k == NK_TUPLE_VAR_DECL) {
+    var w: int64 := _ifW(_ifC(n, 1));
+    var rn: int64 := ifvRep;
+    var rl: int64 := ifvRepL;
+    _ifJoin(_ifLokal(_ifNm(n), _ifNL(n)), w, rn, rl, _ifZeileVon(n));
+    var zw: int64 := _ifC(n, 0);
+    if (zw >= 0) { _ifJoin(_ifLokal(_ifNm(zw), _ifNL(zw)), w, rn, rl, _ifZeileVon(n)); }
+  }
+  else if ((k == NK_FOR || k == NK_FOR_RANGE) && _ifNL(n) > 0) {
+    var w2: int64 := _ifW(_ifC(n, 0)) | _ifWert(_ifC(n, 1), 0);
+    _ifJoin(_ifLokal(_ifNm(n), _ifNL(n)), w2, ifvRep, ifvRepL, _ifZeileVon(n));
+  }
+  else if ((k == NK_PATTERN_BIND || k == NK_PATTERN_ENUM || k == NK_PATTERN_STRUCT || k == NK_PATTERN_LIT) && _ifNL(n) > 0) {
+    if (ifvFall != 0) { _ifJoin(_ifLokal(_ifNm(n), _ifNL(n)), ifvFall, 0, 0, _ifZeileVon(n)); }
+  }
+  else if (k == NK_CATCH && _ifNL(n) > 0) {
+    _ifJoin(_ifLokal(_ifNm(n), _ifNL(n)), ifvWurf | IFC_UNBEK, 0, 0, _ifZeileVon(n));
+  }
+  else if (k == NK_THROW || k == NK_PANIC) {
+    var t: int64 := _ifW(_ifC(n, 0));
+    if (k == NK_THROW) {
+      if ((ifvWurf | t) != ifvWurf) { ifvWurf := ifvWurf | t; ifvGNeu := 1; }
+      _ifPruef(t, ESK_LOG, n, "throw"c as int64, 5, 0);
+    } else {
+      _ifPruef(t, ESK_LOG, n, "panic"c as int64, 5, 0);
+    }
+  }
+  else if (k == NK_RETURN) {
+    var r: int64 := _ifW(_ifC(n, 0));
+    if ((r & IFC_GEHEIM & (0 - 1 - ifvRetBits)) != 0) {
+      _ifUngeprueft(n, "gekennzeichnete Daten verlassen die Funktion ueber die Rueckgabe: der Rueckgabetyp traegt die Kennzeichnung nicht"c, "return"c as int64, 6);
+    }
+  }
+  else if (k == NK_CALL) { _ifRuf(n); }
+  else if (k == NK_CALL_PTR) {
+    ifvRep := 0; ifvRepL := 0;
+    if ((_ifKinder(n, 0) & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichnete Daten an einem Aufruf ueber Funktionszeiger"c, 0, 0); }
+  }
+  else if (k == NK_ASM) {
+    var ein: int64 := _ifC(n, 2);
+    while (ein >= 0) {
+      if ((_ifW(_ifC(ein, 0)) & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichnete Daten an asm"c, "asm"c as int64, 3); }
+      ein := _ifNext(ein);
+    }
+    var aus: int64 := _ifC(n, 1);
+    while (aus >= 0) {
+      _ifSchreib(_ifC(aus, 0), IFC_UNBEK, _ifZeileVon(n));
+      aus := _ifNext(aus);
+    }
+  }
+}
+
+fn _ifLauf(n: int64, tiefe: int64) {
+  while (n >= 0) {
+    if (poke_gesehen(n)) { return; }
+    var k: int64 := _ifK(n);
+    var fallAlt: int64 := ifvFall;
+    var retAlt: int64 := ifvRetBits;
+    if (k == NK_MATCH) { ifvFall := _ifW(_ifC(n, 0)); }
+    if (k == NK_FUNC_DECL) { ifvRetBits := _ifTyp(_ifC(n, 1), 0); }
+    _ifKnoten(n);
+    if (tiefe >= 1000) {
+      if (_ifKopf(4, n, "Verschachtelung zu tief fuer die Analyse"c)) { }
+    } else {
+      var c: int64 := 0;
+      while (c < 4) { _ifLauf(_ifC(n, c), tiefe + 1); c := c + 1; }
+    }
+    ifvFall := fallAlt;
+    ifvRetBits := retAlt;
+    if (tiefe == 0) { return; }
+    n := _ifNext(n);
+  }
+}
+
+// 1 = Knoten in diesem Durchgang schon besucht (sonst markieren).
+fn poke_gesehen(n: int64): bool {
+  if (peek8(ifvMarke + n) != 0) { return true; }
+  poke8(ifvMarke + n, 1);
+  return false;
+}
+
+// Aeusserste Funktion: Parameter, Rumpf und geschachtelte Funktionen teilen
+// eine Tabelle (strenger).
+fn _ifFunktion(f: int64) {
+  var runde: int64 := 0;
+  var melden: int64 := ifvMelden;
+  ifvLN := 0;
+  ifvImFn := 1;
+  ifvMelden := 0;
+  // Methode: `self` ist das ganze Objekt samt seiner Felder.
+  if (ifvKlasse != 0) { poke64(_ifLokal("self"c as int64, 4) + 16, ifvKlasse); }
+  ifvLNeu := 1;
+  while (runde < 32 && ifvLNeu != 0) {
+    ifvLNeu := 0;
+    memset(ifvMarke, 0, ifvNc);
+    _ifLauf(f, 0);
+    runde := runde + 1;
+  }
+  if (melden != 0 && ifvLNeu != 0) {
+    ifvMelden := 1;
+    if (_ifKopf(4, f, "Funktion ohne Fixpunkt -- Ergebnis unvollstaendig"c)) { }
+  }
+  if (melden != 0) {
+    ifvMelden := 1;
+    memset(ifvMarke, 0, ifvNc);
+    _ifLauf(f, 0);
+  }
+  ifvMelden := melden;
+  ifvImFn := 0;
+  ifvLN := 0;
+}
+
+// Oberste Ebene: Funktionen einzeln, alles andere als Modulcode.
+fn _ifOben(n: int64, tiefe: int64) {
+  while (n >= 0) {
+    var k: int64 := _ifK(n);
+    if (k == NK_FUNC_DECL) { _ifFunktion(n); }
+    else if (k == NK_VAR_DECL || k == NK_CON_DECL) { _ifDekl(n); }
+    else if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) {
+      var kAlt: int64 := ifvKlasse;
+      if (_ifNL(n) > 0) { ifvKlasse := _ifTypName(_ifNm(n), _ifNL(n)); }
+      _ifOben(_ifC(n, 1), tiefe + 1);
+      ifvKlasse := kAlt;
+    }
+    else if (k == NK_AT_IF) { _ifOben(_ifC(n, 1), tiefe + 1); _ifOben(_ifC(n, 2), tiefe + 1); }
+    else if (k == NK_BLOCK) { _ifOben(_ifC(n, 0), tiefe + 1); }
+    n := _ifNext(n);
+  }
+}
+
+// Alle Modulnamen VOR dem ersten Rumpf anlegen: eine Zuweisung an eine spaeter
+// deklarierte Modulvariable wuerde sonst als lokal gelten (stiller Verlust).
+fn _ifModulNamen(n: int64, tiefe: int64) {
+  while (n >= 0) {
+    var k: int64 := _ifK(n);
+    if (k == NK_VAR_DECL || k == NK_CON_DECL) { _ifGlob(_ifNm(n), _ifNL(n)); }
+    else if (k == NK_AT_IF) { _ifModulNamen(_ifC(n, 1), tiefe + 1); _ifModulNamen(_ifC(n, 2), tiefe + 1); }
+    else if (k == NK_BLOCK) { _ifModulNamen(_ifC(n, 0), tiefe + 1); }
+    n := _ifNext(n);
+  }
+}
+
+fn _ifUnit(u: int64, kopf: int64, datei: pchar) {
+  _ifBaum(u);
+  if (ifvNodes == 0 || ifvSrc == 0) { return; }
+  ifvDatei := datei;
+  ifvSrcLen := StrLen(ifvSrc as pchar);
+  ifvMarke := alloc(ifvNc + 8);
+  _ifZeilenTab();
+  _ifOben(kopf, 0);
+  free(ifvZ, (ifvSrcLen + 2) * 8);
+  free(ifvMarke, ifvNc + 8);
+}
+
+fn _ifAlle(datei: pchar, kopf: int64) {
+  _ifUnit(0 - 1, kopf, datei);
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    if (_ifVertraut(u) == 0) {
+      var p: pchar := pcPfad(u) as pchar;
+      if (p as int64 == 0) { p := "<unit>"c; }
+      _ifUnit(u, pcHead(u), p);
+    }
+    u := u + 1;
+  }
+}
+
+// Prueft das Programm; Ergebnis in ifvVerstoesse / ifvUngeprueft.
+pub fn IfcPruefen(nodes: int64, src: int64, nc: int64, kopf: int64, datei: pchar, stdPfad: pchar) {
+  ifvRootNodes := nodes; ifvRootSrc := src; ifvRootNc := nc;
+  ifvStd := stdPfad;
+  ifzParam := alloc(8 * 62);
+  _ifIndex();
+  var mu: int64 := 0 - 1;
+  while (mu < pcAnz) {
+    _ifBaum(mu);
+    if (mu < 0) { _ifModulNamen(kopf, 0); } else { _ifModulNamen(pcHead(mu), 0); }
+    mu := mu + 1;
+  }
+  var runde: int64 := 0;
+  ifvGNeu := 1;
+  while (runde < 16 && ifvGNeu != 0) {
+    ifvGNeu := 0;
+    _ifAlle(datei, kopf);
+    runde := runde + 1;
+  }
+  ifvMelden := 1;
+  _ifAlle(datei, kopf);
+  if (ifvGNeu != 0 && runde >= 16) {
+    EPrintStrLn("LYX-FLOW-004: Analyse ohne Fixpunkt -- Ergebnis unvollstaendig"c);
+    ifvUngeprueft := ifvUngeprueft + 1;
+  }
+}
