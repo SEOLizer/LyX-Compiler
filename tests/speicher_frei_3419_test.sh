@@ -225,7 +225,7 @@ fn main(): int64 {
     var d: Gross := new Gross();
     var a: int64 := d as int64;
     dispose d as Basis;
-    var n: Basis := new Basis();
+    var n: Gross := new Gross();   // #4101: Liste der wirklichen Klasse
     PrintLn(n as int64 == a);
     var e: Gross := new Gross();
     var a2: int64 := e as int64;
@@ -235,7 +235,7 @@ fn main(): int64 {
     var h: Basis := new Gross();
     var a3: int64 := h as int64;
     dispose h;
-    var i: Basis := new Basis();
+    var i: Gross := new Gross();
     PrintLn(i as int64 == a3);
     return 0;
 }

@@ -16428,11 +16428,7 @@ pub type Codegen = class {
     if (k == CGN_CAST && self.cg_castGroesser(op) != 0) { return 0; }
     if (k == CGN_IDENT && self.curBodyNode >= 0
         && self.cg_nameCastGroesser(self.curBodyNode, self.cg_nsval(op), self.cg_nslen(op), 0) != 0) { return 0; }
-    var g: int64 := self.cg_classStructSize(ci);
-    if (g < 8) { g := 8; }
-    var rest: int64 := g % 16;
-    if (rest != 0) { g := g + (16 - rest); }
-    return self.cg_freiKlasse(g);
+    return self.cg_freiGroesseVon(ci);
   }
 
   // #3203: rax = Zeiger auf ein lokales Array (aus cg_genExpr). Block per
@@ -21112,22 +21108,29 @@ pub type Codegen = class {
       }
       if (ziel < 0) {
         ziel := self.codeLen;
-        self.cg_emitIstVergleiche(tgt, ifN, ifL);
+        if (ifL < 0) { self.cg_emitDisposeVergleiche(tgt); }   // #4101
+        else { self.cg_emitIstVergleiche(tgt, ifN, ifL); }
         var zn: pchar := ifN;
         var zl: int64 := ifL;
         if (tgt >= 0) {
           zn := peek64(self.classLayouts + tgt * CG_CLASS_SZ) as pchar;
           zl := peek64(self.classLayouts + tgt * CG_CLASS_SZ + CG_CLASS_OFF_NAMELEN);
         }
+        var art: int64 := 73;                        // 'I'
+        if (tgt >= 0) { art := 75; }                 // 'K'
+        if (ifL < 0) { art := 68; }                  // 'D' (#4101)
         if (self.unitCheckMode != 0 && self.cg_privIdx(zn, zl) < 0) {
           var mn: int64 := alloc(zl + 13);
           memcpy(mn, "__lyx_ist:I:"c as int64, 12);
-          if (tgt >= 0) { poke8(mn + 10, 75); }   // 'K'
+          poke8(mn + 10, art);
           memcpy(mn + 12, zn as int64, zl);
           poke8(mn + 12 + zl, 0);
           self.cg_e8(0xE9);                        // jmp Marke
           self.cg_addPatch(self.codeLen, mn, zl + 12, CG_PATCH_CALL);
           self.cg_e32(0);
+        } else if (ifL < 0) {
+          self.cg_emitFreiPush(self.cg_freiGroesseVon(tgt));
+          self.cg_e8(0xC3);                        // ret
         } else {
           self.cg_e8(0xC3);                        // ret
         }
@@ -21146,8 +21149,17 @@ pub type Codegen = class {
         var l: int64 := peek64(pb + CG_PATCH_OFF_NAMELEN);
         if (self.cg_istIstMarke(n as pchar, l) != 0 && self.cg_findLabel(n as pchar, l) < 0) {
           var t: int64 := 0 - 1;
-          if (peek8(n + 10) == 75) { t := self.cg_findClass((n + 12) as pchar, l - 12); }
+          if (peek8(n + 10) == 75 || peek8(n + 10) == 68) { t := self.cg_findClass((n + 12) as pchar, l - 12); }
           self.cg_addLabel(n as pchar, l, 0);
+          if (peek8(n + 10) == 68) {   // #4101: dispose aus dem Abbild
+            if (t >= 0) {
+              self.cg_emitDisposeVergleiche(t);
+              self.cg_emitFreiPush(self.cg_freiGroesseVon(t));
+            }
+            self.cg_e8(0xC3);
+            p += 1;
+            continue;
+          }
           // Unbekannte Zielklasse: kein Objekt kann sie sein, r8 bleibt.
           if (peek8(n + 10) != 75 || t >= 0) { self.cg_emitIstVergleiche(t, (n + 12) as pchar, l - 12); }
           self.cg_e8(0xC3);
@@ -21155,6 +21167,40 @@ pub type Codegen = class {
       }
       p += 1;
     }
+  }
+
+  // #4101: rdx = Objekt (nicht null). Fuer jede Ableitung von `tgt` mit
+  // passender Kennung an [rdx]: in DEREN Freiliste legen und zurueck. Sonst
+  // faellt der Code durch (statische Groesse). IR: lowerDispose.
+  fn cg_emitDisposeVergleiche(tgt: int64) {
+    self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0A);   // mov rcx, [rdx]
+    var ci: int64 := 0;
+    while (ci < self.classCount) {
+      if (ci != tgt && self.cg_classHasVmt(ci) != 0 && self.cg_isDescendantClass(ci, tgt) != 0) {
+        var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+        self.cg_e8(0x48); self.cg_e8(0xB8);                 // mov rax, imm64
+        var vp: int64 := self.codeLen;
+        self.cg_e64(0);
+        self.cg_addVmtPatch(vp, peek64(cb) as pchar, peek64(cb + CG_CLASS_OFF_NAMELEN));
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC1); // cmp rcx, rax
+        var pNein: int64 := self.cg_bumpVor(0x85);            // jne weiter
+        var g: int64 := self.cg_freiGroesseVon(ci);
+        if (g > 0) { self.cg_emitFreiPush(g); }
+        self.cg_e8(0xC3);                                     // ret
+        self.cg_bumpZiel(pNein);
+        self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x0A); // mov rcx, [rdx]
+      }
+      ci += 1;
+    }
+  }
+
+  // Groessenklasse der Freiliste fuer die Klasse `ci` (0 = keine).
+  fn cg_freiGroesseVon(ci: int64): int64 {
+    var g: int64 := self.cg_classStructSize(ci);
+    if (g < 8) { g := 8; }
+    var rest: int64 := g % 16;
+    if (rest != 0) { g := g + (16 - rest); }
+    return self.cg_freiKlasse(g);
   }
 
   fn cg_istIstMarke(n: pchar, l: int64): int64 {
@@ -35138,7 +35184,14 @@ pub type Codegen = class {
           self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax
           self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xD2);   // test rdx, rdx
           var dpNull: int64 := self.cg_bumpVor(0x84);             // jz ueberspringen (dispose null)
-          self.cg_emitFreiPush(dpFrei);
+          // #4101: traegt das Objekt ein Typwort, kann es eine groessere
+          // Ableitung sein -- der Stumpf waehlt die Liste nach der Kennung.
+          var dpCi: int64 := self.cg_exprClassName(dpOp);
+          if (self.cg_classHasVmt(dpCi) != 0) {
+            self.cg_istStumpfRufen(dpCi, 0 as pchar, 0 - 1);
+          } else {
+            self.cg_emitFreiPush(dpFrei);
+          }
           self.cg_bumpZiel(dpNull);
         }
       }
