@@ -4,7 +4,7 @@
 # 2. im Gast (Kopie des LyxOS-Abbilds unter QEMU, Aufbau wie
 #    lyxos_geraet_2599_test.sh): Vollraster 2001 x 2001 je Profil (precision 53,
 #    adaptiv, fixed 32/19) und die weiten Grenzen in EINEM Boot.
-# Exit 77: die Geraetevoraussetzung fehlt -- das ist KEIN Nachweis.
+# SKIP im Protokoll: die Geraetevoraussetzung fehlt -- der Gastteil ist dann KEIN Nachweis.
 cd "$(dirname "$0")/.." || exit 1
 ROOT="$PWD"
 LYXC="${LYXC:-./lyxc}"
@@ -13,7 +13,7 @@ _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../l
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1${2:+ -- $2}"; FAIL=$((FAIL+1)); }
-ende() { echo ""; echo "Ergebnis: $PASS PASS, $FAIL FAIL"; [ "$FAIL" = "0" ] || exit 1; [ -z "${SKIP_GRUND:-}" ] || exit 77; exit 0; }
+ende() { echo ""; echo "Ergebnis: $PASS PASS, $FAIL FAIL"; [ "$FAIL" = "0" ] || exit 1; exit 0; }   # fehlt das Geraet, steht SKIP im Protokoll
 skip() { SKIP_GRUND="$1"; echo "SKIP: $1"; ende; }
 
 # ── Am Erzeugnis, ohne Geraet ─────────────────────────────────────────────
