@@ -98,7 +98,7 @@ sed 's/^trigger .*/trigger used > capacity/' gut.fdc > f.fdc; lauf f.fdc
 sed 's/^state .*/state Frei, Belegt, Nie/' gut.fdc > f.fdc; lauf f.fdc; [ "$(stat_von fdc_reactions)" = PASS ] && ok || no "unerreichbarer Zustand" "$(grep LYX log)"
 # degradierter Betrieb, vollstaendig modelliert
 sed 's/^reject Belegt Start/degrade Belegt Start -> Frei outputs "Warnton" deadline 3 takte return "Ende" responsible "fsw"/' gut.fdc > f.fdc
-lauf f.fdc && [ "$(stat_von fdc_reactions)" = PASS ] && grep -q 'degrade: outputs Warnton' r.json && ok || no "degrade" "$(grep -m3 LYX log)"
+lauf f.fdc && [ "$(stat_von fdc_reactions)" = PASS ] && grep -q 'degrade: outputs Warnton' r.json && grep -q '"deadline": "3 takte; "' r.json && grep -q '"events": "Start, Ende"' r.json && ok || no "degrade" "$(grep -m3 LYX log)"
 # int64-Ueberlauf im Pruefer ist kein PASS
 offen "Ueberlauf im Pruefer" 's/^trigger .*/trigger required + 9223372036854775807 + 9223372036854775807 > used/' fdc_trigger_1 UNPROVEN "Ueberlauf im Pruefer"
 fehler "ohne Einheit gegen Einheit" 's/\(input used: .*\) unit bytes/\1/' "gegen ohne Einheit"

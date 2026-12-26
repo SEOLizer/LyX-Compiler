@@ -89,5 +89,6 @@ Ist Domäne, Auslöser oder Reaktion nicht belegt, bekommt keine Verpflichtung d
 
 ## Grenzen
 
+Die Prüfung rechnet am Modell und ist auf jedem Ziel gleich. Das Zielprofil steht nur im Bericht.
 Höchstens 16 Parameter, 64 Zustände, 64 Ereignisse, 64 Ausdrücke je Art, ein Modell je Aufruf.
 Methoden und generische Funktionen sind nicht geprüft.
