@@ -750,6 +750,12 @@ pub type Sema = class {
   pub fcKnoten: int64;
   pub fcKnotenN: int64;
   fcKnotenCap: int64;
+  // #4086: Belege aus Deklarationen mit @flight_crit, je Symbol (nicht je Name:
+  // zwei Units duerfen dasselbe F unterschiedlich zusagen). 24 Byte je Eintrag:
+  // Symbolindex, Methodenname (0 = die Funktion selbst), Laenge.
+  fcBeleg: int64;
+  fcBelegN: int64;
+  fcBelegCap: int64;
 
   // WP-AS-03: @bounds_check / @debug_info / @optimization_level scope state
   boundsCheckEnabled: int64;  // 1=on (default, safety-first), 0=off
@@ -9877,6 +9883,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         poke8(self.symRetOk + rtSi, 1);
       }
       self._fnRecordSig(name, nlen, ni);   // #1264
+      // #4086: bei `extern fn` tragen diese Bits die Signatur, nicht Annotationen.
+      if ((self.sn_iVal(ni) & 2048) != 0 && (self.sn_iVal(ni) & 1) == 0) { self._fcBelegMerke(rtSi, 0 as pchar, 0); }
     } else if (k == SNK_STRUCT_DECL) {
       self._pushSym(name, nlen, SYM_STRUCT, TY_USER, ni);
     } else if (k == SNK_TYPE_DECL) {
@@ -9913,6 +9921,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
                                                   self.sn_sVal(mth1), self.sn_sLen(mth1), mlc);
             if (mnm != 0 as pchar) { self._fnRecordSig(mnm, peek64(mlc), mth1); }
             free(mlc, 8);
+          }
+          if ((self.sn_iVal(mth1) & 2048) != 0) {   // #4086
+            self._fcBelegMerke(self.Lookup(name, nlen), self.sn_sVal(mth1), self.sn_sLen(mth1));
           }
         }
         mth1 := self.sn_next(mth1);
@@ -15405,6 +15416,69 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return 1;
   }
 
+  fn _fcBelegMerke(si: int64, mn: pchar, ml: int64) {
+    if (self.fcBelegN >= self.fcBelegCap) {
+      var nc: int64 := self.fcBelegCap * 2 + 32;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.fcBeleg, self.fcBelegN * 24);
+      self.fcBeleg := nb;
+      self.fcBelegCap := nc;
+    }
+    var e: int64 := self.fcBeleg + self.fcBelegN * 24;
+    poke64(e, si);
+    poke64(e + 8, mn as int64);
+    poke64(e + 16, ml);
+    self.fcBelegN := self.fcBelegN + 1;
+  }
+
+  fn _fcBelegt(si: int64, mn: pchar, ml: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.fcBelegN) {
+      var e: int64 := self.fcBeleg + i * 24;
+      if (peek64(e) == si && peek64(e + 16) == ml
+          && (ml == 0 || self._strNEq(peek64(e + 8) as pchar, ml, mn, ml) != 0)) { return 1; }
+      i := i + 1;
+    }
+    return 0;
+  }
+
+  // #4086: Unqualifizierter Aufruf -- jede sichtbare Funktion dieses Namens muss
+  // die Zusage tragen; welche der Codegen bindet, ist hier nicht sicher.
+  fn _fcAlleBelegt(name: pchar, nameLen: int64): int64 {
+    var i: int64 := peek64(self.symHHead + self._symHash(name, nameLen) * 8);
+    var gesehen: int64 := 0;
+    while (i >= 0) {
+      if (self.SymKind(i) == SYM_FUNC && self._strNEq(self.SymName(i), self.SymNameLen(i), name, nameLen)
+          && self._symAliasVisible(i) != 0
+          && !(i < self.privCap && peek8(self.privFlags + i) != 0)) {
+        if (self._fcBelegt(i, 0 as pchar, 0) == 0) { return 0; }
+        gesehen := 1;
+      }
+      i := peek64(self.symHNext + i * 8);
+    }
+    return gesehen;
+  }
+
+  // #4086: Methode einer Klasse, deren Deklaration die Zusage traegt?
+  fn _fcMethodeBelegt(recv: int64, mn: pchar, ml: int64): int64 {
+    if (recv < 0) { return 0; }
+    var cs: int64 := 0 - 1;
+    if (self.sn_kind(recv) == SNK_IDENT) {
+      var rs: int64 := self.Lookup(self.sn_sVal(recv), self.sn_sLen(recv));
+      if (rs < 0) { return 0; }
+      var rd: int64 := self.SymNodeIdx(rs);
+      if (rd < 0 || rd >= self.pNodeCount) { return 0; }
+      if (self.sn_kind(rd) != SNK_VAR_DECL && self.sn_kind(rd) != SNK_PARAM) { return 0; }
+      var tn: int64 := self.sn_c0(rd);
+      if (tn < 0 || self.sn_kind(tn) != SNK_TYPE_NAME) { return 0; }
+      cs := self.Lookup(self.sn_sVal(tn), self.sn_sLen(tn));
+    } else {
+      cs := self._exprUserSym(recv);
+    }
+    if (cs < 0) { return 0; }
+    return self._fcBelegt(cs, mn, ml);
+  }
+
   // Ein Aufruf aus einer @flight_crit-Funktion heraus.
   fn _pruefeFlightCritZiel(rufNi: int64, nm: pchar, nl: int64) {
     if (nl <= 0) { return; }
@@ -15456,8 +15530,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       return;
     }
     // Der Rumpf liegt nicht vor: importiert, vorkompiliert, oder der Index
-    // gehoert zu einem FREMDEN Baum (#2926) -- in allen drei Faellen ist von
-    // hier aus nichts nachweisbar.
+    // gehoert zu einem FREMDEN Baum (#2926). Nachweisbar ist es nur, wenn die
+    // Funktion selbst die Zusage traegt -- dann prueft sie ihre eigene Unit (#4086).
+    if (self._fcAlleBelegt(nm, nl) != 0) { return; }
     self._errorNodeName("Aufruf unter @flight_crit ist nicht nachweisbar: die gerufene Funktion liegt in einer anderen Unit. Zeichne sie selbst mit @flight_crit aus, dann gilt die Zusage auch dort"c,
                         rufNi, nm, nl);
   }
@@ -15478,6 +15553,15 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     if (mnl <= 0) { return; }
     var recv: int64 := self.sn_c0(ni);
     if (self.sn_iVal(ni) == 3) { recv := 0 - 1; }     // super.M(...)
+    // #4086: `x.F()` -- der Empfaenger ist ein Import-Alias, kein Objekt.
+    if (recv >= 0 && self.sn_kind(recv) == SNK_IDENT && self.IsImportAlias(self.sn_sVal(recv), self.sn_sLen(recv)) != 0) {
+      var asym: int64 := self.LookupInAlias(self.sn_sVal(recv), self.sn_sLen(recv), mnm, mnl);
+      if (asym >= 0 && self._fcBelegt(asym, 0 as pchar, 0) != 0) { return; }
+      self._errorNodeName("Aufruf unter @flight_crit ist nicht nachweisbar: die gerufene Funktion liegt in einer anderen Unit. Zeichne sie selbst mit @flight_crit aus, dann gilt die Zusage auch dort"c,
+                          ni, mnm, mnl);
+      return;
+    }
+    if (self._fcMethodeBelegt(recv, mnm, mnl) != 0) { return; }
     var cDecl: int64 := self._fcKlasseVonEmpfaenger(recv);
     if (cDecl < 0 || cDecl >= self.pNodeCount || self.sn_kind(cDecl) != SNK_TYPE_DECL) {
       self._errorNodeName("Aufruf unter @flight_crit ist nicht nachweisbar: die Klasse der gerufenen Methode liegt nicht in dieser Unit. Zeichne die Methode selbst mit @flight_crit aus, dann gilt die Zusage auch dort"c,
@@ -15550,7 +15634,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       // iVal am Aufrufknoten: 0 = freie Funktion, 3 = `super.M(...)` (ohne
       // Empfaengerknoten), sonst Methodenaufruf -- dieselbe Lesart wie
       // _checkExpr.
-      if (self.sn_iVal(ni) != 0) {
+      // iVal 2 = generischer Aufruf `g<T>(...)`: eine freie Funktion (#4086).
+      if (self.sn_iVal(ni) != 0 && self.sn_iVal(ni) != 2) {
         self._pruefeFlightCritMethode(ni);
       } else if (self.sn_sLen(ni) > 0) {
         self._pruefeFlightCritZiel(ni, self.sn_sVal(ni), self.sn_sLen(ni));

@@ -4,7 +4,7 @@
 # Sonde ohne Zeile.
 #
 # Spalte optionen (";"-getrennt):  units=a,b   Quell-Units daneben legen
-#                                  lyu=a       Unit als .lyu, ohne Quelle
+#                                  lyu=a       Unit als .lyu (mit Objektcode), ohne Quelle
 #                                  flags=X     Compilerschalter
 #                                  patch=HEX:n[:NEU]  n-tes Vorkommen im Erzeugnis
 #                                              aendern (ohne NEU: erstes Byte + 1)
@@ -53,7 +53,7 @@ baue() {
     case "$o" in
       units=*) for u in $(echo "${o#units=}" | tr ',' ';'); do cp "$(find "$FDC" -name "$u.lyx")" "$d/"; done ;;
       lyu=*) u="${o#lyu=}"; cp "$(find "$FDC" -name "$u.lyx")" "$d/"
-             (cd "$d" && "$LYXC" "$u.lyx" --compile-unit -o "u/$u.lyu" >/dev/null 2>&1); rm -f "$d/$u.lyx"; inc="-I u" ;;
+             (cd "$d" && "$LYXC" "$u.lyx" --with-objcode --compile-unit -o "u/$u.lyu" >/dev/null 2>&1); rm -f "$d/$u.lyx"; inc="-I u" ;;
       flags=*) flags="${o#flags=}" ;;
     esac
   done
