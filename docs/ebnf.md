@@ -486,10 +486,12 @@ StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..1677721
 (* #3730: Vertrag an einer freien, geschachtelten Funktion oder Methode mit
    Rumpf. Grenzen sind Ganzzahlliterale von 0 bis 2^63-1. `max_cycles` und
    `target_cycles` schliessen sich aus; `target_cycles` verlangt `evidence`;
-   `cycles` in `prefer` verlangt eines der beiden Zeitfelder. Kein Schluessel
-   wird heute durchgesetzt: `max_cycles` endet mit LYX-PERF-004, jeder andere
-   mit LYX-PERF-001 und dem freischaltenden Issue; jedes Ziel ausser x86-64
-   Linux mit LYX-PERF-001. *)
+   `cycles` in `prefer` verlangt eines der beiden Zeitfelder. `max_stack`,
+   `max_heap: 0`, `max_code_size` und `scope` werden am fertigen Code geprueft
+   (LYX-PERF-002 verletzt, LYX-PERF-003 Effekt unbekannt; #3731-#3734).
+   `max_cycles` endet mit LYX-PERF-004, jeder andere Schluessel mit
+   LYX-PERF-001 und dem freischaltenden Issue; jedes Ziel ausser x86-64 Linux
+   mit LYX-PERF-001. *)
 PerformanceAttr     = "@performance" "(" PerfArg { "," PerfArg } [ "," ] ")" ;
 PerfArg             = PerfBound ":" IntLiteral
                     | "scope" ":" ( '"closure"' | '"local"' )

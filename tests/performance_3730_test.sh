@@ -37,35 +37,35 @@ weist "scope Wert"             '@performance(max_stack: 1, scope: "x")' "scope i
 weist "leer"                   '@performance()'                         "mindestens eine Grenze"
 weist "zweimal am selben fn"   '@performance(max_stack: 1) @performance(max_heap: 0)' "$P: @performance steht doppelt"
 
-# Gueltige Vertraege: jeder Schluessel nennt sein freischaltendes Paket
+# Gueltige Vertraege ohne Pruefer nennen ihr freischaltendes Paket.
+# (max_stack, max_heap: 0, max_code_size und scope prueft pc_bilanz_3732_test.sh.)
 gate() { # name, argumente, code, issue
   lauf "@performance($2) fn f(): int64 { return 0; }"$'\n'"$MAIN"
   if [ $? != 0 ] && [ ! -f "$TMP/c" ] && grep -F "$3" "$TMP/log" | grep -qF "($4)"; then ok
   else no "$1" "$(grep -m3 -E 'error' "$TMP/log")"; fi
 }
-gate max_stack     'max_stack: 256'        "$P: @performance an f: max_stack noch nicht unterstuetzt" '#3732'
-gate max_heap0     'max_heap: 0'           "max_heap noch nicht unterstuetzt" '#3733'
 gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
-gate code_size     'max_code_size: 10'     "max_code_size noch nicht" '#3734'
-gate scope         'max_code_size: 10, scope: "local"' "scope noch nicht" '#3734'
 gate rodata        'max_rodata: 1'         "max_rodata noch nicht" '#3735'
 gate static        'max_static: 1'         "max_static noch nicht" '#3735'
 gate target        'target_cycles: 5, evidence: "estimate"' "target_cycles noch nicht" '#3739, #3740'
 gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
 gate prefer        'prefer: ["stack"]'     "prefer noch nicht" '#3739, #3740'
 gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles keine Zyklenschranke" '#3747, #3748'
-gate hex_max       'max_stack: 0x7fffffffffffffff' "max_stack noch nicht" '#3732'
+
+# hex_max: die groesste Grenze 2^63-1 wird angenommen und geprueft
+lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'\n'"$MAIN"
+[ $? = 0 ] && ok || no hex_max "$(grep -m2 error "$TMP/log")"
 
 # Methode, geschachtelte Funktion, generische Funktion, importierte Unit
-lauf 'type K = class { x: int64; @performance(max_stack: 8) fn m(): int64 { return 0; } };
+lauf 'type K = class { x: int64; @performance(max_rodata: 8) fn m(): int64 { return 0; } };
 fn main(): int64 { return 0; }'
-grep -q 'an K.m: max_stack noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
-lauf 'fn main(): int64 { @performance(max_stack: 8) fn g(): int64 { return 0; } return g(); }'
-grep -q 'an main.g: max_stack noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
-lauf '@performance(max_stack: 8) fn id<T>(x: T): T { return x; }
+grep -q 'an K.m: max_rodata noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
+lauf 'fn main(): int64 { @performance(max_rodata: 8) fn g(): int64 { return 0; } return g(); }'
+grep -q 'an main.g: max_rodata noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
+lauf '@performance(max_rodata: 8) fn id<T>(x: T): T { return x; }
 fn main(): int64 { return id<int64>(0); }'
-grep -q 'an id: max_stack noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
-printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
+grep -q 'an id: max_rodata noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
+printf 'unit u;\n@performance(max_rodata: 0) pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
 lauf 'import u;
 fn main(): int64 { return h(); }' "-I $TMP"
 grep -q 'u.lyx:2: LYX-PERF-001: @performance an h' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 error "$TMP/log")"

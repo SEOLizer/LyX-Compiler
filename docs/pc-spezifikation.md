@@ -63,6 +63,13 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 | `evidence: "measured"` | keine | #3742 |
 | `max_cycles` | kein Zeitnachweis | noch keines: braucht ein Maschinenmodell (PC-10, PC-11 im Konzept) |
 
+Stand: `max_stack`, `max_heap: 0`, `max_code_size` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
+Grenzen dieser Prüfung:
+- Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
+- Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
+- Der Stack von Signalbehandlern zählt nicht mit.
+- Verträge aus Units, die nur als `.lyu` vorliegen, werden nicht geprüft.
+
 Grund für die Reihenfolge: Die Pakete liefern je eine prüfbare Metrik.
 
 ## 3. Speicherform im Compiler
@@ -153,6 +160,7 @@ Herkunft: Teilen **Entwurf**. Gemeinsam gilt das Aufteilen aus `docs/edp-rahmen.
 Eine Vorbedingung bleibt: Die Effekttabelle erfasst vom Codegen erzeugte Allokationen nicht.
 Ein lokales `var a: int64[512]` ruft zur Laufzeit `mmap` auf, `--effects` meldet nichts.
 `max_heap: 0` darf erst `PASS` melden, wenn diese Lücke geschlossen ist (#3733).
+Die Prüfung aus #3733 zählt deshalb die Heap-Stellen des Codegens und zusätzlich die Effekte `mmap` und IPC-Speicher.
 
 ## 10. Abnahme von #3729
 

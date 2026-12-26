@@ -1,0 +1,159 @@
+#!/usr/bin/env bash
+# tests/pc_bilanz_3732_test.sh -- #3731/#3732/#3733/#3734: @performance wird am
+# fertigen Code geprueft. Je Metrik: Grenze = Wert besteht, Wert-1 ist ein
+# Fehler ohne Erzeugnis, offene Huelle ist nie PASS. Gegenrechnung am
+# Disassemblat (objdump).
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+cd "$TMP" || exit 1
+PASS=0; FAIL=0
+ok() { PASS=$((PASS+1)); }
+no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
+
+lauf() { printf '%s\n' "$1" > c.lyx; rm -f c c.map ev.json; "$LYXC" --std-path="$ROOT" -I "$TMP" c.lyx -o c ${2:-} > log 2>&1; }
+# wert <programm> <id-Endung>: gemessener Wert aus dem Belegbericht
+wert() {
+  lauf "$1" "--evidence-report ev.json --map-file" || { echo "-1"; return; }
+  python3 -c 'import json,sys
+for o in json.load(open("ev.json"))["obligations"]:
+  if o["id"].endswith(sys.argv[1]): print(o["value"] if o["status"]=="PASS" else -1)' "$2"
+}
+# fehler <name> <programm> <text>: Uebersetzung scheitert mit text, kein Erzeugnis
+fehler() {
+  lauf "$2"
+  if [ $? != 0 ] && [ ! -e c ] && grep -qF -- "$3" log; then ok; else no "$1" "$(grep -m3 -E 'PERF|error' log)"; fi
+}
+gut() { # name, programm
+  lauf "$2"
+  if [ $? = 0 ] && [ -x c ]; then ok; else no "$1" "$(grep -m3 -E 'PERF|error' log)"; fi
+}
+
+M='fn main(): int64 { return f(1) * 0; }'
+BIG=1000000
+
+# ── max_stack (#3732) ─────────────────────────────────────────────────────
+H='fn h1(x: int64): int64 { var a: int64[10]; a[0] := x; return a[0]; }
+fn h2(x: int64): int64 { var a: int64[18]; a[0] := x; return a[0]; }'
+sp() { echo "$H"$'\n'"@performance(max_stack: $1) fn f(x: int64): int64 { var a: int64[8]; a[0] := $2; return $3; }"$'\n'"$M"; }
+V=$(wert "$(sp $BIG 'h1(x)' 'h2(a[0])')" /max_stack)
+[ "$V" -gt 200 ] 2>/dev/null && ok || no "Stapelwert" "$V"
+gut    "Grenze genau erreicht" "$(sp $V 'h1(x)' 'h2(a[0])')"
+fehler "ein Byte darueber"     "$(sp $((V-1)) 'h1(x)' 'h2(a[0])')" "LYX-PERF-002: f: max_stack $((V-1)) B ueberschritten: Bedarf $V B (um 1 B), Pfad f -> h2"
+# zwei Helfer nacheinander: Maximum, nicht Summe
+V2=$(wert "$(sp $BIG 'x' 'h2(a[0])')" /max_stack)
+[ "$V" = "$V2" ] && ok || no "Maximum statt Summe" "$V (h1+h2) gegen $V2 (nur h2)"
+# Gegenrechnung am Disassemblat: je Funktion push/sub linear, Rufe + Maximum
+lauf "$(sp $BIG 'h1(x)' 'h2(a[0])')" --map-file
+O=$(python3 - <<'EOF'
+import re,subprocess
+fn={}
+for l in open("c.map"):
+    m=re.match(r'\s+0x([0-9a-f]+)\s+0x[0-9a-f]+\s+\d+\s+(\S+)$',l)
+    if m: fn[m.group(2)]=int(m.group(1),16)
+adr=sorted(set(fn.values()))
+def tiefe(a):
+    e=next((x for x in adr if x>a),a+4096)
+    out=subprocess.run(["objdump","-b","binary","-m","i386:x86-64","-M","intel","-D","-z","--no-show-raw-insn",
+        "--adjust-vma=0x400000",f"--start-address={a}",f"--stop-address={e}","c"],capture_output=True,text=True).stdout
+    d=best=0
+    for l in out.splitlines():
+        p=l.split("\t")
+        if len(p)<2: continue
+        t=p[1].split()
+        if t[0]=="push": d+=8
+        elif t[0]=="pop": d-=8
+        elif t[0]=="sub" and t[1].startswith("rsp,"): d+=int(t[1][4:],16)
+        elif t[0]=="add" and t[1].startswith("rsp,"): d-=int(t[1][4:],16)
+        elif t[0]=="call":
+            z=int(t[1],16)
+            if z in adr: best=max(best,d+tiefe(z))
+        elif t[0]=="ret": break   # erster Ausgang: danach folgt nur der zweite Epilog
+        best=max(best,d)
+    return best+8
+print(tiefe(fn["f"]))
+EOF
+)
+[ "$O" = "$V" ] && ok || no "objdump-Gegenrechnung" "Compiler $V, objdump $O"
+# Laufzeithelfer zaehlen mit (#3731: eingefuegte Aufrufe)
+p() { echo "@performance(max_stack: $BIG) fn f(x: int64): int64 { $1 return x; }"$'\n'"$M"; }
+L=$(wert "$(p '')" /max_stack); P=$(wert "$(p 'PrintInt(x);')" /max_stack)
+[ "$P" -gt "$L" ] 2>/dev/null && ok || no "Helferstapel" "leer $L, PrintInt $P"
+# @stack_limit gilt zusaetzlich, gegen dieselbe Bilanz
+fehler "stack_limit strenger" "$H
+@stack_limit($((V-1))) @performance(max_stack: $BIG) fn f(x: int64): int64 { var a: int64[8]; a[0] := h1(x); return h2(a[0]); }
+$M" "stack_limit"
+
+# ── offene Huelle ist nie PASS (#3731) ────────────────────────────────────
+C="@performance(max_stack: $BIG, max_heap: 0, max_code_size: $BIG)"
+offen() { fehler "$1" "$2" "LYX-PERF-003"; }
+offen Rekursion     "$C fn f(x: int64): int64 { if (x > 5) { return f(x - 1); } return 0; }
+$M"
+offen Funktionszeiger "fn g(): int64 { return 1; }
+$C fn f(x: int64): int64 { var p: fn(): int64 := g; return p(); }
+$M"
+offen asm           "$C fn f(x: int64): int64 { asm { nop; } return 0; }
+$M"
+offen FFI           "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.6\";
+$C fn f(x: int64): int64 { return getpid() as int64; }
+$M"
+offen geschachtelt  "fn main(): int64 { $C fn f(x: int64): int64 { return x; } return f(1) * 0; }"
+# Unit ohne Quelltext: auf x86 gar nicht aufrufbar, also erst recht kein PASS
+printf 'unit hid;\npub fn h(x: int64): int64 { return x; }\n' > hid.lyx
+"$LYXC" --std-path="$ROOT" --compile-unit hid.lyx -o hid.lyu > log 2>&1; mv hid.lyx hid.weg
+fehler "lyu ohne Quelle" "import hid;
+$C fn f(x: int64): int64 { return h(x); }
+$M" "error"
+
+# ── max_heap: 0 (#3733) ───────────────────────────────────────────────────
+hp() { echo "${2:-}"$'\n'"@performance(max_heap: 0) fn f(x: int64): int64 { $1 }"$'\n'"$M"; }
+fehler "alloc(0) im Fehlerpfad" "$(hp 'if (x > 100) { var q: int64 := alloc(0); return q; } return 0;' 'import src.std.alloc;')" "Pfad f -> alloc"
+fehler "Stringverkettung" "$(hp 'var c: pchar := "a"c + "b"c; return StrLen(c);')" "LYX-PERF-002"
+fehler "grosses Feld"     "$(hp 'var a: int64[512]; a[0] := x; return a[0];')" "LYX-PERF-002"
+fehler "new"              "$(hp 'var k: K := new K(); return k.x;' 'type K = class { x: int64; };')" "LYX-PERF-002"
+fehler "im Helfer"        "$(hp 'return g(x);' 'fn g(x: int64): int64 { var a: int64[512]; a[0] := x; return a[0]; }')" "Pfad f -> g"
+fehler "nie gerufen"      "@performance(max_heap: 0) fn tot(): int64 { var c: pchar := \"a\"c + \"b\"c; return StrLen(c); }
+fn main(): int64 { return 0; }" "LYX-PERF-002: tot"
+fehler "positive Grenze"  "@performance(max_heap: 80) fn f(x: int64): int64 { return x; }
+$M" "#3749"
+gut    "Lesen erlaubt"    "@performance(max_heap: 0) fn f(x: int64): int64 { return StrLen(\"abc\"c) + peek8(\"abc\"c as int64); }
+$M"
+gut    "Feld im Rahmen"   "$(hp 'var a: int64[8]; a[0] := x; return a[0];')"
+
+# ── max_code_size (#3734) ─────────────────────────────────────────────────
+cs() { echo "fn g(x: int64): int64 { var y: int64 := 0; while (y < x) { y := y + 3; } return y; }
+@performance(max_code_size: $1${2:-}) fn f(x: int64): int64 { return g(x) + g(x + 1); }
+@performance(max_code_size: $BIG) fn e(x: int64): int64 { return g(x); }
+fn main(): int64 { return (f(1) + e(1)) * 0; }"; }
+S=$(wert "$(cs $BIG)" .f/max_code_size); E=$(wert "$(cs $BIG)" .e/max_code_size)
+gut    "Code genau"  "$(cs $S)"
+fehler "Code +1"     "$(cs $((S-1)))" "max_code_size $((S-1)) B ueberschritten: Bedarf $S B (um 1 B)"
+# Gegenrechnung: f + g laut Karte/Dateibytes; der gemeinsame Helfer je Vertrag einmal
+lauf "$(cs $BIG)" --map-file
+read -r G F EE MN < <(python3 - <<'EOF'
+import re
+a={}
+for l in open("c.map"):
+    m=re.match(r'\s+0x([0-9a-f]+)\s+0x[0-9a-f]+\s+\d+\s+(\S+)$',l)
+    if m: a[m.group(2)]=int(m.group(1),16)
+print(a["f"]-a["g"], a["e"]-a["f"], a["main"]-a["e"], 0)
+EOF
+)
+[ "$S" = $((F+G)) ] && [ "$E" = $((EE+G)) ] && ok || no "closure = Funktion + Helfer" "f=$S ($F+$G) e=$E ($EE+$G)"
+grep -qE "f scope=closure $S Byte" c.map && ok || no "Bereichskarte" "$(grep -A3 Vertragsbereiche c.map)"
+LO=$(wert "$(cs $BIG ', scope: "local"')" .f/max_code_size)
+[ "$LO" = "$F" ] && ok || no "scope local" "$LO statt $F"
+# local braucht keine geschlossene Huelle
+gut "local mit FFI" "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.6\";
+@performance(max_code_size: $BIG, scope: \"local\") fn f(x: int64): int64 { return getpid() as int64; }
+$M"
+
+# ── nur das statische Programm wird geprueft ──────────────────────────────
+printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
+rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
+[ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
+
+echo "Ergebnis: $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

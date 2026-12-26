@@ -1,0 +1,209 @@
+// #3732/#3733/#3734: Urteil zu max_stack, max_heap und max_code_size am
+// fertigen Code, vor dem Schreiben des Erzeugnisses. Die Huelle liefert
+// pc_maschine (Code) zusammen mit cg_effekte (AST): extern, Funktionszeiger,
+// virtuell, asm und Rekursion machen sie offen. Offen ist nie PASS.
+
+unit src.frontend.pc_pruefen;
+
+import src.std.alloc;
+import src.cg_effekte;
+import src.security.capabilities;
+import src.frontend.pflichten;
+import src.frontend.pc_maschine;
+import src.frontend.vertraege_pruefen;
+
+var pcGeprueft: bool := false;
+var pcKarte:    pchar := ""c;
+
+pub fn PcGeprueft(): bool { return pcGeprueft; }
+
+// Gibt es @performance-Vertraege, die noch kein Urteil haben?
+pub fn PcOffeneVertraege(): bool {
+  if (pcGeprueft) { return false; }
+  var j: int64 := 0;
+  while (j < VpFnZahl()) {
+    if (VpFnIstPerf(j)) { return true; }
+    j := j + 1;
+  }
+  return false;
+}
+
+fn _pcMeld(i: int64, code: pchar, text: pchar) {
+  EPrintStr("error: "c); EPrintStr(PfTextVon(i, PF_URSPRUNG));
+  EPrintStr(": "c); EPrintStr(code); EPrintStr(": "c); EPrintStr(PfTextVon(i, PF_SYMBOL));
+  EPrintStr(": "c); EPrintStrLn(text);
+}
+
+// Urteil zu einer Zahlengrenze. offen "" = Huelle vollstaendig. status bei
+// Ueberschreitung: FAIL nur fuer exakte Werte (pc-spezifikation §1).
+fn _pcGrenze(i: int64, wert: int64, grenze: int64, offen: pchar, pfad: pchar, art: int64, ueber: int64): int64 {
+  PfZahl(i, PF_WERT, wert);
+  if (wert > grenze) {
+    PfErgebnis(i, ueber, art, "src/frontend/pc_maschine.lyx"c);
+    var t: pchar := StrConcat(StrConcat(StrConcat(PfTextVon(i, PF_ART), " "c), IntToStr(grenze)), " B ueberschritten: Bedarf "c);
+    t := StrConcat(StrConcat(StrConcat(t, IntToStr(wert)), " B (um "c), IntToStr(wert - grenze));
+    t := StrConcat(t, " B)"c);
+    if (StrLen(pfad) > 0) { t := StrConcat(StrConcat(t, ", Pfad "c), pfad); }
+    _pcMeld(i, "LYX-PERF-002"c, t);
+    return 1;
+  }
+  if (StrLen(offen) > 0) {
+    PfText(i, PF_OFFEN, offen);
+    _pcMeld(i, "LYX-PERF-003"c, StrConcat("Ressourceneffekt unbekannt, erste offene Kante: "c, offen));
+    return 1;
+  }
+  PfErgebnis(i, PF_PASS, art, "src/frontend/pc_maschine.lyx"c);
+  return 0;
+}
+
+fn _pcHex(v: int64): pchar {
+  var p: int64 := alloc(19);
+  poke8(p, 48); poke8(p + 1, 120);
+  var i: int64 := 0;
+  while (i < 8) {
+    var z: int64 := (v >> ((7 - i) * 4)) & 15;
+    if (z < 10) { poke8(p + 2 + i, 48 + z); } else { poke8(p + 2 + i, 87 + z); }
+    i := i + 1;
+  }
+  poke8(p + 10, 0);
+  return p as pchar;
+}
+
+// Bereichskarte: je Vertragsfunktion die Codebytes mit Adresse und Laenge.
+fn _pcKarteDazu(symbol: pchar, scope: pchar, bytes: int64, von: int64, bis: int64) {
+  var t: pchar := StrConcat(StrConcat(StrConcat(StrConcat(pcKarte, "  "c), symbol), " scope="c), scope);
+  t := StrConcat(StrConcat(StrConcat(t, " "c), IntToStr(bytes)), " Byte\n"c);
+  var a: int64 := von;
+  while (a >= 0) {
+    var e: int64 := bis;
+    if (bis < 0) { e := PcBereichEnde(a); }
+    t := StrConcat(StrConcat(StrConcat(t, "    "c), _pcHex(4194304 + 176 + a)), "  "c);
+    t := StrConcat(StrConcat(StrConcat(t, IntToStr(e - a)), "  "c), PcName(a));
+    t := StrConcat(t, "\n"c);
+    if (bis < 0) { a := PcBereichAb(e); } else { a := 0 - 1; }
+  }
+  pcKarte := t;
+}
+
+// Rueckgabe: Zahl der verletzten oder unbewiesenen Grenzen.
+pub fn PcPruefen(code: int64, codeLen: int64, lbl: int64, lblN: int64): int64 {
+  var fehler: int64 := 0;
+  pcGeprueft := true;
+  var gesetzt: bool := false;
+  var j: int64 := 0;
+  while (j < VpFnZahl()) {
+    if (VpFnIstPerf(j)) {
+      if (!gesetzt) { PcCodeSetzen(code, codeLen, lbl, lblN); gesetzt := true; }
+      fehler := fehler + _pcFunktion(j);
+    }
+    j := j + 1;
+  }
+  return fehler;
+}
+
+fn _pcFunktion(j: int64): int64 {
+  var rumpf: int64 := VpFnRumpf(j);
+  var ab: int64 := VpFnAb(j);
+  var bis: int64 := VpFnBis(j);
+
+  var lokal: bool := false;
+  var i: int64 := ab;
+  while (i < bis) {
+    if (StrEquals(PfTextVon(i, PF_ART), "scope"c)) { lokal := PfHole(i, PF_WERT) == 1; }
+    i := i + 1;
+  }
+
+  // AST-Huelle
+  var ent: int64 := VpFnEintrag(j);
+  var offen: pchar := ""c;
+  if (BilanzVon(ent) == 0) { offen := BilanzText(ent); }
+  // Auch mmap/shm zaehlen: std.alloc fordert ueber das Builtin mmap an.
+  var astHeap: bool := (efxBilMaske & ((1 << CAP_SYSTEM_MEMORY_HEAP) | (1 << CAP_MEMORY_MMAP) | (1 << CAP_IPC_SHM))) != 0;
+
+  // Code-Huelle: je Fassung (Generik), es gilt die groesste.
+  var stapel: int64 := 0;
+  var bytes: int64 := 0;
+  var eigen: int64 := 0;
+  var stPfad: pchar := ""c;
+  var heapPfad: pchar := ""c;
+  var codeOffen: pchar := ""c;
+  var anz: int64 := 0;
+  var f: int64 := 0;
+  while (f < PcFnAnz()) {
+    if (PcFnRumpf(f) == rumpf) {
+      anz := anz + 1;
+      if (PcFnIstMehrfach(f) != 0) { codeOffen := "mehrere Fassungen hinter einem Verteiler"c; }
+      PcHuelle(PcFnMarke(f));
+      if (PcStapel() > stapel) { stapel := PcStapel(); stPfad := PcStapelPfad(); }
+      var n: int64 := PcBytes();
+      var l: int64 := PcFnEndeVon(f) - PcFnStart(f);
+      if (l > eigen) { eigen := l; }
+      if (n > bytes) { bytes := n; }
+      if (StrLen(codeOffen) == 0) { codeOffen := PcOffenText(); }
+      if (StrLen(heapPfad) == 0) { heapPfad := PcHeapPfad(); }
+      var sym: pchar := PfTextVon(ab, PF_SYMBOL);
+      if (lokal) { _pcKarteDazu(sym, "local"c, l, PcFnStart(f), PcFnEndeVon(f)); }
+      else { _pcKarteDazu(sym, "closure"c, n, PcBereichAb(0), 0 - 1); }
+    }
+    f := f + 1;
+  }
+  if (anz == 0) { codeOffen := "kein Code erzeugt"c; }
+  if (StrLen(offen) == 0) { offen := codeOffen; }
+
+  var fehler: int64 := 0;
+  var hatStack: bool := false;
+  i := ab;
+  while (i < bis) {
+    if (StrEquals(PfTextVon(i, PF_ART), "max_stack"c)) { hatStack := true; }
+    i := i + 1;
+  }
+  i := ab;
+  while (i < bis) {
+    var art: pchar := PfTextVon(i, PF_ART);
+    var grenze: int64 := PfHole(i, PF_GRENZE);
+    if (StrEquals(art, "max_stack"c)) {
+      fehler := fehler + _pcGrenze(i, stapel, grenze, offen, stPfad, PF_STATIC_BOUND, PF_UNPROVEN);
+      PfAnnahme(i, "ohne Signal- und Interrupt-Rahmen und ohne Kernelstapel"c, "lyxc"c, "docs/pc-spezifikation.md"c);
+    } else if (hatStack && StrEquals(art, "stack_limit"c)) {
+      // pc-spezifikation §5: @stack_limit gilt zusaetzlich, gegen dieselbe Bilanz.
+      fehler := fehler + _pcGrenze(i, stapel, grenze, offen, stPfad, PF_STATIC_BOUND, PF_UNPROVEN);
+    } else if (StrEquals(art, "max_heap"c)) {
+      // #3733: die eine Pruefung fuer max_heap: 0 (und spaeter @no_heap, #3755).
+      var pfad: pchar := heapPfad;
+      if (StrLen(pfad) == 0 && astHeap) { pfad := "laut Effekttabelle"c; }
+      if (StrLen(pfad) > 0) {
+        PfErgebnis(i, PF_FAIL, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
+        _pcMeld(i, "LYX-PERF-002"c, StrConcat("max_heap 0 verletzt: Speicheranforderung erreichbar, Pfad "c, pfad));
+        fehler := fehler + 1;
+      } else if (StrLen(offen) > 0) {
+        PfText(i, PF_OFFEN, offen);
+        _pcMeld(i, "LYX-PERF-003"c, StrConcat("Ressourceneffekt unbekannt, erste offene Kante: "c, offen));
+        fehler := fehler + 1;
+      } else {
+        PfZahl(i, PF_WERT, 0);
+        PfErgebnis(i, PF_PASS, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
+      }
+    } else if (StrEquals(art, "max_code_size"c)) {
+      if (lokal) {
+        // Nur die eigenen Bytes: keine Huelle noetig.
+        var o: pchar := ""c;
+        if (anz == 0) { o := codeOffen; }
+        fehler := fehler + _pcGrenze(i, eigen, grenze, o, ""c, PF_EXACT_ARTIFACT, PF_FAIL);
+      } else {
+        fehler := fehler + _pcGrenze(i, bytes, grenze, offen, ""c, PF_STATIC_BOUND, PF_UNPROVEN);
+      }
+    }
+    i := i + 1;
+  }
+  return fehler;
+}
+
+// Haengt die Bereichskarte an <ausgabe>.map (#3734).
+pub fn PcKarteAnhaengen(outPath: pchar) {
+  if (StrLen(pcKarte) == 0) { return; }
+  var fd: int64 := open(StrConcat(outPath, ".map"c), 1025, 420);   // O_WRONLY|O_APPEND
+  if (fd < 0) { return; }
+  var t: pchar := StrConcat("\nVertragsbereiche (Code, #3734)\n"c, pcKarte);
+  sys_write(fd, t as int64, StrLen(t));
+  sys_close(fd);
+}
