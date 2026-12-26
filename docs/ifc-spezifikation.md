@@ -6,8 +6,9 @@ Der gemeinsame Rahmen steht in `docs/edp-rahmen.md`.
 Capability-Driven Compilation (CDC) regelt die Rechte. Sie steht in `docs/cdc-spezifikation.md`.
 Zwei Kurzformen: Aufrufe fremder Bibliotheken (FFI) und die Schnittstelle zwischen Programmteilen (ABI).
 
-Status: Entwurf, Fachprüfung offen. Es enthält keine Implementierung.
-Die Attribute `@confidential`, `@no_log` und `@local_only` gibt es noch nicht.
+Status: Entwurf, Fachprüfung offen.
+Umgesetzt sind die Attribute, die Typidentität, die Flüsse innerhalb einer Funktion,
+das Senkenregister und `--flow=report|explicit` (#3708 bis #3712). Abschnitt 8a nennt die Grenzen.
 
 Gemessen mit lyxc 1.3.15A, Quellstand d0e43ca96, Linux x86-64.
 Den Bestand zu Senken und Typidentität beschreibt `docs/ifc-bestand.md` (Stand lyxc 1.3.9A).
@@ -108,8 +109,7 @@ Die Stufen folgen den Paketen des Epics #3704.
 Ein `@flow_sink` kann nur verschärfen. Es macht keinen Code vertrauenswürdig.
 Unbekannte Namen und falsche Ziele sind Fehler.
 
-Hinweis für #3708: Titel und Text nennen `@no_network`.
-Der entschiedene Name ist `@local_only`.
+Die Issue-Texte nennen `@no_network`. Der entschiedene Name ist `@local_only`.
 
 ## 7. Fehlercodes
 
@@ -142,6 +142,32 @@ Diagnosen nennen nie Werte.
 | Freigabe | verlangt beide in ihrem strengen Profil (#3756) | ein erlaubter Socket erlaubt keine Daten | Entwurf |
 
 Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
+
+## 8a. Stand der Umsetzung (#3708 bis #3712)
+
+| Punkt | Verhalten |
+|---|---|
+| Ziel | nur x86-64 Linux; jedes andere Ziel: `LYX-IFC-008` |
+| Geprüft | die Wurzel-Unit und jede Quelltext-Unit außerhalb des `std`-Baums |
+| Genauigkeit | ohne Ablaufreihenfolge: eine Variable trägt alle je zugewiesenen Kennzeichnungen |
+| Funktionsgrenze | Parameter- oder Rückgabetyp muss die Kennzeichnung tragen, sonst `LYX-FLOW-004` |
+| `LYX-FLOW-004` | Hinweis, der Build läuft weiter; das Ergebnis heißt `UNPROVEN` |
+| Nicht erfasst | Aliasing zweier Namen auf denselben Speicher (#3718), implizite Flüsse (#3717) |
+| `std` | registrierte Funktionen aus `std.log` und `std.net` sind Senken; jeder andere Aufruf mit gekennzeichneten Daten ist ungeprüft |
+| `.lyu` | trägt keine Kennzeichnungen; `--compile-unit` weist sie ab (`LYX-IFC-007`, Export: #3715) |
+| Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur in `explicit` ohne Befund und ohne Hinweis |
+
+| Code | Bedeutung |
+|---|---|
+| `LYX-IFC-001` | Attribut doppelt |
+| `LYX-IFC-002` | falsches Ziel |
+| `LYX-IFC-003` | Form von `@flow_sink` |
+| `LYX-IFC-004` | Parameterindex von `@flow_sink` außerhalb der Funktion |
+| `LYX-IFC-005` | Wert von `--flow` unbekannt oder `strict` |
+| `LYX-IFC-006` | zwei verschiedene `--flow`-Angaben |
+| `LYX-IFC-007` | `--compile-unit` mit IFC-Attributen |
+| `LYX-IFC-008` | Ziel ohne IFC |
+| `LYX-IFC-009` | `--flow` mit `--lint-only` |
 
 ## 9. Berührung mit CDC
 
@@ -179,11 +205,10 @@ Entscheidung (Nutzer): Vertraut ist nur, was in einer Liste mit Hash und Verantw
 
 ## 12. Referenzbeispiele
 
-Die Beispiele 1 und 2 übersetzen mit lyxc 1.3.15A.
-Sie zeigen den heutigen Zustand, den IFC ändern soll.
-Beispiel 3 nutzt geplante Syntax und übersetzt heute nicht.
+Die Beispiele 1 und 2 übersetzen ohne `--flow`.
+Beispiel 3 scheitert mit `--flow=explicit`.
 
-Beispiel 1: Ein Geheimnis erreicht heute ohne Meldung die Konsole.
+Beispiel 1: Ohne Attribut erreicht ein Geheimnis die Konsole ohne Meldung.
 
 ```lyx
 type Password = pchar;
@@ -236,7 +261,7 @@ fn main(): int64 {
 }
 ```
 
-Beispiel 3 (Entwurfssyntax, übersetzt heute nicht):
+Beispiel 3:
 
 ```text
 @confidential
@@ -282,6 +307,6 @@ Stufe 1 sind die Pakete #3708 bis #3716, Stufe 2 die Pakete #3717 bis #3722, Stu
 
 Offene Punkte für neue Issues:
 
-1. #3708 auf `@local_only` umbenennen.
+1. Titel von #3708 auf `@local_only` ändern.
 2. Senken-Sonden: 50 von 50 sendenden Builtins belegt (`docs/ifc-bestand.md`).
 3. Zusammenfassungen für 11 nicht gemessene Klassenmethoden der `std` (#3714 prüfen).

@@ -483,6 +483,15 @@ WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215
 
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
 
+(* #3708/#3711: Informationsfluss (docs/ifc-spezifikation.md). Die drei
+   Kennzeichnungen stehen vor `type`-Alias oder `struct`; ein gekennzeichneter
+   Alias ist ein eigener Typ (#3709). @flow_sink steht vor einer Funktion,
+   Methode oder extern-Deklaration; `data` nennt Parameterindizes ab 0. Ohne
+   `--flow` aendert keines der vier das Erzeugnis. *)
+FlowLabelAttr       = "@confidential" | "@no_log" | "@local_only" ;
+FlowSinkAttr        = "@flow_sink" "(" "kind" ":" ( '"log"' | '"network"' )
+                      "," "data" ":" "[" IntLiteral { "," IntLiteral } [ "," ] "]" ")" ;
+
 (* #3730: Vertrag an einer freien, geschachtelten Funktion oder Methode mit
    Rumpf. Grenzen sind Ganzzahlliterale von 0 bis 2^63-1. `max_cycles` und
    `target_cycles` schliessen sich aus; `target_cycles` verlangt `evidence`;
@@ -649,9 +658,10 @@ Attribute eine Wirkung haben und welche nur vermerkt werden, steht in
 Abschnitt 20.1.
 
 Doppelung (#3753): `@performance`, `@stack_limit`, `@wcet`, `@dal`, `@integrity`,
-`@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`
-und `@operation` stehen je Deklaration hoechstens einmal (Codes CDC005,
-LYX-PERF-001, sonst LYX-EVID-001). Alle Attribute stehen im Register
+`@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`,
+`@operation`, `@confidential`, `@no_log`, `@local_only` und `@flow_sink` stehen
+je Deklaration hoechstens einmal (Codes CDC005, LYX-PERF-001, LYX-IFC-001,
+sonst LYX-EVID-001). Alle Attribute stehen im Register
 `src/frontend/vertraege.lyx`.
 
 Zielpruefung (#3706): Ein Attribut an einer Deklaration, an der es nicht wirkt,
@@ -667,6 +677,8 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@wcet` `@flight_crit` `@performance` | freie und geschachtelte Funktion, Methode |
 | `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
+| `@confidential` `@no_log` `@local_only` | `type`-Alias, `struct` |
+| `@flow_sink` | Funktion, geschachtelte Funktion, Methode, extern |
 | `@uses_caller_cap` | Funktion, Methode |
 | `@cap` | extern |
 | `@packed` | `struct` |
