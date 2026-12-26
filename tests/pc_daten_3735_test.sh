@@ -48,5 +48,25 @@ fehler "Zeichenkette ueber Datenzeiger" "$(l 100)" "max_rodata 100"
 fehler "pchar-Tabelle" "con s: pchar[2] := [\"abc\"c, \"de\"c];
 @performance(max_rodata: $B) fn f(x: int64): int64 { return StrLen(s[x]); }
 $M" "LYX-PERF-003"
+# Die Methodentabelle (new K) zaehlt: ihre Adresse steht in einer eigenen Patchliste.
+vt() { printf 'type K = class { %s };\n@performance(max_rodata: %s) fn f(x: int64): int64 { var k: K := new K(); return x; }\n%s' "$1" "$2" "$M"; }
+V=$(wert "$(vt 'virtual fn m(): int64 { return 1; } virtual fn n(): int64 { return 2; }' $B)" max_rodata)
+N=$(wert "$(vt 'x: int64;' $B)" max_rodata)
+[ "$V" -gt "$N" ] 2>/dev/null && ok || no "Methodentabelle" "virtuell $V, ohne $N"
+# con in importierter Unit, let auf Modulebene
+printf 'unit ku;\npub con t: int64[1024] := [%s];\n' "$(python3 -c 'print(",".join(["7"]*1024))')" > ku.lyx
+P='@performance(max_rodata: 100) fn f(x: int64): int64 { return t[x]; }'
+for fall in "import ku;" "let t: int64[20] := [1,2,3,4,5,6,7,8,9,1,2,3,4,5,6,7,8,9,1,2];"; do
+  fehler "rodata: ${fall%% *}" "$fall
+$P
+$M" "max_rodata 100"
+done
+# nach einer con-Deklaration als letzter bleiben Laufzeitzellen static
+W=$(wert "$K
+@performance(max_static: $B) fn f(x: int64): int64 { var s: pchar := FloatToStr(1.5); return x; }
+$M
+con z: int64[2] := [1,2];" max_static)
+[ "$W" -gt 0 ] 2>/dev/null && ok || no "static nach con" "$W"
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
