@@ -177,7 +177,7 @@ cat > "$TMP/set.lyx" <<'LYX'
 fn main(): int64 { mxcsr_set(8064); return 0; }
 LYX
 cat > "$TMP/get.lyx" <<'LYX'
-fn main(): int64 { return mxcsr_get(); }
+fn main(): int64 { if ((mxcsr_get() & 65472) == 8064) { return 42; } return 1; }
 LYX
 cat > "$TMP/null.lyx" <<'LYX'
 fn main(): int64 { return 0; }
@@ -193,13 +193,18 @@ for z in "arm64 ziel 788" "riscv64 ziel 788" "lyxos set 789"; do
   fi
 done
 
-# lyxos laeuft hier nicht (braucht den Kernel): gemessen wird am Erzeugnis
-# stmxcsr [rsp-8] + mov eax,[rsp-8], beidseitig gegen ein Programm ohne Aufruf.
+# Am Erzeugnis: stmxcsr [rsp-8] + mov eax,[rsp-8], beidseitig gegen ein Programm
+# ohne Aufruf. Die Wirkung ueber den LBF-Lader (wie num_ir_3659): 42 nur, wenn
+# der gelesene Wert die Vorgabe ist (Rundung zur naechsten, ohne FTZ/DAZ).
 for n in get null; do
   ( cd "$ROOT" && timeout 200 "$LYXC" --target=lyxos --std-path="$ROOT" "$TMP/$n.lyx" -o "$TMP/$n.lbf" ) >"$TMP/$n.clog" 2>&1 || { no "lyxos: $n uebersetzt nicht"; sed -n 1,3p "$TMP/$n.clog"; }
 done
 g=$(cnt "$TMP/get.lbf" 0fae5c24f88b4424f8); o=$(cnt "$TMP/null.lbf" 0fae5c24f88b4424f8)
 if [ "$g" -eq 1 ] && [ "$o" -eq 0 ]; then ok "--target=lyxos: mxcsr_get steht als stmxcsr im Erzeugnis (1), ohne Aufruf nicht (0)"; else no "--target=lyxos: stmxcsr mit Aufruf=$g, ohne=$o"; fi
+printf 'import src.tools.lbf.loader;\nfn main(): int64 { lbf_run("%s/get.lbf"c); return 111; }\n' "$TMP" > "$TMP/r.lyx"
+( cd "$ROOT" && LYX_STD_PATH="$ROOT/std" timeout 200 "$LYXC" "$TMP/r.lyx" --std-path="$ROOT" -o "$TMP/r" ) >"$TMP/r.clog" 2>&1 || { no "LBF-Lader uebersetzt nicht"; sed -n 1,3p "$TMP/r.clog"; }
+( ulimit -c 0; timeout 10 "$TMP/r" >/dev/null 2>&1 ); rc=$?
+if [ "$rc" -eq 42 ]; then ok "--target=lyxos: mxcsr_get liefert die Vorgabe (LBF-Lader, rc 42)"; else no "--target=lyxos: mxcsr_get ueber den LBF-Lader rc=$rc statt 42"; fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
