@@ -87,8 +87,7 @@ weist "zwei Unit-Direktiven"      "NUM001: zweite" "$P;"$'\n'"$P;"$'\n'"$MAIN"
 # Jeder Ausgang: Objekt, andere Ziele, Unit-Uebersetzung, Lint, Import.
 Q="$ACC"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 weist "--emit=obj"                "NUM005" "$Q" --emit=obj
-weist "--target=arm64"            "NUM005" "$Q" --target=arm64
-weist "--target=riscv"            "NUM005" "$Q" --target=riscv
+weist "--target=wasm32"           "NUM005" "$Q" --target=wasm32
 weist "--lint-only"               "NUM005" "$Q" --lint-only
 weist "--compile-unit"            "NUM005" "unit f;"$'\n'"pub $ACC $P $F" --compile-unit
 printf 'unit nu;\n%s\n%s\npub %s\n' "$ACC" "$P" "${F/fn d/fn d}" > "$TMP/nu.lyx"

@@ -3,6 +3,7 @@
 // WP-20: AST→IR Lowering (OOP, Structs, Klassen, Generics)
 // ==================================================================
 
+import src.num_pruefung;   // #3659
 import src.ir;
 import src.ir_mcdc;   // #3529: McdcNamen
 import src.paket_pfade;   // Paketwurzeln aus *.lpf (#Projektdatei)
@@ -21605,6 +21606,234 @@ self.irAliasRuf := 0;
   // Function Lowering
   // ------------------------------------------------------------------
   
+  // ── num-Funktionen auf dem IR-Weg (#3659) ────────────────────────────────
+  // Dieselbe Beschreibung wie x86 (cg_numRumpf/cg_numFest in codegen_x86) --
+  // die beiden muessen uebereinstimmen. Keine zweite Analyse.
+  fn _numPanikWenn(bed: int64, msg: pchar) {
+    var lOk: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, bed, -1, lOk);
+    var off: int64 := self.irAddString(msg, StrLen(msg));
+    var m: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, m, -1, -1, off);
+    self.irAddInstrDirect(IRO_PANIC, -1, m, -1, 0);
+    self.irEmitLabel(lOk);
+  }
+
+  fn _numUn(op: int64, a: int64): int64 {
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(op, d, a, -1, 0);
+    return d;
+  }
+
+  // |x| ganzzahlig: (x ^ (x >> 63)) - (x >> 63).
+  fn _numBetrag(x: int64): int64 {
+    var s: int64 := self._t1Rechnung(IRO_SAR, x, self._konst(63));
+    return self._t1Rechnung(IRO_SUB, self._t1Rechnung(IRO_XOR, x, s), s);
+  }
+
+  // Rundungsmodus: riscv rundet statisch (rm = RNE in jedem Befehl). arm64 liest
+  // FPCR (RMode, FZ), x86-64 (lyxos) MXCSR.
+  fn _numModusPruefen(adaptiv: bool) {
+    var t: int64 := self.target;
+    if (t == LYX_TC_ARM64) {
+      var f: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, f, -1, -1, 796);
+      var maske: int64 := 29360128;                       // FZ | RMode (Bits 22..24)
+      if (adaptiv) { maske := maske | 40704; }            // dazu die Ausnahme-Freigaben
+      self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, f, self._konst(maske)), self._konst(0)),
+        "panic: num: FPCR-Rundungsmodus ist nicht 'zur naechsten' ohne FZ\n"c);
+    } else if (t == LYX_TC_LYXOS) {
+      var m: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, m, -1, -1, 788);
+      var mm: int64 := 57408;  var soll: int64 := 0;       // FTZ|RC|DAZ
+      if (adaptiv) { mm := 65472; soll := 8064; }
+      self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, m, self._konst(mm)), self._konst(soll)),
+        "panic: num: MXCSR-Rundungsmodus ist nicht 'zur naechsten' ohne FTZ/DAZ\n"c);
+    }
+  }
+
+  // Eine Stufe mit p Bit; nullPanik wie cg_numRechne. slot[i] = Temp der Operation i.
+  fn _numRechne(f: int64, slot: int64, pRoh: int64, p: int64, nullPanik: int64) {
+    var n: int64 := peek64(f + NF_NOPS);
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      var r: int64 := 0;
+      if (art == NOP_PARAM) {
+        r := self._numUn(IRO_ITOF, peek64(pRoh + a * 8));
+      } else if (art == NOP_KONST) {
+        var k: int64 := b;
+        if (p == 24) { k := peek64(o + NO_K24); }
+        r := self._konst(k);
+      } else if (art == NOP_NEG) {
+        r := self._t1Rechnung(IRO_XOR, peek64(slot + a * 8), self._konst(0 - 9223372036854775807 - 1));
+      } else {
+        var x: int64 := peek64(slot + a * 8);
+        var y: int64 := peek64(slot + b * 8);
+        if (art == NOP_DIV && nullPanik != 0) {
+          self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, self._t1Rechnung(IRO_SHL, y, self._konst(1)), self._konst(0)),
+            "panic: num: Division durch null\n"c);
+        }
+        var op: int64 := IRO_FADD;
+        if (art == NOP_SUB) { op := IRO_FSUB; }
+        if (art == NOP_MUL) { op := IRO_FMUL; }
+        if (art == NOP_DIV) { op := IRO_FDIV; }
+        r := self._t1Rechnung(op, x, y);
+        // Kein f32-Befehl im IR: binary64-Operation + sofortiges Verengen ist
+        // fuer + - * / auf 24-Bit-Operanden genau einmal gerundet.
+        if (p == 24) { r := self._numUn(IRO_F32_ZU_F64, self._numUn(IRO_F64_ZU_F32, r)); }
+      }
+      poke64(slot + i * 8, r);
+      i := i + 1;
+    }
+  }
+
+  // Festkomma 32/F, Rundung wie cg_numFest.
+  fn _numFest(f: int64, slot: int64, pRoh: int64): int64 {
+    var frac: int64 := peek64(f + NF_PROF) >> 16;
+    var n: int64 := peek64(f + NF_NOPS);
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      var r: int64 := 0;
+      if (art == NOP_PARAM) {
+        r := self._t1Rechnung(IRO_SHL, peek64(pRoh + a * 8), self._konst(frac));
+      } else if (art == NOP_KONST) {
+        r := self._konst(b);
+      } else if (art == NOP_NEG) {
+        r := self._t1Rechnung(IRO_SUB, self._konst(0), peek64(slot + a * 8));
+      } else {
+        var x: int64 := peek64(slot + a * 8);
+        var y: int64 := peek64(slot + b * 8);
+        if (art == NOP_ADD) { r := self._t1Rechnung(IRO_ADD, x, y); }
+        if (art == NOP_SUB) { r := self._t1Rechnung(IRO_SUB, x, y); }
+        if (art == NOP_MUL) {
+          r := self._t1Rechnung(IRO_MUL, x, y);
+          if (frac > 0) {
+            var rem: int64 := self._t1Rechnung(IRO_AND, r, self._konst((1 << frac) - 1));
+            var q: int64 := self._t1Rechnung(IRO_SAR, r, self._konst(frac));
+            var halb: int64 := self._konst(1 << (frac - 1));
+            var auf: int64 := self._t1Rechnung(IRO_OR, self._t1Rechnung(IRO_CMP_GT, rem, halb),
+              self._t1Rechnung(IRO_AND, self._t1Rechnung(IRO_CMP_EQ, rem, halb), self._t1Rechnung(IRO_AND, q, self._konst(1))));
+            r := self._t1Rechnung(IRO_ADD, q, auf);
+          }
+        }
+        if (art == NOP_DIV) {
+          self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, y, self._konst(0)), "panic: num: Division durch null\n"c);
+          var z: int64 := self._t1Rechnung(IRO_SHL, x, self._konst(frac));
+          var qd: int64 := self._t1Rechnung(IRO_DIV, z, y);
+          var re: int64 := self._t1Rechnung(IRO_SUB, z, self._t1Rechnung(IRO_MUL, qd, y));
+          var zwei: int64 := self._t1Rechnung(IRO_SHL, self._numBetrag(re), self._konst(1));
+          var by: int64 := self._numBetrag(y);
+          var weg: int64 := self._t1Rechnung(IRO_OR, self._t1Rechnung(IRO_CMP_GT, zwei, by),
+            self._t1Rechnung(IRO_AND, self._t1Rechnung(IRO_CMP_EQ, zwei, by), self._t1Rechnung(IRO_AND, qd, self._konst(1))));
+          // Richtung: Vorzeichen von Rest ^ Teiler -> -1, sonst +1.
+          var vz: int64 := self._t1Rechnung(IRO_SAR, self._t1Rechnung(IRO_XOR, re, y), self._konst(63));
+          var eins: int64 := self._t1Rechnung(IRO_OR, vz, self._konst(1));
+          r := self._t1Rechnung(IRO_ADD, qd, self._t1Rechnung(IRO_MUL, weg, eins));
+        }
+      }
+      if (art != NOP_KONST) {
+        var s: int64 := self._t1Rechnung(IRO_SAR, self._t1Rechnung(IRO_SHL, r, self._konst(32)), self._konst(32));
+        self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, s, r), "panic: num: Ueberlauf im Festkommaformat (int32)\n"c);
+      }
+      poke64(slot + i * 8, r);
+      i := i + 1;
+    }
+    var e: int64 := self._numUn(IRO_ITOF, peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
+    return self._t1Rechnung(IRO_FDIV, e, self._konst((1023 + frac) << 52));
+  }
+
+  // Tabelle wie cg_numTabelle; Adresse in einem Temp.
+  fn _numTabelle(f: int64, stufe: int64): int64 {
+    var n: int64 := peek64(f + NF_NOPS);
+    var len: int64 := 48 + n * 40;
+    var buf: int64 := alloc(len + 8);
+    var rest: int64 := 0;
+    if (stufe == 1) { rest := peek64(f + NF_REST); }
+    poke64(buf, n); poke64(buf + 8, peek64(f + NF_ERGEBNIS)); poke64(buf + 16, stufe); poke64(buf + 24, rest);
+    poke64(buf + 32, peek64(f + NF_ABSB)); poke64(buf + 40, peek64(f + NF_RELB));
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var e: int64 := buf + 48 + i * 40;
+      poke64(e, peek64(o + NO_ART)); poke64(e + 8, peek64(o + NO_A)); poke64(e + 16, peek64(o + NO_B));
+      poke64(e + 24, peek64(o + NO_KLO)); poke64(e + 32, peek64(o + NO_KHI));
+      i := i + 1;
+    }
+    var off: int64 := self.irAddString(buf as pchar, len);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, off);
+    return t;
+  }
+
+  // __lyx_num_pruefw(tabelle, kandidat, p0..p5); Ergebnis-Temp.
+  fn _numPruefAufruf(f: int64, stufe: int64, kand: int64, pRoh: int64): int64 {
+    var idx: int64 := self._findFuncByName("__lyx_num_pruefw"c, 16);
+    if (idx < 0) { EPrintStrLn("lyxc: interner Fehler (#3659): __lyx_num_pruefw fehlt."c); exit(1); }
+    var werte: int64 := alloc(64);
+    poke64(werte, self._numTabelle(f, stufe));
+    poke64(werte + 8, kand);
+    var i: int64 := 0;
+    while (i < 6) {
+      if (i < peek64(f + NF_NPAR)) { poke64(werte + (i + 2) * 8, peek64(pRoh + i * 8)); }
+      else { poke64(werte + (i + 2) * 8, self._konst(0)); }
+      i := i + 1;
+    }
+    var base: int64 := self.tempCount;
+    var k: int64 := 0;
+    while (k < 8) { self.allocTemp(); k := k + 1; }
+    var res: int64 := self.allocTemp();
+    k := 0;
+    while (k < 8) { self.irAddInstrDirect(IRO_STORE_LOCAL, base + k, peek64(werte + k * 8), -1, 0); k := k + 1; }
+    self.irAddInstrDirect(IRO_CALL, res, idx, base, 8);
+    free(werte, 64);
+    return res;
+  }
+
+  fn _numRumpf(f: int64) {
+    var prof: int64 := peek64(f + NF_PROF);
+    var adaptiv: bool := (prof & 255) == 2;
+    var n: int64 := peek64(f + NF_NOPS);
+    var slot: int64 := alloc(n * 8);
+    var pRoh: int64 := alloc(NUM_PARAMS_MAX * 8);
+    var npar: int64 := peek64(f + NF_NPAR);
+    var i: int64 := 0;
+    while (i < npar) {   // Eingaben genau einmal
+      var t: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, t, IR_BARG_SLOTS + i, -1, 0);
+      poke64(pRoh + i * 8, t);
+      i := i + 1;
+    }
+    var erg: int64 := peek64(f + NF_ERGEBNIS);
+    if ((prof & 255) == 3) {
+      self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, self._numFest(f, slot, pRoh), -1, 0);
+      return;
+    }
+    self._numModusPruefen(adaptiv);
+    if (!adaptiv) {
+      self._numRechne(f, slot, pRoh, (prof >> 8) & 255, 1);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+      return;
+    }
+    var lFertig: int64 := self.genLabel();
+    self._numRechne(f, slot, pRoh, 24, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+    var ok1: int64 := self._numPruefAufruf(f, 1, peek64(slot + erg * 8), pRoh);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, ok1, -1, lFertig);
+    self._numRechne(f, slot, pRoh, 53, 1);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+    var ok2: int64 := self._numPruefAufruf(f, 2, peek64(slot + erg * 8), pRoh);
+    self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, ok2, self._konst(0)), "panic: num: NUM_ACCURACY_UNPROVEN\n"c);
+    self.irEmitLabel(lFertig);
+  }
+
   fn lowerFunc(funcNode: int64) {
     var savedOvfAn: int64 := _irOvfAn;   // #3389: eine Direktive im Rumpf endet mit der Funktion
     var savedLocal: int64 := self.localCount;
@@ -21721,6 +21950,8 @@ self.irAliasRuf := 0;
         var gaM: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_CONST_STR, gaM, -1, -1, gaOff);
         self.irAddInstrDirect(IRO_PANIC, -1, gaM, -1, 0);
+      } else if self.irUnitTag == 0 && self.src as int64 == numSrc && NumFnSatz(funcNode) != 0 {
+        self._numRumpf(NumFnSatz(funcNode));   // #3659
       } else {
         self.lowerBlock(body);
       }

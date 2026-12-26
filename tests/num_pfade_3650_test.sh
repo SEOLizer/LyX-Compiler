@@ -26,8 +26,8 @@ weist() {
 }
 
 Q="$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
-for z in --target=arm64 --target=riscv64 --target=arm_cm --target=esp32 --target=macos-x86_64 --target=macos-arm64 \
-         --target=win64 --target=lyxos --target=lyxos-kernel --target=stablehlo \
+for z in --target=arm_cm --target=esp32 --target=macos-x86_64 --target=macos-arm64 \
+         --target=win64 --target=lyxos-kernel --target=stablehlo \
          --target=wasm32 --target=android-arm64 --target=android-x86_64 --target=windows-arm64 \
          --emit=obj --emit=lbf --shared --lint-only --mcdc --dump-ir --dump-cfg --validate-ir --provenance; do
   weist "Ziel $z" "NUM005" "$Q" "$z"

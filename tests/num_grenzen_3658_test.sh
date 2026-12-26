@@ -13,6 +13,13 @@ no() { echo "FAIL $1: ${2:-}"; FAIL=$((FAIL+1)); }
 P24='precision, bits: 24'; P53='precision, bits: 53'; AD='adaptive, bits: 24, max_bits: 53'
 fx() { echo "fixed, width: 32, frac: $1"; }
 
+# NUM_ZIEL=arm64|riscv fuehrt dieselbe Tabelle auf dem IR-Weg unter qemu (#3659).
+ZIEL="${NUM_ZIEL:-}"; ZF=(); RUN=()
+case "$ZIEL" in
+  arm64) ZF=(--target=arm64); RUN=(qemu-aarch64) ;;
+  riscv) ZF=(--target=riscv); RUN=(qemu-riscv64) ;;
+esac
+
 # fall <name> <profil> <toleranz> <parametertypen/-liste> <rumpf> <aufruf> <erwartung>
 #   erwartung: =WERT | NUM00x | panic:TEXT
 fall() {
@@ -27,15 +34,15 @@ fall() {
       =*) echo "fn main(): int64 { if ($call == ${soll#=}) { return 42; } return 1; }" ;;
       *)  echo "fn main(): int64 { var w: f64 := $call; return 3; }" ;;
     esac; } > "$src"
-  "$LYXC" "$src" --std-path="$ROOT" -o "$TMP/b" > "$TMP/log" 2>&1; local brc=$?
+  "$LYXC" "$src" --std-path="$ROOT" -o "$TMP/b" "${ZF[@]}" > "$TMP/log" 2>&1; local brc=$?
   case "$soll" in
     NUM*) if [ $brc -ne 0 ] && grep -qF "$soll" "$TMP/log" && [ ! -e "$TMP/b" ]; then ok
           else no "$name" "erwartet $soll: $(grep -m3 -i 'error\|NUM' "$TMP/log")"; fi ;;
     panic:*) if [ $brc -ne 0 ]; then no "$name" "Bau: $(grep -m3 -i error "$TMP/log")"; return; fi
-          "$TMP/b" > "$TMP/o" 2>&1; local rc=$?
+          "${RUN[@]}" "$TMP/b" > "$TMP/o" 2>&1; local rc=$?
           if [ $rc -ne 3 ] && [ $rc -ne 0 ] && grep -qF "${soll#panic:}" "$TMP/o"; then ok; else no "$name" "rc=$rc $(cat "$TMP/o")"; fi ;;
     =*) if [ $brc -ne 0 ]; then no "$name" "Bau: $(grep -m3 -i error "$TMP/log")"; return; fi
-          "$TMP/b" > "$TMP/o" 2>&1; local rc=$?
+          "${RUN[@]}" "$TMP/b" > "$TMP/o" 2>&1; local rc=$?
           if [ $rc -eq 42 ]; then ok; else no "$name" "rc=$rc $(cat "$TMP/o")"; fi ;;
   esac
 }
