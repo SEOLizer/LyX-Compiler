@@ -2006,6 +2006,9 @@ pub type Codegen = class {
   // WP-CS-07: @io_check / @overflow_check runtime flags
   ioCheckEnabled:       int64;  // 0=off (default), 1=on
   overflowCheckEnabled: int64;  // 0=off (default), 1=on
+  pub engKnoten: int64;         // #4088: aus Sema, {Knotenadresse, Zielart} der impliziten Verengungen
+  pub engN: int64;
+  engAktiv: int64;
   pub fcKnoten: int64;          // #4085: aus Sema, Funktionsknoten unter @flight_crit
   pub fcKnotenN: int64;
   fcVerbot: int64;              // 1: die laufende Funktion steht darin
@@ -7170,6 +7173,10 @@ pub type Codegen = class {
     if (k == CGN_UNOP) {
       if (self.cg_foldConst(self.cg_nc0(ni)) == 0) { return 0; }
       var uop: int64 := self.cg_nival(ni);
+      // #4088: -MIN wird wie jeder Ueberlauf nicht weggefaltet (#3211); das
+      // Literal `-9223372036854775808` bleibt gueltig.
+      if (uop == CGT_MINUS && self.overflowCheckEnabled != 0 && self.cg_nkind(self.cg_nc0(ni)) != CGN_LIT_INT
+          && self.foldBuf == (0 - 9223372036854775807) - 1) { return 0; }
       if (LyxKonstUnBekannt(uop) != 0) { self.foldBuf := LyxKonstUnop(uop, self.foldBuf); return 1; }
       return 0;
     }
@@ -20448,6 +20455,8 @@ pub type Codegen = class {
   fn cg_narrowMussPruefen(kind: int64, rhsNi: int64): int64 {
     // #4082: Gleitkomma (8..10) rundet, das ist kein Ueberlauf.
     if (kind == 0 || kind > 6 || self.overflowCheckEnabled == 0 || rhsNi < 0) { return 0; }
+    // #4088: `-x` rechnet wie `0 - x`; ein negatives Literal nicht.
+    if (self.cg_nkind(rhsNi) == CGN_UNOP && self.cg_nival(rhsNi) == CGT_MINUS && self.cg_nkind(self.cg_nc0(rhsNi)) != CGN_LIT_INT) { return 1; }
     if (self.cg_nkind(rhsNi) != CGN_BINOP) { return 0; }
     var op: int64 := self.cg_nival(rhsNi);
     if (op == CGT_PLUS || op == CGT_MINUS || op == CGT_STAR) { return 1; }
@@ -23081,7 +23090,35 @@ pub type Codegen = class {
     free(offs, 64 * 16);
   }
 
+  // #4088: Zielart, wenn `ni` implizit verengt wird (sema _engMerke), sonst 0.
+  fn cg_engArt(ni: int64): int64 {
+    var p: int64 := self.pNodes + ni * PARSER_NODE_SIZE;
+    var i: int64 := 0;
+    while (i < self.engN) {
+      if (peek64(self.engKnoten + i * 16) == p) { return peek64(self.engKnoten + i * 16 + 8); }
+      i += 1;
+    }
+    return 0;
+  }
+
   fn cg_genExpr(ni: int64) {
+    // #4088: implizite Verengung unter @overflow_check(true) -- Wert auf die
+    // Zielbreite kuerzen und vergleichen. Dieselbe Rechnung wie in lowerExpr.
+    if (self.overflowCheckEnabled != 0 && self.engN > 0 && ni >= 0 && ni + 1 != self.engAktiv) {
+      var art: int64 := self.cg_engArt(ni);
+      if (art != 0) {
+        var engAlt: int64 := self.engAktiv;
+        self.engAktiv := ni + 1;
+        self.cg_genExpr(ni);
+        self.engAktiv := engAlt;
+        self.cg_e8(0x50);                                                      // push rax
+        self.cg_emitNarrowRax(art);
+        self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0x04); self.cg_e8(0x24);  // cmp [rsp], rax
+        self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x64); self.cg_e8(0x24); self.cg_e8(0x08);  // lea rsp,[rsp+8]
+        self.cg_emitOverflowPanicWenn(0x74);                                   // je .ok
+        return;
+      }
+    }
     // #4058: blanke Funktion an einem `method(...)`-Ziel (Marke aus sema) -> Satz {Code, 0}.
     if (ni >= 0 && ni != self.blankAktiv && self.cg_istBlankMarke(ni) != 0) {
       var blAlt: int64 := self.blankAktiv;
@@ -23840,6 +23877,12 @@ pub type Codegen = class {
           self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xBA); self.cg_e8(0xF8); self.cg_e8(63);
         } else {
           self.cg_negRax();
+          // #4088: `-x` ist `0 - x` -- jno (nur MIN), bei uint64 jnc (jedes x != 0).
+          if (self.overflowCheckEnabled != 0 && self.cg_nkind(self.cg_nc0(ni)) != CGN_LIT_INT) {
+            var jok: int64 := 0x71;
+            if (self.cg_isU64Expr(self.cg_nc0(ni)) != 0) { jok := 0x73; }
+            self.cg_emitOverflowPanicWenn(jok);
+          }
         }
       } else if (op == CGT_NOT) {
         // logical not: rax = (rax == 0) ? 1 : 0
@@ -27283,6 +27326,18 @@ pub type Codegen = class {
           && self.cg_isF64Expr(af) == 0 && self.cg_istSicherGanz(af) == 0) { return 0; }
       pf := self.cg_nnext(pf);
       af := self.cg_nnext(af);
+    }
+
+    // #4088: die Kopie verliert die Marke der impliziten Verengung -- dann nicht einbetten.
+    if (self.overflowCheckEnabled != 0 && self.engN > 0) {
+      var eg: int64 := argKopf;
+      while (eg >= 0) { if (self.cg_engArt(eg) != 0) { return 0; } eg := self.cg_nnext(eg); }
+      eg := self.cg_nc0(self.cg_nc2(fni));
+      while (eg >= 0 && self.cg_nkind(eg) == CGN_VAR_DECL) {
+        if (self.cg_engArt(self.cg_nc1(eg)) != 0) { return 0; }
+        eg := self.cg_nnext(eg);
+      }
+      if (eg >= 0 && self.cg_nc0(eg) >= 0 && self.cg_engArt(self.cg_nc0(eg)) != 0) { return 0; }
     }
 
     var gemerkt: int64 := self.inlArgCount;

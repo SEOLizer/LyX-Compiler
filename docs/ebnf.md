@@ -3217,6 +3217,7 @@ Die Meldungen der Laufzeitprüfungen gehen nach stderr.
 | Division oder Modulo durch 0 mit `--runtime-checks` | definiert: `division by zero`, rc 1 | ja | ja | ja |
 | `MIN / -1` mit `--runtime-checks` | definiert: `lyxc: division overflow`, rc 1 | ja | ja | ja |
 | Division durch 0 und `MIN / -1` in einem Konstantenwert (`con`) | definiert: Übersetzungsfehler | ja | ja | ja |
+| `@overflow_check(true)`: Reichweite (#4088) | definiert: Abbruch bei `+`, `-`, `*`, unaerem Minus und bei einer impliziten Verengung, vor der #3405 warnt, wenn der Wert nicht passt; `as` schneidet ohne Pruefung ab | ja | ja | ja |
 | Überlauf von `+`, `-`, `*` ohne `@overflow_check` | definiert: Zweierkomplement-Umlauf | ja | ja | ja |
 | Schiebeweite < 0 oder >= 64 | definiert: Weite modulo 64 | ja | ja | ja |
 | Variable ohne Startwert (lokal, global, Objektfeld) | definiert: 0, `false`, `null`; lokal: `struct` und methodenlose Klasse belegen ein genulltes Objekt (#3880) | ja | ja | ja |

@@ -867,14 +867,44 @@ fn _irOvfPruefe(lw: IRLower, op: int64, a: int64, b: int64, r: int64, ist64: int
 // auf x86 (cg_narrowMussPruefen) nur ein RECHENERGEBNIS (`+`, `-`, `*`) -- die
 // Zuweisung eines breiteren Werts ist eine Kuerzung, kein Ueberlauf. Der Wert
 // wird auf die Breite gekuerzt und mit t verglichen; Ungleichheit bricht ab.
+fn _irArtKuerzen(lw: IRLower, t: int64, art: int64): int64 {
+  var mT: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_CONST_INT, mT, -1, -1, _irSchmalMaske(art));
+  var r: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_AND, r, t, mT, 0);
+  if art == 2 || art == 4 || art == 6 { return r; }
+  var vT: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_CONST_INT, vT, -1, -1, _irSchmalVorzeichen(art));
+  var x: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_XOR, x, r, vT, 0);
+  var s: int64 := lw.allocTemp();
+  lw.irAddInstrDirect(IRO_SUB, s, x, vT, 0);
+  return s;
+}
+
+// #4088: Zielart, wenn `expr` implizit verengt wird (sema _engMerke), sonst 0.
+fn _irEngArt(lw: IRLower, expr: int64): int64 {
+  var p: int64 := lw.nodeOff(expr);
+  var i: int64 := 0;
+  while i < lw.engN {
+    if peek64(lw.engKnoten + i * 16) == p { return peek64(lw.engKnoten + i * 16 + 8); }
+    i := i + 1;
+  }
+  return 0;
+}
+
 fn _irOvfSchmal(lw: IRLower, t: int64, tn: int64, valNode: int64) {
   if _irOvfAn == 0 || t < 0 || tn < 0 || valNode < 0 { return; }
   if IrOvfZielUnterstuetzt(lw.target) == 0 { return; }
   if lw.nodeKind(tn) != NK_TYPE_NAME { return; }
   if _irSchmalArt(lw.nodeSVal(tn), lw.nodeSLen(tn)) == 0 { return; }
-  if lw.nodeKind(valNode) != NK_BINOP { return; }
   var op: int64 := lw.nodeIVal(valNode);
-  if op != 70 && op != 71 && op != 72 { return; }   // TK_PLUS, TK_MINUS, TK_STAR
+  if lw.nodeKind(valNode) == NK_UNOP {   // #4088: -x wie 0 - x
+    if op != 71 || lw.nodeKind(lw.nodeC0(valNode)) == NK_LIT_INT { return; }
+  } else {
+    if lw.nodeKind(valNode) != NK_BINOP { return; }
+    if op != 70 && op != 71 && op != 72 { return; }   // TK_PLUS, TK_MINUS, TK_STAR
+  }
   var r: int64 := lw._schmalKuerzen(t, tn);
   var ne: int64 := lw.allocTemp();
   lw.irAddInstrDirect(IRO_CMP_NEQ, ne, r, t, 0);
@@ -2305,6 +2335,10 @@ pub type IRLower = class {
   // den Puffer ueber alloc() -- sonst erfasst der Block ihn nicht (x86: poolDepth
   // in codegen_x86.lyx, dieselbe Regel).
   poolDepth: int64;
+  // #4088: aus Sema, {Knotenadresse, Zielart} der impliziten Verengungen.
+  pub engKnoten: int64;
+  pub engN: int64;
+  engAktiv: int64;
   
   // IR Module reference (stored as int64, accessed via helper functions)
   ir: int64;
@@ -4768,6 +4802,25 @@ self.irAliasRuf := 0;
   }
 
   fn lowerExpr(expr: int64): int64 {
+    // #4088: implizite Verengung unter @overflow_check(true), wie cg_genExpr.
+    if _irOvfAn != 0 && self.engN > 0 && expr >= 0 && expr + 1 != self.engAktiv
+       && IrOvfZielUnterstuetzt(self.target) != 0 {
+      var art: int64 := _irEngArt(self, expr);
+      if art != 0 {
+        var engAlt: int64 := self.engAktiv;
+        self.engAktiv := expr + 1;
+        var t: int64 := self.lowerExpr(expr);
+        self.engAktiv := engAlt;
+        var r: int64 := _irArtKuerzen(self, t, art);
+        var ne: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_CMP_NEQ, ne, r, t, 0);
+        var lEnde: int64 := self.genLabel();
+        self.irEmitBrFalse(ne, lEnde);
+        _irOvfPanik(self);
+        self.irEmitLabel(lEnde);
+        return t;
+      }
+    }
     // #4058: blanke Funktion an einem `method(...)`-Ziel (Marke aus sema) -> Satz {Code, 0}.
     if expr >= 0 && expr != self.blankAktiv && self._istBlankMarke(expr) != 0 {
       var blAlt: int64 := self.blankAktiv;
@@ -6686,18 +6739,7 @@ self.irAliasRuf := 0;
       if self._gleitArt(tn) != 0 { return self._gleitRunden(t, tn); }
       return self._bereichPruefen(t, tn);
     }
-    var mT: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, mT, -1, -1, _irSchmalMaske(art));
-    var r: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_AND, r, t, mT, 0);
-    if art == 2 || art == 4 || art == 6 { return r; }
-    var vT: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_CONST_INT, vT, -1, -1, _irSchmalVorzeichen(art));
-    var x: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_XOR, x, r, vT, 0);
-    var s: int64 := self.allocTemp();
-    self.irAddInstrDirect(IRO_SUB, s, x, vT, 0);
-    return s;
+    return _irArtKuerzen(self, t, art);
   }
 
   // #3565: f64 -> schmale Ganzzahl. v0 ist FTOI (auf 64 Bit saettigend, NaN -> 0).
@@ -7626,6 +7668,11 @@ self.irAliasRuf := 0;
         return self._skRechnung(IRO_SIMD_NEG, t1, -1, unBreite);   // #2882
       }
       self.irAddInstrDirect(iro, dest, t1, -1, unBreite);
+      // #4088: unaeres Minus ist `0 - x`.
+      if iro == IRO_NEG && _irOvfAn != 0 && IrOvfZielUnterstuetzt(self.target) != 0
+         && self.nodeKind(self.nodeC0(expr)) != NK_LIT_INT {
+        _irOvfPruefe(self, IRO_SUB, self._konst(0), t1, dest, _irIstU64(self, self.nodeC0(expr)));
+      }
     }
     return dest;
   }
