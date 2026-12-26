@@ -60,6 +60,7 @@ Eine Prüfsumme erkennt abgeschnittene oder veränderte Dateien. Sie schützt ni
 
 ## Grenzen
 
+- Einheit und Anwendungsbereich haben 1 bis 255 Byte ohne Zeilenumbruch.
 - Alte Snapshots gibt die Unit nicht frei. Jeder Wechsel belegt dauerhaft Speicher.
 - Das Verzeichnis wird nach dem Umbenennen nicht synchronisiert.
   Nach einem Stromausfall kann der vorige Stand gelten.
