@@ -41,7 +41,27 @@ fn _fpMathe(k: int64): int64 {
   var op: int64 := peek64(k);
   if (op == FD_LIT) { return peek64(k + 24); }
   if (op == FD_IN) { return peek64(fpWert + peek64(k + 24) * 8); }
-  if (op == FD_RES) { return fpResult; }
+  if (op == FD_RES) {
+    if (fpRueck == 64 && fpResult < 0) { fpUeber := 1; }
+    return fpResult;
+  }
+  // Ein u64-Ergebnis mit Bit 63 ist groesser als jede int64-Zahl: nur der
+  // Vergleich mit blankem `result` ist entscheidbar.
+  if (op >= FD_EQ && op <= FD_GE && fpRueck == 64 && fpResult < 0) {
+    var links: bool := peek64(peek64(k + 8)) == FD_RES;
+    var rechts: bool := peek64(peek64(k + 16)) == FD_RES;
+    if (links || rechts) {
+      var ordnung: int64 := 0;      // Vorzeichen von links - rechts
+      if (links && !rechts) { var x: int64 := _fpMathe(peek64(k + 16)); ordnung := 1; }
+      if (rechts && !links) { var y: int64 := _fpMathe(peek64(k + 8)); ordnung := 0 - 1; }
+      var e: bool := false;
+      if (op == FD_EQ) { e := ordnung == 0; } else if (op == FD_NE) { e := ordnung != 0; }
+      else if (op == FD_LT) { e := ordnung < 0; } else if (op == FD_LE) { e := ordnung <= 0; }
+      else if (op == FD_GT) { e := ordnung > 0; } else { e := ordnung >= 0; }
+      if (e) { return 1; }
+      return 0;
+    }
+  }
   var a: int64 := _fpMathe(peek64(k + 8));
   if (op == FD_NOT) { if (a == 0) { return 1; } return 0; }
   if (op == FD_NEG) { if (a == FP_MIN) { fpUeber := 1; } return 0 - a; }
@@ -414,6 +434,8 @@ var fpStat: int64 := 0;       // je Ziel: PF_*
 var fpText: int64 := 0;       // je Ziel: Zeuge bzw. Grund
 var fpArt:  int64 := 0;       // je Ziel: Nachweisart
 var fpVerletzt: int64 := 0;   // im Lauf: je Ziel Zeiger auf den Grund (0 = nein)
+var fpGueltig: int64 := 0;    // je Ziel: Zahl der zulaessigen Belegungen
+var fpUnklar:  int64 := 0;    // je Ziel: 1 = Modellrechnung uebergelaufen
 
 pub fn FpStatus(z: int64): int64 { return peek64(fpStat + z * 8); }
 pub fn FpGrund(z: int64): pchar { return peek64(fpText + z * 8) as pchar; }
@@ -483,8 +505,8 @@ fn _fpMerkKuerzung(v: int64, typ: int64, name: pchar): int64 {
 }
 
 // Eine Belegung: ausfuehren und alle Ziele pruefen. fpWert ist gesetzt.
-// Rueckgabe: 0 ausserhalb der Domaene, 1 geprueft, -1 Pruefer uebergelaufen.
-fn _fpBelegung(): int64 {
+// Rueckgabe: 0 ausserhalb der Domaene, 1 geprueft, -1 Annahmen uebergelaufen.
+fn _fpBelegung(zaehlen: int64): int64 {
   var a: int64 := 0;
   while (a < fpAnnN) {
     var w: int64 := FpWahr(peek64(fpAnn + a * 8));
@@ -496,73 +518,88 @@ fn _fpBelegung(): int64 {
   while (i < fpEinN) { poke64(fpEnv + i * 8, peek64(fpWert + i * 8)); i := i + 1; }
   memset(fpVerletzt, 0, (_fpZiele() + 1) * 8);
   fpFertig := 0; fpUndef := 0; fpResult := 0;
-  // Eingangsbelegung der Ressource gueltig (Vertragsannahme, Konzept 4.1).
-  var gilt: int64 := alloc(FP_MAXRES * 8);
+  // Ressourcen verlangen eine gueltige Eingangsbelegung ALLER Staende.
+  var gilt: bool := true;
   var r: int64 := 0;
   while (r < fpResN) {
     var u: int64 := peek64(fpWert + peek64(fpRes + r * 48) * 8);
     var c: int64 := _fpM(peek64(fpRes + r * 48 + 8));
-    var g: int64 := 0;
-    if (u >= 0 && u <= c) { g := 1; }
-    poke64(gilt + r * 8, g);
+    if (u < 0 || u > c) { gilt := false; }
     r := r + 1;
   }
   _fpLaufe(fpRumpf);
   var z: int64 := 0;
+  while (z < _fpZiele()) {
+    if (!gilt && z >= fpEnsN) { poke64(fpVerletzt + z * 8, 0); }
+    else if (zaehlen != 0) { poke64(fpGueltig + z * 8, peek64(fpGueltig + z * 8) + 1); }
+    z := z + 1;
+  }
+  z := 0;
   if (fpUndef != 0 || fpFertig == 0) {
     var was: pchar := "Ende ohne return"c;
     if (fpUndef != 0) { was := "Division ohne definiertes Ergebnis (Abbruch)"c; }
-    while (z < _fpZiele()) { _fpVerletzt(z, was); z := z + 1; }
-  } else {
-    var ueber: int64 := 0;
-    while (z < fpEnsN) {
-      var w2: int64 := FpWahr(peek64(fpEns + z * 8));
-      if (w2 == 0 - 1) { ueber := 1; }
-      if (w2 == 0) { _fpVerletzt(z, StrConcat("Nachbedingung verletzt, result = "c, IntToStr(fpResult))); }
+    while (z < _fpZiele()) {
+      if (gilt || z < fpEnsN) { _fpVerletzt(z, was); }
       z := z + 1;
     }
-    r := 0;
-    while (r < fpResN) {
-      var e: int64 := fpRes + r * 48;
-      var platz: int64 := peek64(e);
-      var U: int64 := peek64(fpWert + platz * 8);
-      var C: int64 := _fpM(peek64(e + 8));
-      var D: int64 := _fpM(peek64(e + 16)); var ud: int64 := fpUeber;
-      var P: int64 := _fpM(peek64(e + 24)); ud := ud | fpUeber;
-      var acc: int64 := FpWahr(peek64(e + 32));
-      if (ud != 0 || acc < 0) { ueber := 1; }
-      var passt: int64 := 0;
-      if (D >= 0 && D <= U && P >= 0 && P <= C - (U - D)) { passt := 1; }
-      if (acc != passt) {
-        var t: pchar := "angenommen, obwohl Entnahme oder Ausgabe nicht passen"c;
-        if (acc == 0) { t := "abgelehnt, obwohl Entnahme und Ausgabe passen"c; }
-        _fpVerletzt(fpEnsN + r, t);
-      }
-      var soll: int64 := U;
-      if (acc == 1) { soll := U - D + P; }
-      var ist: int64 := peek64(fpEnv + platz * 8);
-      if (ist != soll) {
-        var t2: pchar := "Ablehnung mit Teilaenderung: Stand "c;
-        if (acc == 1) { t2 := "falscher Endstand: "c; }
-        _fpVerletzt(fpEnsN + r, StrConcat(StrConcat(t2, IntToStr(ist)), StrConcat(", erwartet "c, IntToStr(soll))));
-      }
-      // Bei Ablehnung bleibt jeder andere beschriebene Zustand unveraendert.
-      if (acc == 0) {
-        var g2: int64 := 0;
-        while (g2 < fpEinN) {
-          if (peek64(fpGlobal + g2 * 8) != 0 && peek64(fpEnv + g2 * 8) != peek64(fpWert + g2 * 8)) {
-            _fpVerletzt(fpEnsN + r, StrConcat("Ablehnung aendert "c, peek64(fpSlotName + g2 * 8) as pchar));
-          }
-          g2 := g2 + 1;
-        }
-      }
-      // Ungueltige Eingangsbelegung liegt ausserhalb der Domaene dieser Ressource.
-      if (peek64(gilt + r * 8) == 0) { poke64(fpVerletzt + (fpEnsN + r) * 8, 0); }
-      r := r + 1;
+    return 1;
+  }
+  while (z < fpEnsN) {
+    var w2: int64 := FpWahr(peek64(fpEns + z * 8));
+    if (w2 == 0 - 1) { poke64(fpUnklar + z * 8, 1); }
+    if (w2 == 0) { _fpVerletzt(z, StrConcat("Nachbedingung verletzt, result = "c, IntToStr(fpResult))); }
+    z := z + 1;
+  }
+  if (!gilt) { return 1; }
+  // Passen ALLE Ressourcen? Nur dann darf nicht abgelehnt werden.
+  var alle: bool := true;
+  r := 0;
+  while (r < fpResN) {
+    if (!_fpPasst(fpRes + r * 48)) { alle := false; }
+    r := r + 1;
+  }
+  r := 0;
+  while (r < fpResN) {
+    var e: int64 := fpRes + r * 48;
+    var platz: int64 := peek64(e);
+    var U: int64 := peek64(fpWert + platz * 8);
+    var passt: bool := _fpPasst(e);
+    var D: int64 := _fpM(peek64(e + 16)); var ud: int64 := fpUeber;
+    var P: int64 := _fpM(peek64(e + 24)); ud := ud | fpUeber;
+    var acc: int64 := FpWahr(peek64(e + 32));
+    if (ud != 0 || acc < 0) { poke64(fpUnklar + (fpEnsN + r) * 8, 1); }
+    if (acc == 1 && !passt) { _fpVerletzt(fpEnsN + r, "angenommen, obwohl Entnahme oder Ausgabe nicht passen"c); }
+    if (acc == 0 && alle) { _fpVerletzt(fpEnsN + r, "abgelehnt, obwohl Entnahme und Ausgabe passen"c); }
+    var soll: int64 := U;
+    if (acc == 1) { soll := U - D + P; }
+    var ist: int64 := peek64(fpEnv + platz * 8);
+    if (ist != soll) {
+      var t2: pchar := "Ablehnung mit Teilaenderung: Stand "c;
+      if (acc == 1) { t2 := "falscher Endstand: "c; }
+      _fpVerletzt(fpEnsN + r, StrConcat(StrConcat(t2, IntToStr(ist)), StrConcat(", erwartet "c, IntToStr(soll))));
     }
-    if (ueber != 0) { return 0 - 1; }
+    // Bei Ablehnung bleibt jeder andere beschriebene Zustand unveraendert.
+    if (acc == 0) {
+      var g2: int64 := 0;
+      while (g2 < fpEinN) {
+        if (peek64(fpGlobal + g2 * 8) != 0 && peek64(fpEnv + g2 * 8) != peek64(fpWert + g2 * 8)) {
+          _fpVerletzt(fpEnsN + r, StrConcat("Ablehnung aendert "c, peek64(fpSlotName + g2 * 8) as pchar));
+        }
+        g2 := g2 + 1;
+      }
+    }
+    r := r + 1;
   }
   return 1;
+}
+
+// 0 <= D <= U und 0 <= P <= C - (U - D) in der aktuellen Belegung.
+fn _fpPasst(e: int64): bool {
+  var U: int64 := peek64(fpWert + peek64(e) * 8);
+  var C: int64 := _fpM(peek64(e + 8));
+  var D: int64 := _fpM(peek64(e + 16));
+  var P: int64 := _fpM(peek64(e + 24));
+  return D >= 0 && D <= U && P >= 0 && P <= C - (U - D);
 }
 
 fn _fpZeuge(): pchar {
@@ -595,17 +632,24 @@ fn _flNeu(): int64 { var t: int64 := alloc(FL_B); memset(t, 0, FL_B); return t; 
 fn _flKonst(v: int64): int64 { var t: int64 := _flNeu(); poke64(t, v); return t; }
 fn _flVar(i: int64): int64 { var t: int64 := _flNeu(); poke64(t + 8 + i * 8, 1); return t; }
 
-// a*fa + b*fb, mit Ueberlaufwaechter.
-fn _flKomb(a: int64, fa: int64, b: int64, fb: int64): int64 {
+// a*fa + b*fb; flUeber = 1, wenn eine Zahl nicht in int64 passt.
+var flUeber: int64 := 0;
+fn _flKombRoh(a: int64, fa: int64, b: int64, fb: int64): int64 {
   var t: int64 := _flNeu();
+  flUeber := 0;
   var i: int64 := 0;
   while (i <= FL_VARS) {
     fpUeber := 0;
     var v: int64 := _fpAdd(_fpMul(peek64(a + i * 8), fa), _fpMul(peek64(b + i * 8), fb));
-    if (fpUeber != 0 || v == FP_MIN) { _flAuf("Zahlen ueber int64 im Beweiser"c); }
+    if (fpUeber != 0 || v == FP_MIN) { flUeber := 1; }
     poke64(t + i * 8, v);
     i := i + 1;
   }
+  return t;
+}
+fn _flKomb(a: int64, fa: int64, b: int64, fb: int64): int64 {
+  var t: int64 := _flKombRoh(a, fa, b, fb);
+  if (flUeber != 0) { _flAuf("Zahlen ueber int64 im Beweiser"c); }
   return t;
 }
 fn _flPlus(a: int64, b: int64): int64 { return _flKomb(a, 1, b, 1); }
@@ -699,10 +743,14 @@ fn _fmUnloesbar(atome: int64): bool {
         if (cq < 0) {
           flSchritt := flSchritt + 1;
           if (m >= FM_MAX || flSchritt > flBudget) { _flAuf("Budget erschoepft"c); return false; }
-          var c2: int64 := _flKomb(p, 0 - cq, q, cp);
-          if (flGibAuf != 0) { return false; }
-          _fmStraff(c2);
-          poke64(nt + m * 8, c2); m := m + 1;
+          var gg: int64 := _fmGgt(cp, cq);
+          var c2: int64 := _flKombRoh(p, (0 - cq) / gg, q, cp / gg);
+          // Passt die Ableitung nicht in int64, faellt sie weg: weniger
+          // Ungleichungen beweisen nie mehr.
+          if (flUeber == 0) {
+            _fmStraff(c2);
+            poke64(nt + m * 8, c2); m := m + 1;
+          }
         }
         j := j + 1;
       }
@@ -779,7 +827,16 @@ fn _fsImBereich(t: int64, typ: int64, pc: int64, was: pchar) {
   else if (typ == 108) { lo := _flKonst(0 - 128); hi := _flKonst(127); }
   else if (typ == 116) { lo := _flKonst(0 - 32768); hi := _flKonst(32767); }
   else if (typ == 132) { lo := _flKonst(0 - 2147483647 - 1); hi := _flKonst(2147483647); }
-  else { lo := _flKonst(0 - FP_MAX); hi := _flKonst(FP_MAX); }
+  else {
+    // int64: MAX-1, weil die Negation +1 rechnet; die Konstante des Terms
+    // zieht die Grenze enger (strenger ist zulaessig), sonst liefe `lo - t` ueber.
+    var c: int64 := peek64(t);
+    var u: int64 := FP_MAX - 1;
+    var l: int64 := 1 - FP_MAX;
+    if (c < 0) { u := u + c; }
+    if (c > 0) { l := l + c; }
+    lo := _flKonst(l); hi := _flKonst(u);
+  }
   _fsBeweise(_ffUnd(_ffLe(lo, t), _ffLe(t, hi)), pc, StrConcat("Wertebereich von "c, was));
 }
 
@@ -929,23 +986,40 @@ fn _fsEnde(env: int64, pc: int64, result: int64, resBool: int64) {
   var e: int64 := fpRes + (fsZiel - fpEnsN) * 48;
   var platz: int64 := peek64(e);
   var U: int64 := _flVar(platz);
-  var C: int64 := _fsModell(peek64(e + 8), result, resBool);
   var D: int64 := _fsModell(peek64(e + 16), result, resBool);
   var P: int64 := _fsModell(peek64(e + 24), result, resBool);
   var acc: int64 := _fsModell(peek64(e + 32), result, resBool);
   if (fsBool == 0) { acc := _fsBoolAus(acc); }
-  var passt: int64 := _ffUnd(_ffUnd(_ffLe(_flKonst(0), D), _ffLe(D, U)),
-                             _ffUnd(_ffLe(_flKonst(0), P), _ffLe(P, _flPlus(_flMinus(C, U), D))));
-  _fsBeweise(_ffGenau(acc, passt), pc, "Annahme genau dann, wenn Entnahme und Ausgabe passen"c);
+  var alle: int64 := _ff(FF_WAHR, 0, 0);
+  var r: int64 := 0;
+  while (r < fpResN) {
+    alle := _ffUnd(alle, _fsPasst(fpRes + r * 48));
+    r := r + 1;
+  }
+  _fsBeweise(_ffImpl(acc, _fsPasst(e)), pc, "Annahme nur, wenn Entnahme und Ausgabe passen"c);
+  _fsBeweise(_ffImpl(_ffNicht(acc), _ffNicht(alle)), pc, "Ablehnung nur, wenn eine Ressource nicht passt"c);
   var ist: int64 := peek64(env + platz * 8);
   _fsBeweise(_ffImpl(acc, _ffEq(ist, _flPlus(_flMinus(U, D), P))), pc, "Endstand U-D+P"c);
   var g: int64 := 0;
   while (g < fpEinN) {
-    if (peek64(fpGlobal + g * 8) != 0 && peek64(fpSlotTyp + g * 8) != 1) {
-      _fsBeweise(_ffImpl(_ffNicht(acc), _ffEq(peek64(env + g * 8), _flVar(g))), pc, "Ablehnung ohne Aenderung"c);
+    if (peek64(fpGlobal + g * 8) != 0) {
+      var jetzt: int64 := peek64(env + g * 8);
+      var gleich: int64 := 0;
+      if (peek64(fpSlotTyp + g * 8) == 1) { gleich := _ffGenau(jetzt, _ffLe(_flKonst(1), _flVar(g))); }
+      else { gleich := _ffEq(jetzt, _flVar(g)); }
+      _fsBeweise(_ffImpl(_ffNicht(acc), gleich), pc, "Ablehnung ohne Aenderung"c);
     }
     g := g + 1;
   }
+}
+
+fn _fsPasst(e: int64): int64 {
+  var U: int64 := _flVar(peek64(e));
+  var C: int64 := _fsModell(peek64(e + 8), 0, 0);
+  var D: int64 := _fsModell(peek64(e + 16), 0, 0);
+  var P: int64 := _fsModell(peek64(e + 24), 0, 0);
+  return _ffUnd(_ffUnd(_ffLe(_flKonst(0), D), _ffLe(D, U)),
+                _ffUnd(_ffLe(_flKonst(0), P), _ffLe(P, _flPlus(_flMinus(C, U), D))));
 }
 
 // cont: Kette {anweisung, naechste} der noch folgenden Anweisungen.
@@ -1028,9 +1102,13 @@ fn _fpBeweis(z: int64, lo: int64, hi: int64, offen64: int64, budget: int64): pch
     i := i + 1;
   }
   if (z >= fpEnsN) {
-    var e: int64 := fpRes + (z - fpEnsN) * 48;
-    var U: int64 := _flVar(peek64(e));
-    _fsFakt(_ffUnd(_ffLe(_flKonst(0), U), _ffLe(U, _fsModell(peek64(e + 8), 0, 0))));
+    var r: int64 := 0;
+    while (r < fpResN) {
+      var e: int64 := fpRes + r * 48;
+      var U: int64 := _flVar(peek64(e));
+      _fsFakt(_ffUnd(_ffLe(_flKonst(0), U), _ffLe(U, _fsModell(peek64(e + 8), 0, 0))));
+      r := r + 1;
+    }
   }
   _fsLauf(fpRumpf, 0, env, 0);
   if (flGibAuf != 0) { return flGibAuf as pchar; }
@@ -1058,6 +1136,8 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
   var nz: int64 := _fpZiele();
   fpStat := alloc(nz * 8 + 8); fpText := alloc(nz * 8 + 8); fpArt := alloc(nz * 8 + 8);
   fpVerletzt := alloc(nz * 8 + 8);
+  fpGueltig := alloc(nz * 8 + 8); fpUnklar := alloc(nz * 8 + 8);
+  memset(fpGueltig, 0, nz * 8 + 8); memset(fpUnklar, 0, nz * 8 + 8);
   fpEnv := alloc(FP_MAXSLOT * 8);
   fpNotiz := ""c;
   var z: int64 := 0;
@@ -1106,7 +1186,6 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
     i := i + 1;
   }
 
-  var geprueft: int64 := 0;
   var ueber: int64 := 0;
   var zuEnde: int64 := 0;
   var schritt: int64 := 0;
@@ -1116,10 +1195,9 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
       poke64(fpWert + i * 8, peek64(peek64(werte + i * 8) + peek64(pos + i * 8) * 8));
       i := i + 1;
     }
-    var r: int64 := _fpBelegung();
+    var r: int64 := _fpBelegung(1);
     if (r < 0) { ueber := 1; }
     if (r == 1) {
-      geprueft := geprueft + 1;
       z := 0;
       while (z < nz) {
         if (peek64(fpVerletzt + z * 8) != 0 && peek64(fpStat + z * 8) != PF_FAIL) {
@@ -1128,12 +1206,12 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
           var merk: int64 := alloc(nz * 8 + 8);
           memcpy(merk, fpVerletzt, nz * 8 + 8);
           fpSpur := 1; fpNotiz := ""c;
-          _fpBelegung();
+          _fpBelegung(0);
           fpSpur := 0;
           var wieder: int64 := peek64(fpVerletzt + z * 8);
           memcpy(fpVerletzt, merk, nz * 8 + 8);
           if (wieder == 0) { _fpSetz(z, PF_ERROR, PF_KEINE_ART, "Zeuge nicht wiederholbar"c); }
-          else { _fpSetz(z, PF_FAIL, PF_EXHAUSTIVE, StrConcat(StrConcat(StrConcat(_fpZeuge(), ": "c), grund), fpNotiz)); }
+          else { _fpSetz(z, PF_FAIL, PF_TESTED, StrConcat(StrConcat(StrConcat(_fpZeuge(), ": "c), grund), fpNotiz)); }
         }
         z := z + 1;
       }
@@ -1151,16 +1229,20 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
 
   z := 0;
   while (z < nz) {
+    // EXHAUSTIVE nur, wenn wirklich alle Belegungen gelaufen sind.
+    if (peek64(fpStat + z * 8) == PF_FAIL && vollst != 0 && zuEnde != 0) { poke64(fpArt + z * 8, PF_EXHAUSTIVE); }
     if (peek64(fpStat + z * 8) == PF_UNPROVEN) {
       if (z >= fpEnsN && peek64(fpRes + (z - fpEnsN) * 48 + 40) != 0) {
         _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "gemeinsam genutzte Ressource: Reservierung bis zum Abschluss ist nicht pruefbar, ein Vorabvergleich genuegt nicht"c);
-      } else if (vollst != 0 && zuEnde != 0 && ueber == 0 && geprueft > 0) {
+      } else if (peek64(fpGueltig + z * 8) == 0) {
+        _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "keine zulaessige Belegung gefunden (Annahmen oder 0 <= Stand <= capacity widersprechen sich)"c);
+      } else if (vollst != 0 && zuEnde != 0 && ueber == 0 && peek64(fpUnklar + z * 8) == 0) {
         _fpSetz(z, PF_PASS, PF_EXHAUSTIVE, ""c);
       } else {
         var warum: pchar := _fpBeweis(z, lo, hi, offen64, budget);
         if (StrLen(warum) == 0) { _fpSetz(z, PF_PASS, PF_STATIC_PROOF, ""c); }
         else {
-          if (ueber != 0) { warum := StrConcat(warum, " (int64-Ueberlauf im Pruefer)"c); }
+          if (ueber != 0 || peek64(fpUnklar + z * 8) != 0) { warum := StrConcat(warum, " (int64-Ueberlauf im Pruefer)"c); }
           _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, StrConcat("kein Gegenbeispiel gefunden; "c, warum));
         }
       }

@@ -77,7 +77,7 @@ modell "$(fest 65535)" "$(fest 65534)" "$(fest 0)"
 pruefe "R02 Grenze um eins verschoben" FAIL EXHAUSTIVE "abgelehnt, obwohl"
 rumpf "${GUT/>= capacity/> capacity}"
 modell "" "" ""
-pruefe "Grenze > statt >=" FAIL EXHAUSTIVE "Zwischenbelegung"
+pruefe "Grenze > statt >=" FAIL TESTED "Zwischenbelegung"
 # ── R03: zu wenig Eingabe (die Zeile U=1 n=1 oben); ohne Eingabepruefung und mit
 # vorzeichenbehaftetem Ausgabevergleich wird der Stand unterlaufen ─────────
 OHNE="${GUT/  if (n > used \/ 2) \{ return false; \}/}"
@@ -112,18 +112,18 @@ zwei() {
     printf 'resource opstack state used capacity capacity take n put m accept result\n'; } > m.fdc
 }
 zwei "" ""
-pruefe "Teilaenderung ohne Ruecknahme" FAIL EXHAUSTIVE "Ablehnung mit Teilaenderung: Stand"
+pruefe "Teilaenderung ohne Ruecknahme" FAIL TESTED "Ablehnung mit Teilaenderung: Stand"
 zwei "used := used + n;" ""
 pruefe "belegte Ruecknahme, ganzer Bereich" PASS STATIC_PROOF ""
 zwei "used := used + n;" "[0 .. 7]"
 pruefe "belegte Ruecknahme, vollstaendig" PASS EXHAUSTIVE ""
 zwei "used := used + n - 1;" ""
-pruefe "Ruecknahme um eins falsch" FAIL EXHAUSTIVE ""
+pruefe "Ruecknahme um eins falsch" FAIL TESTED ""
 
 # Falscher Endstand
 rumpf "${GUT/used := used + 1;/used := used + 0;}"
 modell "" "" ""
-pruefe "Ergebnis nicht gespeichert" FAIL EXHAUSTIVE "falscher Endstand"
+pruefe "Ergebnis nicht gespeichert" FAIL TESTED "falscher Endstand"
 
 # ── Gemeinsam genutzte Ressource: Vorabvergleich genuegt nicht ─────────────
 rumpf "$GUT"
@@ -131,7 +131,7 @@ modell "" "" "" shared
 pruefe "shared" UNPROVEN - "Reservierung"
 # shared, aber schon einzeln falsch: trotzdem FAIL
 rumpf "${GUT/>= capacity/> capacity}"
-pruefe "shared und falsch" FAIL EXHAUSTIVE "Zwischenbelegung"
+pruefe "shared und falsch" FAIL TESTED "Zwischenbelegung"
 
 # ── Operandenspeicher, Queue, Stack: getrennte Ressourcen-IDs ──────────────
 cat > g.lyx <<'LYX'
@@ -163,8 +163,38 @@ resource operanden state ops capacity cap take 0 put 1 accept result
 resource queue state queue capacity cap take 0 put 1 accept result
 resource stapel state stapel capacity cap take 0 put 1 accept result
 FDC
-pruefe "eine Funktion, alle voll zusammen" FAIL EXHAUSTIVE "abgelehnt, obwohl" fdc_resource_operanden
-for a in queue stapel; do pruefe "eigene ID $a" FAIL EXHAUSTIVE "abgelehnt, obwohl" fdc_resource_$a; done
+for a in operanden queue stapel; do pruefe "korrekt: $a" PASS EXHAUSTIVE "" fdc_resource_$a; done
+grep -qF 'kein weiterer Schreiber' r.json && ok || no "Annahme Exklusivitaet" "fehlt im Bericht"
+sed -i 's/^  if (queue >= cap) { return false; }$//' g.lyx
+pruefe "ohne Queue-Pruefung" FAIL EXHAUSTIVE "Zwischenbelegung" fdc_resource_queue
+
+# ── leere Ressourcendomaene (U > C) ist kein PASS ──────────────────────────
+rumpf "$GUT"
+modell "$(fest 5)" "$(fest 6)" "$(fest 0)"
+pruefe "U > C" UNPROVEN - "keine zulaessige Belegung"
+
+# ── bool-Modulvariable bleibt bei Ablehnung unveraendert ───────────────────
+cat > g.lyx <<'LYX'
+var used: u32 := 0;
+var merker: bool := false;
+fn nimm(capacity: u32, n: u32, k: u32): bool {
+  if (used >= capacity) { if (n + n + n + n + n == k + 7000) { merker := true; } return false; }
+  used := used + 1;
+  return true;
+}
+fn main(): int64 { return 0; }
+LYX
+cat > m.fdc <<'FDC'
+model merker version 1
+symbol g.nimm
+input capacity: u32
+input n: u32
+input k: u32
+global used: u32
+global merker: bool
+resource platz state used capacity capacity take 0 put 1 accept result
+FDC
+pruefe "Merker bei Ablehnung gesetzt" UNPROVEN - "Ablehnung ohne Aenderung" fdc_resource_platz
 
 # ── Fehler der Beschreibung ────────────────────────────────────────────────
 rumpf "$GUT"
@@ -178,6 +208,10 @@ fehler "Stand ohne global" 's/state used/state n/' "state braucht eine vorher be
 fehler "unbekannte Modulvariable" 's/^global used/global benutzt/' "keine Modulvariable: benutzt"
 fehler "Kapazitaet bool" 's/capacity capacity/capacity true/' "Ganzzahlausdruck erwartet"
 fehler "blanker global in ensures" 's/^resource .*/&\nensures used == 0/' "Modulvariable in ensures nur als old"
+
+rumpf "$GUT"
+modell "" "" ""; sed -i 's/^input capacity: u32 *$/& unit words/; s/^global used: u32 *$/& unit bytes/' m.fdc
+"$LYXC" --std-path="$ROOT" g.lyx -o g --fdc-model m.fdc > log 2>&1 && no "Einheit capacity" "rc 0" || { grep -qF 'LYX-FDC-006: Einheitenfehler' log && ok || no "Einheit capacity" "$(grep -m2 LYX log)"; }
 
 # Modulvariable ohne global-Zeile: nie still uebergangen
 cat > m.fdc <<'FDC'

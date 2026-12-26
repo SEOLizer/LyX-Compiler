@@ -102,13 +102,15 @@ Ist Domäne, Auslöser oder Reaktion nicht belegt, bekommt keine Verpflichtung d
 
 | Ergebnis | Bedeutung |
 | --- | --- |
-| `FAIL` | eine konkrete Belegung verletzt die Bedingung oder bricht ab (Division durch null); der Bericht nennt sie und die erste Kürzung |
+| `FAIL` | eine konkrete Belegung verletzt die Bedingung oder bricht ab (Division durch null); der Bericht nennt sie und die erste Kürzung. Nachweisart `EXHAUSTIVE`, wenn alle Belegungen liefen, sonst `TESTED` |
 | `PASS`, `EXHAUSTIVE` | jede Eingabe hat höchstens 4096 Werte und alle Belegungen liegen im Budget |
 | `PASS`, `STATIC_PROOF` | kein Gegenbeispiel, und der Beweis über lineare Ungleichungen gelingt für jeden Pfad |
 | `UNPROVEN` | kein Gegenbeispiel und kein Beweis; der Bericht nennt die Ursache |
 | `UNSUPPORTED` | der Rumpf oder das Ziel liegt außerhalb der Teilmenge |
 
 Beziehungen wie `used <= capacity` bleiben im Beweis erhalten.
+Ein `u64`-Ergebnis mit gesetztem Bit 63 ist größer als jede Zahl im Modell.
+Entscheidbar ist dann nur ein Vergleich mit `result` allein, sonst bleibt die Bedingung offen.
 `FAIL` entsteht nie aus dem Beweis, nur aus einer ausgeführten Belegung.
 
 Teilmenge des Rumpfs: Parameter und Modulvariablen mit `bool`, `u8`..`u64`, `i8`..`i64`;
@@ -126,11 +128,15 @@ resource opstack state used capacity capacity take 2 * n put 1 accept result
 
 `C` ist `capacity`, `D` ist `take`, `P` ist `put`, `U` der Stand beim Aufruf.
 `accept` nennt, wann die Funktion die Operation ausgeführt hat.
-`lyxc` setzt `0 <= U <= C` voraus und prüft am Rumpf:
+`lyxc` setzt `0 <= U <= C` für alle Ressourcen voraus und prüft am Rumpf.
+Ohne zulässige Belegung bleibt die Verpflichtung offen.
+Bei Modulvariablen nimmt der Bericht an, dass kein anderer sie währenddessen beschreibt.
+
 
 | Pflicht | Aussage |
 | --- | --- |
-| Annahme | `accept` gilt genau dann, wenn `0 <= D <= U` und `0 <= P <= C - (U - D)` |
+| Annahme | gilt `accept`, so passt diese Ressource: `0 <= D <= U` und `0 <= P <= C - (U - D)` |
+| Ablehnung begründet | gilt `accept` nicht, so passt mindestens eine Ressource des Modells nicht |
 | Zwischenbelegung | jeder Schreibzugriff auf den Stand liegt in `0 .. C` |
 | Erfolg | der Endstand ist `U - D + P` |
 | Ablehnung | alle beschriebenen Modulvariablen haben ihren alten Wert |

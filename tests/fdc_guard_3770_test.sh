@@ -39,7 +39,7 @@ pruefe "G01 FAIL" FAIL EXHAUSTIVE "4294967285"
 grep -qF 'Zeuge c=506 i=506 t=11 need=0' r.json && ok || no "G01 Zeuge im Bericht" "fehlt"
 # gleiche Funktion ueber den vollen Bereich: Zeuge an den Grenzen
 modell zeit "$SOLL" c:u32: i:u32: t:u32: need:u32:
-pruefe "G01 voller Bereich" FAIL EXHAUSTIVE "Zwischenwert rest ="
+pruefe "G01 voller Bereich" FAIL TESTED "Zwischenwert rest ="
 
 # ── G02: erst Belegung pruefen, dann Restkapazitaet ohne Ueberlauf ──────────
 GUT='fn gut(c: u32, i: u32, t: u32, need: u32): bool { if (i > c) { return false; } if (t > c - i) { return false; } return need <= c - i - t; }'
@@ -49,9 +49,9 @@ pruefe "G02 ganze Testdomaene" PASS EXHAUSTIVE ""
 modell gut "$SOLL" c:u32: i:u32: t:u32: need:u32:
 pruefe "G02 voller u32-Bereich" PASS STATIC_PROOF ""
 rumpf "${GUT/t > c - i/t >= c - i}"
-pruefe "G02 Grenze um eins verschoben" FAIL EXHAUSTIVE "Nachbedingung verletzt"
+pruefe "G02 Grenze um eins verschoben" FAIL TESTED "Nachbedingung verletzt"
 rumpf "${GUT/if (i > c) \{ return false; \} /}"
-pruefe "G02 ohne Belegungspruefung" FAIL EXHAUSTIVE "Nachbedingung verletzt"
+pruefe "G02 ohne Belegungspruefung" FAIL TESTED "Nachbedingung verletzt"
 
 # u64 ohne Bereich: die Beziehung used <= capacity traegt den Beweis
 U='result == (math(used) + math(required) <= math(capacity))'
@@ -59,7 +59,7 @@ rumpf 'fn fits(capacity: u64, used: u64, required: u64): bool { if (used > capac
 modell fits "$U" capacity:u64: used:u64: required:u64:
 pruefe "u64 mit Guard" PASS STATIC_PROOF ""
 rumpf 'fn fits(capacity: u64, used: u64, required: u64): bool { return required <= capacity - used; }'
-pruefe "u64 ohne Guard" FAIL EXHAUSTIVE "Zeuge"
+pruefe "u64 ohne Guard" FAIL TESTED "Zeuge"
 sed -i 's/^ensures/assume used <= capacity owner "a" source "b"\nensures/' m.fdc
 pruefe "u64 mit Annahme statt Guard" PASS STATIC_PROOF ""
 rumpf 'fn fits(capacity: u64, used: u64, required: u64): bool { if (used > capacity) { return false; } return used + required <= capacity; }'
@@ -80,6 +80,8 @@ diff_fall() { # <ta> <a> <tb> <b> <ret> <rumpf>
   if [ "$5" = bool ]; then
     if [ "$ist" = 1 ]; then soll="result == true"; gegen="result == false"; else soll="result == false"; gegen="result == true"; fi
   fi
+  # ein u64 mit Bit 63 ist riesig, der Lauf druckt es als negative int64
+  if [ "$5" = u64 ] && [ "${ist#-}" != "$ist" ]; then soll="result > 9223372036854775807"; gegen="result <= 9223372036854775807"; fi
   printf '%s\nfn main(): int64 { return 0; }\n' "$f" > g.lyx
   modell f "$soll" "a:$1:[$2 .. $2]" "b:$3:[$4 .. $4]"
   pruefe "diff $nr $6 => $ist" PASS EXHAUSTIVE ""
@@ -140,6 +142,17 @@ sed -i 's/^ensures/budget 100000000\nensures/' m.fdc
 rm -f r.json
 timeout -s KILL 0.5 "$LYXC" --std-path="$ROOT" g.lyx -o g --fdc-model m.fdc --evidence-report r.json > log 2>&1; rc=$?
 { [ $rc -eq 124 ] || [ $rc -eq 137 ]; } && [ ! -e r.json ] && ok || no "B02 Abbruch" "rc=$rc $(ls r.json 2>/dev/null)"
+
+# ── u64-Ergebnis mit Umlauf ist riesig, nicht negativ ──────────────────────
+rumpf 'fn rest(c: u64, u: u64): u64 { return c - u; }'
+modell rest 'result == math(c) - math(u)' 'c:u64:[0 .. 100]' 'u:u64:[0 .. 100]'
+pruefe "u64-Ergebnis laeuft um" FAIL EXHAUSTIVE "Nachbedingung verletzt"
+modell rest 'result + 1 > 0' 'c:u64:[0 .. 100]' 'u:u64:[0 .. 100]'
+pruefe "u64-Umlauf in einer Rechnung mit result" UNPROVEN - ""
+# widerspruechliche Annahmen: nie PASS
+modell rest 'result == 0' 'c:u64:[0 .. 100]' 'u:u64:[0 .. 100]'
+sed -i 's/^ensures/assume c > 100 owner "a" source "b"\nensures/' m.fdc
+pruefe "leere Domaene" UNPROVEN - "keine zulaessige Belegung"
 
 # ── Ziel ohne Maschinensemantik ─────────────────────────────────────────────
 rumpf "$GUT"
