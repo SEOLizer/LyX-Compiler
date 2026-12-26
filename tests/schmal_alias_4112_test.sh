@@ -41,4 +41,10 @@ printf '%s\n' 'type B = int8;' 'type S = struct { m: Map<int64, int8>; };' 'var 
   'var s: S; s.m := {}; s.m[1] := 200; PrintLn(s.m[1] as int64); m[1] := 100; m[1] += 100; PrintLn(m[1] as int64);' \
   'var h: Map<int64, f32> := {1: 0.1}; var z: f64 := h[1]; PrintLn((z * 1000000000.0) as int64); h[2] := 3; var y: f64 := h[2]; PrintLn(y as int64); return 0; }' > "$TMP/w.lyx"
 gleich "Map-Werte" "-56 -55 4464 -56 -56 -56 100000001 3"
+# Map-Felder importierter Typen, auch beim Schreiben im Unit-Rumpf, und `return {..}`.
+printf '%s\n' 'unit mu;' 'pub type H = class { m: Map<int64,int8>; f: Map<int64,f32>; };' \
+  'pub fn set(h: H) { h.m[2] := 200; }' 'pub fn ret(): Map<int64,int8> { return {1: 200}; }' > "$TMP/mu.lyx"
+printf '%s\n' 'import mu;' 'fn main(): int64 { var h: H := new H(); h.m := {}; h.f := {}; h.m[1] := 200; set(h); PrintLn(h.m[1] as int64); PrintLn(h.m[2] as int64);' \
+  'h.f[1] := 0.1; var z: f64 := h.f[1]; PrintLn((z*1000000000.0) as int64); var r: Map<int64,int8> := ret(); PrintLn(r[1] as int64); return 0; }' > "$TMP/w.lyx"
+gleich "importierte Map-Felder" "-56 -56 100000001 -56"
 echo "Summary: $FAIL FAIL"; [ $FAIL = 0 ]
