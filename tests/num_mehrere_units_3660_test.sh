@@ -37,7 +37,7 @@ einheit ud dD ''
     '  buf := alloc(400000);' '  var len: int64 := ReadFile(peek64(argv + 8) as pchar, buf as pchar, 399999);' \
     '  if (len <= 0) { PrintStrLn("FAIL CSV"c); return 1; }' '  poke8(buf + len, 0);' \
     '  while (pos < len && peek8(buf + pos) != 10) { pos := pos + 1; }' '  pos := pos + 1;' \
-    '  var zeilen: int64 := 0; var fa: int64 := 0; var fb: int64 := 0; var fc: int64 := 0; var fd: int64 := 0; var fm: int64 := 0;' \
+    '  var zeilen: int64 := 0; var fa: int64 := 0; var fb: int64 := 0; var fc: int64 := 0; var fd: int64 := 0; var fm: int64 := 0; var gd: int64 := 0; var gm: int64 := 0;' \
     '  while (pos < len) {' '    var f: int64[19]; var i: int64 := 0;' '    while (i < 17) { f[i] := zahl(); i := i + 1; }' \
     '    while (pos < len && peek8(buf + pos) != 10) { pos := pos + 1; }' '    pos := pos + 1;' \
     '    var s53: f64 := (f[6] as f64) / ((1 << f[7]) as f64);' \
@@ -45,9 +45,11 @@ einheit ud dD ''
     '    var sad: f64 := (f[3] as f64) / ((1 << f[4]) as f64);' '    if (f[5] == 0) { sad := (f[6] as f64) / ((1 << f[7]) as f64); }' \
     '    if (dA(f[0]) != s53) { fa := fa + 1; }' '    if (dB(f[0]) != sfx) { fb := fb + 1; }' \
     '    if (dC(f[0]) != sad) { fc := fc + 1; }' '    if (dD(f[0]) != s53) { fd := fd + 1; }' \
-    '    if (dM(f[0]) != s53) { fm := fm + 1; }' '    zeilen := zeilen + 1;' '  }' \
+    '    if (dM(f[0]) != s53) { fm := fm + 1; }' '    if (dD(f[0]) != sfx) { gd := gd + 1; }' '    if (dM(f[0]) != sfx) { gm := gm + 1; }' \
+    '    zeilen := zeilen + 1;' '  }' \
     '  PrintStr("zeilen "c); PrintInt(zeilen); PrintStr(" falsch "c); PrintInt(fa); PrintStr(" "c); PrintInt(fb); PrintStr(" "c);' \
-    '  PrintInt(fc); PrintStr(" d "c); PrintInt(fd); PrintStr(" m "c); PrintInt(fm); PrintStrLn(""c);' \
+    '  PrintInt(fc); PrintStr(" d "c); PrintInt(fd); PrintStr(" m "c); PrintInt(fm);' \
+    '  PrintStr(" fx "c); PrintInt(gd); PrintStr(" "c); PrintInt(gm); PrintStrLn(""c);' \
     '  return 0;' '}'
 } > "$TMP/main.lyx"
 
@@ -57,15 +59,15 @@ PFX=(--numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction-bits=19)
 # #3660: CLI-Profil gilt fuer ud und dM, die Unit-Profile gewinnen.
 soll53="zeilen 2001 falsch 0 0 0 d 0 m 0"
 for o in --no-opt -O1 -O2 -O3; do
-  if bau main.lyx b "${P53[@]}" $o; then out="$("$TMP/b" "$CSV" 2>&1)"; [ "$out" = "$soll53" ] && ok "x86 $o" || no "x86 $o" "$out"
+  if bau main.lyx b "${P53[@]}" $o; then out="$("$TMP/b" "$CSV" 2>&1)"; [[ $out == "$soll53 fx "* ]] && ok "x86 $o" || no "x86 $o" "$out"
   else no "x86 Bau $o" "$(fehlt)"; fi
 done
 # Profilwechsel im selben Verzeichnis: fixed -> ud/dM weichen ab, zurueck wieder gleich.
 if bau main.lyx b "${PFX[@]}"; then out="$("$TMP/b" "$CSV")"
-  case "$out" in "zeilen 2001 falsch 0 0 0 d 0 m 0") no "Profilwechsel fixed" "altes Ergebnis";;
-    "zeilen 2001 falsch 0 0 0 d "*) ok "CLI fixed wirkt in ud und Wurzel";; *) no "Profilwechsel" "$out";; esac
+  case "$out" in "$soll53 fx "*) no "Profilwechsel fixed" "altes Ergebnis";;
+    "zeilen 2001 falsch 0 0 0 d "*" fx 0 0") ok "CLI fixed wirkt in ud und Wurzel, Werte wie fixed<32,19>";; *) no "Profilwechsel" "$out";; esac
 else no "Bau fixed" "$(fehlt)"; fi
-bau main.lyx b "${P53[@]}"; out="$("$TMP/b" "$CSV")"; [ "$out" = "$soll53" ] && ok "zurueck auf 53: keine alten Ergebnisse" || no "zurueck" "$out"
+bau main.lyx b "${P53[@]}"; out="$("$TMP/b" "$CSV")"; [[ $out == "$soll53 fx "* ]] && ok "zurueck auf 53: keine alten Ergebnisse" || no "zurueck" "$out"
 # CLI adaptiv: ud und dM bekommen es, die Unit ud traegt dann selbst die Laufzeit.
 if bau main.lyx b --numeric-mode=adaptive --numeric-precision=24 --numeric-max-precision=53; then out="$("$TMP/b" "$CSV")"
   set -- $out; [ "${4:-} ${5:-} ${6:-} ${7:-}" = "0 0 0 d" ] && [ "$8" = "${10}" ] && ok "CLI adaptive in ud und Wurzel (d=$8 m=${10} abweichend von 53)" || no "CLI adaptive" "$out"
@@ -77,8 +79,8 @@ bau main.lyx b; grep -q NUM001 "$TMP/log" && ok "Unit-Direktive gilt nur in ihre
 if command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null; then
   for z in "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
     set -- $z
-    for o in --no-opt -O3; do
-      if bau main.lyx b "${P53[@]}" --target=$1 $o; then out="$($2 "$TMP/b" "$CSV" 2>&1)"; [ "$out" = "$soll53" ] && ok "$1 $o" || no "$1 $o" "$out"
+    for o in --no-opt -O1 -O2 -O3; do
+      if bau main.lyx b "${P53[@]}" --target=$1 $o; then out="$($2 "$TMP/b" "$CSV" 2>&1)"; [[ $out == "$soll53 fx "* ]] && ok "$1 $o" || no "$1 $o" "$out"
       else no "$1 Bau $o" "$(fehlt)"; fi
     done
   done
