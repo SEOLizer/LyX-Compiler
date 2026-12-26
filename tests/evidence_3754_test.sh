@@ -48,5 +48,15 @@ mkdir lyu && "$LYXC" --std-path="$ROOT" --compile-unit k.lyx -o lyu/k.lyu > log 
   && "$LYXC" --std-path="$ROOT" -I "$TMP/lyu" c2.lyx -o c2 --evidence-report l.json > log 2>&1
 if grep -qF "\"path\": \"lyu:k\", \"sha256\": \"$(sha256sum lyu/k.lyu | cut -d' ' -f1)\"" l.json 2>/dev/null; then ok; else no ".lyu-Quelle" "$(tail -3 log)"; fi
 
+# offene Huelle: die @wcet-Schranke ist kein PASS
+printf '@wcet(1000) fn f(): int64 { asm { nop; } return 1; }\nfn main(): int64 { return f(); }\n' > w.lyx
+"$LYXC" --std-path="$ROOT" w.lyx -o w --evidence-report w.json > log 2>&1
+z="$(python3 -c 'import json;print([(p["status"],p["open"]) for p in json.load(open("w.json"))["obligations"]])')"
+case "$z" in *"'PASS'"*) no "wcet offen" "$z";; *"UNPROVEN"*"Inline-Assembler"*) ok;; *) no "wcet offen" "$z $(tail -2 log)";; esac
+# Weg ohne Vertragssammlung: laut, kein leerer Bericht
+printf 'pub fn main(a: Tensor[2,f32], b: Tensor[2,f32]): Tensor[2,f32] { return a + b; }\n' > s.lyx
+"$LYXC" --std-path="$ROOT" --target=stablehlo s.lyx -o s.mlir --evidence-report s.json > log 2>&1; rc=$?
+if [ $rc -ne 0 ] && [ ! -f s.json ] && grep -q "sammelt keine Vertraege" log; then ok; else no "kein leerer Bericht" "rc=$rc $(tail -2 log)"; fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
