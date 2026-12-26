@@ -1660,7 +1660,9 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    veraenderliche Divisoren sind DEC003; unter @wcet ist es DEC007. Fuer die
    Abbruchfreiheit gilt der folgende Absatz unveraendert.
 
-   Abbruchfreiheit: der Aufruf entfaellt und mit ihm seine Abbrueche. Kann die
+   Abbruchfreiheit: bei affinem Y entfaellt der Aufruf und mit ihm seine
+   Abbrueche; der Filter (Grad 2) ruft die Funktion auf, die deshalb ebenso
+   nicht abbrechen darf. Kann die
    Wertfunktion fuer eine Eingabe des Bereichs abbrechen (Divisor null,
    int32-Ueberlauf bei fixed, NUM_ACCURACY_UNPROVEN bei adaptive), meldet die
    Stelle DEC004. lyxc rechnet dafuer jede Eingabe durch, hoechstens 200000;
@@ -1670,7 +1672,7 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    Semantik: die Bedingung ist wahr genau dann, wenn Y(x) OP t gilt -- Y die
    exakt gerechnete Funktion (ohne die abschliessende `as f64`), t das
    Dezimalliteral als Bruch (20.3 und 20.30 sind gleich, -0 ist 0). lyxc
-   rechnet die Schwelle zur Uebersetzungszeit zurueck und emittiert
+   rechnet bei affinem Y die Schwelle zur Uebersetzungszeit zurueck und emittiert
    `x OP grenze` oder eine Konstante; die Funktion wird an der Stelle nicht
    aufgerufen (damit entfaellt dort auch die Pruefung des Rundungsmodus).
 

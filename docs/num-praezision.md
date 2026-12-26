@@ -320,3 +320,7 @@ Der ungünstigste Pfad liegt bei `x = 7`, also bei Gleichheit.
 Dort laufen beide Aufrufe und `P(x)`: 180,5 Befehle, 43,5 ns.
 Das Polynom allein braucht dort 33,5 Befehle.
 
+
+Mit `adaptive` (24 bis 53 Bit) rechnet die Vorprüfung deutlich länger.
+Bei `x = 7` sind es 10552 Befehle je Entscheidung.
+Median: 1567 ns (1471 bis 1785), 5 Läufe mit je 200 000 Entscheidungen.

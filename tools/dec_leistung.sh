@@ -26,6 +26,7 @@ VARIANTEN=(
   "quadrat-hand-p|precision, bits: 53|if (10 * raw * raw >= 490)|"
   "quadrat-filter|precision, bits: 53|@decision(exact) if (quadrat(raw) >= 4.9)|"
   "quadrat-wert|precision, bits: 53|if (quadrat(raw) >= 4.9)|"
+  "quadrat-filter-adaptiv|adaptive, bits: 24, max_bits: 53|@decision(exact) if (quadrat(raw) >= 4.9)|"
 )
 # Eingabeklassen: Ausdruck fuer die Eingabe aus dem Zustand s
 # "filtergleich" (x = 7, 7*7/10 = 4.9) ist der unguenstigste Pfad des Filters:

@@ -142,7 +142,7 @@ if ! "$LYXC" --target=lyxos --std-path="$ROOT" "$TMP/g.lyx" -o "$TMP/g.lbf" >"$T
 fi
 fahre "$TMP/g.lbf" "$TMP/s.txt" 'DEC-ENDE'; RC=$?
 lauf_ok "$RC" || no "QEMU" "rc=$RC -- $(tail -2 "$TMP/qemu.log" | tr '\n' ' ')"
-for z in 'DEC-RASTER0 4004001 0' 'DEC-RASTER1 4004001 0' 'DEC-RASTER2 4004001 0' \
+for z in 'DEC-RASTER0 4004001 0' 'DEC-RASTER1 4004001 0' 'DEC-RASTER2 4004001 0' 'DEC-QUAD 30 0' \
          'DEC-WEIT 000000 000000 001000 001000 101000 111000 111100 011001' 'DEC-ENDE'; do
   if grep -qF "$z" "$TMP/s.txt"; then ok "Gast: $z"; else no "Gast: $z" "$(grep -m6 -E 'DEC-|panic' "$TMP/s.txt" | tr '\n' ' ')"; fi
 done

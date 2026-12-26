@@ -55,6 +55,14 @@ def geraet(aus):
             q.append("  return f;\n}\n")
     w = open(os.path.join(os.path.dirname(__file__), "dec_weit.lyx")).read()
     q.append(w.replace("import std.io;\n", "").replace("fn main(): int64 {", "fn weit(): int64 {"))
+    # Grad 2 (#3703): quad(raw) = raw*raw/10, je Operator und Schwelle.
+    q.append("@accuracy(abs: 0.000001, rel: 0.000001)\n@numeric(%s)\nfn quad(raw: Raw): f64 { var x: num := raw as num; return (x * x / 10) as f64; }\n" % P53)
+    quad = []
+    for o in OPS:
+        for text, p in (("4.9", 49), ("0.0", 0), ("-1.5", -15), ("20.3", 203), ("100000.0", 1000000)):
+            m = len(quad); quad.append(m)
+            q.append("fn q%d(): int64 {\n  var v: int64 := -1000; var f: int64 := 0;\n  while (v <= 1000) {\n    var raw: Raw := v; var m: bool := false;\n"
+                     "    @decision(exact) if (quad(raw) %s %s) { m := true; }\n    if (m != (v * v %s %d)) { f := f + 1; }\n    v := v + 1;\n  }\n  return f;\n}\n" % (m, o, text, o, p))
     q.append("fn main(): int64 {\n  PrintStr(\"DEC-START\\n\"c);\n")
     for n in range(len(profile)):
         q.append("  var falsch%d: int64 := 0; var n%d: int64 := 0; var v%d: int64 := -1000;\n"
@@ -63,6 +71,10 @@ def geraet(aus):
             q.append("    falsch%d := falsch%d + g%d_%d(raw);\n" % (n, n, n, g))
         q.append("    n%d := n%d + 2001; v%d := v%d + 1;\n  }\n"
                  "  PrintStr(\"DEC-RASTER%d \"c); PrintInt(n%d); PrintStr(\" \"c); PrintInt(falsch%d); PrintStr(\"\\n\"c);\n" % (n, n, n, n, n, n, n))
+    q.append("  var qf: int64 := 0;\n")
+    for m in quad:
+        q.append("  qf := qf + q%d();\n" % m)
+    q.append("  PrintStr(\"DEC-QUAD 30 \"c); PrintInt(qf); PrintStr(\"\\n\"c);\n")
     q.append("  PrintStr(\"DEC-WEIT \"c); weit(); PrintStr(\"\\n\"c);\n  PrintStr(\"DEC-ENDE\\n\"c);\n  return 0;\n}\n")
     open(aus, "w").write("".join(q))
 

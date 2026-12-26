@@ -15,7 +15,8 @@ no() { echo "FAIL $1: ${2:-}"; FAIL=$((FAIL+1)); }
 # Abnahme: degrees mit 1e-6.
 if "$LYXC" "$ROOT/tests/dec_filter_plan.lyx" --std-path="$ROOT" -o "$TMP/plan" > "$TMP/bau.log" 2>&1; then
   out="$("$TMP/plan")"
-  if [ "$out" = "durch 4002000 exakt 2001 falsch 0" ]; then ok "degrees 1e-6: $out"; else no "degrees" "$out"; fi
+  if grep -qx "durch 4002000 exakt 2001 falsch 0" <<<"$out"; then ok "degrees 1e-6: durch 4002000 exakt 2001 falsch 0"; else no "degrees" "$out"; fi
+  if grep -qx "gegen 1000" <<<"$out"; then ok "Gegenpruefung weist verfaelschtes P und enge Schwellen ab"; else no "Gegenpruefung" "$out"; fi
 else no "Planer-Test uebersetzt nicht" "$(grep -i error "$TMP/bau.log" | head -3)"; fi
 
 # erzeuge <datei> <profil> <rumpf> <zaehler in v> <nenner>: je Operator und
@@ -65,6 +66,31 @@ for fall in 'quadrat|x * x / 10|v * v|10' 'voll|(x * x - 3 * x + 2) / -4|0 - (v 
 done
 erzeuge "$TMP/a.lyx" 'mode: fixed, width: 32, frac: 10' '(x * x - 3 * x + 2) / -4' '0 - (v * v - 3 * v + 2)' 4
 lauf "voll fixed 32/10 x86" ""
+
+# Ein Quadrat, das sich aufhebt: ueber den ganzen Bereich richtig.
+erzeuge "$TMP/a.lyx" 'mode: precision, bits: 53' '(x * x - x * x + x) / 10' '10 * v' 100
+rm -f "$TMP/a"; "$LYXC" "$TMP/a.lyx" --std-path="$ROOT" -o "$TMP/a" > "$TMP/bau.log" 2>&1
+r="$("$TMP/a" 2>/dev/null | awk '{f+=$1; n++} END {print n" "f}')"
+if [ "$r" = "30 0" ]; then ok "aufgehobenes Quadrat"; else no "aufgehobenes Quadrat" "$r $(grep -E 'DEC|error' "$TMP/bau.log" | head -2)"; fi
+
+# Filterstelle in einer Unit, Wertfunktion aus Quelle bzw. nur aus der .lyu.
+printf '%s\n' '@numeric(mode: precision, bits: 53);' 'unit qm;' 'pub type Raw = int64 range -1000..1000;' \
+  '@accuracy(abs: 0.000001, rel: 0.000001)' 'pub fn quad(raw: Raw): f64 { var x: num := raw as num; return (x * x / 10) as f64; }' > "$TMP/qm.lyx"
+printf '%s\n' 'unit qs;' 'import qm;' 'type R = int64 range -1000..1000;' 'pub fn an(i: int64): int64 {' '  var r: R := i;' \
+  '  @decision(exact) if (quad(r) >= 4.9) { return 1; }' '  return 0;' '}' > "$TMP/qs.lyx"
+printf '%s\n' 'import qs;' 'import std.io;' 'fn main(): int64 { PrintInt(an(6)); PrintInt(an(7)); PrintInt(an(-7)); PrintInt(an(-6)); return 0; }' > "$TMP/n.lyx"
+unitfall() { # <name> <qemu> <schalter...>
+  local name="$1" q="$2"; shift 2; rm -f "$TMP/n"
+  local out; out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" "$@" -o n 2>&1)"
+  if [ "$($q "$TMP/n" 2>/dev/null)" = 0110 ]; then ok "$name"; else no "$name" "$($q "$TMP/n" 2>&1 | head -1) $(grep -E 'DEC|error' <<<"$out" | head -2)"; fi
+}
+unitfall "Filter in Unit x86" ""
+[ -n "$QEMU_ARM64" ] && unitfall "Filter in Unit arm64" "$QEMU_ARM64" --target=linux-arm64
+(cd "$TMP" && "$LYXC" qm.lyx --std-path="$ROOT" --compile-unit --with-objcode -o qm.lyu > bau.log 2>&1); mv "$TMP/qm.lyx" "$TMP/qm.weg"
+printf '%s\n' 'import qm;' 'import std.io;' 'type R = int64 range -1000..1000;' \
+  'fn an(i: int64): int64 { var r: R := i; @decision(exact) if (quad(r) >= 4.9) { return 1; } return 0; }' \
+  'fn main(): int64 { PrintInt(an(6)); PrintInt(an(7)); PrintInt(an(-7)); PrintInt(an(-6)); return 0; }' > "$TMP/n.lyx"
+unitfall "Grad-2-Modell nur als .lyu" ""
 
 # Schmaler Argumenttyp: x*x laeuft ueber int8 hinaus.
 kopf() { printf '%s\n' 'import std.io;' 'type Raw = int64 range -1000..1000;' "$1" '@numeric(mode: precision, bits: 53)' "fn f(raw: Raw): f64 { var x: num := raw as num; return ($2) as f64; }"; }
