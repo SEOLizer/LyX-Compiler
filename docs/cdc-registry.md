@@ -70,12 +70,12 @@ Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_r
 |---|---|---|
 | `path:` an `fs.*` | Landlock-Regel je Pfad | `fs.perm`: keine Wirkung, Meldung |
 | `port:` an `network.tcp.connect`, `network.tcp.bind`, `network.udp.bind`, `network.udp.connect` | der Proxy prüft den Port vor `connect`, `bind` und `listen` | |
-| `host:` an denselben vier Namen | der Proxy prüft ein IPv4- oder IPv6-Literal oder -Netz | Rechnername und Zonenkennung (`%eth0`): keine Wirkung, Meldung; ein Port daneben gilt |
+| `host:` an denselben vier Namen | der Proxy prüft ein IPv4- oder IPv6-Literal oder -Netz | Rechnername und Zonenkennung (`%eth0`): abgewiesen (#4116) |
 | `port:`, `host:` an `network.udp.connect` neben `network.udp.bind`, `network.unix` oder `network.raw` | keine, Meldung | diese Namen erlauben Senden an jede Adresse |
-| `port:`, `host:` an `network.unix`, `network.raw` | keine, Meldung | |
+| `port:`, `host:` an `network.unix`, `network.raw` | keine, Meldung | ein Rechnername als `host:` wird abgewiesen (#4116) |
 | `process.exec(path:)` | der Proxy startet nur genau diese Zeichenkette | absolut; kein Vergleich der Datei hinter dem Pfad; neben `fs.exec` umgehbar, Meldung |
 | `bus:`, `cs:` | wählen die Gerätedatei der Landlock-Regel | |
-| `pin:` | wählt nur `/dev/gpiochip0` oder `1`, Meldung | die Leitung steht hinter einem Zeiger im `ioctl` |
+| `pin:` | abgewiesen (#4116) | die Leitung steht hinter einem Zeiger im `ioctl`; `hardware.gpio` gibt `/dev/gpiochip0` frei |
 | `vendor:`, `product:` | beim Start eine Landlock-Regel je passendem Geräteknoten, `/dev/bus/usb` bleibt nur auflistbar | nur Ganzzahlliterale; siehe unten |
 
 Mehrere Angaben desselben Namens vereinigen sich.

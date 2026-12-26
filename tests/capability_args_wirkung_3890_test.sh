@@ -76,8 +76,9 @@ netprog n_ok  "$C(host: \"127.0.0.0/8\":*)" $P2 9 connect; "$TMP/n_ok" >/dev/nul
 netprog n_no  "$C(host: \"10.0.0.0/8\":*)" $P1 1 connect && expect "Netz /8: ausserhalb verweigert" 13 "$TMP/n_no"
 netprog r_ok  "$C(host: \"127.0.0.1\":$P1-$((P1+1)))" $P1 1 connect && expect "Bereich: innerhalb" 0 "$TMP/r_ok"
 netprog r_no  "$C(host: \"127.0.0.1\":$P1-$((P1+1)))" $((P1+2)) 1 connect && expect "Bereich: ausserhalb" 13 "$TMP/r_no"
-netprog name  "$C(host: \"example.test\":$P1)" $P2 1 connect && expect "Rechnername: der Port gilt trotzdem" 13 "$TMP/name"
-grep -q "Rechnername wird NICHT durchgesetzt" "$TMP/name.log" && ok "Rechnername wird gemeldet" || nok "keine Meldung zum Rechnernamen"
+printf '@capabilities([%s(host: "example.test":80), system.exit])\nfn main(): int64 { return 0; }\n' $C > "$TMP/name.lyx"
+"$LYXC" --std-path="$ROOT" "$TMP/name.lyx" -o "$TMP/name" >"$TMP/name.log" 2>&1
+[ ! -f "$TMP/name" ] && grep -q "Rechnername ist nicht durchsetzbar" "$TMP/name.log" && ok "Rechnername abgewiesen (#4116)" || nok "Rechnername angenommen"
 grep -q "NICHT durchgesetzt" "$TMP/h_ok.log" && nok "durchgesetzte Angabe wird als folgenlos gemeldet" || ok "durchgesetzte Angabe ohne Meldung"
 # Ein port: an tcp.connect beschraenkt bind nicht und umgekehrt
 netprog b_ok  "network.tcp.bind(port: $B1)" $B1 1 bind && expect "bind: erlaubter Port" 0 "$TMP/b_ok"
@@ -154,8 +155,11 @@ devprog s1 'hardware.spi(bus: 1, cs: 1)'
 grep -q '"/dev/spidev1.1"' "$TMP/s1.st" && ok "bus/cs: Regel fuer spidev1.1" || nok "bus/cs: spidev1.1 fehlt"
 grep -q '"/dev/spidev1.0"' "$TMP/s1.st" && nok "cs ignoriert" || ok "cs: keine Regel fuer spidev1.0"
 grep -q "NICHT durchgesetzt" "$TMP/s1.log" && nok "bus/cs faelschlich gemeldet" || ok "bus/cs ohne Meldung"
-devprog g1 'hardware.gpio(pin: 40)'
-grep -q "nur den Chip" "$TMP/g1.log" && ok "pin wird gemeldet" || nok "pin ohne Meldung"
+printf '@capabilities([hardware.gpio(pin: 40), system.exit])\nfn main(): int64 { return 0; }\n' > "$TMP/g1.lyx"
+"$LYXC" --std-path="$ROOT" "$TMP/g1.lyx" -o "$TMP/g1" >"$TMP/g1.log" 2>&1
+[ ! -f "$TMP/g1" ] && grep -q "pin: ist nicht durchsetzbar" "$TMP/g1.log" && ok "pin abgewiesen (#4116)" || nok "pin angenommen"
+devprog g2 'hardware.gpio'
+grep -q '"/dev/gpiochip0"' "$TMP/g2.st" && ok "gpio ohne pin: Regel fuer gpiochip0" || nok "gpio: gpiochip0 fehlt"
 devprog u1 'hardware.usb(vendor: 1, product: 2)'
 grep -q "NICHT durchgesetzt" "$TMP/u1.log" && nok "vendor/product faelschlich gemeldet" || ok "vendor und product ohne Meldung (#4023 setzt sie durch)"
 
