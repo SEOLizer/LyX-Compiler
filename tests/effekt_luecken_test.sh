@@ -42,6 +42,21 @@ menge fd_socket      "$(w 'var s: int64 := sys_socket(2, 1, 0); f(s);')" "fs.wri
 menge fd_open        'fn main(): int64 { var s: int64 := sys_socket(2, 1, 0); var d: int64 := open("x"c, 1, 0); write(d, "x"c, 1); return 0; }' "fs.write, network.tcp.bind, network.tcp.connect"
 menge fd_neu_belegt  'fn main(): int64 { var s: int64 := sys_socket(2, 1, 0); var d: int64 := open("x"c, 1, 0); d := s; write(d, "x"c, 1); return 0; }' "fs.write, network.tcp.bind, network.tcp.connect, unbekannt"
 
+# Status als ganze Zeile: die Deskriptor-Annahme ist kein blankes PASS.
+ergebnis() { # name zeile  (liest den letzten Bau)
+  if grep -qxF "$2" "$TMP/$1.eff"; then ok "$1: $2"; else nok "$1: $(grep '^Effektergebnis' "$TMP/$1.eff")"; fi
+}
+bau st_annahme "$(w 'f(3);')";                     ergebnis st_annahme "Effektergebnis: PASS (ASSUMED)"
+bau st_rein 'fn main(): int64 { return 0; }';     ergebnis st_rein "Effektergebnis: PASS"
+
+# --effects auf einem anderen Ziel: laut abgewiesen und Exit-Code 1.
+printf 'fn main(): int64 { var a: int64[512]; a[0] := 1; return a[0] - 1; }\n' > "$TMP/ziel.lyx"
+for t in arm64 riscv64 lyxos; do
+  (cd "$TMP" && timeout 120 "$LYXC" ziel.lyx --target=$t --effects -o ziel_$t > ziel.log 2>&1); rc=$?
+  if [ $rc -ne 0 ] && grep -q 'nur fuer linux-x86_64' "$TMP/ziel.log" && ! grep -q 'Effektergebnis' "$TMP/ziel.log"; then ok "--effects $t abgewiesen"
+  else nok "--effects $t: rc=$rc"; fi
+done
+
 # read auf fd 0 braucht fs.read; unter system.exit allein endet es mit SIGSYS.
 menge stdin 'fn main(): int64 { var p: int64 := 0; return read(0, p as pchar, 0); }' "fs.read"
 bau stdinl '@capabilities([system.exit])

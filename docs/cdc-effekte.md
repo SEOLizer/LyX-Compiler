@@ -6,8 +6,8 @@ Ziel ist Linux x86-64. Status: Entwurf, Fachprüfung offen.
 ## Aufruf
 
 `lyxc prog.lyx --effects -o prog` gibt je Effekt einen Aufrufpfad aus, dazu
-die Effektmenge E und `Effektergebnis: PASS` oder `UNPROVEN`. Der Schalter ändert das
-Erzeugnis und den Exit-Code nicht. Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
+die Effektmenge E und `Effektergebnis: PASS`, `PASS (ASSUMED)` oder `UNPROVEN`. Der Schalter
+ändert das Erzeugnis und den Exit-Code nicht. Auf anderen Zielen bricht er ab (Exit-Code 1). Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
 Profile sind nicht Teil davon (#3669, #3672).
 
 ## Effekttabelle (#3670)

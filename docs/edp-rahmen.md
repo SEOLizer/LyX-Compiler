@@ -78,8 +78,8 @@ Grund: Jede Domäne brächte sonst eigene Namen für dieselbe Sache.
 
 ### Vorbedingungen: Lücken der Effekttabelle
 
-Die folgenden Lücken machen einen Effektvertrag heute falsch positiv.
-Ein Effektvertrag darf `PASS` erst melden, wenn sie geschlossen sind.
+Die folgenden Lücken machten einen Effektvertrag falsch positiv. Sie sind geschlossen (#3663).
+Die Spalte `--effects` zeigt den Stand davor. Nachweis: `tests/effekt_luecken_test.sh`.
 
 | Sonde | `--effects` | Wirkung zur Laufzeit | Regel |
 |---|---|---|---|
