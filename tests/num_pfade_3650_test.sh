@@ -32,7 +32,6 @@ for z in --target=arm_cm --target=esp32 --target=macos-x86_64 --target=macos-arm
          --emit=obj --emit=lbf --shared --lint-only --mcdc --dump-ir --dump-cfg --validate-ir --provenance; do
   weist "Ziel $z" "NUM005" "$Q" "$z"
 done
-weist "--compile-unit" "NUM005" "unit f;"$'\n'"pub $A $P $F" --compile-unit
 
 # Attribute: je eines, Meldung nennt es.
 attr() { weist "Attribut $1" "@$1" "$2"$'\n'"$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"; grep -qF NUM005 "$TMP/log" || no "Attribut $1" "kein NUM005"; }

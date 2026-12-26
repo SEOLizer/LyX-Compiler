@@ -99,6 +99,19 @@ for f in "$P|bit|5000000" "$AD|tab|100000"; do
   else no "scrubbed Bau $prof" "$(fehlt)"; fi
 done
 
+# ── num-Funktion mit @integrity im @if (Wurzel, Unit, Unit aus der Wurzel-Unit) ──
+imif() { sed '/^@integrity/i @if (1 == 1) {
+/^pub fn d(\|^fn d(/a }' "$1" > "$2"; }
+quelle l.lyx '@integrity(mode: software_lockstep)' "$P" "" 1; imif "$TMP/l.lyx" "$TMP/li.lyx"
+if bau li.lyx li && patch li lp lit; then erwarte "@if lockstep: Abbruch" lp 133 software_lockstep; else no "@if lockstep" "$(fehlt)"; fi
+quelle s.lyx '@integrity(mode: scrubbed, interval: 5)' "$P" "" 5000000; imif "$TMP/s.lyx" "$TMP/si.lyx"
+if bau si.lyx si && patch si sp bit; then erwarte "@if scrubbed: gekipptes Bit wird erkannt" sp 135; else no "@if scrubbed" "$(fehlt)"; fi
+cp "$TMP/ul.lyx" "$TMP/ul.orig"; imif "$TMP/ul.orig" "$TMP/ul.lyx"
+if bau m.lyx m && patch m mp lit; then erwarte "@if lockstep in importierter Unit" mp 133 software_lockstep; else no "@if lockstep Unit" "$(fehlt)"; fi
+sed 's/software_lockstep/scrubbed, interval: 5/' "$TMP/ul.orig" > "$TMP/us.lyx"; sed -i 's/^unit ul;/unit us;/' "$TMP/us.lyx"
+{ echo 'import us;'; M 5000000; } > "$TMP/ms.lyx"
+if bau ms.lyx ms && patch ms msp bit; then erwarte "scrubbed in importierter Unit" msp 135; else no "scrubbed Unit" "$(fehlt)"; fi
+
 # ── IR-Ziele: @redundant rechnet, @integrity wird abgewiesen ──
 for z in "arm64 ${QEMU_ARM64:-}" "riscv ${QEMU_RISCV64:-}"; do
   set -- $z

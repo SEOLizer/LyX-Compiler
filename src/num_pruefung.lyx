@@ -794,6 +794,7 @@ con NUM_STICHPROBEN:  int64 := 20000;
 
 pub var numZiel: pchar := "linux-x86_64"c;
 pub var numModus: pchar := "MXCSR-Rundungsmodus"c;
+pub var numAlsUnit: int64 := 0;  // #4105: die Wurzel wird mit --compile-unit uebersetzt
 pub var numIrWeg: int64 := 0;           // #3659: adaptiv hoechstens 6 Parameter
 
 var _ex: int64 := 0;       // exakte Werte je Operation
@@ -1328,8 +1329,8 @@ fn _attribute(node: int64, prof: int64): int64 {
     return 1;
   }
   // #3661: lyxc._slKette zaehlt nur den Aufrufgraphen der Wurzel-Unit.
-  if (adaptiv && numUnit != 0 as pchar && ((iv >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0) {
-    _meld("NUM005"c, node, "@stack_limit an adaptiven Funktionen wird in importierten Units nicht nachgewiesen"c);
+  if (adaptiv && (numUnit != 0 as pchar || numAlsUnit != 0) && ((iv >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0) {
+    _meld("NUM005"c, node, "@stack_limit an adaptiven Funktionen wird in Units nicht nachgewiesen"c);
     return 1;
   }
   // #3661: @wcet zaehlt die Schleifen der Laufzeitpruefung: je Stufe n Operationen,
@@ -1340,6 +1341,11 @@ fn _attribute(node: int64, prof: int64): int64 {
   var integ: int64 := (iv >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK;
   if (numIrWeg != 0 && integ != 0) {
     _meld("NUM005"c, node, "@integrity wirkt auf den IR-Zielen nicht"c);
+    return 1;
+  }
+  // #4105: der Sweep ist programmweit und geht in eine .lyu nicht mit.
+  if (numAlsUnit != 0 && integ == INTEGRITY_SCRUBBED) {
+    _meld("NUM005"c, node, "@integrity(mode: scrubbed) an num-Funktionen geht nicht mit --compile-unit"c);
     return 1;
   }
   var w: int64 := (iv >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
@@ -1386,6 +1392,59 @@ fn _abgewiesen(accuracy: int64) {
     if (_nbUeber == 0) { EPrintStr("Toleranz: abs "c); _qDrucke(abs); EPrintStr(", rel "c); _qDrucke(rel); EPrintStr("\n"c); }
   }
   EPrintStr("Ergebnis: abgewiesen "c); EPrintStr(_code); EPrintStr("\n"c);
+}
+
+// ── #4105: .lyu-Vermerk je num-Funktion (Art 19) ─────────────────────────
+// Satz: str name, str unit, u32 profil, u8 herkunft, str abs, str rel, str ziel,
+// str rundung (str = u16 Laenge + Bytes). Gelesen in sema (numLyuPruefen) und
+// lyu_reader (--unit-info). numSatzTab sammelt die eigenen UND die aus
+// eingebundenen .lyu uebernommenen Saetze; die Datei traegt ja deren Code.
+pub var numSatzTab: int64 := 0;   // je 16 Byte: Zeiger, Laenge
+pub var numSatzN:   int64 := 0;
+var _satzCap: int64 := 0;
+var _satzBuf: int64 := 0;
+var _satzLen: int64 := 0;
+
+pub fn NumSatzMerken(p: int64, l: int64) {
+  if (numSatzN >= _satzCap) {
+    var nc: int64 := numSatzN * 2 + 8;
+    var nt: int64 := alloc(nc * 16);
+    if (numSatzN > 0) { memcpy(nt, numSatzTab, numSatzN * 16); }
+    numSatzTab := nt; _satzCap := nc;
+  }
+  poke64(numSatzTab + numSatzN * 16, p);
+  poke64(numSatzTab + numSatzN * 16 + 8, l);
+  numSatzN := numSatzN + 1;
+}
+
+fn _satzByte(b: int64) { poke8(_satzBuf + _satzLen, b & 255); _satzLen := _satzLen + 1; }
+fn _satzStr(s: int64, l: int64) {
+  if (l > 1024) { l := 1024; }
+  _satzByte(l); _satzByte(l >> 8);
+  var i: int64 := 0;
+  while (i < l) { _satzByte(peek8(s + i)); i := i + 1; }
+}
+fn _satzTok(tok: int64) {
+  if (tok == 0) { _satzStr("0"c as int64, 1); return; }
+  _satzStr(_p.QuellText() + _p.TokStart(tok), _p.TokLen(tok));
+}
+
+fn _satzBauen(f: int64) {
+  _satzBuf := alloc(8192);   // 6 Zeichenketten zu je hoechstens 1026 Byte
+  _satzLen := 0;
+  _satzStr(peek64(f + NF_NAME), peek64(f + NF_NAMELEN));
+  _satzStr(_p.QuellText() + _p.UnitNameOff(), _p.UnitNameLen());
+  var prof: int64 := peek64(f + NF_PROF);
+  var i: int64 := 0;
+  while (i < 4) { _satzByte(prof >> (i * 8)); i := i + 1; }
+  _satzByte(peek64(f + NF_HERKUNFT));
+  _satzTok(peek64(f + NF_ABSTOK));
+  _satzTok(peek64(f + NF_RELTOK));
+  _satzStr(numZiel as int64, StrLen(numZiel));
+  var r: pchar := "IEEE, zur naechsten, Gleichstand gerade"c;
+  if ((prof & 255) == 3) { r := "round_even, int32"c; }
+  _satzStr(r as int64, StrLen(r));
+  NumSatzMerken(_satzBuf, _satzLen);
 }
 
 // Alle freigegebenen Eintraege des Parsers pruefen und ANHAENGEN (#3660: je
@@ -1440,6 +1499,7 @@ pub fn NumPruefen(p: Parser, wurzel: int64): int64 {
         return 1;
       }
       _konstanten(prof);
+      _satzBauen(f);
       poke64(numFnTab + numFnN * 8, f);
       numFnN := numFnN + 1;
     }

@@ -498,9 +498,13 @@ MustUseAttr         = "@must_use" ;
    Ausgabeformen, unvertraegliche Attribute, adaptive mit mehr als sechs
    Parametern auf den IR-Zielen) ist NUM005. #3660: importierte Units duerfen
    `num` nutzen; die Unit-Direktive gilt nur in ihrer Unit, die Kommandozeile
-   auch fuer Funktionen importierter Units ohne eigenes Profil. Eine `.lyu`
-   traegt nie `num`-Code (ihr Profil waere eingefroren): --compile-unit einer
-   Unit mit `num` und einer Unit, die eine solche importiert, ist NUM005. #3661:
+   auch fuer Funktionen importierter Units ohne eigenes Profil. #4105:
+   --compile-unit (x86-64, arm64, riscv64, lyxos) darf `num` uebersetzen. Die
+   `.lyu` vermerkt je Funktion Profil, Herkunft, Vertrag, Ziel, Rundung und
+   den Compilerstand (--unit-info). Das Einbinden bricht mit NUM005 ab, wenn
+   Compilerstand oder Ziel abweichen oder ein Profil von der Kommandozeile
+   stammt und der Lauf ein anderes (oder keines) nennt. --compile-unit weist
+   `@integrity(mode: scrubbed)` und ein adaptives `@stack_limit` mit NUM005 ab. #3661:
    Attribute an num-Funktionen: `@wcet` (statische Profile haben keine Schleife; adaptiv braucht N >=
    2 x (Operationen + 4 x Mul/Div)), `@stack_limit` (nur x86-64, die
    Laufzeithelfer zaehlen mit), `@flight_crit` und `@dal` (nicht mit adaptive,

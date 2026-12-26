@@ -79,9 +79,20 @@ Ein abgewiesener Bericht nennt keine Schranke und keinen Messwert.
 Importierte Units dürfen `num` benutzen.
 Eine Unit-Direktive gilt nur in ihrer Unit.
 Die Kommandozeile gilt auch für Funktionen importierter Units ohne eigenes Profil.
-Eine vorkompilierte Unit (`.lyu`) enthält nie `num`-Code.
-`--compile-unit` bricht für eine solche Unit mit NUM005 ab.
-Das gilt auch für Units, die eine `num`-Unit importieren.
+`--compile-unit` übersetzt `num`-Units für x86-64, arm64, riscv64 und lyxos.
+Für x86-64 braucht die vorkompilierte Unit (`.lyu`) `--with-objcode`.
+Die `.lyu` vermerkt je Funktion Profil, Vertrag, Ziel und Compilerstand.
+`--unit-info` zeigt diese Vermerke.
+Das Einbinden bricht in drei Fällen mit NUM005 ab:
+
+- Die `.lyu` stammt von einem anderen Compilerstand.
+- Die `.lyu` wurde für ein anderes Ziel nachgewiesen.
+- Ein Profil kam von der Kommandozeile, und Sie nennen jetzt ein anderes oder keines.
+
+Dann übersetzen Sie die Unit mit denselben Angaben neu.
+
+Mit `--compile-unit` bricht NUM005 außerdem in zwei Fällen ab:
+`@integrity(mode: scrubbed)` und `@stack_limit` an einer adaptiven Funktion.
 
 ## Attribute an `num`-Funktionen
 
