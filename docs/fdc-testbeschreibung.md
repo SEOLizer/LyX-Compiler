@@ -46,6 +46,7 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `ensures <ausdruck>` | Nachbedingung; geprüft am Rumpf der Funktion |
 | `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
 | `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared [lock <sperre>]]` | Kapazitätsbilanz der Modulvariable `<global>` |
+| `timeout <id> start <p> reply <p> limit <p> tick <p> bound <global>` | Timeout-Automat der Schrittfunktion |
 | `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
@@ -85,6 +86,7 @@ Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 | `fdc_reactions` | jedes erreichbare Paar aus Zustand und Ereignis eine Reaktion hat; ohne `state`/`event` bleibt sie offen |
 | `fdc_ensures_<n>` | siehe „Nachbedingungen am Rumpf“ |
 | `fdc_resource_<id>` | siehe „Kapazitätsbilanz“ |
+| `fdc_timeout_<id>` | siehe „Timeout-Automat“; mit `timeout` und ohne `state`/`event` entfällt `fdc_reactions` |
 
 `lyxc` sucht Belegungen an den Grenzen und an den Konstanten ±1.
 Ist jede Spanne höchstens 4096 Werte breit und das Produkt höchstens 2.000.000,
@@ -173,6 +175,52 @@ Sonst bleibt die Verpflichtung `UNPROVEN`; der Bericht nennt die Ursache.
 Andere atomare Verfahren, zum Beispiel eine Schleife mit `atomic_cas` auf dem Stand, prüft `lyxc` nicht.
 Zugriffe über Zeigerarithmetik prüft `lyxc` nicht; der Bericht führt das als Annahme.
 Schreibzugriffe über Zeiger oder Puffer liegen außerhalb der Teilmenge (`UNSUPPORTED`).
+
+## Timeout-Automat
+
+```
+fn step(start: u8, reply: u8, limit: u8, tick: u8): u8 { … }   // Rückgabe: alarmierte ID oder 0
+```
+
+```
+global st: u8 [0 .. 2]
+global lim: u8 [1 .. 8]
+timeout wd start start reply reply limit limit tick tick bound lim
+```
+
+`lyxc` führt den Rumpf aus, per Breitensuche von allen Anfangszuständen.
+Jeden Schritt vergleicht es mit diesem Sollautomaten:
+
+| Zustand | Ereignis | Reaktion | Folgezustand |
+| --- | --- | --- | --- |
+| Frei | Start mit neuer ID | Alter 0 | Wartend |
+| Frei | Takt, Antwort | ohne Alarm | Frei |
+| Wartend | Takt | Alter + 1, dann Vergleich; ab der Grenze Alarm zur ID | Wartend oder Gemeldet |
+| Gemeldet | Takt, Grenzwechsel | kein weiterer Alarm | Gemeldet |
+| Wartend, Gemeldet | passende Antwort | Vorgang beendet | Frei |
+| Wartend, Gemeldet | Start, fremde Antwort | ohne Wirkung | unverändert |
+| alle | gültige Grenze | gilt ab der nächsten Prüfung | unverändert |
+| alle | ungültige Grenze | ohne Wirkung | unverändert |
+
+Ein Aufruf ist ein Zeitpunkt. Er ist entweder ein Start (`start` = ID, der Rest 0)
+oder enthält Antwort, Grenze und Takt; 0 heißt „nicht vorhanden“.
+Bei gleichzeitigen Ereignissen gilt die Folge Antwort, Grenze, Takt.
+Der Alterszähler sättigt an der oberen Grenze von `bound`.
+
+- IDs sind 1 bis 3; nach dem Ende eines Vorgangs startet nie dieselbe ID.
+- `bound` hat einen Bereich in 1 .. 64 und ist die gültige Grenze; alle Werte daraus sind Anfangszustände.
+- Jede andere Modulvariable beginnt an ihrer unteren Bereichsgrenze; der Quelltext muss denselben Startwert haben.
+- Die Bereiche der `input`-Zeilen begrenzen die Ereignisse nicht. `assume` ist mit `timeout` nicht zugelassen.
+
+| Ergebnis | Bedeutung |
+| --- | --- |
+| `PASS`, `EXHAUSTIVE` | alle erreichbaren Zustände geprüft |
+| `FAIL` | kürzeste Ereignisfolge mit Auslöser, erwarteter und beobachteter Ausgabe |
+| `UNPROVEN` | Budget erschöpft (`budget <n>`, höchstens 200.000 Zustände), eine Modulvariable verlässt ihren Bereich, oder die Frist hat eine Zeiteinheit |
+| `UNSUPPORTED` | Rumpf außerhalb der Teilmenge |
+
+Die Frist zählt Takte. Bleibt der Takt aus, folgt daraus keine Echtzeitzusage.
+Nur x86-64 Linux.
 
 ## Grenzen
 
