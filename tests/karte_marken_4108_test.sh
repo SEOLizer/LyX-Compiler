@@ -1,0 +1,40 @@
+#!/usr/bin/env bash
+# tests/karte_marken_4108_test.sh -- #4108: die Abbildkarte ordnet Code hinter
+# einem Lambda der aeusseren Funktion zu und jeden Laufzeithelfer sich selbst.
+# Vorher: getpid hinter dem Lambda unter __anon_0, mmap/munmap unter
+# __lyx_f64_to_str_chk.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+FAIL=0
+cat > "$TMP/p.lyx" <<'LYX'
+fn aussen(n: int64): int64 {
+  var f: fn(int64): int64 := fn(x: int64): int64 { return x + 10; };
+  var p: int64 := sys_getpid();
+  if (n > 0 && p > 0) { return f(aussen(n - 1)); }   // Aufruf hinter dem Lambda: an den ANFANG
+  return f(0);
+}
+fn main(): int64 {
+  var m: Map<int64, int64>;
+  m[1] := aussen(3);
+  return m[1];
+}
+LYX
+if ! "$LYXC" --std-path="$ROOT" "$TMP/p.lyx" --map-file -o "$TMP/p" > "$TMP/o" 2>&1; then
+  echo "FAIL Uebersetzung: $(cat "$TMP/o")"; exit 1; fi
+"$TMP/p"; rc=$?
+if [ $rc -eq 40 ]; then echo "PASS Lauf = 40"; else echo "FAIL Lauf rc=$rc statt 40"; FAIL=1; fi
+python3 -I "$ROOT/tools/effekt_scan.py" stellen "$TMP/p" "$TMP/p.map" > "$TMP/s" || { echo "FAIL effekt_scan"; exit 1; }
+# Funktion je Syscall-Nummer: genau diese Menge.
+prueft() { # NUMMER ERWARTETE-FUNKTIONEN
+  local ist; ist="$(awk -v n="$1" '$3==n{print $1}' "$TMP/s" | sort -u | tr '\n' ' ')"
+  if [ "$ist" = "$2 " ]; then echo "PASS Syscall $1 in $2"; else echo "FAIL Syscall $1 in [$ist] statt [$2]"; FAIL=1; fi
+}
+prueft 39 "aussen"
+prueft 11 "__lyx_h_map_kern"
+prueft 318 "__lyx_canary_init"
+if grep -qE '^(__lyx_f64_to_str_chk|<startblock>|__anon)' "$TMP/s"; then
+  echo "FAIL Syscall unter fremder Marke:"; cat "$TMP/s"; FAIL=1
+else echo "PASS keine Stelle unter f64_to_str_chk/startblock/__anon"; fi
+exit $FAIL

@@ -27,8 +27,9 @@ Jeder Befund ist ein Kandidat für ein eigenes Issue.
 - Mehrere `std.fs`-Funktionen erreichen `madvise` über den Allokator. Nur `memory.mmap` gibt es frei.
   Ob der Aufruf im Lauf eintritt, ist nicht gemessen.
 - `std.fs` deklariert `system.time`. Gebraucht wird es von `MkTemp` und `TmpFile`.
-- Die Karte aus `--map-file` hat keine Symbole für Helferblock und Proxy.
-  Ihre Stellen erscheinen unter `__lyx_f64_to_str_chk`.
+- Die Karte aus `--map-file` führt Helferblock (`__lyx_h_*`) und Proxy (`__lyx_proxy*`) eigens (#4108).
+  Hinter einem Lambda erscheint der Name der äußeren Funktion ein zweites Mal mit Zeile 0.
+  Die Tabelle „Startcode und Laufzeit“ ist mit diesem Stand neu gemessen, die übrigen Tabellen nicht.
 
 ## Wege, die kein Builtin sind
 
@@ -46,48 +47,113 @@ Thread-lokalen Speicher (TLS) hat die Sprache nicht.
 
 | Szenario | Funktion im Erzeugnis | Syscalls (Nummer), Stellen |
 |---|---|---|
-| leeres main | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| leeres main | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| leeres main | `__lyx_h_print_str` | write (1) x1 |
+| leeres main | `__lyx_h_print_int` | write (1) x1 |
+| leeres main | `__lyx_h_eprint_str` | write (1) x1 |
+| leeres main | `__lyx_h_eprint_int` | write (1) x1 |
+| leeres main | `__lyx_h_map_new` | mmap (9) x2 |
+| leeres main | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | leeres main | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | leeres main | `__lyx_canary_init` | getrandom (318) x1 |
-| leeres main | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
-| @capabilities([system.exit]) | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| leeres main | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| leeres main | `__lyx_h_bumpalloc` | mmap (9) x1 |
+| @capabilities([system.exit]) | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| @capabilities([system.exit]) | `__lyx_h_print_str` | write (1) x1 |
+| @capabilities([system.exit]) | `__lyx_h_print_int` | write (1) x1 |
+| @capabilities([system.exit]) | `__lyx_h_eprint_str` | write (1) x1 |
+| @capabilities([system.exit]) | `__lyx_h_eprint_int` | write (1) x1 |
+| @capabilities([system.exit]) | `__lyx_h_map_new` | mmap (9) x2 |
+| @capabilities([system.exit]) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | @capabilities([system.exit]) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([system.exit]) | `__lyx_canary_init` | getrandom (318) x1 |
-| @capabilities([system.exit]) | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| @capabilities([system.exit]) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| @capabilities([system.exit]) | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | @capabilities([system.exit]) | `main` | prctl (157) x3, openat (257) x1, close (3) x2, landlock_create_ruleset (444) x2, landlock_restrict_self (446) x1 |
-| @capabilities([fs.read]) | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| @capabilities([fs.read]) | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| @capabilities([fs.read]) | `__lyx_h_print_str` | write (1) x1 |
+| @capabilities([fs.read]) | `__lyx_h_print_int` | write (1) x1 |
+| @capabilities([fs.read]) | `__lyx_h_eprint_str` | write (1) x1 |
+| @capabilities([fs.read]) | `__lyx_h_eprint_int` | write (1) x1 |
+| @capabilities([fs.read]) | `__lyx_h_map_new` | mmap (9) x2 |
+| @capabilities([fs.read]) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | @capabilities([fs.read]) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([fs.read]) | `__lyx_canary_init` | getrandom (318) x1 |
-| @capabilities([fs.read]) | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| @capabilities([fs.read]) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| @capabilities([fs.read]) | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | @capabilities([fs.read]) | `main` | prctl (157) x3, openat (257) x1, close (3) x2, landlock_create_ruleset (444) x2, landlock_add_rule (445) x1, landlock_restrict_self (446) x1 |
-| @capabilities([network.tcp.connect]) (Proxy) | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_print_str` | write (1) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_print_int` | write (1) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_eprint_str` | write (1) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_eprint_int` | write (1) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_new` | mmap (9) x2 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `__lyx_canary_init` | getrandom (318) x1 |
-| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_f64_to_str_chk` | munmap (11) x1, prctl (157) x3, exit_group (231) x1, close (3) x3, socket (41) x1, connect (42) x1, sendmsg (46) x2, recvmsg (47) x2, bind (49) x1, mmap (9) x2 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_h_bumpalloc` | mmap (9) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_proxy` | prctl (157) x3, exit_group (231) x1, close (3) x3, socket (41) x1, connect (42) x1, sendmsg (46) x1, recvmsg (47) x1, bind (49) x1 |
+| @capabilities([network.tcp.connect]) (Proxy) | `__lyx_proxy_ruf` | sendmsg (46) x1, recvmsg (47) x1 |
 | @capabilities([network.tcp.connect]) (Proxy) | `main` | prctl (157) x3, exit_group (231) x1, openat (257) x1, dup3 (292) x1, close (3) x5, landlock_create_ruleset (444) x2, landlock_restrict_self (446) x1, socketpair (53) x1, fork (57) x1 |
-| Allokator: StrConcat | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| Allokator: StrConcat | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| Allokator: StrConcat | `__lyx_h_print_str` | write (1) x1 |
+| Allokator: StrConcat | `__lyx_h_print_int` | write (1) x1 |
+| Allokator: StrConcat | `__lyx_h_eprint_str` | write (1) x1 |
+| Allokator: StrConcat | `__lyx_h_eprint_int` | write (1) x1 |
+| Allokator: StrConcat | `__lyx_h_map_new` | mmap (9) x2 |
+| Allokator: StrConcat | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | Allokator: StrConcat | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Allokator: StrConcat | `__lyx_canary_init` | getrandom (318) x1 |
-| Allokator: StrConcat | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| Allokator: StrConcat | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| Allokator: StrConcat | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | Allokator: StrConcat | `main` | write (1) x1, exit_group (231) x1, mmap (9) x1 |
-| Allokator: Klasse mit new | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| Allokator: Klasse mit new | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| Allokator: Klasse mit new | `__lyx_h_print_str` | write (1) x1 |
+| Allokator: Klasse mit new | `__lyx_h_print_int` | write (1) x1 |
+| Allokator: Klasse mit new | `__lyx_h_eprint_str` | write (1) x1 |
+| Allokator: Klasse mit new | `__lyx_h_eprint_int` | write (1) x1 |
+| Allokator: Klasse mit new | `__lyx_h_map_new` | mmap (9) x2 |
+| Allokator: Klasse mit new | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | Allokator: Klasse mit new | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Allokator: Klasse mit new | `__lyx_canary_init` | getrandom (318) x1 |
-| Allokator: Klasse mit new | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| Allokator: Klasse mit new | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| Allokator: Klasse mit new | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | Allokator: Klasse mit new | `main` | write (1) x1, exit_group (231) x1, mmap (9) x1 |
-| Initialisierer: globale Variable aus Aufruf | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_print_str` | write (1) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_print_int` | write (1) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_eprint_str` | write (1) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_eprint_int` | write (1) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_new` | mmap (9) x2 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | Initialisierer: globale Variable aus Aufruf | `__lyx_canary_init` | getrandom (318) x1 |
-| Initialisierer: globale Variable aus Aufruf | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
-| --runtime-checks: Feldzugriff | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| Initialisierer: globale Variable aus Aufruf | `__lyx_h_bumpalloc` | mmap (9) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_print_str` | write (1) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_print_int` | write (1) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_eprint_str` | write (1) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_eprint_int` | write (1) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_map_new` | mmap (9) x2 |
+| --runtime-checks: Feldzugriff | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | --runtime-checks: Feldzugriff | `__lyx_canary_init` | getrandom (318) x1 |
-| --runtime-checks: Feldzugriff | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| --runtime-checks: Feldzugriff | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| --runtime-checks: Feldzugriff | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | --runtime-checks: Feldzugriff | `main` | write (1) x2, exit_group (231) x2 |
-| --profile | `<startblock>` | write (1) x5, exit_group (231) x2, prlimit64 (302) x1, mmap (9) x2 |
+| --profile | `__lyx_h_start` | exit_group (231) x1, prlimit64 (302) x1 |
+| --profile | `__lyx_h_print_str` | write (1) x1 |
+| --profile | `__lyx_h_print_int` | write (1) x1 |
+| --profile | `__lyx_h_eprint_str` | write (1) x1 |
+| --profile | `__lyx_h_eprint_int` | write (1) x1 |
+| --profile | `__lyx_h_map_new` | mmap (9) x2 |
+| --profile | `__lyx_h_map_has` | write (1) x1, exit_group (231) x1 |
 | --profile | `__lyx_stack_fail` | write (1) x1, exit_group (231) x1 |
 | --profile | `__lyx_canary_init` | getrandom (318) x1 |
-| --profile | `__lyx_f64_to_str_chk` | munmap (11) x1, mmap (9) x2 |
+| --profile | `__lyx_h_map_kern` | munmap (11) x1, mmap (9) x1 |
+| --profile | `__lyx_h_bumpalloc` | mmap (9) x1 |
 | --profile | `__lyx_profile_report` | write (1) x9 |
 
 ## Builtins
