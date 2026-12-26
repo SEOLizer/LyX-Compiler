@@ -36,15 +36,10 @@ weist "--compile-unit" "NUM005" "unit f;"$'\n'"pub $A $P $F" --compile-unit
 
 # Attribute: je eines, Meldung nennt es.
 attr() { weist "Attribut $1" "@$1" "$2"$'\n'"$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"; grep -qF NUM005 "$TMP/log" || no "Attribut $1" "kein NUM005"; }
-attr wcet        '@wcet(4)'
-attr stack_limit '@stack_limit(512)'
-attr flight_crit '@flight_crit'
-attr dal         '@dal(B)'
+# #3661: wcet, stack_limit, flight_crit, dal, energy sind mit Pruefung frei (num_attribute_3661).
 attr integrity   '@integrity(mode: software_lockstep)'
-attr energy      '@energy(2)'
-weist "Attribut energy in der Kette" "@energy" "$A"$'\n''@energy(2)'$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 attr critical    '@critical'
-weist "Attribut nach pub" "@wcet" "$A"$'\n'"$P"$'\n'"pub @wcet(4) $F"$'\n'"$MAIN"
+weist "Attribut nach pub" "@critical" "$A"$'\n'"$P"$'\n'"pub @critical $F"$'\n'"$MAIN"
 weist "integrity der Unit" "@integrity" "@integrity(mode: software_lockstep)"$'\n'"unit f;"$'\n'"$A"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 weist "@redundant an num-Variable" "NUM005" "$A"$'\n'"$P"$'\n'"fn d(raw: int8): f64 { @redundant var x: num := raw as num; return x as f64; }"$'\n'"$MAIN"
 

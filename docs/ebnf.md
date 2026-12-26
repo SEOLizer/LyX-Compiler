@@ -500,7 +500,14 @@ MustUseAttr         = "@must_use" ;
    `num` nutzen; die Unit-Direktive gilt nur in ihrer Unit, die Kommandozeile
    auch fuer Funktionen importierter Units ohne eigenes Profil. Eine `.lyu`
    traegt nie `num`-Code (ihr Profil waere eingefroren): --compile-unit einer
-   Unit mit `num` und einer Unit, die eine solche importiert, ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
+   Unit mit `num` und einer Unit, die eine solche importiert, ist NUM005. #3661:
+   Attribute an num-Funktionen: `@energy` (jede Stufe rechnet bitgleich),
+   `@wcet` (statische Profile haben keine Schleife; adaptiv braucht N >=
+   2 x (Operationen + 4 x Mul/Div)), `@stack_limit` (nur x86-64, die
+   Laufzeithelfer zaehlen mit), `@flight_crit` und `@dal` (nicht mit adaptive,
+   auch nicht als Aufrufziel unter @flight_crit). `@integrity`, `@redundant` und
+   `@critical` bleiben NUM005: sie ersetzen keinen Genauigkeitsnachweis, und
+   Lockstep bzw. TMR wirken auf den num-Rumpf nicht. Fehlendes Profil ist NUM001. Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
    Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
    (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
