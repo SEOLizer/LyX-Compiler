@@ -44,7 +44,7 @@ if lauf gut.fdc; then ok; else no "Grundbeschreibung" "$(cat log)"; fi
 for a in fdc_domain fdc_trigger_1 fdc_reactions; do
   [ "$(stat_von $a)" = PASS ] && ok || no "$a PASS" "$(stat_von $a) $(grep LYX log)"
 done
-[ "$(stat_von fdc_ensures_1)" = UNPROVEN ] && grep -q '#3770' r.json && ok || no "ensures offen" "$(stat_von fdc_ensures_1)"
+[ "$(stat_von fdc_ensures_1)" = PASS ] && ok || no "ensures PASS" "$(stat_von fdc_ensures_1) $(grep LYX log)"
 for s in '"model_version": 3' '"owner": "team-fsw", "source": "REQ-12"' '"path": "fdc-model"' \
          '(Belegt, Start) -> Belegt reject' 'capacity [0..100]'; do
   grep -qF -- "$s" r.json && ok || no "Bericht $s" "fehlt"
@@ -104,6 +104,12 @@ offen "Ueberlauf im Pruefer" 's/^trigger .*/trigger required + 92233720368547758
 fehler "ohne Einheit gegen Einheit" 's/\(input used: .*\) unit bytes/\1/' "gegen ohne Einheit"
 offen "ohne state und event" '/^state/,$d' fdc_reactions UNPROVEN "weder state noch event"
 [ "$(stat_von fdc_domain)" = PASS ] && ok || no "ohne Automat bleibt die Domaene PASS" "$(stat_von fdc_domain)"
+# Methode, generisch: laut abgewiesen, nie still an eine gebunden
+printf 'fn f(a: u8): bool { return true; }\nfn g<T>(a: u8): bool { return true; }\ntype K = class { x: int64; fn m(): bool { return true; } };\nfn main(): int64 { return 0; }\n' > o.lyx
+bind() { printf 'model m version 1\nsymbol o.%s\n' "$1" > o.fdc; "$LYXC" --std-path="$ROOT" o.lyx -o o --fdc-model o.fdc > log 2>&1 && { no "$1" "rc 0"; return; }; grep -qF -- "$2" log && ok || no "$1" "$(grep -m2 -E 'LYX|error' log)"; }
+bind g "generische Funktion"
+bind K.m "Methoden werden nicht geprueft"
+
 # 17 Parameter: abgewiesen, nicht ueber die Tabellen geschrieben
 { printf 'fn viele('; for i in $(seq 1 16); do printf 'p%s: u8, ' $i; done; printf 'p17: u8): bool { return true; }\nfn main(): int64 { return 0; }\n'; } > v.lyx
 { printf 'model m version 1\nsymbol v.viele\n'; for i in $(seq 1 17); do printf 'input p%s: u8\n' $i; done; } > v.fdc

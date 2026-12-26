@@ -1,0 +1,1176 @@
+// #3770/#3771 (FDC-04/05): Pruefer fuer `ensures` und `resource` am ECHTEN Rumpf.
+//
+// Zwei Darstellungen je Funktion:
+//   * Maschine (_fpLauf): 64-Bit-Zweierkomplement, gekuerzt nur beim Speichern
+//     (ebnf.md "Schmale Ganzzahltypen"), vorzeichenlos nur bei Variable mit
+//     vorzeichenlosem Typ und `as` (codegen_x86.lyx cg_isUnsignedExpr). Die
+//     beiden muessen uebereinstimmen -- tests/fdc_guard_3770_test.sh vergleicht
+//     den uebersetzten Lauf mit diesem Auswerter.
+//   * Mathematik (_fpSym): lineare Formeln ueber den Eingaben, bewiesen mit
+//     Fourier-Motzkin. Beziehungen wie `used <= capacity` bleiben erhalten.
+//
+// FAIL nur durch eine konkrete Belegung im Maschinenauswerter. Die Formeln
+// liefern nie FAIL, nur PASS oder "nicht bewiesen".
+
+unit src.frontend.fdc_pruefer;
+
+import src.std.alloc;
+import src.parser;
+import src.lexer;
+import src.frontend.pflichten;
+import src.frontend.vertraege_pruefen;
+
+// ── Modellausdruecke (von fdc_modell gebaut): {op, a, b, wert} = 32 B ─────
+pub con FD_LIT: int64 := 1;   pub con FD_IN:  int64 := 2;   pub con FD_RES: int64 := 3;
+pub con FD_OR:  int64 := 4;   pub con FD_AND: int64 := 5;   pub con FD_NOT: int64 := 6;
+pub con FD_EQ:  int64 := 7;   pub con FD_NE:  int64 := 8;   pub con FD_LT:  int64 := 9;
+pub con FD_LE:  int64 := 10;  pub con FD_GT:  int64 := 11;  pub con FD_GE:  int64 := 12;
+pub con FD_ADD: int64 := 13;  pub con FD_SUB: int64 := 14;  pub con FD_MUL: int64 := 15;
+pub con FD_NEG: int64 := 16;
+
+con FP_MIN: int64 := 0 - 9223372036854775807 - 1;
+con FP_MAX: int64 := 9223372036854775807;
+
+var fpWert: int64 := 0;       // Eingabewerte der aktuellen Belegung
+var fpResult: int64 := 0;
+var fpUeber: int64 := 0;      // int64-Ueberlauf der Modellrechnung
+
+pub fn FpWertZelle(i: int64, v: int64) { poke64(fpWert + i * 8, v); }
+
+fn _fpMathe(k: int64): int64 {
+  var op: int64 := peek64(k);
+  if (op == FD_LIT) { return peek64(k + 24); }
+  if (op == FD_IN) { return peek64(fpWert + peek64(k + 24) * 8); }
+  if (op == FD_RES) { return fpResult; }
+  var a: int64 := _fpMathe(peek64(k + 8));
+  if (op == FD_NOT) { if (a == 0) { return 1; } return 0; }
+  if (op == FD_NEG) { if (a == FP_MIN) { fpUeber := 1; } return 0 - a; }
+  if (op == FD_AND) { if (a == 0) { return 0; } return _fpMathe(peek64(k + 16)); }
+  if (op == FD_OR) { if (a != 0) { return 1; } return _fpMathe(peek64(k + 16)); }
+  var b: int64 := _fpMathe(peek64(k + 16));
+  var w: bool := false;
+  if (op == FD_ADD) { return _fpAdd(a, b); }
+  if (op == FD_SUB) {
+    var d: int64 := a - b;
+    if ((a < 0) != (b < 0) && (d < 0) != (a < 0)) { fpUeber := 1; }
+    return d;
+  }
+  if (op == FD_MUL) { return _fpMul(a, b); }
+  if (op == FD_EQ) { w := a == b; } else if (op == FD_NE) { w := a != b; }
+  else if (op == FD_LT) { w := a < b; } else if (op == FD_LE) { w := a <= b; }
+  else if (op == FD_GT) { w := a > b; } else { w := a >= b; }
+  if (w) { return 1; }
+  return 0;
+}
+
+fn _fpAdd(a: int64, b: int64): int64 {
+  var s: int64 := a + b;
+  if ((a < 0) == (b < 0) && (s < 0) != (a < 0)) { fpUeber := 1; }
+  return s;
+}
+
+fn _fpMul(a: int64, b: int64): int64 {
+  var p: int64 := a * b;
+  if ((a == 0 - 1 && b == FP_MIN) || (b == 0 - 1 && a == FP_MIN)) { fpUeber := 1; }
+  else if (a != 0 && a != 0 - 1 && p / a != b) { fpUeber := 1; }
+  return p;
+}
+
+// Wahrheitswert ueber den ganzen Zahlen; -1 = der Pruefer ist uebergelaufen.
+pub fn FpWahr(k: int64): int64 {
+  fpUeber := 0;
+  var w: int64 := _fpMathe(k);
+  if (fpUeber != 0) { return 0 - 1; }
+  if (w != 0) { return 1; }
+  return 0;
+}
+
+// ── Typen: Breite (8..64), +100 = vorzeichenbehaftet, 1 = bool ────────────
+pub fn FpTyp(t: pchar): int64 {
+  if (StrEquals(t, "bool"c)) { return 1; }
+  if (StrEquals(t, "u8"c) || StrEquals(t, "uint8"c)) { return 8; }
+  if (StrEquals(t, "u16"c) || StrEquals(t, "uint16"c)) { return 16; }
+  if (StrEquals(t, "u32"c) || StrEquals(t, "uint32"c)) { return 32; }
+  if (StrEquals(t, "u64"c) || StrEquals(t, "uint64"c)) { return 64; }
+  if (StrEquals(t, "i8"c) || StrEquals(t, "int8"c)) { return 108; }
+  if (StrEquals(t, "i16"c) || StrEquals(t, "int16"c)) { return 116; }
+  if (StrEquals(t, "i32"c) || StrEquals(t, "int32"c)) { return 132; }
+  if (StrEquals(t, "i64"c) || StrEquals(t, "int64"c)) { return 164; }
+  return 0;
+}
+
+fn _fpUnsig(t: int64): int64 { if (t >= 8 && t <= 64) { return 1; } return 0; }
+
+fn _fpKuerzen(v: int64, t: int64): int64 {
+  var w: int64 := t;
+  if (w > 100) { w := w - 100; }
+  if (w != 8 && w != 16 && w != 32) { return v; }
+  var m: int64 := (1 << w) - 1;
+  var r: int64 := v & m;
+  if (t > 100 && (r & (1 << (w - 1))) != 0) { r := r - (1 << w); }
+  return r;
+}
+
+// ── Zwischensprache des Rumpfs ────────────────────────────────────────────
+// Ausdruck {op, a, b, extra} 32 B; Anweisung {op, x, y, z, next} 40 B.
+con IE_CONST: int64 := 1;  con IE_VAR: int64 := 2;  con IE_NEG: int64 := 3;
+con IE_NOT: int64 := 4;    con IE_ADD: int64 := 5;  con IE_SUB: int64 := 6;
+con IE_MUL: int64 := 7;    con IE_DIV: int64 := 8;  con IE_MOD: int64 := 9;
+con IE_CMP: int64 := 10;   con IE_AND: int64 := 11; con IE_OR: int64 := 12;
+con IE_CAST: int64 := 13;  con IE_BOOL: int64 := 14;
+con IS_SPEICHERN: int64 := 1;  con IS_IF: int64 := 2;  con IS_RETURN: int64 := 3;
+
+con FP_MAXSLOT: int64 := 64;
+
+var fpSlotName: int64 := 0;
+var fpSlotTyp:  int64 := 0;
+var fpSlotN:    int64 := 0;     // alle Plaetze
+var fpSicht:    int64 := 0;     // sichtbare Plaetze beim Uebersetzen
+var fpSichtTab: int64 := 0;
+var fpEinN:     int64 := 0;     // Eingaben (Parameter und globale)
+var fpGlobal:   int64 := 0;     // je Eingabe: 1 = Modulvariable
+var fpRueck:    int64 := 0;
+var fpRumpf:    int64 := 0;
+pub var fpWarum: pchar := 0 as pchar;   // warum nicht pruefbar
+var fpKonst: int64 := 0;
+var fpKonstN: int64 := 0;
+
+fn _fpGeht(): bool { return StrLen(fpWarum) == 0; }
+
+fn _fpNein(n: int64, was: pchar) {
+  if (!_fpGeht()) { return; }
+  var z: pchar := ""c;
+  if (n >= 0) { z := StrConcat(" in Zeile "c, IntToStr(VpZeileVon(n))); }
+  fpWarum := StrConcat(StrConcat("nicht unterstuetzt: "c, was), z);
+}
+
+fn _fpE(op: int64, a: int64, b: int64, x: int64): int64 {
+  var k: int64 := alloc(32);
+  poke64(k, op); poke64(k + 8, a); poke64(k + 16, b); poke64(k + 24, x);
+  return k;
+}
+
+fn _fpS(op: int64, x: int64, y: int64, z: int64): int64 {
+  var k: int64 := alloc(40);
+  poke64(k, op); poke64(k + 8, x); poke64(k + 16, y); poke64(k + 24, z); poke64(k + 32, 0);
+  return k;
+}
+
+pub fn FpModellStart(rueckTyp: pchar) {
+  fpWarum := ""c;
+  fpSlotName := alloc(FP_MAXSLOT * 8); fpSlotTyp := alloc(FP_MAXSLOT * 8);
+  fpSichtTab := alloc(FP_MAXSLOT * 8); fpGlobal := alloc(FP_MAXSLOT * 8);
+  fpWert := alloc(FP_MAXSLOT * 8);
+  fpKonst := alloc(256 * 8); fpKonstN := 0;
+  fpSlotN := 0; fpSicht := 0; fpEinN := 0;
+  fpRueck := FpTyp(rueckTyp);
+}
+
+fn _fpPlatz(name: pchar, typ: int64): int64 {
+  if (fpSlotN >= FP_MAXSLOT) { _fpNein(0 - 1, "mehr als 64 Variablen"c); return 0; }
+  var i: int64 := fpSlotN;
+  poke64(fpSlotName + i * 8, name as int64);
+  poke64(fpSlotTyp + i * 8, typ);
+  poke64(fpSichtTab + fpSicht * 8, i);
+  fpSicht := fpSicht + 1;
+  fpSlotN := fpSlotN + 1;
+  return i;
+}
+
+// Eingabe in der Reihenfolge der Modellzeilen (Index = FD_IN-Index).
+pub fn FpEingabe(name: pchar, typ: pchar, istGlobal: int64) {
+  poke64(fpGlobal + fpEinN * 8, istGlobal);
+  _fpPlatz(name, FpTyp(typ));
+  fpEinN := fpEinN + 1;
+}
+
+fn _fpFinde(name: pchar): int64 {
+  var i: int64 := fpSicht - 1;
+  while (i >= 0) {
+    var s: int64 := peek64(fpSichtTab + i * 8);
+    if (StrEquals(peek64(fpSlotName + s * 8) as pchar, name)) { return s; }
+    i := i - 1;
+  }
+  return 0 - 1;
+}
+
+fn _fpKonstMerk(v: int64) {
+  if (fpKonstN < 256) { poke64(fpKonst + fpKonstN * 8, v); fpKonstN := fpKonstN + 1; }
+}
+
+// Rueckgabe: {knoten} + fpUnsigE = Antwort von cg_isUnsignedExpr.
+var fpUnsigE: int64 := 0;
+
+fn _fpAus(n: int64, tiefe: int64): int64 {
+  var leer: int64 := _fpE(IE_CONST, 0, 0, 0);
+  fpUnsigE := 0;
+  if (!VpGueltigK(n) || tiefe > 200) { _fpNein(0 - 1, "Ausdruck fehlt oder zu tief"c); return leer; }
+  var k: int64 := VpArt(n);
+  if (k == NK_LIT_INT) { _fpKonstMerk(VpWertVon(n)); return _fpE(IE_CONST, 0, 0, VpWertVon(n)); }
+  if (k == NK_LIT_BOOL) { return _fpE(IE_BOOL, 0, 0, VpWertVon(n)); }
+  if (k == NK_IDENT) {
+    var s: int64 := _fpFinde(VpNameVon(n));
+    if (s < 0) { _fpNein(n, StrConcat("Name ohne Modellzeile (input/global) oder lokale Variable: "c, VpNameVon(n))); return leer; }
+    fpUnsigE := _fpUnsig(peek64(fpSlotTyp + s * 8));
+    return _fpE(IE_VAR, 0, 0, s);
+  }
+  if (k == NK_UNOP) {
+    var o: int64 := VpWertVon(n);
+    var a: int64 := _fpAus(VpKind_(n, 0), tiefe + 1);
+    fpUnsigE := 0;
+    if (o == TK_MINUS) { return _fpE(IE_NEG, a, 0, 0); }
+    if (o == TK_NOT) { return _fpE(IE_NOT, a, 0, 0); }
+    _fpNein(n, "unaerer Operator"c);
+    return leer;
+  }
+  if (k == NK_CAST) {
+    var tn: int64 := VpKind_(n, 1);
+    var t: int64 := 0;
+    if (VpGueltigK(tn)) { t := FpTyp(VpNameVon(tn)); }
+    var c: int64 := _fpAus(VpKind_(n, 0), tiefe + 1);
+    if (t == 0 || VpWertVon(n) != 0) { _fpNein(n, "Cast auf diesen Typ"c); }
+    fpUnsigE := _fpUnsig(t);
+    return _fpE(IE_CAST, c, 0, t);
+  }
+  if (k == NK_BINOP) {
+    var op: int64 := VpWertVon(n);
+    var x: int64 := _fpAus(VpKind_(n, 0), tiefe + 1);
+    var ux: int64 := fpUnsigE;
+    var y: int64 := _fpAus(VpKind_(n, 1), tiefe + 1);
+    var uy: int64 := fpUnsigE;
+    fpUnsigE := 0;
+    if (op == TK_PLUS) { return _fpE(IE_ADD, x, y, 0); }
+    if (op == TK_MINUS) { return _fpE(IE_SUB, x, y, 0); }
+    if (op == TK_STAR) { return _fpE(IE_MUL, x, y, 0); }
+    if (op == TK_SLASH) { return _fpE(IE_DIV, x, y, ux); }
+    if (op == TK_PERCENT) { return _fpE(IE_MOD, x, y, ux); }
+    if (op == TK_AND) { return _fpE(IE_AND, x, y, 0); }
+    if (op == TK_OR) { return _fpE(IE_OR, x, y, 0); }
+    if (op == TK_EQ2 || op == TK_NEQ || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE) {
+      return _fpE(IE_CMP, x, y, op * 2 + (ux | uy));
+    }
+    _fpNein(n, "binaerer Operator"c);
+    return leer;
+  }
+  if (k == NK_CALL) { _fpNein(n, "Aufruf"c); return leer; }
+  _fpNein(n, "Ausdrucksart (Zeiger, Feld, Index, Float oder Zeichenkette)"c);
+  return leer;
+}
+
+// Anweisungskette ab n; Rueckgabe: erste Anweisung (0 = leer).
+fn _fpKette(n: int64, tiefe: int64): int64 {
+  var kopf: int64 := 0;
+  var ende: int64 := 0;
+  var cur: int64 := n;
+  var z: int64 := 0;
+  while (VpGueltigK(cur) && z < 4096 && tiefe <= 64 && _fpGeht()) {
+    var s: int64 := _fpAnweisung(cur, tiefe);
+    if (s != 0) {
+      if (kopf == 0) { kopf := s; } else { poke64(ende + 32, s); }
+      ende := s;
+      while (peek64(ende + 32) != 0) { ende := peek64(ende + 32); }
+    }
+    cur := VpNach(cur);
+    z := z + 1;
+  }
+  if (z >= 4096 || tiefe > 64) { _fpNein(0 - 1, "Rumpf zu gross"c); }
+  return kopf;
+}
+
+fn _fpBlock(n: int64, tiefe: int64): int64 {
+  if (!VpGueltigK(n)) { return 0; }
+  var sicht: int64 := fpSicht;
+  var r: int64 := 0;
+  if (VpArt(n) == NK_BLOCK) { r := _fpKette(VpKind_(n, 0), tiefe + 1); }
+  else { r := _fpAnweisung(n, tiefe + 1); }
+  fpSicht := sicht;
+  return r;
+}
+
+fn _fpAnweisung(n: int64, tiefe: int64): int64 {
+  var k: int64 := VpArt(n);
+  if (k == NK_BLOCK) { return _fpBlock(n, tiefe); }
+  if (k == NK_PERFORMANCE) { return 0; }
+  if (k == NK_IF) {
+    var c: int64 := _fpAus(VpKind_(n, 0), 0);
+    var t: int64 := _fpBlock(VpKind_(n, 1), tiefe);
+    var e: int64 := _fpBlock(VpKind_(n, 2), tiefe);
+    return _fpS(IS_IF, c, t, e);
+  }
+  if (k == NK_RETURN) {
+    if (!VpGueltigK(VpKind_(n, 0))) { _fpNein(n, "return ohne Wert"c); return 0; }
+    return _fpS(IS_RETURN, _fpAus(VpKind_(n, 0), 0), 0, 0);
+  }
+  if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+    var tn: int64 := VpKind_(n, 0);
+    var t2: int64 := 0;
+    if (VpGueltigK(tn)) { t2 := FpTyp(VpNameVon(tn)); }
+    if (t2 == 0 || !VpGueltigK(VpKind_(n, 1)) || (k == NK_VAR_DECL && VpWertVon(n) != 0)) {
+      _fpNein(n, "Variable ohne ganzzahligen Typ, ohne Startwert oder mit Merkmal"c); return 0;
+    }
+    var init: int64 := _fpAus(VpKind_(n, 1), 0);
+    return _fpS(IS_SPEICHERN, init, _fpPlatz(VpNameVon(n), t2), 0);
+  }
+  if (k == NK_ASSIGN) {
+    var ziel: int64 := VpKind_(n, 0);
+    if (!VpGueltigK(ziel) || VpArt(ziel) != NK_IDENT) { _fpNein(n, "Zuweisung an Zeiger, Feld oder Element"c); return 0; }
+    var s: int64 := _fpFinde(VpNameVon(ziel));
+    if (s < 0) { _fpNein(n, StrConcat("Zuweisung an Name ohne global-Zeile: "c, VpNameVon(ziel))); return 0; }
+    return _fpS(IS_SPEICHERN, _fpAus(VpKind_(n, 1), 0), s, 0);
+  }
+  _fpNein(n, "Anweisung (nur var, :=, if, return)"c);
+  return 0;
+}
+
+// Rumpf der gebundenen Funktion uebersetzen.
+pub fn FpRumpfLesen() {
+  if (fpRueck == 0) { _fpNein(0 - 1, "Rueckgabetyp"c); return; }
+  if (VpHatDirektive() != 0) { _fpNein(0 - 1, "Unit mit @-Direktive (@overflow_check u. a. aendert die Semantik)"c); return; }
+  var b: int64 := VpRumpf();
+  if (!VpGueltigK(b)) { _fpNein(0 - 1, "Funktion ohne Rumpf"c); return; }
+  fpRumpf := _fpBlock(b, 0);
+}
+
+// ── Maschinenauswerter ────────────────────────────────────────────────────
+var fpEnv: int64 := 0;
+var fpUndef: int64 := 0;     // Division durch 0 oder MIN / -1: das Programm bricht ab
+var fpNotiz: pchar := 0 as pchar;   // erste Kuerzung (nur beim Zeugenlauf)
+var fpSpur: int64 := 0;
+
+fn _fpU(a: int64, b: int64): bool { return (a ^ FP_MIN) < (b ^ FP_MIN); }
+
+fn _fpWertM(k: int64): int64 {
+  var op: int64 := peek64(k);
+  if (op == IE_CONST || op == IE_BOOL) { return peek64(k + 24); }
+  if (op == IE_VAR) { return peek64(fpEnv + peek64(k + 24) * 8); }
+  var a: int64 := _fpWertM(peek64(k + 8));
+  if (op == IE_NEG) { return 0 - a; }
+  if (op == IE_NOT) { if (a == 0) { return 1; } return 0; }
+  if (op == IE_CAST) { return _fpKuerzen(a, peek64(k + 24)); }
+  if (op == IE_AND) { if (a == 0) { return 0; } if (_fpWertM(peek64(k + 16)) != 0) { return 1; } return 0; }
+  if (op == IE_OR) { if (a != 0) { return 1; } if (_fpWertM(peek64(k + 16)) != 0) { return 1; } return 0; }
+  var b: int64 := _fpWertM(peek64(k + 16));
+  if (op == IE_ADD) { return a + b; }
+  if (op == IE_SUB) { return a - b; }
+  if (op == IE_MUL) { return a * b; }
+  if (op == IE_DIV || op == IE_MOD) {
+    var u: int64 := peek64(k + 24);
+    if (b == 0 || (u == 0 && b == 0 - 1 && a == FP_MIN)) { fpUndef := 1; return 0; }
+    if (u != 0) {
+      var ua: u64 := a as u64;
+      var ub: u64 := b as u64;
+      if (op == IE_DIV) { return (ua / ub) as int64; }
+      return (ua % ub) as int64;
+    }
+    if (op == IE_DIV) { return a / b; }
+    return a % b;
+  }
+  var o: int64 := peek64(k + 24) / 2;
+  var uns: int64 := peek64(k + 24) & 1;
+  var w: bool := false;
+  if (o == TK_EQ2) { w := a == b; }
+  else if (o == TK_NEQ) { w := a != b; }
+  else {
+    var kl: bool := a < b;
+    var gr: bool := b < a;
+    if (uns != 0) { kl := _fpU(a, b); gr := _fpU(b, a); }
+    if (o == TK_LT) { w := kl; } else if (o == TK_LE) { w := !gr; }
+    else if (o == TK_GT) { w := gr; } else { w := !kl; }
+  }
+  if (w) { return 1; }
+  return 0;
+}
+
+// Ressourcen: {platz, kapazitaet, entnahme, ausgabe, annahmebedingung, shared, grund} = 56 B
+var fpRes: int64 := 0;
+var fpResN: int64 := 0;
+pub con FP_MAXRES: int64 := 8;
+
+pub fn FpRessource(global: int64, kap: int64, take: int64, put: int64, acc: int64, shared: int64) {
+  if (fpResN >= FP_MAXRES) { return; }
+  var e: int64 := fpRes + fpResN * 48;
+  poke64(e, global); poke64(e + 8, kap); poke64(e + 16, take); poke64(e + 24, put);
+  poke64(e + 32, acc); poke64(e + 40, shared);
+  fpResN := fpResN + 1;
+}
+
+var fpEns: int64 := 0;
+var fpEnsN: int64 := 0;
+var fpAnn: int64 := 0;
+var fpAnnN: int64 := 0;
+
+pub fn FpZieleStart() {
+  fpRes := alloc(FP_MAXRES * 48); fpResN := 0;
+  fpEns := alloc(64 * 8); fpEnsN := 0;
+  fpAnn := alloc(64 * 8); fpAnnN := 0;
+}
+pub fn FpEnsures(e: int64) { poke64(fpEns + fpEnsN * 8, e); fpEnsN := fpEnsN + 1; }
+pub fn FpAnnahme(e: int64) { poke64(fpAnn + fpAnnN * 8, e); fpAnnN := fpAnnN + 1; }
+
+// Ziele: erst die ensures, dann die Ressourcen.
+fn _fpZiele(): int64 { return fpEnsN + fpResN; }
+
+var fpStat: int64 := 0;       // je Ziel: PF_*
+var fpText: int64 := 0;       // je Ziel: Zeuge bzw. Grund
+var fpArt:  int64 := 0;       // je Ziel: Nachweisart
+var fpVerletzt: int64 := 0;   // im Lauf: je Ziel Zeiger auf den Grund (0 = nein)
+
+pub fn FpStatus(z: int64): int64 { return peek64(fpStat + z * 8); }
+pub fn FpGrund(z: int64): pchar { return peek64(fpText + z * 8) as pchar; }
+pub fn FpNachweis(z: int64): int64 { return peek64(fpArt + z * 8); }
+
+fn _fpVerletzt(z: int64, was: pchar) {
+  if (peek64(fpVerletzt + z * 8) == 0) { poke64(fpVerletzt + z * 8, was as int64); }
+}
+
+// Math-Wert des Modellausdrucks in der aktuellen Belegung.
+fn _fpM(k: int64): int64 { fpUeber := 0; return _fpMathe(k); }
+
+// Jeder Schreibzugriff auf einen Ressourcenstand: 0 <= U' <= C (Zwischenbelegung).
+fn _fpSchreibPruefen(platz: int64, v: int64) {
+  var r: int64 := 0;
+  while (r < fpResN) {
+    var e: int64 := fpRes + r * 48;
+    if (peek64(e) == platz) {
+      var c: int64 := _fpM(peek64(e + 8));
+      // v ist das gekuerzte Maschinenwort; u64 mit gesetztem Bit 63 ist riesig.
+      if (v < 0 || v > c) {
+        _fpVerletzt(fpEnsN + r, StrConcat(StrConcat("Zwischenbelegung "c, IntToStr(v)), StrConcat(" ausserhalb 0.."c, IntToStr(c))));
+      }
+    }
+    r := r + 1;
+  }
+}
+
+var fpFertig: int64 := 0;
+
+fn _fpLaufe(s: int64) {
+  var cur: int64 := s;
+  while (cur != 0 && fpFertig == 0 && fpUndef == 0) {
+    var op: int64 := peek64(cur);
+    if (op == IS_IF) {
+      var c: int64 := _fpWertM(peek64(cur + 8));
+      if (fpUndef != 0) { return; }
+      if (c != 0) { _fpLaufe(peek64(cur + 16)); } else { _fpLaufe(peek64(cur + 24)); }
+    } else if (op == IS_RETURN) {
+      var w: int64 := _fpWertM(peek64(cur + 8));
+      fpResult := _fpMerkKuerzung(w, fpRueck, "Rueckgabewert"c);
+      fpFertig := 1;
+    } else {
+      var p: int64 := peek64(cur + 16);
+      var v: int64 := _fpWertM(peek64(cur + 8));
+      if (fpUndef != 0) { return; }
+      v := _fpMerkKuerzung(v, peek64(fpSlotTyp + p * 8), peek64(fpSlotName + p * 8) as pchar);
+      poke64(fpEnv + p * 8, v);
+      if (p < fpEinN && peek64(fpGlobal + p * 8) != 0) { _fpSchreibPruefen(p, v); }
+    }
+    cur := peek64(cur + 32);
+  }
+}
+
+fn _fpMerkKuerzung(v: int64, typ: int64, name: pchar): int64 {
+  var r: int64 := _fpKuerzen(v, typ);
+  if (fpSpur != 0 && StrLen(fpNotiz) == 0) {
+    if (r != v) {
+      fpNotiz := StrConcat(StrConcat("; Zwischenwert "c, name), StrConcat(StrConcat(" = "c, IntToStr(r)), StrConcat(" (ungekuerzt "c, StrConcat(IntToStr(v), ")"c))));
+    } else if (typ == 64 && v < 0) {
+      var u: u64 := v as u64;
+      fpNotiz := StrConcat(StrConcat("; Zwischenwert "c, name), " = u64-Umlauf, Bitmuster von "c);
+      fpNotiz := StrConcat(fpNotiz, IntToStr(v));
+    }
+  }
+  return r;
+}
+
+// Eine Belegung: ausfuehren und alle Ziele pruefen. fpWert ist gesetzt.
+// Rueckgabe: 0 ausserhalb der Domaene, 1 geprueft, -1 Pruefer uebergelaufen.
+fn _fpBelegung(): int64 {
+  var a: int64 := 0;
+  while (a < fpAnnN) {
+    var w: int64 := FpWahr(peek64(fpAnn + a * 8));
+    if (w == 0 - 1) { return 0 - 1; }
+    if (w == 0) { return 0; }
+    a := a + 1;
+  }
+  var i: int64 := 0;
+  while (i < fpEinN) { poke64(fpEnv + i * 8, peek64(fpWert + i * 8)); i := i + 1; }
+  memset(fpVerletzt, 0, (_fpZiele() + 1) * 8);
+  fpFertig := 0; fpUndef := 0; fpResult := 0;
+  // Eingangsbelegung der Ressource gueltig (Vertragsannahme, Konzept 4.1).
+  var gilt: int64 := alloc(FP_MAXRES * 8);
+  var r: int64 := 0;
+  while (r < fpResN) {
+    var u: int64 := peek64(fpWert + peek64(fpRes + r * 48) * 8);
+    var c: int64 := _fpM(peek64(fpRes + r * 48 + 8));
+    var g: int64 := 0;
+    if (u >= 0 && u <= c) { g := 1; }
+    poke64(gilt + r * 8, g);
+    r := r + 1;
+  }
+  _fpLaufe(fpRumpf);
+  var z: int64 := 0;
+  if (fpUndef != 0 || fpFertig == 0) {
+    var was: pchar := "Ende ohne return"c;
+    if (fpUndef != 0) { was := "Division ohne definiertes Ergebnis (Abbruch)"c; }
+    while (z < _fpZiele()) { _fpVerletzt(z, was); z := z + 1; }
+  } else {
+    var ueber: int64 := 0;
+    while (z < fpEnsN) {
+      var w2: int64 := FpWahr(peek64(fpEns + z * 8));
+      if (w2 == 0 - 1) { ueber := 1; }
+      if (w2 == 0) { _fpVerletzt(z, StrConcat("Nachbedingung verletzt, result = "c, IntToStr(fpResult))); }
+      z := z + 1;
+    }
+    r := 0;
+    while (r < fpResN) {
+      var e: int64 := fpRes + r * 48;
+      var platz: int64 := peek64(e);
+      var U: int64 := peek64(fpWert + platz * 8);
+      var C: int64 := _fpM(peek64(e + 8));
+      var D: int64 := _fpM(peek64(e + 16)); var ud: int64 := fpUeber;
+      var P: int64 := _fpM(peek64(e + 24)); ud := ud | fpUeber;
+      var acc: int64 := FpWahr(peek64(e + 32));
+      if (ud != 0 || acc < 0) { ueber := 1; }
+      var passt: int64 := 0;
+      if (D >= 0 && D <= U && P >= 0 && P <= C - (U - D)) { passt := 1; }
+      if (acc != passt) {
+        var t: pchar := "angenommen, obwohl Entnahme oder Ausgabe nicht passen"c;
+        if (acc == 0) { t := "abgelehnt, obwohl Entnahme und Ausgabe passen"c; }
+        _fpVerletzt(fpEnsN + r, t);
+      }
+      var soll: int64 := U;
+      if (acc == 1) { soll := U - D + P; }
+      var ist: int64 := peek64(fpEnv + platz * 8);
+      if (ist != soll) {
+        var t2: pchar := "Ablehnung mit Teilaenderung: Stand "c;
+        if (acc == 1) { t2 := "falscher Endstand: "c; }
+        _fpVerletzt(fpEnsN + r, StrConcat(StrConcat(t2, IntToStr(ist)), StrConcat(", erwartet "c, IntToStr(soll))));
+      }
+      // Bei Ablehnung bleibt jeder andere beschriebene Zustand unveraendert.
+      if (acc == 0) {
+        var g2: int64 := 0;
+        while (g2 < fpEinN) {
+          if (peek64(fpGlobal + g2 * 8) != 0 && peek64(fpEnv + g2 * 8) != peek64(fpWert + g2 * 8)) {
+            _fpVerletzt(fpEnsN + r, StrConcat("Ablehnung aendert "c, peek64(fpSlotName + g2 * 8) as pchar));
+          }
+          g2 := g2 + 1;
+        }
+      }
+      // Ungueltige Eingangsbelegung liegt ausserhalb der Domaene dieser Ressource.
+      if (peek64(gilt + r * 8) == 0) { poke64(fpVerletzt + (fpEnsN + r) * 8, 0); }
+      r := r + 1;
+    }
+    if (ueber != 0) { return 0 - 1; }
+  }
+  return 1;
+}
+
+fn _fpZeuge(): pchar {
+  var s: pchar := "Zeuge"c;
+  var i: int64 := 0;
+  while (i < fpEinN) {
+    s := StrConcat(s, StrConcat(" "c, peek64(fpSlotName + i * 8) as pchar));
+    s := StrConcat(s, StrConcat("="c, IntToStr(peek64(fpWert + i * 8))));
+    i := i + 1;
+  }
+  return s;
+}
+
+// ── Formeln: lineare Terme ueber den Eingaben ─────────────────────────────
+// Term: [konstante, c0, c1, ...] (FL_VARS Koeffizienten)
+con FL_VARS: int64 := 40;
+con FL_U64:  int64 := 39;      // symbolisches u64-Maximum
+con FL_B:    int64 := 328;     // Bytes je Term
+con FF_WAHR: int64 := 1;  con FF_FALSCH: int64 := 2;  con FF_LE0: int64 := 3;
+con FF_AND: int64 := 4;   con FF_OR: int64 := 5;      con FF_NOT: int64 := 6;
+
+var flVarN:   int64 := 0;
+var flGibAuf: int64 := 0;    // Grund, warum nichts bewiesen wird (0 = keiner)
+var flSchritt: int64 := 0;
+var flBudget:  int64 := 0;
+
+fn _flAuf(was: pchar) { if (flGibAuf == 0) { flGibAuf := was as int64; } }
+
+fn _flNeu(): int64 { var t: int64 := alloc(FL_B); memset(t, 0, FL_B); return t; }
+fn _flKonst(v: int64): int64 { var t: int64 := _flNeu(); poke64(t, v); return t; }
+fn _flVar(i: int64): int64 { var t: int64 := _flNeu(); poke64(t + 8 + i * 8, 1); return t; }
+
+// a*fa + b*fb, mit Ueberlaufwaechter.
+fn _flKomb(a: int64, fa: int64, b: int64, fb: int64): int64 {
+  var t: int64 := _flNeu();
+  var i: int64 := 0;
+  while (i <= FL_VARS) {
+    fpUeber := 0;
+    var v: int64 := _fpAdd(_fpMul(peek64(a + i * 8), fa), _fpMul(peek64(b + i * 8), fb));
+    if (fpUeber != 0 || v == FP_MIN) { _flAuf("Zahlen ueber int64 im Beweiser"c); }
+    poke64(t + i * 8, v);
+    i := i + 1;
+  }
+  return t;
+}
+fn _flPlus(a: int64, b: int64): int64 { return _flKomb(a, 1, b, 1); }
+fn _flMinus(a: int64, b: int64): int64 { return _flKomb(a, 1, b, 0 - 1); }
+
+fn _flIstKonst(a: int64): bool {
+  var i: int64 := 1;
+  while (i <= FL_VARS) { if (peek64(a + i * 8) != 0) { return false; } i := i + 1; }
+  return true;
+}
+
+fn _ff(op: int64, a: int64, b: int64): int64 {
+  var k: int64 := alloc(24);
+  poke64(k, op); poke64(k + 8, a); poke64(k + 16, b);
+  return k;
+}
+fn _ffLe(a: int64, b: int64): int64 { return _ff(FF_LE0, _flMinus(a, b), 0); }
+fn _ffLt(a: int64, b: int64): int64 { return _ff(FF_LE0, _flPlus(_flMinus(a, b), _flKonst(1)), 0); }
+fn _ffEq(a: int64, b: int64): int64 { return _ff(FF_AND, _ffLe(a, b), _ffLe(b, a)); }
+fn _ffNicht(a: int64): int64 { return _ff(FF_NOT, a, 0); }
+fn _ffUnd(a: int64, b: int64): int64 { return _ff(FF_AND, a, b); }
+fn _ffOder(a: int64, b: int64): int64 { return _ff(FF_OR, a, b); }
+fn _ffImpl(a: int64, b: int64): int64 { return _ffOder(_ffNicht(a), b); }
+fn _ffGenau(a: int64, b: int64): int64 { return _ffUnd(_ffImpl(a, b), _ffImpl(b, a)); }
+
+// Kette {formel, naechste}
+fn _liste(f: int64, rest: int64): int64 {
+  var k: int64 := alloc(16);
+  poke64(k, f); poke64(k + 8, rest);
+  return k;
+}
+
+// Fourier-Motzkin: true, wenn die Ungleichungen (Liste) KEINE Loesung haben.
+con FM_MAX: int64 := 600;
+
+fn _fmGgt(a: int64, b: int64): int64 {
+  var x: int64 := a; var y: int64 := b;
+  if (x < 0) { x := 0 - x; }
+  if (y < 0) { y := 0 - y; }
+  while (y != 0) { var r: int64 := x % y; x := y; y := r; }
+  return x;
+}
+
+// Ganzzahlig straffen: sum(c*x) + k <= 0 mit ggT g -> sum(c/g*x) + ceil(k/g) <= 0.
+fn _fmStraff(t: int64) {
+  var g: int64 := 0;
+  var i: int64 := 1;
+  while (i <= FL_VARS) { g := _fmGgt(g, peek64(t + i * 8)); i := i + 1; }
+  if (g <= 1) { return; }
+  i := 1;
+  while (i <= FL_VARS) { poke64(t + i * 8, peek64(t + i * 8) / g); i := i + 1; }
+  var k: int64 := peek64(t);
+  var q: int64 := k / g;
+  if (k > 0 && q * g != k) { q := q + 1; }
+  poke64(t, q);
+}
+
+fn _fmUnloesbar(atome: int64): bool {
+  var tab: int64 := alloc(FM_MAX * 8);
+  var n: int64 := 0;
+  var a: int64 := atome;
+  while (a != 0) {
+    if (n >= FM_MAX) { _flAuf("zu viele Ungleichungen"c); return false; }
+    var c: int64 := _flKomb(peek64(a), 1, peek64(a), 0);
+    _fmStraff(c);
+    poke64(tab + n * 8, c); n := n + 1;
+    a := peek64(a + 8);
+  }
+  var v: int64 := 0;
+  while (v < FL_VARS) {
+    var i: int64 := 0;
+    while (i < n) {
+      if (_flIstKonst(peek64(tab + i * 8)) && peek64(peek64(tab + i * 8)) > 0) { return true; }
+      i := i + 1;
+    }
+    var nt: int64 := alloc(FM_MAX * 8);
+    var m: int64 := 0;
+    i := 0;
+    while (i < n) {
+      if (peek64(peek64(tab + i * 8) + 8 + v * 8) == 0) { poke64(nt + m * 8, peek64(tab + i * 8)); m := m + 1; }
+      i := i + 1;
+    }
+    i := 0;
+    while (i < n) {
+      var p: int64 := peek64(tab + i * 8);
+      var cp: int64 := peek64(p + 8 + v * 8);
+      var j: int64 := 0;
+      while (cp > 0 && j < n) {
+        var q: int64 := peek64(tab + j * 8);
+        var cq: int64 := peek64(q + 8 + v * 8);
+        if (cq < 0) {
+          flSchritt := flSchritt + 1;
+          if (m >= FM_MAX || flSchritt > flBudget) { _flAuf("Budget erschoepft"c); return false; }
+          var c2: int64 := _flKomb(p, 0 - cq, q, cp);
+          if (flGibAuf != 0) { return false; }
+          _fmStraff(c2);
+          poke64(nt + m * 8, c2); m := m + 1;
+        }
+        j := j + 1;
+      }
+      i := i + 1;
+    }
+    tab := nt; n := m;
+    v := v + 1;
+  }
+  var r: int64 := 0;
+  while (r < n) { if (peek64(peek64(tab + r * 8)) > 0) { return true; } r := r + 1; }
+  return false;
+}
+
+// true, wenn die Konjunktion aller offenen Formeln unerfuellbar ist.
+fn _fpUnerfuellbar(offen: int64, atome: int64): bool {
+  if (flGibAuf != 0) { return false; }
+  flSchritt := flSchritt + 1;
+  if (flSchritt > flBudget) { _flAuf("Budget erschoepft"c); return false; }
+  if (offen == 0) { return _fmUnloesbar(atome); }
+  var f: int64 := peek64(offen);
+  var rest: int64 := peek64(offen + 8);
+  var op: int64 := peek64(f);
+  if (op == FF_WAHR) { return _fpUnerfuellbar(rest, atome); }
+  if (op == FF_FALSCH) { return true; }
+  if (op == FF_LE0) { return _fpUnerfuellbar(rest, _liste(peek64(f + 8), atome)); }
+  if (op == FF_AND) { return _fpUnerfuellbar(_liste(peek64(f + 8), _liste(peek64(f + 16), rest)), atome); }
+  if (op == FF_OR) {
+    return _fpUnerfuellbar(_liste(peek64(f + 8), rest), atome) && _fpUnerfuellbar(_liste(peek64(f + 16), rest), atome);
+  }
+  var g: int64 := peek64(f + 8);
+  var go: int64 := peek64(g);
+  if (go == FF_WAHR) { return true; }
+  if (go == FF_FALSCH) { return _fpUnerfuellbar(rest, atome); }
+  if (go == FF_LE0) {
+    // nicht (t <= 0)  ==  1 - t <= 0
+    return _fpUnerfuellbar(rest, _liste(_flMinus(_flKonst(1), peek64(g + 8)), atome));
+  }
+  if (go == FF_NOT) { return _fpUnerfuellbar(_liste(peek64(g + 8), rest), atome); }
+  var na: int64 := _ffNicht(peek64(g + 8));
+  var nb: int64 := _ffNicht(peek64(g + 16));
+  if (go == FF_OR) { return _fpUnerfuellbar(_liste(na, _liste(nb, rest)), atome); }
+  return _fpUnerfuellbar(_liste(na, rest), atome) && _fpUnerfuellbar(_liste(nb, rest), atome);
+}
+
+// ── Symbolische Ausfuehrung ───────────────────────────────────────────────
+// Wert: Term (int) oder Formel (bool); der Slottyp sagt welches, bei
+// Ausdruecken fsBool.
+var fsBool: int64 := 0;
+var fsFakten: int64 := 0;    // Liste: gilt fuer den ganzen Lauf dieses Pfads
+var fsPfade: int64 := 0;
+var fsZiel: int64 := 0;      // Ziel, das gerade bewiesen wird
+
+// Beweise, dass f unter Fakten und Pfadbedingung gilt.
+fn _fsBeweise(f: int64, pc: int64, was: pchar) {
+  if (flGibAuf != 0) { return; }
+  var l: int64 := _liste(_ffNicht(f), 0);
+  var p: int64 := pc;
+  while (p != 0) { l := _liste(peek64(p), l); p := peek64(p + 8); }
+  p := fsFakten;
+  while (p != 0) { l := _liste(peek64(p), l); p := peek64(p + 8); }
+  if (!_fpUnerfuellbar(l, 0)) { _flAuf(StrConcat("nicht bewiesen: "c, was)); }
+}
+
+fn _fsFakt(f: int64) { fsFakten := _liste(f, fsFakten); }
+
+// Der mathematische Wert t liegt im Bereich des Typs: dann ist er das Maschinenwort.
+fn _fsImBereich(t: int64, typ: int64, pc: int64, was: pchar) {
+  var lo: int64 := _flKonst(0);
+  var hi: int64 := 0;
+  if (typ == 8) { hi := _flKonst(255); }
+  else if (typ == 16) { hi := _flKonst(65535); }
+  else if (typ == 32) { hi := _flKonst(4294967295); }
+  else if (typ == 64) { hi := _flVar(FL_U64); }
+  else if (typ == 108) { lo := _flKonst(0 - 128); hi := _flKonst(127); }
+  else if (typ == 116) { lo := _flKonst(0 - 32768); hi := _flKonst(32767); }
+  else if (typ == 132) { lo := _flKonst(0 - 2147483647 - 1); hi := _flKonst(2147483647); }
+  else { lo := _flKonst(0 - FP_MAX); hi := _flKonst(FP_MAX); }
+  _fsBeweise(_ffUnd(_ffLe(lo, t), _ffLe(t, hi)), pc, StrConcat("Wertebereich von "c, was));
+}
+
+fn _fsAus(k: int64, env: int64, pc: int64): int64 {
+  fsBool := 0;
+  if (flGibAuf != 0) { return _flKonst(0); }
+  var op: int64 := peek64(k);
+  if (op == IE_CONST) { return _flKonst(peek64(k + 24)); }
+  if (op == IE_BOOL) {
+    fsBool := 1;
+    if (peek64(k + 24) != 0) { return _ff(FF_WAHR, 0, 0); }
+    return _ff(FF_FALSCH, 0, 0);
+  }
+  if (op == IE_VAR) {
+    var s: int64 := peek64(k + 24);
+    if (peek64(fpSlotTyp + s * 8) == 1) { fsBool := 1; }
+    return peek64(env + s * 8);
+  }
+  var a: int64 := _fsAus(peek64(k + 8), env, pc);
+  var ba: int64 := fsBool;
+  if (op == IE_NOT) { if (ba == 0) { _flAuf("! auf Ganzzahl"c); } fsBool := 1; return _ffNicht(a); }
+  if (op == IE_NEG) { fsBool := 0; return _flKomb(a, 0 - 1, a, 0); }
+  if (op == IE_CAST) {
+    var t: int64 := peek64(k + 24);
+    if (ba != 0 || t == 1) { _flAuf("Cast von oder nach bool"c); return _flKonst(0); }
+    // Kuerzt oder deutet um: nur beweisbar, wenn der Wert schon passt.
+    _fsImBereich(a, t, pc, "as-Cast"c);
+    return a;
+  }
+  if (op == IE_AND || op == IE_OR) {
+    var g: int64 := a;
+    if (op == IE_OR) { g := _ffNicht(a); }
+    var b2: int64 := _fsAus(peek64(k + 16), env, _liste(g, pc));
+    if (ba == 0 || fsBool == 0) { _flAuf("&&/|| auf Ganzzahlen"c); return _ff(FF_FALSCH, 0, 0); }
+    fsBool := 1;
+    if (op == IE_AND) { return _ffUnd(a, b2); }
+    return _ffOder(a, b2);
+  }
+  var b: int64 := _fsAus(peek64(k + 16), env, pc);
+  var bb: int64 := fsBool;
+  fsBool := 0;
+  if (op == IE_CMP) {
+    var o: int64 := peek64(k + 24) / 2;
+    var uns: int64 := peek64(k + 24) & 1;
+    var f: int64 := 0;
+    if (ba != 0 || bb != 0) {
+      if (ba == 0 || bb == 0 || (o != TK_EQ2 && o != TK_NEQ)) { _flAuf("Ordnungsvergleich auf bool"c); return _ff(FF_FALSCH, 0, 0); }
+      f := _ffGenau(a, b);
+      if (o == TK_NEQ) { f := _ffNicht(f); }
+    } else {
+      var t2: int64 := 164;
+      if (uns != 0) { t2 := 64; }
+      _fsImBereich(a, t2, pc, "Vergleich (linke Seite)"c);
+      _fsImBereich(b, t2, pc, "Vergleich (rechte Seite)"c);
+      if (o == TK_EQ2) { f := _ffEq(a, b); }
+      else if (o == TK_NEQ) { f := _ffNicht(_ffEq(a, b)); }
+      else if (o == TK_LT) { f := _ffLt(a, b); }
+      else if (o == TK_LE) { f := _ffLe(a, b); }
+      else if (o == TK_GT) { f := _ffLt(b, a); }
+      else { f := _ffLe(b, a); }
+    }
+    fsBool := 1;
+    return f;
+  }
+  if (ba != 0 || bb != 0) { _flAuf("Arithmetik mit bool"c); return _flKonst(0); }
+  if (op == IE_ADD) { return _flPlus(a, b); }
+  if (op == IE_SUB) { return _flMinus(a, b); }
+  if (op == IE_MUL) {
+    if (_flIstKonst(a)) { return _flKomb(b, peek64(a), b, 0); }
+    if (_flIstKonst(b)) { return _flKomb(a, peek64(b), a, 0); }
+    _flAuf("nichtlineares Produkt"c);
+    return _flKonst(0);
+  }
+  // Division und Rest nur durch positive Konstante, Dividend >= 0.
+  if (!_flIstKonst(b) || peek64(b) <= 0 || flVarN >= FL_U64) { _flAuf("Division durch Nicht-Konstante oder zu viele Divisionen"c); return _flKonst(0); }
+  var d: int64 := peek64(b);
+  var t3: int64 := 164;
+  if (peek64(k + 24) != 0) { t3 := 64; }
+  _fsImBereich(a, t3, pc, "Dividend"c);
+  _fsBeweise(_ffLe(_flKonst(0), a), pc, "Dividend >= 0"c);
+  var q: int64 := _flVar(flVarN);
+  flVarN := flVarN + 1;
+  var kq: int64 := _flKomb(q, d, q, 0);
+  _fsFakt(_ffUnd(_ffLe(kq, a), _ffLe(a, _flPlus(kq, _flKonst(d - 1)))));
+  if (op == IE_DIV) { return q; }
+  return _flMinus(a, kq);
+}
+
+// Modellausdruck als Term bzw. Formel ueber den Eingangsvariablen.
+fn _fsModell(k: int64, result: int64, resBool: int64): int64 {
+  fsBool := 0;
+  var op: int64 := peek64(k);
+  if (op == FD_LIT) { return _flKonst(peek64(k + 24)); }
+  if (op == FD_IN) {
+    var i: int64 := peek64(k + 24);
+    if (peek64(fpSlotTyp + i * 8) == 1) { fsBool := 1; return _ffLe(_flKonst(1), _flVar(i)); }
+    return _flVar(i);
+  }
+  if (op == FD_RES) { fsBool := resBool; return result; }
+  var a: int64 := _fsModell(peek64(k + 8), result, resBool);
+  var ba: int64 := fsBool;
+  if (op == FD_NEG) { return _flKomb(a, 0 - 1, a, 0); }
+  if (op == FD_NOT) { fsBool := 1; return _fsAlsBool(a, ba, _ffNicht); }
+  var b: int64 := _fsModell(peek64(k + 16), result, resBool);
+  var bb: int64 := fsBool;
+  fsBool := 0;
+  if (op == FD_ADD) { return _flPlus(a, b); }
+  if (op == FD_SUB) { return _flMinus(a, b); }
+  if (op == FD_MUL) {
+    if (_flIstKonst(a)) { return _flKomb(b, peek64(a), b, 0); }
+    if (_flIstKonst(b)) { return _flKomb(a, peek64(b), a, 0); }
+    _flAuf("nichtlineares Produkt im Modell"c);
+    return _flKonst(0);
+  }
+  fsBool := 1;
+  if (ba != 0 || bb != 0) {
+    var fa: int64 := a; var fb: int64 := b;
+    if (ba == 0) { fa := _fsBoolAus(a); }
+    if (bb == 0) { fb := _fsBoolAus(b); }
+    if (op == FD_AND) { return _ffUnd(fa, fb); }
+    if (op == FD_OR) { return _ffOder(fa, fb); }
+    if (op == FD_NE) { return _ffNicht(_ffGenau(fa, fb)); }
+    return _ffGenau(fa, fb);
+  }
+  if (op == FD_EQ) { return _ffEq(a, b); }
+  if (op == FD_NE) { return _ffNicht(_ffEq(a, b)); }
+  if (op == FD_LT) { return _ffLt(a, b); }
+  if (op == FD_LE) { return _ffLe(a, b); }
+  if (op == FD_GT) { return _ffLt(b, a); }
+  return _ffLe(b, a);
+}
+
+// `true`/`false` stehen im Modell als Zahl 1/0.
+fn _fsBoolAus(t: int64): int64 { return _ffLe(_flKonst(1), t); }
+fn _fsAlsBool(a: int64, ba: int64, f: int64): int64 {
+  if (ba == 0) { return _ffNicht(_fsBoolAus(a)); }
+  return _ffNicht(a);
+}
+
+// Ziele am Pfadende.
+fn _fsEnde(env: int64, pc: int64, result: int64, resBool: int64) {
+  if (fsZiel < fpEnsN) {
+    var f: int64 := _fsModell(peek64(fpEns + fsZiel * 8), result, resBool);
+    _fsBeweise(f, pc, "Nachbedingung"c);
+    return;
+  }
+  var e: int64 := fpRes + (fsZiel - fpEnsN) * 48;
+  var platz: int64 := peek64(e);
+  var U: int64 := _flVar(platz);
+  var C: int64 := _fsModell(peek64(e + 8), result, resBool);
+  var D: int64 := _fsModell(peek64(e + 16), result, resBool);
+  var P: int64 := _fsModell(peek64(e + 24), result, resBool);
+  var acc: int64 := _fsModell(peek64(e + 32), result, resBool);
+  if (fsBool == 0) { acc := _fsBoolAus(acc); }
+  var passt: int64 := _ffUnd(_ffUnd(_ffLe(_flKonst(0), D), _ffLe(D, U)),
+                             _ffUnd(_ffLe(_flKonst(0), P), _ffLe(P, _flPlus(_flMinus(C, U), D))));
+  _fsBeweise(_ffGenau(acc, passt), pc, "Annahme genau dann, wenn Entnahme und Ausgabe passen"c);
+  var ist: int64 := peek64(env + platz * 8);
+  _fsBeweise(_ffImpl(acc, _ffEq(ist, _flPlus(_flMinus(U, D), P))), pc, "Endstand U-D+P"c);
+  var g: int64 := 0;
+  while (g < fpEinN) {
+    if (peek64(fpGlobal + g * 8) != 0 && peek64(fpSlotTyp + g * 8) != 1) {
+      _fsBeweise(_ffImpl(_ffNicht(acc), _ffEq(peek64(env + g * 8), _flVar(g))), pc, "Ablehnung ohne Aenderung"c);
+    }
+    g := g + 1;
+  }
+}
+
+// cont: Kette {anweisung, naechste} der noch folgenden Anweisungen.
+fn _fsLauf(s: int64, cont: int64, env: int64, pc: int64) {
+  var cur: int64 := s;
+  var c: int64 := cont;
+  while (flGibAuf == 0) {
+    if (cur == 0) {
+      if (c == 0) { _flAuf("Pfad ohne return"c); return; }
+      cur := peek64(c);
+      c := peek64(c + 8);
+      continue;
+    }
+    var op: int64 := peek64(cur);
+    var nach: int64 := peek64(cur + 32);
+    if (op == IS_IF) {
+      var f: int64 := _fsAus(peek64(cur + 8), env, pc);
+      if (fsBool == 0) { _flAuf("Bedingung ohne bool"c); return; }
+      var rest: int64 := c;
+      if (nach != 0) { rest := _liste(nach, c); }
+      fsPfade := fsPfade + 1;
+      if (fsPfade > 512) { _flAuf("Budget erschoepft (mehr als 512 Pfade)"c); return; }
+      var env2: int64 := alloc(FP_MAXSLOT * 8);
+      memcpy(env2, env, FP_MAXSLOT * 8);
+      var fakten: int64 := fsFakten;
+      _fsLauf(peek64(cur + 16), rest, env2, _liste(f, pc));
+      fsFakten := fakten;
+      _fsLauf(peek64(cur + 24), rest, env, _liste(_ffNicht(f), pc));
+      return;
+    }
+    if (op == IS_RETURN) {
+      var w: int64 := _fsAus(peek64(cur + 8), env, pc);
+      var wb: int64 := fsBool;
+      if ((fpRueck == 1) != (wb != 0)) { _flAuf("Rueckgabe bool/Ganzzahl gemischt"c); return; }
+      if (wb == 0) { _fsImBereich(w, fpRueck, pc, "Rueckgabe"c); }
+      _fsEnde(env, pc, w, wb);
+      return;
+    }
+    var p: int64 := peek64(cur + 16);
+    var v: int64 := _fsAus(peek64(cur + 8), env, pc);
+    var pt: int64 := peek64(fpSlotTyp + p * 8);
+    if ((pt == 1) != (fsBool != 0)) { _flAuf("Zuweisung bool/Ganzzahl gemischt"c); return; }
+    if (pt != 1) { _fsImBereich(v, pt, pc, peek64(fpSlotName + p * 8) as pchar); }
+    poke64(env + p * 8, v);
+    // Zwischenbelegung an jedem Schreibzugriff.
+    if (fsZiel >= fpEnsN) {
+      var e: int64 := fpRes + (fsZiel - fpEnsN) * 48;
+      if (peek64(e) == p) {
+        var C: int64 := _fsModell(peek64(e + 8), 0, 0);
+        _fsBeweise(_ffUnd(_ffLe(_flKonst(0), v), _ffLe(v, C)), pc, "Zwischenbelegung"c);
+      }
+    }
+    cur := nach;
+  }
+}
+
+// Beweis eines Ziels. lo/hi/voll: Grenzen der Eingaben (voll64 = u64 ohne Bereich).
+fn _fpBeweis(z: int64, lo: int64, hi: int64, offen64: int64, budget: int64): pchar {
+  flGibAuf := 0; flSchritt := 0; flBudget := budget; flVarN := fpEinN;
+  fsFakten := 0; fsPfade := 0; fsZiel := z;
+  if (fpEinN >= FL_U64) { return "zu viele Eingaben"c; }
+  _fsFakt(_ffLe(_flKonst(FP_MAX), _flVar(FL_U64)));
+  var env: int64 := alloc(FP_MAXSLOT * 8);
+  var i: int64 := 0;
+  while (i < fpEinN) {
+    var x: int64 := _flVar(i);
+    _fsFakt(_ffLe(_flKonst(peek64(lo + i * 8)), x));
+    if (peek64(offen64 + i * 8) != 0) { _fsFakt(_ffLe(x, _flVar(FL_U64))); }
+    else { _fsFakt(_ffLe(x, _flKonst(peek64(hi + i * 8)))); }
+    var w: int64 := x;
+    if (peek64(fpSlotTyp + i * 8) == 1) { w := _ffLe(_flKonst(1), x); }
+    poke64(env + i * 8, w);
+    i := i + 1;
+  }
+  i := 0;
+  while (i < fpAnnN) {
+    var f: int64 := _fsModell(peek64(fpAnn + i * 8), 0, 0);
+    if (fsBool == 0) { f := _fsBoolAus(f); }
+    _fsFakt(f);
+    i := i + 1;
+  }
+  if (z >= fpEnsN) {
+    var e: int64 := fpRes + (z - fpEnsN) * 48;
+    var U: int64 := _flVar(peek64(e));
+    _fsFakt(_ffUnd(_ffLe(_flKonst(0), U), _ffLe(U, _fsModell(peek64(e + 8), 0, 0))));
+  }
+  _fsLauf(fpRumpf, 0, env, 0);
+  if (flGibAuf != 0) { return flGibAuf as pchar; }
+  return ""c;
+}
+
+// ── Gesamtpruefung ────────────────────────────────────────────────────────
+fn _fpKand(tab: int64, n: int64, lo: int64, hi: int64, v: int64): int64 {
+  if (v < lo || v > hi) { return n; }
+  var i: int64 := 0;
+  while (i < n) { if (peek64(tab + i * 8) == v) { return n; } i := i + 1; }
+  poke64(tab + n * 8, v);
+  return n + 1;
+}
+
+fn _fpSetz(z: int64, st: int64, art: int64, text: pchar) {
+  poke64(fpStat + z * 8, st); poke64(fpArt + z * 8, art); poke64(fpText + z * 8, text as int64);
+}
+
+con FP_VOLL: int64 := 4096;
+
+// lo/hi/voll: je Eingabe Grenze und "vollstaendig aufzaehlbar"; offen64: u64 ohne
+// Bereich; konst/konstN: Konstanten der Modellausdruecke.
+pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64, konstN: int64, budget: int64) {
+  var nz: int64 := _fpZiele();
+  fpStat := alloc(nz * 8 + 8); fpText := alloc(nz * 8 + 8); fpArt := alloc(nz * 8 + 8);
+  fpVerletzt := alloc(nz * 8 + 8);
+  fpEnv := alloc(FP_MAXSLOT * 8);
+  fpNotiz := ""c;
+  var z: int64 := 0;
+  if (!_fpGeht()) {
+    while (z < nz) { _fpSetz(z, PF_UNSUPPORTED, PF_KEINE_ART, fpWarum); z := z + 1; }
+    return;
+  }
+  while (z < nz) { _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, ""c); z := z + 1; }
+
+  // Werte je Eingabe: alle (kleine Domaene) oder Grenzen und Konstanten.
+  var werte: int64 := alloc(FP_MAXSLOT * 8);
+  var anz:   int64 := alloc(FP_MAXSLOT * 8);
+  var pos:   int64 := alloc(FP_MAXSLOT * 8);
+  var vollst: int64 := 1;
+  var produkt: int64 := 1;
+  var i: int64 := 0;
+  while (i < fpEinN) {
+    var a: int64 := peek64(lo + i * 8);
+    var b: int64 := peek64(hi + i * 8);
+    var t: int64 := 0; var n: int64 := 0;
+    if (b < a) { return; }
+    if (peek64(voll + i * 8) != 0) {
+      t := alloc(FP_VOLL * 8 + 8);
+      var v: int64 := a;
+      while (true) { poke64(t + n * 8, v); n := n + 1; if (v == b) { break; } v := v + 1; }
+    } else {
+      vollst := 0;
+      t := alloc((8 + (konstN + fpKonstN) * 3) * 8);
+      n := _fpKand(t, n, a, b, a);
+      n := _fpKand(t, n, a, b, b);
+      n := _fpKand(t, n, a, b, 0);
+      n := _fpKand(t, n, a, b, 1);
+      if (a < b) { n := _fpKand(t, n, a, b, a + 1); n := _fpKand(t, n, a, b, b - 1); }
+      var c: int64 := 0;
+      while (c < konstN + fpKonstN) {
+        var k: int64 := 0;
+        if (c < konstN) { k := peek64(konst + c * 8); } else { k := peek64(fpKonst + (c - konstN) * 8); }
+        n := _fpKand(t, n, a, b, k);
+        if (k > FP_MIN) { n := _fpKand(t, n, a, b, k - 1); }
+        if (k < FP_MAX) { n := _fpKand(t, n, a, b, k + 1); }
+        c := c + 1;
+      }
+    }
+    poke64(werte + i * 8, t); poke64(anz + i * 8, n); poke64(pos + i * 8, 0);
+    if (produkt <= budget) { produkt := produkt * n; }
+    i := i + 1;
+  }
+
+  var geprueft: int64 := 0;
+  var ueber: int64 := 0;
+  var zuEnde: int64 := 0;
+  var schritt: int64 := 0;
+  while (schritt < budget) {
+    i := 0;
+    while (i < fpEinN) {
+      poke64(fpWert + i * 8, peek64(peek64(werte + i * 8) + peek64(pos + i * 8) * 8));
+      i := i + 1;
+    }
+    var r: int64 := _fpBelegung();
+    if (r < 0) { ueber := 1; }
+    if (r == 1) {
+      geprueft := geprueft + 1;
+      z := 0;
+      while (z < nz) {
+        if (peek64(fpVerletzt + z * 8) != 0 && peek64(fpStat + z * 8) != PF_FAIL) {
+          var grund: pchar := peek64(fpVerletzt + z * 8) as pchar;
+          // Zeuge im praezisen Modell wiederholen und die erste Kuerzung nennen.
+          var merk: int64 := alloc(nz * 8 + 8);
+          memcpy(merk, fpVerletzt, nz * 8 + 8);
+          fpSpur := 1; fpNotiz := ""c;
+          _fpBelegung();
+          fpSpur := 0;
+          var wieder: int64 := peek64(fpVerletzt + z * 8);
+          memcpy(fpVerletzt, merk, nz * 8 + 8);
+          if (wieder == 0) { _fpSetz(z, PF_ERROR, PF_KEINE_ART, "Zeuge nicht wiederholbar"c); }
+          else { _fpSetz(z, PF_FAIL, PF_EXHAUSTIVE, StrConcat(StrConcat(StrConcat(_fpZeuge(), ": "c), grund), fpNotiz)); }
+        }
+        z := z + 1;
+      }
+    }
+    i := 0;
+    while (i < fpEinN) {
+      var p: int64 := peek64(pos + i * 8) + 1;
+      if (p < peek64(anz + i * 8)) { poke64(pos + i * 8, p); break; }
+      poke64(pos + i * 8, 0);
+      i := i + 1;
+    }
+    schritt := schritt + 1;
+    if (i >= fpEinN) { zuEnde := 1; break; }
+  }
+
+  z := 0;
+  while (z < nz) {
+    if (peek64(fpStat + z * 8) == PF_UNPROVEN) {
+      if (z >= fpEnsN && peek64(fpRes + (z - fpEnsN) * 48 + 40) != 0) {
+        _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "gemeinsam genutzte Ressource: Reservierung bis zum Abschluss ist nicht pruefbar, ein Vorabvergleich genuegt nicht"c);
+      } else if (vollst != 0 && zuEnde != 0 && ueber == 0 && geprueft > 0) {
+        _fpSetz(z, PF_PASS, PF_EXHAUSTIVE, ""c);
+      } else {
+        var warum: pchar := _fpBeweis(z, lo, hi, offen64, budget);
+        if (StrLen(warum) == 0) { _fpSetz(z, PF_PASS, PF_STATIC_PROOF, ""c); }
+        else {
+          if (ueber != 0) { warum := StrConcat(warum, " (int64-Ueberlauf im Pruefer)"c); }
+          _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, StrConcat("kein Gegenbeispiel gefunden; "c, warum));
+        }
+      }
+    }
+    z := z + 1;
+  }
+}
+
+pub fn FpUnterstuetztZiel(): bool { return StrEquals(VpZielProfil(), "x86_64-linux-sysv"c); }
+
+pub fn FpNichtAufZiel() {
+  _fpNein(0 - 1, "Maschinensemantik nur fuer x86_64-linux"c);
+}

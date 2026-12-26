@@ -43,7 +43,9 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `input <param>: <typ> [lo .. hi] unit <name>` | eine Zeile je Parameter; Bereich und Einheit sind wahlfrei |
 | `assume <ausdruck> owner "…" source "…"` | Annahme mit Eigentümer und Quelle |
 | `trigger <ausdruck>` | Auslöser, der erreichbar sein muss |
-| `ensures <ausdruck>` | Nachbedingung; bleibt `UNPROVEN` (#3770) |
+| `ensures <ausdruck>` | Nachbedingung; geprüft am Rumpf der Funktion |
+| `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
+| `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
 | `reject <z> <e>` | kontrollierte Ablehnung; der Zustand bleibt |
@@ -57,6 +59,7 @@ Operatoren: `|| && ! == != < <= > >= + - *`, dazu `or`, `and`, `not`, Klammern.
 `math(x)` steht für die Rechnung über den ganzen Zahlen; so rechnet jeder Ausdruck.
 `result` und `old(<param>)` gibt es nur in `ensures`.
 Multipliziert wird nur mit Konstanten. Aufrufe sind nicht erlaubt.
+In `ensures` steht ein Name für den Wert beim Aufruf; Modulvariablen nur als `old(x)`.
 Einheiten müssen gleich sein. Frei sind nur Konstanten und `result`.
 Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 
@@ -79,7 +82,7 @@ Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 | `fdc_domain` | eine Belegung alle Annahmen erfüllt |
 | `fdc_trigger_<n>` | eine zulässige Belegung den Auslöser erfüllt |
 | `fdc_reactions` | jedes erreichbare Paar aus Zustand und Ereignis eine Reaktion hat; ohne `state`/`event` bleibt sie offen |
-| `fdc_ensures_<n>` | nie (#3770) |
+| `fdc_ensures_<n>` | siehe „Nachbedingungen am Rumpf“ |
 
 `lyxc` sucht Belegungen an den Grenzen und an den Konstanten ±1.
 Ist jede Spanne höchstens 4096 Werte breit und das Produkt höchstens 2.000.000,
@@ -87,8 +90,34 @@ prüft `lyxc` alle Belegungen. Nur dann ergibt ein fehlender Zeuge `FAIL`, sonst
 Ein `u64` ohne Bereich zählt nie als vollständig.
 Ist Domäne, Auslöser oder Reaktion nicht belegt, bekommt keine Verpflichtung der Funktion `PASS`.
 
+## Nachbedingungen am Rumpf
+
+`lyxc` vergleicht zwei Darstellungen der Funktion.
+
+- **Maschine:** 64-Bit-Arithmetik mit Umlauf. Gekürzt wird nur beim Speichern (Variable, Rückgabe, `as`).
+  Ein Vergleich rechnet vorzeichenlos, wenn eine Seite eine Variable mit vorzeichenlosem Typ oder ein `as` darauf ist.
+- **Mathematik:** der Ausdruck hinter `ensures` über die ganzen Zahlen.
+
+| Ergebnis | Bedeutung |
+| --- | --- |
+| `FAIL` | eine konkrete Belegung verletzt die Bedingung oder bricht ab (Division durch null); der Bericht nennt sie und die erste Kürzung |
+| `PASS`, `EXHAUSTIVE` | jede Eingabe hat höchstens 4096 Werte und alle Belegungen liegen im Budget |
+| `PASS`, `STATIC_PROOF` | kein Gegenbeispiel, und der Beweis über lineare Ungleichungen gelingt für jeden Pfad |
+| `UNPROVEN` | kein Gegenbeispiel und kein Beweis; der Bericht nennt die Ursache |
+| `UNSUPPORTED` | der Rumpf oder das Ziel liegt außerhalb der Teilmenge |
+
+Beziehungen wie `used <= capacity` bleiben im Beweis erhalten.
+`FAIL` entsteht nie aus dem Beweis, nur aus einer ausgeführten Belegung.
+
+Teilmenge des Rumpfs: Parameter und Modulvariablen mit `bool`, `u8`..`u64`, `i8`..`i64`;
+`var`, `con`, `:=`, `if`, `return`; `+ - * / %`, `!`, `&&`, `||`, Vergleiche, `as`.
+Aufrufe, Schleifen, Zeiger, Felder, Float, Bit- und Schiebeoperatoren und `@`-Direktiven ergeben `UNSUPPORTED`.
+Der Beweis kennt keine Produkte zweier Variablen und teilt nur durch positive Konstanten.
+Die Prüfung gilt nur für das Ziel x86-64 Linux.
+
 ## Grenzen
 
-Die Prüfung rechnet am Modell und ist auf jedem Ziel gleich. Das Zielprofil steht nur im Bericht.
+Domäne, Auslöser und Reaktionen rechnet `lyxc` am Modell; sie sind auf jedem Ziel gleich.
 Höchstens 16 Parameter, 64 Zustände, 64 Ereignisse, 64 Ausdrücke je Art, ein Modell je Aufruf.
-Methoden und generische Funktionen sind nicht geprüft.
+Methoden und generische Funktionen weist `lyxc` mit `LYX-FDC-004` ab;
+die Kennung trägt daher keine Spezialisierung. Doppelte Funktionsnamen weist schon die Sprache ab.
