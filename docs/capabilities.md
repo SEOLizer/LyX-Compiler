@@ -66,7 +66,11 @@ fn main(): int64 {
 
 ## 3. Capability-Hierarchie
 
-### 3.1 Implizite Capabilities (immer aktiv, nicht deklarierbar)
+### 3.1 Implizite Capabilities (immer aktiv)
+
+Sie brauchen keine Deklaration. Wer sie trotzdem nennt, schaltet wie mit jedem
+Namen die Sandbox ein; der Filter ist derselbe wie mit `system.exit` allein
+(`system.rand` gibt zusätzlich `getrandom` frei).
 
 Diese Capabilities sind in jedem Lyx-Programm automatisch aktiv:
 

@@ -33,8 +33,18 @@ fn main(): int64 { return UA(); }' "system.memory.heap"
 menge stdin 'fn main(): int64 { var p: int64 := 0; return read(0, p as pchar, 0); }' "fs.read"
 bau stdinl '@capabilities([system.exit])
 fn main(): int64 { var p: int64 := 0; var x: int64 := read(0, p as pchar, 0); return 0; }'
-(cd "$TMP" && ./stdinl </dev/null >/dev/null 2>&1); rc=$?
+{ (cd "$TMP" && ./stdinl </dev/null >/dev/null 2>&1); rc=$?; } 2>/dev/null
 if [ $rc -eq 159 ]; then ok "read(0) ohne fs.read endet mit SIGSYS"; else nok "read(0) unter system.exit: rc=$rc"; fi
+
+# system.memory.heap ist deklarierbar und wirkt wie system.exit (bytegleich);
+# Gegenseite: system.rand aendert den Filter.
+for c in system.exit system.memory.heap system.rand; do
+  bau "h_$c" "@capabilities([$c])
+fn main(): int64 { var a: int64[512]; a[0] := 1; return a[0] - 1; }"
+done
+if cmp -s "$TMP/h_system.exit" "$TMP/h_system.memory.heap" && ! cmp -s "$TMP/h_system.exit" "$TMP/h_system.rand"; then
+  ok "system.memory.heap aendert den Filter nicht"
+else nok "system.memory.heap: Erzeugnis weicht ab oder Gegenprobe greift nicht"; fi
 
 # Zweites @capabilities an derselben Deklaration: Fehler statt still verworfen.
 for fall in '@capabilities([fs.read])
