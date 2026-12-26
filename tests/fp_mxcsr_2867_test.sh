@@ -16,7 +16,7 @@
 #     hinterlaesst den Zustand des Aufrufers unveraendert (Epilog, fcMxSlot).
 #   * Erzeugnis: die Befehle stmxcsr/ldmxcsr stehen nur im Programm mit
 #     Aufrufen; ohne Aufruf nicht (beidseitig, #1823).
-#   * Ziele ohne MXCSR brechen laut ab.
+#   * Ziele ohne MXCSR brechen laut ab; lyxos liest ihn, schreibt ihn aber nicht.
 #
 # Laufzeitoperanden: die Werte kommen aus Variablen, die an Funktionen gehen.
 # Ein Literal-Ausdruck wie 1.0/3.0 wuerde zur Uebersetzungszeit gefaltet und
@@ -171,15 +171,35 @@ fp_st=$(cnt "$TMP/fp" 0fae1c24); fp_ld=$(cnt "$TMP/fp" 0fae1424)
 if [ "$fp_st" -ge 1 ] && [ "$fp_ld" -ge 1 ]; then ok "Testprogramm mit allen Aufrufen: stmxcsr $fp_st, ldmxcsr $fp_ld"; else no "Testprogramm ohne stmxcsr/ldmxcsr"; fi
 
 # Ziele ohne MXCSR: laut, mit der ID im Wortlaut.
-for t in arm64 riscv64 lyxos; do
-  if (cd "$ROOT" && timeout 200 "$LYXC" --target=$t --std-path="$ROOT" "$TMP/ziel.lyx" -o "$TMP/x_$t" >"$TMP/x_$t.log" 2>&1); then
+# lyxos ist x86-64 und liest den MXCSR (mxcsr_get, #3659: num prueft den
+# Rundungsmodus); schreiben (789) ist dort nicht umgesetzt und muss abbrechen.
+cat > "$TMP/set.lyx" <<'LYX'
+fn main(): int64 { mxcsr_set(8064); return 0; }
+LYX
+cat > "$TMP/get.lyx" <<'LYX'
+fn main(): int64 { return mxcsr_get(); }
+LYX
+cat > "$TMP/null.lyx" <<'LYX'
+fn main(): int64 { return 0; }
+LYX
+for z in "arm64 ziel 788" "riscv64 ziel 788" "lyxos set 789"; do
+  read -r t q id <<<"$z"
+  if (cd "$ROOT" && timeout 200 "$LYXC" --target=$t --std-path="$ROOT" "$TMP/$q.lyx" -o "$TMP/x_$t" >"$TMP/x_$t.log" 2>&1); then
     no "--target=$t uebersetzt den MXCSR-Zugriff still"
-  elif grep -q "Builtin-ID 788" "$TMP/x_$t.log"; then
-    ok "--target=$t bricht laut ab (Builtin-ID 788)"
+  elif grep -q "Builtin-ID $id" "$TMP/x_$t.log"; then
+    ok "--target=$t bricht laut ab (Builtin-ID $id)"
   else
-    no "--target=$t scheitert ohne die Meldung zur ID 788"
+    no "--target=$t scheitert ohne die Meldung zur ID $id"
   fi
 done
+
+# lyxos laeuft hier nicht (braucht den Kernel): gemessen wird am Erzeugnis
+# stmxcsr [rsp-8] + mov eax,[rsp-8], beidseitig gegen ein Programm ohne Aufruf.
+for n in get null; do
+  ( cd "$ROOT" && timeout 200 "$LYXC" --target=lyxos --std-path="$ROOT" "$TMP/$n.lyx" -o "$TMP/$n.lbf" ) >"$TMP/$n.clog" 2>&1 || { no "lyxos: $n uebersetzt nicht"; sed -n 1,3p "$TMP/$n.clog"; }
+done
+g=$(cnt "$TMP/get.lbf" 0fae5c24f88b4424f8); o=$(cnt "$TMP/null.lbf" 0fae5c24f88b4424f8)
+if [ "$g" -eq 1 ] && [ "$o" -eq 0 ]; then ok "--target=lyxos: mxcsr_get steht als stmxcsr im Erzeugnis (1), ohne Aufruf nicht (0)"; else no "--target=lyxos: stmxcsr mit Aufruf=$g, ohne=$o"; fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
