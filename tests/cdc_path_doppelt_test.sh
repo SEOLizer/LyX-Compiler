@@ -23,5 +23,11 @@ gut port_vereinigt '@capabilities([network.tcp.connect(port: 443), network.tcp.c
 gut zwei_pfade '@capabilities([fs.write(path: "/tmp/x"), fs.write(path: "/tmp/y")])\n'"$M"
 gut anderes_recht '@capabilities([fs.write(path: "/tmp/x"), fs.read])\n'"$M"
 gut doppelt_nackt "@capabilities([fs.read, fs.read])\n$M"
+# gilt fuer jedes Ziel, nicht nur fuer das Backend mit Landlock
+for t in lyxos win64 arm64 riscv64 wasm32; do
+  printf '@capabilities([fs.write(path: "/tmp/x"), fs.write])\n%s\n' "$M" > "$TMP/z_$t.lyx"; rm -f "$TMP/z_$t"
+  if (cd "$TMP" && timeout 120 "$LYXC" "z_$t.lyx" --std-path="$ROOT" --target=$t -o "z_$t" > "z_$t.o" 2>&1); then nok "$t: uebersetzt";
+  elif grep -q CDC005 "$TMP/z_$t.o" && [ ! -e "$TMP/z_$t" ]; then ok "$t"; else nok "$t: $(grep -a error "$TMP/z_$t.o" | head -2)"; fi
+done
 [ "$FAIL" = 0 ] && echo "ALL PASS"
 exit $FAIL
