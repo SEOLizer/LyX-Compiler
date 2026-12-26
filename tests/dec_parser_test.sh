@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/dec_parser_test.sh — #3690: Parser und Bindung von @decision(exact).
-# Jede Fehlerform, jedes Ziel (DEC007, kein Erzeugnis), Altcode unveraendert.
+# Jede Fehlerform, jedes gesperrte Ziel (DEC007, kein Erzeugnis), Altcode unveraendert.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -51,7 +51,7 @@ gesperrt() { # <name> <schalter...>
   local out; out="$(bau "$TMP/z.lyx" "${@:2}")"; local rc=$?
   if [ $rc -ne 0 ] && grep -q DEC007 <<<"$out" && [ ! -e "$TMP/aus" ]; then ok "DEC007 $1"; else no "DEC007 $1" "rc=$rc $(tail -3 <<<"$out")"; fi
 }
-for z in arm64 linux-arm64 riscv64 linux-riscv64 riscv arm_cm arm-cm4 arm-cm33 macos-x86_64 macosx64 macos-arm64 \
+for z in arm_cm arm-cm4 arm-cm33 macos-x86_64 macosx64 macos-arm64 \
          windows-x86_64 win64 windows-arm64 i386 linux-i386 arm32 armhf linux-arm32 esp32 esp32s3 wasm32 wasm \
          stablehlo mlir android android-arm64 android-x86_64 lyxos lyxos-kernel; do
   gesperrt "--target=$z" --target="$z"

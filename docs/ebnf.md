@@ -1641,7 +1641,7 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts.
 
    Freigegeben: ein ausfuehrbares Programm fuer linux-x86_64 (Schnellweg),
-   jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben Unit
+   linux-arm64 und linux-riscv64 (IR-Weg), jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben Unit
    mit genau einem ganzzahligen Parameter; die Stelle steht in der
    Wurzel-Unit. Profile: `precision, bits: 53`, `fixed, width: 32, frac: F`
    und `adaptive, bits: 24, max_bits: 53`. `precision, bits: 24` ist DEC007.
