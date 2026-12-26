@@ -54,6 +54,29 @@ fn main(): int64 { PrintLn(holen()); return 0; }'
 leck modulvar   'var g: pchar := "x"c;
 fn setze(p: Geheim) { g := p; }
 fn main(): int64 { PrintLn(g); return 0; }'
+# Gekennzeichnetes Feld kennzeichnet das ganze Objekt.
+leck feld_typ_ganz 'type W = struct { a: Geheim; };
+fn main(): int64 { var w: W; w.a := "g"c; write(1, w as int64, 8); return 0; }'
+leck feld_typ_aufruf 'type W = struct { a: Geheim; };
+fn raus(w: W) { write(1, w as int64, 8); }
+fn main(): int64 { return 0; }'
+leck feld_klasse 'type C = class { a: Geheim; };
+fn main(): int64 { var c: C := new C(); write(1, c as int64, 8); return 0; }'
+leck feld_geschachtelt 'type W = struct { a: Geheim; };
+type V = struct { w: W; };
+fn main(): int64 { var v: V; write(1, v as int64, 8); return 0; }'
+leck feld_geerbt 'type P = class { a: Geheim; };
+type C = class extends P { b: int64; };
+fn main(): int64 { var c: C := new C(); write(1, c as int64, 8); return 0; }'
+leck feld_self 'type C = class { a: Geheim; fn raus() { write(1, self as int64, 8); } };
+fn main(): int64 { return 0; }'
+offen exit_code 'type Zahl = int64;
+@confidential
+type Pin = int64;
+fn main(): int64 { var p: Pin := 7; exit(p); return 0; }'
+offen param_laenge "$(m 'write(1, "x"c, StrLen(p));')"
+offen param_adresse "$(m 'var fd: int64 := sys_socket(2, 2, 0); sys_sendto(fd, "x"c, 1, 0, p as int64, 16);')"
+offen param_modus "$(m 'chmod("f"c, StrLen(p));')"
 # Modulvariable NACH der schreibenden und lesenden Funktion deklariert
 leck spaet_modul 'fn zeig() { PrintLn(gl); }
 fn setz(a: Geheim) { gl := a; }

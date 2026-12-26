@@ -139,7 +139,7 @@ if [ $RC != 0 ]; then ok "schatten std.log"; else nok "schatten std.log: $(head 
 # Abbruch ohne Argumenttext); das Ergebnis traegt die Kennzeichnung weiter.
 NUR_DATEN="profile_report StrCopy StrFree StrTrim assert crc32cb crc32cx dot_us8 append push StrSplit StrSub IntToStr StrAppend StrAppendStr StrConcat StrFromInt StrNew assertBounds assertNotNull assertNotZero assertTrue bf_cvt clmul clmulh crc32b crc32x divrem128 dot_s8 dot_u8 fpcr_get fpcr_set fpsr_get fpsr_set riscv_hwprobe sha256_sig0 sha256_sig1 sha256_sum0 sha256_sum1 sha512_sig0 sha512_sig1 sha512_sum0 sha512_sum1 xperm8"
 STILL=""; N=0
-for nm in $(grep -E '_efIn\(" .*(EFF_KONSOLE|CAP_FS_|CAP_NETWORK|netz|verb|binde)' "$ROOT/src/security/effekte.lyx" | sed 's/.*_efIn(" \([^"]*\) "c.*/\1/'); do
+for nm in $(grep -E '_efIn\(" .*(EFF_KONSOLE|CAP_FS_|CAP_NETWORK|netz|verb|binde|return ende)' "$ROOT/src/security/effekte.lyx" | sed 's/.*_efIn(" \([^"]*\) "c.*/\1/'); do
   for ar in 6 5 4 3 2 1 0; do
     args=""; for ((i=0; i<ar; i++)); do args="$args${args:+, }p as int64"; done
     bau "$T

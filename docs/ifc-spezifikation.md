@@ -150,6 +150,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Ziel | nur x86-64 Linux; jedes andere Ziel: `LYX-IFC-008` |
 | Geprüft | die Wurzel-Unit und jede Quelltext-Unit außerhalb des `std`-Baums |
 | Genauigkeit | ohne Ablaufreihenfolge: eine Variable trägt alle je zugewiesenen Kennzeichnungen |
+| Felder | ein Typ trägt die Kennzeichnungen aller seiner Felder; ein gekennzeichnetes Feld kennzeichnet das ganze Objekt |
 | Funktionsgrenze | Parameter- oder Rückgabetyp muss die Kennzeichnung tragen, sonst `LYX-FLOW-004` |
 | `LYX-FLOW-004` | Hinweis, der Build läuft weiter; das Ergebnis heißt `UNPROVEN` |
 | Nicht erfasst | Aliasing zweier Namen auf denselben Speicher (#3718), implizite Flüsse (#3717) |
