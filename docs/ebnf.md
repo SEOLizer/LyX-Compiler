@@ -1640,10 +1640,18 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    die Gegenpruefung widerspricht dem Plan (Compilerfehler).
    Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts.
 
-   Freigegeben (Stufe 1): ein ausfuehrbares Programm fuer linux-x86_64 aus dem
-   Schnellweg, jede Optimierungsstufe; die Funktion ist eine num-Funktion
-   derselben Unit mit genau einem ganzzahligen Parameter und dem Profil
-   `precision, bits: 53`; die Stelle steht in der Wurzel-Unit.
+   Freigegeben: ein ausfuehrbares Programm fuer linux-x86_64 (Schnellweg),
+   jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben Unit
+   mit genau einem ganzzahligen Parameter; die Stelle steht in der
+   Wurzel-Unit. Profile: `precision, bits: 53` und `fixed, width: 32, frac: F`; andere
+   DEC007.
+
+   Abbruchfreiheit: der Aufruf entfaellt und mit ihm seine Abbrueche. Kann die
+   Wertfunktion fuer eine Eingabe des Bereichs abbrechen (Divisor null,
+   int32-Ueberlauf bei fixed), meldet die
+   Stelle DEC004. lyxc rechnet dafuer jede Eingabe durch, hoechstens 200000;
+   darueber DEC004 (bei precision entfaellt das, wenn kein Divisor vom
+   Parameter abhaengt).
 
    Semantik: die Bedingung ist wahr genau dann, wenn Y(x) OP t gilt -- Y die
    exakt gerechnete Funktion (ohne die abschliessende `as f64`), t das

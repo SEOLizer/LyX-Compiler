@@ -2,7 +2,7 @@
 # tests/lib/dec_erzeuge.py — #3695: erzeugt die Programme zu dec_regression_test.sh.
 # Die Orakel stehen IM Erzeugnis und rechnen zur Laufzeit (raw >= k bzw. std.rat),
 # nicht mit lyxc.
-#   raster <aus.lyx>   2001 Stellen `degrees(raw) >= k/10`, je ein eigenes Literal
+#   raster <aus.lyx> [profil [ohne]]   2001 Stellen `degrees(raw) >= k/10`, je ein eigenes Literal
 #   formen <aus.lyx>   Grenzfaelle und Umformungen: Steigung, Nenner, Offset, sechs Operatoren
 import sys
 
@@ -11,18 +11,20 @@ import std.rat;
 type Raw = int64 range -1000..1000;
 """
 
-def fn(name, ausdruck):
-    return ("@accuracy(abs: 0.000001, rel: 0.0)\n@numeric(mode: precision, bits: 53)\n"
-            "fn %s(raw: Raw): f64 { var x: num := raw as num; return (%s) as f64; }\n" % (name, ausdruck))
+P53 = "mode: precision, bits: 53"
+
+def fn(name, ausdruck, profil=P53):
+    return ("@accuracy(abs: 0.000001, rel: 0.0)\n@numeric(%s)\n"
+            "fn %s(raw: Raw): f64 { var x: num := raw as num; return (%s) as f64; }\n" % (profil, name, ausdruck))
 
 def dez(k, stellen=1):
     s = "-" if k < 0 else ""
     return "%s%d.%0*d" % (s, abs(k) // 10 ** stellen, stellen, abs(k) % 10 ** stellen)
 
-def raster(aus):
-    q = [KOPF, fn("degrees", "x / 10")]
+def raster(aus, profil=P53, markiert=True):
+    q = [KOPF, fn("degrees", "x / 10", profil)]
     for i, k in enumerate(range(-1000, 1001)):
-        q.append("fn s%d(raw: Raw): int64 { @decision(exact) if (degrees(raw) >= %s) { return 1; } return 0; }\n" % (i, dez(k)))
+        q.append("fn s%d(raw: Raw): int64 { %sif (degrees(raw) >= %s) { return 1; } return 0; }\n" % (i, "@decision(exact) " if markiert else "", dez(k)))
     for g in range(0, 2001, 100):
         q.append("fn g%d(raw: Raw): int64 {\n  var f: int64 := 0;\n" % (g // 100))
         for i in range(g, min(g + 100, 2001)):
@@ -75,4 +77,7 @@ def formen(aus):
     q.append("    n := n + %d; v := v + 1;\n  }\n  PrintInt(n); PrintStr(\" \"c); PrintInt(falsch);\n  return 0;\n}\n" % len(stellen))
     open(aus, "w").write("".join(q))
 
-{"raster": raster, "formen": formen}[sys.argv[1]](sys.argv[2])
+if sys.argv[1] == "raster":
+    raster(sys.argv[2], *sys.argv[3:4], markiert=sys.argv[4:5] != ["ohne"])
+else:
+    formen(sys.argv[2])

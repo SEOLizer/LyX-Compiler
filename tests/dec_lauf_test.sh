@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/dec_lauf_test.sh — #3694: erster Zielpfad x86-64 (Meilenstein Stufe 1).
 # Sensorbeispiel mit precision 53 laeuft, der Schaltpfad ist der Ganzzahlvergleich
-# (byteweise gleich `raw >= 203` von Hand, -O0 und Vorgabe), andere Profile DEC007.
+# (byteweise gleich `raw >= 203` von Hand, -O0 und Vorgabe), precision 24 DEC007.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -136,13 +136,11 @@ prog "$TMP/s.lyx" "$P53" 0.000001 '@decision(exact)' 'degrees(raw) >= 20.3000000
 sed -i 's/^fn main/@overflow_check(false);\nfn main/' "$TMP/s.lyx"
 if bau "$TMP/s.lyx" "$TMP/s" && [ "$(lauf "$TMP/s" 203 204)" = "aus an " ]; then ok "@overflow_check(false)"; else no "@overflow_check(false)" "$(grep -E 'error|DEC' "$TMP/bau.log" | head -3)"; fi
 
-# Andere NUM-Profile (hier mit erfuellbarem Vertrag) bleiben DEC007.
-for prof in 'mode: precision, bits: 24' 'mode: adaptive, bits: 24, max_bits: 53' 'mode: fixed, width: 32, frac: 19'; do
-  prog "$TMP/s.lyx" "$prof" 0.001 '@decision(exact)' 'degrees(raw) >= 20.3'
-  rm -f "$TMP/s"
-  if ! bau "$TMP/s.lyx" "$TMP/s" && grep -q DEC007 "$TMP/bau.log" && [ ! -e "$TMP/s" ]; then ok "DEC007 $prof"
-  else no "DEC007 $prof" "$(grep -E 'error|DEC|NUM' "$TMP/bau.log" | head -3)"; fi
-done
+# precision 24 ist nicht freigegeben (fixed und adaptiv: dec_profile_test.sh).
+prog "$TMP/s.lyx" 'mode: precision, bits: 24' 0.001 '@decision(exact)' 'degrees(raw) >= 20.3'
+rm -f "$TMP/s"
+if ! bau "$TMP/s.lyx" "$TMP/s" && grep -q DEC007 "$TMP/bau.log" && [ ! -e "$TMP/s" ]; then ok "DEC007 precision 24"
+else no "DEC007 precision 24" "$(grep -E 'error|DEC|NUM' "$TMP/bau.log" | head -3)"; fi
 
 # Weite Grenzen am Erzeugnis: int64 bis +-2^53 (mehr weist NUM002 ab)/uint32, Schwellen jenseits von 32 und 63 Bit,
 # Konstante ab 2^63 in der Funktion (steht als umgebrochenes int64 im Knoten).
