@@ -1,0 +1,193 @@
+#!/usr/bin/env bash
+# tests/fdc_kapazitaet_3771_test.sh -- #3771: Kapazitaetsbilanz am Rumpf
+# (R01-R03, die vier Zeilen aus Konzept 4.1, Zwischenbelegung, Ruecknahme,
+# getrennte Ressourcen, gemeinsam genutzte Ressource).
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok() { PASS=$((PASS+1)); }
+no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
+cd "$TMP" || exit 1
+
+# Die sichere Folge aus Konzept 4.1.
+GUT='  if (used > capacity) { return false; }
+  if (n > used / 2) { return false; }
+  if (used - 2 * n >= capacity) { return false; }
+  used := used - 2 * n;
+  used := used + 1;
+  return true;'
+rumpf() { printf 'var used: u32 := 0;\nfn compare(capacity: u32, n: u32): bool {\n%s\n}\nfn main(): int64 { return 0; }\n' "$1" > g.lyx; }
+# modell <Bereich capacity> <Bereich used> <Bereich n> [Zusatz]
+modell() {
+  cat > m.fdc <<FDC
+model opstack version 1
+symbol g.compare
+input capacity: u32 $1
+input n: u32 $3
+global used: u32 $2
+resource opstack state used capacity capacity take 2 * n put 1 accept result $4
+FDC
+}
+# pruefe <name> <Status> <Art> <Text|""> [Verpflichtung]
+pruefe() {
+  rm -f r.json
+  timeout 300 "$LYXC" --std-path="$ROOT" g.lyx -o g --fdc-model m.fdc --evidence-report r.json > log 2>&1 \
+    || { no "$1" "rc $? $(grep -m3 -E 'error|LYX' log)"; return; }
+  got="$(python3 -c 'import json,sys
+for p in json.load(open("r.json"))["obligations"]:
+    if p["id"].endswith("/"+sys.argv[1]): print(p["status"], p["evidence_kind"] or "-")' "${5:-fdc_resource_opstack}")"
+  [ "$got" = "$2 $3" ] || { no "$1" "erwartet $2 $3, ist $got: $(grep -m3 resource log)"; return; }
+  [ -z "$4" ] || grep -qF -- "$4" log || { no "$1" "Meldung '$4' fehlt: $(grep -m3 resource log)"; return; }
+  ok
+}
+fest() { printf '[%s .. %s]' "$1" "$1"; }
+
+# ── Die vier Zeilen aus Konzept 4.1 (C = 65535) ────────────────────────────
+rumpf "$GUT"
+for z in "65535 0" "65534 0" "65535 1" "1 1"; do
+  read -r u n <<< "$z"
+  modell "$(fest 65535)" "$(fest $u)" "$(fest $n)"
+  pruefe "Zeile U=$u n=$n" PASS EXHAUSTIVE ""
+  # gemessen am uebersetzten Programm: Ausgang und Stand
+  case "$z" in
+    "65535 0") soll="0 65535" ;; "65534 0") soll="1 65535" ;;
+    "65535 1") soll="1 65534" ;; "1 1") soll="0 1" ;;
+  esac
+  printf 'import std.io;\nvar used: u32 := 0;\nfn compare(capacity: u32, n: u32): bool {\n%s\n}\nfn main(): int64 { used := %s; var r: bool := compare(65535, %s); PrintLn(StrConcat(IntToStr(r as int64), StrConcat(" ", IntToStr(used as int64)))); return 0; }\n' "$GUT" "$u" "$n" > l.lyx
+  "$LYXC" --std-path="$ROOT" l.lyx -o l > log 2>&1 && ist="$(./l)" || ist="Bau"
+  [ "$ist" = "$soll" ] && ok || no "Lauf U=$u n=$n" "erwartet '$soll', ist '$ist'"
+done
+# ganzer Bereich: Beweis, dann kleine Domaene vollstaendig
+modell "" "" ""
+pruefe "u32 ganzer Bereich" PASS STATIC_PROOF ""
+modell "[0 .. 15]" "[0 .. 15]" "[0 .. 15]"
+pruefe "Domaene 0..15" PASS EXHAUSTIVE ""
+
+# ── R01: volle Kapazitaet, n=0, Ausgabepruefung fehlt ──────────────────────
+rumpf "${GUT/  if (used - 2 \* n >= capacity) \{ return false; \}/}"
+modell "$(fest 65535)" "$(fest 65535)" "$(fest 0)"
+pruefe "R01 ohne Ausgabepruefung" FAIL EXHAUSTIVE "Zwischenbelegung 65536 ausserhalb 0..65535"
+grep -qF 'Zeuge capacity=65535 n=0 used=65535' r.json && ok || no "R01 Zeuge" "fehlt"
+# ── R02: ein Byte frei, n=0, Ausgabe 1: Erfolg am Limit ────────────────────
+rumpf "${GUT/>= capacity/>= capacity - 1}"
+modell "$(fest 65535)" "$(fest 65534)" "$(fest 0)"
+pruefe "R02 Grenze um eins verschoben" FAIL EXHAUSTIVE "abgelehnt, obwohl"
+rumpf "${GUT/>= capacity/> capacity}"
+modell "" "" ""
+pruefe "Grenze > statt >=" FAIL EXHAUSTIVE "Zwischenbelegung"
+# ── R03: zu wenig Eingabe (die Zeile U=1 n=1 oben); ohne Eingabepruefung und mit
+# vorzeichenbehaftetem Ausgabevergleich wird der Stand unterlaufen ─────────
+OHNE="${GUT/  if (n > used \/ 2) \{ return false; \}/}"
+rumpf "${OHNE/used - 2 \* n >= capacity/(used - 2 * n) as i64 >= capacity as i64}"
+modell "$(fest 65535)" "$(fest 1)" "$(fest 1)"
+pruefe "R03 ohne Eingabepruefung" FAIL EXHAUSTIVE "Zwischenbelegung 4294967295"
+
+# ── Zwischenbelegung: erst schreiben, dann entnehmen ───────────────────────
+rumpf '  if (used > capacity) { return false; }
+  if (n > used / 2) { return false; }
+  if (used - 2 * n >= capacity) { return false; }
+  used := used + 1;
+  used := used - 2 * n;
+  return true;'
+modell "$(fest 8)" "$(fest 8)" "$(fest 1)"
+pruefe "U+P vor der Entnahme" FAIL EXHAUSTIVE "Zwischenbelegung 9 ausserhalb 0..8"
+# mit ausreichender Kapazitaet fuer U+P waere nur der Endstand richtig
+# ── Teilaenderung und Ruecknahme ───────────────────────────────────────────
+TEIL='  if (used > capacity) { return false; }
+  if (n > used / 2) { return false; }
+  used := used - 2 * n;
+  if (used >= capacity) { return false; }
+  used := used + 1;
+  return true;'
+rumpf "$TEIL"
+modell "$(fest 8)" "$(fest 8)" "$(fest 0)"
+pruefe "Ablehnung nach Teilaenderung (n=0 unveraendert)" PASS EXHAUSTIVE ""
+# Konzept: Ablehnung nach der Entnahme ist nur mit Ruecknahme zulaessig.
+zwei() {
+  printf 'var used: u32 := 0;\nfn zwei(capacity: u32, n: u32, m: u32): bool {\n  if (used > capacity) { return false; }\n  if (n > used) { return false; }\n  used := used - n;\n  if (m > capacity - used) { %s return false; }\n  used := used + m;\n  return true;\n}\nfn main(): int64 { return 0; }\n' "$1" > g.lyx
+  { printf 'model q version 1\nsymbol g.zwei\ninput capacity: u32 %s\ninput n: u32 %s\ninput m: u32 %s\nglobal used: u32 %s\n' "$2" "$2" "$2" "$2"
+    printf 'resource opstack state used capacity capacity take n put m accept result\n'; } > m.fdc
+}
+zwei "" ""
+pruefe "Teilaenderung ohne Ruecknahme" FAIL EXHAUSTIVE "Ablehnung mit Teilaenderung: Stand"
+zwei "used := used + n;" ""
+pruefe "belegte Ruecknahme, ganzer Bereich" PASS STATIC_PROOF ""
+zwei "used := used + n;" "[0 .. 7]"
+pruefe "belegte Ruecknahme, vollstaendig" PASS EXHAUSTIVE ""
+zwei "used := used + n - 1;" ""
+pruefe "Ruecknahme um eins falsch" FAIL EXHAUSTIVE ""
+
+# Falscher Endstand
+rumpf "${GUT/used := used + 1;/used := used + 0;}"
+modell "" "" ""
+pruefe "Ergebnis nicht gespeichert" FAIL EXHAUSTIVE "falscher Endstand"
+
+# ── Gemeinsam genutzte Ressource: Vorabvergleich genuegt nicht ─────────────
+rumpf "$GUT"
+modell "" "" "" shared
+pruefe "shared" UNPROVEN - "Reservierung"
+# shared, aber schon einzeln falsch: trotzdem FAIL
+rumpf "${GUT/>= capacity/> capacity}"
+pruefe "shared und falsch" FAIL EXHAUSTIVE "Zwischenbelegung"
+
+# ── Operandenspeicher, Queue, Stack: getrennte Ressourcen-IDs ──────────────
+cat > g.lyx <<'LYX'
+var ops: u32 := 0;
+var queue: u32 := 0;
+var stapel: u32 := 0;
+fn schritt(cap: u32): bool {
+  if (ops >= cap) { return false; }
+  if (queue >= cap) { return false; }
+  if (stapel >= cap) { return false; }
+  ops := ops + 1;
+  queue := queue + 1;
+  stapel := stapel + 1;
+  return true;
+}
+fn main(): int64 { return 0; }
+LYX
+cat > m.fdc <<'FDC'
+model drei version 1
+symbol g.schritt
+input cap: u32 [0 .. 7]
+global ops: u32 [0 .. 7]
+global queue: u32 [0 .. 7]
+global stapel: u32 [0 .. 7]
+assume ops <= cap owner "a" source "b"
+assume queue <= cap owner "a" source "b"
+assume stapel <= cap owner "a" source "b"
+resource operanden state ops capacity cap take 0 put 1 accept result
+resource queue state queue capacity cap take 0 put 1 accept result
+resource stapel state stapel capacity cap take 0 put 1 accept result
+FDC
+pruefe "eine Funktion, alle voll zusammen" FAIL EXHAUSTIVE "abgelehnt, obwohl" fdc_resource_operanden
+for a in queue stapel; do pruefe "eigene ID $a" FAIL EXHAUSTIVE "abgelehnt, obwohl" fdc_resource_$a; done
+
+# ── Fehler der Beschreibung ────────────────────────────────────────────────
+rumpf "$GUT"
+fehler() {
+  modell "" "" ""; sed -i "$2" m.fdc
+  "$LYXC" --std-path="$ROOT" g.lyx -o g --fdc-model m.fdc > log 2>&1 && { no "$1" "rc 0"; return; }
+  grep -qF -- "$3" log && ok || no "$1" "$(grep -m3 -E 'error|LYX' log)"
+}
+fehler "doppelte ID" 's/^resource .*/&\n&/' "doppelte Ressourcen-ID"
+fehler "Stand ohne global" 's/state used/state n/' "state braucht eine vorher beschriebene global-Zeile"
+fehler "unbekannte Modulvariable" 's/^global used/global benutzt/' "keine Modulvariable: benutzt"
+fehler "Kapazitaet bool" 's/capacity capacity/capacity true/' "Ganzzahlausdruck erwartet"
+fehler "blanker global in ensures" 's/^resource .*/&\nensures used == 0/' "Modulvariable in ensures nur als old"
+
+# Modulvariable ohne global-Zeile: nie still uebergangen
+cat > m.fdc <<'FDC'
+model m version 1
+symbol g.compare
+input capacity: u32
+input n: u32
+ensures result == true
+FDC
+pruefe "ohne global-Zeile" UNSUPPORTED - "Name ohne Modellzeile" fdc_ensures_1
+
+echo "Ergebnis: $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

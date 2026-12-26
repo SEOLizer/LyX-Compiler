@@ -45,6 +45,7 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `trigger <ausdruck>` | Auslöser, der erreichbar sein muss |
 | `ensures <ausdruck>` | Nachbedingung; geprüft am Rumpf der Funktion |
 | `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
+| `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared]` | Kapazitätsbilanz der Modulvariable `<global>` |
 | `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
@@ -83,6 +84,7 @@ Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 | `fdc_trigger_<n>` | eine zulässige Belegung den Auslöser erfüllt |
 | `fdc_reactions` | jedes erreichbare Paar aus Zustand und Ereignis eine Reaktion hat; ohne `state`/`event` bleibt sie offen |
 | `fdc_ensures_<n>` | siehe „Nachbedingungen am Rumpf“ |
+| `fdc_resource_<id>` | siehe „Kapazitätsbilanz“ |
 
 `lyxc` sucht Belegungen an den Grenzen und an den Konstanten ±1.
 Ist jede Spanne höchstens 4096 Werte breit und das Produkt höchstens 2.000.000,
@@ -115,9 +117,33 @@ Aufrufe, Schleifen, Zeiger, Felder, Float, Bit- und Schiebeoperatoren und `@`-Di
 Der Beweis kennt keine Produkte zweier Variablen und teilt nur durch positive Konstanten.
 Die Prüfung gilt nur für das Ziel x86-64 Linux.
 
+## Kapazitätsbilanz
+
+```
+global used: u32
+resource opstack state used capacity capacity take 2 * n put 1 accept result
+```
+
+`C` ist `capacity`, `D` ist `take`, `P` ist `put`, `U` der Stand beim Aufruf.
+`accept` nennt, wann die Funktion die Operation ausgeführt hat.
+`lyxc` setzt `0 <= U <= C` voraus und prüft am Rumpf:
+
+| Pflicht | Aussage |
+| --- | --- |
+| Annahme | `accept` gilt genau dann, wenn `0 <= D <= U` und `0 <= P <= C - (U - D)` |
+| Zwischenbelegung | jeder Schreibzugriff auf den Stand liegt in `0 .. C` |
+| Erfolg | der Endstand ist `U - D + P` |
+| Ablehnung | alle beschriebenen Modulvariablen haben ihren alten Wert |
+
+Wer erst schreibt und dann entnimmt, braucht daher `U + P <= C`.
+Eine Teiländerung vor einer Ablehnung ist zulässig, wenn die Funktion sie zurücknimmt.
+Jede Ressource hat eine eigene ID und eine eigene Modulvariable.
+Mit `shared` bleibt die Verpflichtung offen: die Reservierung bis zum Abschluss prüft `lyxc` nicht.
+Schreibzugriffe über Zeiger oder Puffer liegen außerhalb der Teilmenge (`UNSUPPORTED`).
+
 ## Grenzen
 
 Domäne, Auslöser und Reaktionen rechnet `lyxc` am Modell; sie sind auf jedem Ziel gleich.
-Höchstens 16 Parameter, 64 Zustände, 64 Ereignisse, 64 Ausdrücke je Art, ein Modell je Aufruf.
+Höchstens 16 Parameter, 64 Zustände, 64 Ereignisse, 64 Ausdrücke je Art, 8 Ressourcen, ein Modell je Aufruf.
 Methoden und generische Funktionen weist `lyxc` mit `LYX-FDC-004` ab;
 die Kennung trägt daher keine Spezialisierung. Doppelte Funktionsnamen weist schon die Sprache ab.
