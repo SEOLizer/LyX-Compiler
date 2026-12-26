@@ -1,0 +1,80 @@
+#!/usr/bin/env bash
+# tests/vertragsregister_3753_test.sh -- #3753: ein Register fuer alle
+# Vertragsattribute (src/frontend/vertraege.lyx): je Attribut Positiv- und
+# Negativfall je Zielart, Doppelung ist ein Fehler.
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok() { PASS=$((PASS+1)); }
+no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
+
+lauf() { printf '%s\n' "$1" > "$TMP/c.lyx"; "$LYXC" --std-path="$ROOT" "$TMP/c.lyx" -o "$TMP/c" ${2:-} > "$TMP/log" 2>&1; }
+
+MAIN='fn main(): int64 { return 0; }'
+prog() { # zielart attribut
+  case "$1" in
+    fn)     echo "$2 fn f(): int64 { return 1; }"$'\n'"$MAIN" ;;
+    methode) echo "type K = class { x: int64; $2 fn f(): int64 { return 1; } };"$'\n'"$MAIN" ;;
+    nested) echo "fn main(): int64 { $2 fn f(): int64 { return 1; } return 0; }" ;;
+    extern) echo "$2 extern fn getpid(): int64;"$'\n'"$MAIN" ;;
+    klasse) echo "$2 type K = class { x: int64; };"$'\n'"$MAIN" ;;
+    struct) echo "$2 type S = struct { x: int64; };"$'\n'"$MAIN" ;;
+    var)    echo "$2 var g: int64 := 1;"$'\n'"$MAIN" ;;
+    alias)  echo "$2 type T = int64;"$'\n'"$MAIN" ;;
+  esac
+}
+
+# attribut | Schreibweise | erlaubte Zielarten (unabhaengig vom Register notiert)
+TABELLE='stack_limit|@stack_limit(4096)|fn nested
+wcet|@wcet(100)|fn methode nested
+performance|@performance(max_stack: 64)|fn methode nested
+flight_crit|@flight_crit|fn methode nested
+integrity|@integrity(mode: software_lockstep)|fn methode nested
+critical|@critical|fn methode
+dal|@dal(C)|fn
+capabilities|@capabilities([system.exit])|fn methode extern klasse
+uses_caller_cap|@uses_caller_cap([system.exit])|fn methode'
+
+while IFS='|' read -r name attr ziele; do
+  for z in fn methode nested extern klasse struct var alias; do
+    lauf "$(prog "$z" "$attr")"; rc=$?
+    case " $ziele " in
+      *" $z "*)
+        if grep -qE 'gilt nur fuer|unbekanntes Attribut' "$TMP/log"; then no "$name an $z (erlaubt)" "$(grep -m1 -E 'gilt nur|unbekannt' "$TMP/log")"; else ok; fi ;;
+      *)
+        if [ "$rc" != 0 ] && grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion' "$TMP/log"; then ok; else no "$name an $z (verboten)" "rc=$rc $(grep -m1 -i error "$TMP/log")"; fi ;;
+    esac
+  done
+  # Doppelung an derselben Deklaration; reine Marken ohne Wert sind harmlos doppelt
+  case "$name" in critical|flight_crit) continue ;; esac
+  lauf "$(prog fn "$attr $attr")"; rc=$?
+  if [ "$rc" != 0 ] && grep -q "steht doppelt" "$TMP/log"; then ok; else no "$name doppelt" "rc=$rc"; fi
+done <<< "$TABELLE"
+
+# Die Codes je Familie
+lauf "$(prog fn '@capabilities([fs.read]) @capabilities([system.exit])')"
+grep -q 'CDC005: @capabilities steht doppelt' "$TMP/log" && ok || no "CDC005" "$(grep -m1 error "$TMP/log")"
+lauf "$(prog fn '@stack_limit(512) @stack_limit(64)')"
+grep -q 'LYX-EVID-001: @stack_limit steht doppelt' "$TMP/log" && ok || no "EVID-001" "$(grep -m1 error "$TMP/log")"
+# auch ueber `pub` hinweg
+lauf "$(printf '@wcet(5) pub @wcet(9) fn f(): int64 { return 1; }\n%s' "$MAIN")"
+grep -q 'LYX-EVID-001: @wcet steht doppelt' "$TMP/log" && ok || no "doppelt ueber pub" "$(grep -m1 error "$TMP/log")"
+# ein Attribut je Deklaration bleibt erlaubt (zwei Funktionen, je eines)
+lauf "$(printf '@stack_limit(4096) fn f(): int64 { return 1; }\n@stack_limit(4096) fn g(): int64 { return 1; }\nfn main(): int64 { return f() + g(); }')"
+[ $? = 0 ] && ok || no "je Deklaration eines" "$(grep -m1 error "$TMP/log")"
+
+# unbekannter Vertrag bleibt ein Fehler, auch optimiert; die Liste kommt aus dem Register
+for o in "" "-O2"; do
+  lauf "$(prog fn '@stack_limt(64)')" "$o"
+  [ $? != 0 ] && grep -q 'unbekanntes Attribut' "$TMP/log" && ok || no "unbekannt $o" "angenommen"
+done
+grep -q '@performance' "$TMP/log" && grep -q '@must_use' "$TMP/log" && ok || no "Hilfetext aus Register" "Namen fehlen"
+for n in forbid no_heap local_only safety_guard; do
+  lauf "$(prog fn "@$n")"; [ $? != 0 ] && ok || no "@$n" "nicht durchgesetzt, also abweisen"
+done
+
+echo "Ergebnis: $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

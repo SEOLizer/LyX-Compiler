@@ -413,6 +413,7 @@ FuncAttr            = EnergyAttr
                     | CriticalAttr
                     | WcetAttr
                     | StackLimitAttr
+                    | PerformanceAttr
                     | IntegrityAttr
                     | FlightCritAttr
                     | CapabilityAttr
@@ -481,6 +482,23 @@ WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215
    Funktionstyp (in irgendeiner Unit des Laufs) und `tab[i]()`. *)
 
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
+
+(* #3730: Vertrag an einer freien, geschachtelten Funktion oder Methode mit
+   Rumpf. Grenzen sind Ganzzahlliterale von 0 bis 2^63-1. `max_cycles` und
+   `target_cycles` schliessen sich aus; `target_cycles` verlangt `evidence`;
+   `cycles` in `prefer` verlangt eines der beiden Zeitfelder. Kein Schluessel
+   wird heute durchgesetzt: `max_cycles` endet mit LYX-PERF-004, jeder andere
+   mit LYX-PERF-001 und dem freischaltenden Issue; jedes Ziel ausser x86-64
+   Linux mit LYX-PERF-001. *)
+PerformanceAttr     = "@performance" "(" PerfArg { "," PerfArg } [ "," ] ")" ;
+PerfArg             = PerfBound ":" IntLiteral
+                    | "scope" ":" ( '"closure"' | '"local"' )
+                    | "evidence" ":" ( '"estimate"' | '"measured"' )
+                    | "prefer" ":" "[" PerfMetric { "," PerfMetric } [ "," ] "]" ;
+PerfBound           = "max_stack" | "max_heap" | "max_code_size" | "max_rodata"
+                    | "max_static" | "target_cycles" | "max_cycles" ;
+PerfMetric          = '"cycles"' | '"code_size"' | '"stack"' | '"heap"'
+                    | '"rodata"' | '"static"' ;
 
 FlightCritAttr      = "@flight_crit" ;
 
@@ -630,6 +648,12 @@ fehlendes, ueberzaehliges oder falsch getipptes Argument (#1099). Welche
 Attribute eine Wirkung haben und welche nur vermerkt werden, steht in
 Abschnitt 20.1.
 
+Doppelung (#3753): `@performance`, `@stack_limit`, `@wcet`, `@dal`, `@integrity`,
+`@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`
+und `@operation` stehen je Deklaration hoechstens einmal (Codes CDC005,
+LYX-PERF-001, sonst LYX-EVID-001). Alle Attribute stehen im Register
+`src/frontend/vertraege.lyx`.
+
 Zielpruefung (#3706): Ein Attribut an einer Deklaration, an der es nicht wirkt,
 ist ein Fehler (Meldung mit Attribut, Ziel und Zeile). Die Produktionen oben
 sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
@@ -640,7 +664,7 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@critical` | freie Funktion, Methode |
 | `@fp_reassoc` `@fp_contract` | freie Funktion |
 | `@energy` `@stack_limit` | freie und geschachtelte Funktion |
-| `@wcet` `@flight_crit` | freie und geschachtelte Funktion, Methode |
+| `@wcet` `@flight_crit` `@performance` | freie und geschachtelte Funktion, Methode |
 | `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
 | `@uses_caller_cap` | Funktion, Methode |

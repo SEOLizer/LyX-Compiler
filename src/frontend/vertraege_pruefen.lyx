@@ -1,0 +1,315 @@
+// #3753/#3769/#3730: Normalisierung aller Vertragsattribute zu typisierten
+// Verpflichtungen (src/frontend/pflichten.lyx) und die Pruefung von
+// @performance. Laeuft NACH sema und vor der Codeerzeugung, ueber die
+// Wurzeldatei und jede importierte Unit (src/parse_cache.lyx).
+//
+// Jeder registrierte Vertrag ergibt eine Verpflichtung, auch ohne Pruefer:
+// dann bleibt sie UNPROVEN, statt zu fehlen.
+
+unit src.frontend.vertraege_pruefen;
+
+import src.std.alloc;
+import src.parser;
+import src.parse_cache;
+import src.frontend.vertraege;
+import src.frontend.pflichten;
+
+con VP_MAXTIEFE: int64 := 1024;
+
+var vpNodes: int64 := 0;
+var vpSrc:   int64 := 0;
+var vpNc:    int64 := 0;
+var vpDatei: pchar := 0 as pchar;
+var vpUnit:  pchar := 0 as pchar;
+var vpParser: Parser;
+var vpWurzel: int64 := 0;       // 1: Wurzeldatei (numTab/DAL gibt es nur dort)
+var vpZielOk: int64 := 0;       // 1: x86-64 Linux
+var vpLib:    int64 := 0;       // 1: --compile-unit
+var vpFehler: int64 := 0;
+
+fn _vpF(n: int64, off: int64): int64 { return peek64(vpNodes + n * PARSER_NODE_SIZE + off); }
+fn _vpKind(n: int64): int64 { return _vpF(n, 0); }
+fn _vpC(n: int64, c: int64): int64 { return _vpF(n, NODE_OFF_C0 + c * 8); }
+fn _vpNext(n: int64): int64 { return _vpF(n, NODE_OFF_NEXT); }
+fn _vpGueltig(n: int64): bool { return n >= 0 && n < vpNc; }
+fn _vpName(n: int64): pchar {
+  return PfStrKopie((vpSrc + _vpF(n, NODE_OFF_SVAL)) as pchar, _vpF(n, NODE_OFF_SLEN));
+}
+
+fn _vpZeile(n: int64): int64 {
+  var off: int64 := _vpF(n, NODE_OFF_SVAL);
+  var zeile: int64 := 1;
+  var i: int64 := 0;
+  while (i < off) {
+    if (peek8(vpSrc + i) == 10) { zeile := zeile + 1; }
+    i := i + 1;
+  }
+  return zeile;
+}
+
+fn _vpOrt(n: int64): pchar {
+  return StrConcat(StrConcat(vpDatei, ":"c), IntToStr(_vpZeile(n)));
+}
+
+// Neue Verpflichtung am Knoten n. Gleichnamige Symbole (Ueberladung) werden
+// durch die Parametertypen getrennt; bleibt die Kennung belegt, ist das ein
+// Fehler -- zwei Zusagen duerfen nie in einem Eintrag verschwinden.
+fn _vpNeu(n: int64, symbol: pchar, art: pchar): int64 {
+  var i: int64 := PfNeu(vpUnit, symbol, art);
+  if (i < 0 && _vpKind(n) == NK_FUNC_DECL) {
+    var sig: pchar := StrConcat(symbol, "("c);
+    var p: int64 := _vpC(n, 0);
+    var erst: bool := true;
+    while (_vpGueltig(p)) {
+      var t: int64 := _vpC(p, 0);
+      if (!erst) { sig := StrConcat(sig, ","c); }
+      erst := false;
+      if (_vpGueltig(t)) { sig := StrConcat(sig, _vpName(t)); }
+      p := _vpNext(p);
+    }
+    i := PfNeu(vpUnit, StrConcat(sig, ")"c), art);
+  }
+  if (i < 0) {
+    EPrintStr("error: LYX-EVID-002: zwei Vertraege haben dieselbe Kennung "c);
+    EPrintStr(vpUnit); EPrintStr("."c); EPrintStr(symbol); EPrintStr("/"c); EPrintStr(art);
+    EPrintStr(" (zweite Stelle: "c); EPrintStr(_vpOrt(n)); EPrintStrLn(")"c);
+    vpFehler := vpFehler + 1;
+    return 0 - 1;
+  }
+  PfText(i, PF_URSPRUNG, _vpOrt(n));
+  PfText(i, PF_ZIELPROFIL, "x86_64-linux-sysv"c);
+  if (vpZielOk == 0) { PfText(i, PF_ZIELPROFIL, "nicht x86_64-linux"c); }
+  return i;
+}
+
+fn _vpOffen(i: int64, warum: pchar) {
+  if (i >= 0) { PfText(i, PF_OFFEN, warum); }
+}
+
+// ── @performance (#3730) ──────────────────────────────────────────────────
+fn _vpPerfMeld(n: int64, symbol: pchar, code: pchar, schluessel: pchar, text: pchar, paket: pchar) {
+  EPrintStr("error: "c); EPrintStr(_vpOrt(n)); EPrintStr(": "c); EPrintStr(code);
+  EPrintStr(": @performance an "c); EPrintStr(symbol); EPrintStr(": "c);
+  EPrintStr(schluessel); EPrintStr(" "c); EPrintStr(text);
+  if (StrLen(paket) > 0) { EPrintStr(" ("c); EPrintStr(paket); EPrintStr(")"c); }
+  EPrintStrLn(""c);
+  vpFehler := vpFehler + 1;
+}
+
+fn _vpPerf(fnN: int64, symbol: pchar, perf: int64) {
+  var a: int64 := _vpC(perf, 0);
+  while (_vpGueltig(a)) {
+    var k: int64 := _vpF(a, NODE_OFF_IVAL);
+    var lit: int64 := _vpC(a, 0);
+    var wert: int64 := _vpF(lit, NODE_OFF_IVAL);
+    var name: pchar := VtPerfName(k);
+    var i: int64 := _vpNeu(fnN, symbol, name);
+    if (i >= 0) {
+      if (VtPerfArt(k) == 0) {
+        PfZahl(i, PF_GRENZE, wert);
+        if (k == VT_PERF_TARGET_CYCLES || k == VT_PERF_MAX_CYCLES) { PfText(i, PF_EINHEIT, "core_cycles/call"c); }
+        else { PfText(i, PF_EINHEIT, "B"c); }
+      } else {
+        PfZahl(i, PF_WERT, wert);
+      }
+      if (k == VT_PERF_TARGET_CYCLES || k == VT_PERF_PREFER || k == VT_PERF_EVIDENCE || k == VT_PERF_SCOPE) {
+        PfZahl(i, PF_DURCHSETZUNG, PF_INFORMATION);
+      }
+      PfText(i, PF_NACHWEIS_SOLL, "STATIC_BOUND"c);
+    }
+    var paket: pchar := VtPerfPaket(k, wert);
+    if (vpZielOk == 0) {
+      _vpPerfMeld(a, symbol, "LYX-PERF-001"c, name, "Ziel nicht unterstuetzt (nur x86-64 Linux)"c, ""c);
+      _vpOffen(i, "Ziel nicht unterstuetzt"c);
+      if (i >= 0) { PfErgebnis(i, PF_UNSUPPORTED, PF_KEINE_ART, ""c); }
+    } else if (k == VT_PERF_MAX_CYCLES) {
+      _vpPerfMeld(a, symbol, "LYX-PERF-004"c, name, "keine Zyklenschranke vorhanden: es gibt kein Maschinenmodell"c, "#3747, #3748"c);
+      _vpOffen(i, "kein Maschinenmodell"c);
+    } else if (StrLen(paket) > 0) {
+      _vpPerfMeld(a, symbol, "LYX-PERF-001"c, name, "noch nicht unterstuetzt"c, paket);
+      _vpOffen(i, StrConcat("noch nicht unterstuetzt, "c, paket));
+    }
+    a := _vpNext(a);
+  }
+}
+
+// ── Vertraege einer Funktion ──────────────────────────────────────────────
+// iv: iVal des Knotens; methode: dort liegen andere Bits (cg_erreichbar).
+fn _vpFunktion(n: int64, symbol: pchar, methode: bool, capN: int64, uccN: int64) {
+  var iv: int64 := _vpF(n, NODE_OFF_IVAL);
+  var i: int64 := 0;
+  if (!methode) {
+    var sl: int64 := (iv >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX;
+    if (sl > 0) {
+      i := _vpNeu(n, symbol, "stack_limit"c);
+      if (i >= 0) {
+        PfZahl(i, PF_GRENZE, sl);
+        PfText(i, PF_EINHEIT, "B"c);
+        PfText(i, PF_NACHWEIS_SOLL, "STATIC_BOUND"c);
+        // edp-rahmen §4: die heutige Zahl ist eine Untergrenze (#3820), nie STATIC_BOUND.
+        _vpOffen(i, "Compile-Pruefung ist eine Untergrenze (#3820), Laufzeithelfer nicht erfasst"c);
+      }
+    }
+  }
+  var wc: int64 := (iv >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
+  if (wc > 0) {
+    i := _vpNeu(n, symbol, "wcet"c);
+    if (i >= 0) {
+      PfZahl(i, PF_GRENZE, wc);
+      PfText(i, PF_EINHEIT, "iterations"c);
+      PfText(i, PF_NACHWEIS_SOLL, "STATIC_BOUND"c);
+      if (vpLib == 0) {
+        // Der Nachweis (_wcetNachweis) bricht den Build ab, wenn er scheitert;
+        // ein Bericht entsteht nur nach erfolgreichem Build.
+        PfErgebnis(i, PF_PASS, PF_STATIC_BOUND, "src/frontend/wcet.lyx"c);
+        PfAnnahme(i, "Schranke zaehlt Iterationen, keine Zyklen"c, "lyxc"c, "ebnf.md §20.1"c);
+      } else {
+        _vpOffen(i, "Bibliothek: offene Schranken entfallen erst beim Verbraucher"c);
+      }
+    }
+  }
+  if ((iv & ANNO_FLIGHTCRIT) != 0) {
+    i := _vpNeu(n, symbol, "flight_crit"c);
+    _vpOffen(i, "Laufzeitmassnahme (MXCSR-Fallen), kein statischer Nachweis"c);
+  }
+  if (((iv >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK) != 0) {
+    i := _vpNeu(n, symbol, "integrity"c);
+    _vpOffen(i, "Laufzeitmassnahme, kein statischer Nachweis"c);
+  }
+  if (vpWurzel != 0) {
+    var dal: int64 := vpParser.DalStufe(n);
+    if (dal != 0) {
+      i := _vpNeu(n, symbol, "dal"c);
+      if (i >= 0) { PfZahl(i, PF_WERT, dal); _vpOffen(i, "Einstufung stammt aus der Systembewertung"c); }
+    }
+  }
+  if (capN >= 0) { _vpCaps(capN, symbol, "capabilities"c); }
+  if (uccN >= 0) { _vpCaps(uccN, symbol, "uses_caller_cap"c); }
+  var rumpf: int64 := _vpC(n, 2);
+  if (_vpGueltig(rumpf) && _vpKind(rumpf) == NK_BLOCK) {
+    var p: int64 := _vpC(rumpf, 3);
+    if (_vpGueltig(p) && _vpKind(p) == NK_PERFORMANCE) { _vpPerf(n, symbol, p); }
+    _vpGeschachtelt(_vpC(rumpf, 0), symbol, 0);
+  }
+}
+
+fn _vpCaps(cn: int64, symbol: pchar, art: pchar) {
+  var i: int64 := _vpNeu(cn, symbol, art);
+  if (i < 0) { return; }
+  var liste: pchar := ""c;
+  var d: int64 := _vpC(cn, 0);
+  while (_vpGueltig(d)) {
+    if (StrLen(liste) > 0) { liste := StrConcat(liste, ","c); }
+    liste := StrConcat(liste, _vpName(d));
+    d := _vpNext(d);
+  }
+  if (_vpF(cn, NODE_OFF_IVAL) == 1) { liste := "dynamic"c; }
+  PfText(i, PF_DOMAENE, liste);
+  _vpOffen(i, "Freigaberegel E gegen A noch nicht geprueft (#3669)"c);
+}
+
+// Geschachtelte Funktionen: jede `fn` irgendwo im Rumpf.
+fn _vpGeschachtelt(n: int64, aussen: pchar, tiefe: int64) {
+  var cur: int64 := n;
+  while (_vpGueltig(cur) && tiefe < VP_MAXTIEFE) {
+    if (_vpKind(cur) == NK_FUNC_DECL) {
+      _vpFunktion(cur, StrConcat(StrConcat(aussen, "."c), _vpName(cur)), false, 0 - 1, 0 - 1);
+    } else {
+      var cmax: int64 := 4;
+      if (_vpKind(cur) == NK_BLOCK) { cmax := 1; }
+      var c: int64 := 0;
+      while (c < cmax) {
+        _vpGeschachtelt(_vpC(cur, c), aussen, tiefe + 1);
+        c := c + 1;
+      }
+    }
+    cur := _vpNext(cur);
+  }
+}
+
+// Oberste Ebene (bzw. Methodenkette): Capability-Knoten stehen VOR ihrer
+// Deklaration in derselben Kette.
+fn _vpKette(kopf: int64, klasse: pchar) {
+  var cur: int64 := kopf;
+  var capN: int64 := 0 - 1;
+  var uccN: int64 := 0 - 1;
+  var z: int64 := 0;
+  while (_vpGueltig(cur) && z < 100000) {
+    var k: int64 := _vpKind(cur);
+    if (k == NK_CAPABILITY_ATTR) { capN := cur; }
+    else if (k == NK_USES_CALLER_CAP) { uccN := cur; }
+    else {
+      if (k == NK_FUNC_DECL) {
+        var sym: pchar := _vpName(cur);
+        if (StrLen(klasse) > 0) { sym := StrConcat(StrConcat(klasse, "."c), sym); }
+        _vpFunktion(cur, sym, StrLen(klasse) > 0, capN, uccN);
+      } else if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) {
+        if (capN >= 0) { _vpCaps(capN, _vpName(cur), "capabilities"c); }
+        // Bit 1 von iVal = Typ-Alias, der hat keine Methoden.
+        if ((_vpF(cur, NODE_OFF_IVAL) & 2) == 0) { _vpKette(_vpC(cur, 1), _vpName(cur)); }
+      } else if (capN >= 0) {
+        _vpCaps(capN, "unit"c, "capabilities"c);
+      }
+      capN := 0 - 1;
+      uccN := 0 - 1;
+    }
+    cur := _vpNext(cur);
+    z := z + 1;
+  }
+  if (capN >= 0) { _vpCaps(capN, "unit"c, "capabilities"c); }
+}
+
+// @accuracy (#3648): Nachweis aus NumPruefen, nur freie Funktionen der Wurzel.
+fn _vpNumerik() {
+  var i: int64 := 0;
+  while (i < vpParser.NumEintraege()) {
+    var ni: int64 := vpParser.NumEintragFeld(i, 0) & (NUM_IM_IF - 1);
+    if (vpParser.NumEintragFeld(i, 24) != 0 && vpParser.NumEintragFeld(i, 32) != 0 && _vpGueltig(ni)
+        && _vpKind(ni) == NK_FUNC_DECL) {
+      var p: int64 := _vpNeu(ni, _vpName(ni), "accuracy"c);
+      if (p >= 0) {
+        PfText(p, PF_NACHWEIS_SOLL, "STATIC_PROOF"c);
+        if ((vpParser.NumEintragFeld(i, 8) & 255) == 2) {
+          _vpOffen(p, "adaptiv: jede Rueckgabe wird zur Laufzeit geprueft, statisch nicht bewiesen"c);
+        } else {
+          // NumPruefen bricht den Build ab, wenn die Schranke nicht bewiesen ist.
+          PfErgebnis(p, PF_PASS, PF_STATIC_PROOF, "src/num_pruefung.lyx (--numeric-report)"c);
+        }
+      }
+    }
+    i := i + 1;
+  }
+}
+
+pub fn VpZielSetzen(zielOk: int64, lib: int64) {
+  vpZielOk := zielOk;
+  vpLib := lib;
+}
+
+// Alle Verpflichtungen des Programms anlegen. Rueckgabe: Zahl der Fehler
+// (0 = weiter uebersetzen).
+pub fn VertraegeSammeln(p: Parser, kopf: int64, datei: pchar, wurzelName: pchar): int64 {
+  vpParser := p;
+  vpFehler := 0;
+  vpNodes := p.nodes;
+  vpSrc := p.src as int64;
+  vpNc := p.nodeCount;
+  vpDatei := datei;
+  vpUnit := wurzelName;
+  vpWurzel := 1;
+  _vpKette(kopf, ""c);
+  _vpNumerik();
+  vpWurzel := 0;
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    vpNodes := pcNodes(u);
+    vpSrc := pcSrc(u) as int64;
+    vpNc := pcNodeCount(u);
+    vpUnit := PfStrKopie(pcName(u), pcNameLen(u));
+    vpDatei := vpUnit;
+    if (pcPfad(u) != 0) { vpDatei := pcPfad(u) as pchar; }
+    if (vpNodes != 0 && vpSrc != 0) { _vpKette(pcHead(u), ""c); }
+    u := u + 1;
+  }
+  return vpFehler;
+}
