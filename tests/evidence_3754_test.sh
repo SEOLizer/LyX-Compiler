@@ -49,10 +49,13 @@ mkdir lyu && "$LYXC" --std-path="$ROOT" --compile-unit k.lyx -o lyu/k.lyu > log 
 if grep -qF "\"path\": \"lyu:k\", \"sha256\": \"$(sha256sum lyu/k.lyu | cut -d' ' -f1)\"" l.json 2>/dev/null; then ok; else no ".lyu-Quelle" "$(tail -3 log)"; fi
 
 # offene Huelle: die @wcet-Schranke ist kein PASS
-printf '@wcet(1000) fn f(): int64 { asm { nop; } return 1; }\nfn main(): int64 { return f(); }\n' > w.lyx
+printf 'type K = class { x: int64; virtual @wcet(10) fn m(): int64 { return 1; } };\n@wcet(1000) fn f(k: K): int64 { return k.m(); }\nfn main(): int64 { var k: K := new K(); return f(k); }\n' > w.lyx
 "$LYXC" --std-path="$ROOT" w.lyx -o w --evidence-report w.json > log 2>&1
-z="$(python3 -c 'import json;print([(p["status"],p["open"]) for p in json.load(open("w.json"))["obligations"]])')"
-case "$z" in *"'PASS'"*) no "wcet offen" "$z";; *"UNPROVEN"*"Inline-Assembler"*) ok;; *) no "wcet offen" "$z $(tail -2 log)";; esac
+z="$(python3 -c 'import json;print([(p["status"],p["open"]) for p in json.load(open("w.json"))["obligations"] if p["symbol"]=="f"])')"
+case "$z" in *"'PASS'"*) no "wcet offen" "$z";; *"UNPROVEN"*"virtueller"*) ok;; *) no "wcet offen" "$z $(tail -2 log)";; esac
+# #3731: @wcet mit asm wird abgewiesen statt mit Schranke 0 angenommen
+printf '@wcet(1000) fn f(): int64 { asm { nop; } return 1; }\nfn main(): int64 { return f(); }\n' > a.lyx
+rm -f a; "$LYXC" --std-path="$ROOT" a.lyx -o a > log 2>&1; [ $? != 0 ] && [ ! -e a ] && grep -q 'Inline-Assembler hat keine Schranke' log && ok || no "wcet asm" "$(tail -2 log)"
 # Weg ohne Vertragssammlung: laut, kein leerer Bericht
 printf 'pub fn main(a: Tensor[2,f32], b: Tensor[2,f32]): Tensor[2,f32] { return a + b; }\n' > s.lyx
 "$LYXC" --std-path="$ROOT" --target=stablehlo s.lyx -o s.mlir --evidence-report s.json > log 2>&1; rc=$?

@@ -18,9 +18,9 @@ offen() { # name, programm, erwarteter Teil der ersten offenen Kante
   if grep -F 'LYX-PERF-003' "$TMP/log" | grep -qF -- "$3"; then ok
   else no "$1" "$(grep -m3 -E 'PERF|error' "$TMP/log")"; fi
 }
-zu() { # name, programm: Graph vollstaendig -> kein LYX-PERF-003
+zu() { # name, programm: Graph vollstaendig -> Vertrag erfuellt, kein LYX-PERF-003
   lauf "$2"
-  if grep -q 'LYX-PERF-001.*noch nicht' "$TMP/log" && ! grep -q 'LYX-PERF-003' "$TMP/log"; then ok
+  if [ $? = 0 ] && ! grep -q 'LYX-PERF' "$TMP/log"; then ok
   else no "$1" "$(grep -m3 -E 'PERF|error' "$TMP/log")"; fi
 }
 

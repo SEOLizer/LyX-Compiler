@@ -307,7 +307,8 @@ for w in end from key loop next of start then value; do
   # #3167: `value` ist der FELDNAME von ResultInt64 (Fehlerweitergabe `e?` liest ihn ueber
   # _resultFeldOff / cg_getFieldOffset). Das ist keine Rolle als Schluesselwort -- nur diese
   # beiden Nachschlagestellen sind ausgenommen, jede andere Stelle bleibt ein Befund.
-  grep -rn "\"$w\"c" "$ROOT/src" --include=*.lyx | grep -v '_resultFeldOff("value"c\|cg_getFieldOffset([A-Za-z]*, "value"c' | grep -q . && { echo "   '$w' kommt im Quellbaum vor"; OHNE=$((OHNE+1)); }
+  # #3754: `_evZahl("value"c` ist ein JSON-Feldname im Evidenzbericht.
+  grep -rn "\"$w\"c" "$ROOT/src" --include=*.lyx | grep -v '_resultFeldOff("value"c\|cg_getFieldOffset([A-Za-z]*, "value"c\|_evZahl("value"c' | grep -q . && { echo "   '$w' kommt im Quellbaum vor"; OHNE=$((OHNE+1)); }
 done
 if [ "$OHNE" -eq 0 ]; then ok "#2951 die neun verbliebenen Woerter der alten Liste haben im Quellbaum keine Stelle"
 else no "#2951 $OHNE der neun Woerter kommen doch vor -- 2.2 nachziehen"; fi
