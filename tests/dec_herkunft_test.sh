@@ -48,7 +48,6 @@ abgewiesen "Divisor wird null"        DEC005 "$P53" '  var x: num := raw as num;
 abgewiesen "veraenderlicher Divisor"  DEC003 "$P53" '  var x: num := raw as num;
   var u: num := 1 / (x + 2000);
   return (x / 10) as f64;' "$MAIN"
-abgewiesen "adaptives Profil"         DEC007 'mode: adaptive, bits: 24, max_bits: 53' "$ZEHNTEL" "$MAIN"
 abgewiesen "precision 24"             NUM003 'mode: precision, bits: 24' "$ZEHNTEL" "$MAIN"
 abgewiesen "keine num-Funktion"       DEC002 "$P53" "$ZEHNTEL" \
   "fn halb(raw: Raw): f64 { return (raw as f64) / 10.0; }

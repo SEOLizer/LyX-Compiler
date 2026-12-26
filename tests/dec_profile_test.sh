@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# tests/dec_profile_test.sh — #3696 (fixed 32/F):
+# tests/dec_profile_test.sh — #3696 (fixed 32/F) und #3697 (adaptiv 24->53):
 # Vollraster 2001 Schwellen x 2001 Eingaben je Profil ohne Abweichung; die
 # Markierung darf keinen Abbruch der Wertfunktion entfernen (DEC004), und zwar
 # genau dann, wenn das unmarkierte Programm wirklich abbricht.
@@ -15,11 +15,12 @@ bau() { rm -f "$2"; "$LYXC" "$1" --std-path="$ROOT" -o "$2" "${@:3}" > "$TMP/bau
 meld() { grep -m3 -E 'error|DEC|NUM|Eingabe' "$TMP/bau.log"; }
 
 P53='mode: precision, bits: 53'
+AD='mode: adaptive, bits: 24, max_bits: 53'
 F19='mode: fixed, width: 32, frac: 19'
 
-# Vollraster. Unmarkiert liegen am Grenzpunkt 800
+# Vollraster. Unmarkiert liegen am Grenzpunkt 384 (adaptiv) bzw. 800 (fixed)
 # Entscheidungen falsch, obwohl der Wertvertrag haelt -- markiert keine.
-for fall in "$F19|800" "mode: fixed, width: 32, frac: 20|800" "mode: fixed, width: 32, frac: 21|800"; do
+for fall in "$AD|384" "$F19|800" "mode: fixed, width: 32, frac: 20|800" "mode: fixed, width: 32, frac: 21|800"; do
   prof="${fall%|*}"
   for m in "mit|0" "ohne|${fall#*|}"; do
     python3 -I "$ROOT/tests/lib/dec_erzeuge.py" raster "$TMP/r.lyx" "$prof" "${m%|*}"
@@ -56,12 +57,33 @@ for prof in 'mode: fixed, width: 32, frac: 16' 'mode: fixed, width: 32, frac: 18
 done
 
 # Normale Rueckgabe und Messwertuebernahme bleiben, wie das Profil sie liefert.
-for prof in "$F19" "$P53"; do
+for prof in "$AD" "$F19" "$P53"; do
   prog "$prof" 0.000001 'x / 10' ''; bau "$TMP/p.lyx" "$TMP/p"; ohne="$("$TMP/p" 2>&1)"
   prog "$prof" 0.000001 'x / 10' '@decision(exact)'; bau "$TMP/p.lyx" "$TMP/p"; mit="$("$TMP/p" 2>&1)"
   if [ "${mit% *}" = 798 ] && [ -n "${ohne#* }" ] && [ "${mit#* }" = "${ohne#* }" ]; then ok "Rueckgabewert unveraendert: $prof (${mit#* })"
   else no "Rueckgabe $prof" "ohne='$ohne' mit='$mit' $(meld)"; fi
 done
+
+# Abbruch: DEC004 genau dann, wenn das unmarkierte Programm zur Laufzeit abbricht.
+# Toleranzen an der ULP-Grenze -- so wird die Nachrechnung der Laufzeitpruefung
+# (num_pruefung._nimmtAn) gegen die echte gemessen.
+ab=0; an=0
+for t in 0.00000000000002 0.00000000000005 0.0000000000001 0.0000000000003; do
+  for e in 'x / 10' '(x / 10) * 10' 'x * 3 / 7' 'x * 0.1 + 0.3' '(x * 7 - 3) / 70' 'x / 3' 'x / 7 + 1 / 3'; do
+    prog "$AD" "$t" "$e" ''
+    bau "$TMP/p.lyx" "$TMP/p" || { grep -q NUM003 "$TMP/bau.log" || no "Bau $t $e" "$(meld)"; continue; }
+    lauf="$("$TMP/p" 2>&1)"
+    prog "$AD" "$t" "$e" '@decision(exact)'
+    if grep -q NUM_ACCURACY_UNPROVEN <<<"$lauf"; then
+      ab=$((ab+1))
+      bau "$TMP/p.lyx" "$TMP/p"; { grep -q DEC004 "$TMP/bau.log" && [ ! -e "$TMP/p" ]; } || no "Abbruch ohne DEC004: $t $e" "$(meld)"
+    else
+      an=$((an+1))
+      bau "$TMP/p.lyx" "$TMP/p" && "$TMP/p" > /dev/null 2>&1 || no "DEC004 ohne Abbruch: $t $e" "$(meld)"
+    fi
+  done
+done
+if [ $ab -ge 5 ] && [ $an -ge 5 ]; then ok "adaptiv: $ab Abbruchfaelle abgewiesen, $an abbruchfreie freigegeben"; else no "adaptiv Differenz" "ab=$ab an=$an"; fi
 
 # Festkomma: int32-Ueberlauf eines Zwischenwerts bricht ab -> DEC004.
 F21='mode: fixed, width: 32, frac: 21'
@@ -71,14 +93,14 @@ prog "$F21" 0.000001 '(x * 3 - x * 2) / 10' '@decision(exact)'
 if ! bau "$TMP/p.lyx" "$TMP/p" && grep -q 'DEC004.*abbrechen' "$TMP/bau.log" && grep -q 'Eingabe: -1000' "$TMP/bau.log" && [ ! -e "$TMP/p" ]; then ok "fixed: DEC004"; else no "fixed DEC004" "$(meld)"; fi
 
 # Zu grosser Bereich: ohne Durchrechnen kein Beleg.
-for prof in 'mode: fixed, width: 32, frac: 8'; do
+for prof in "$AD" 'mode: fixed, width: 32, frac: 8'; do
   prog "$prof" 0.01 'x / 10' '@decision(exact)' '-1000000..1000000'
   if ! bau "$TMP/p.lyx" "$TMP/p" && grep -q 'DEC004.*nicht belegt' "$TMP/bau.log" && [ ! -e "$TMP/p" ]; then ok "DEC004 weiter Bereich: $prof"
   else no "weiter Bereich $prof" "$(meld)"; fi
 done
 
 # Bericht nennt das Profil, unter dem freigegeben wurde.
-for fall in "$F19|\"mode\":\"fixed\",\"width\":32,\"frac\":19"; do
+for fall in "$AD|\"mode\":\"adaptive\",\"bits\":24,\"max_bits\":53" "$F19|\"mode\":\"fixed\",\"width\":32,\"frac\":19"; do
   prog "${fall%|*}" 0.000001 'x / 10' '@decision(exact)'
   if bau "$TMP/p.lyx" "$TMP/p" --numeric-report && grep -qF "${fall#*|}" "$TMP/bau.log" && grep -qF '"target":"linux-x86_64","backend":"direct"' "$TMP/bau.log"; then ok "Bericht ${fall%|*}"
   else no "Bericht ${fall%|*}" "$(grep -m1 decision-report "$TMP/bau.log" | cut -c1-300)"; fi

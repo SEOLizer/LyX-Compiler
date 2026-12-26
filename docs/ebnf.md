@@ -1643,12 +1643,12 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    Freigegeben: ein ausfuehrbares Programm fuer linux-x86_64 (Schnellweg),
    jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben Unit
    mit genau einem ganzzahligen Parameter; die Stelle steht in der
-   Wurzel-Unit. Profile: `precision, bits: 53` und `fixed, width: 32, frac: F`; andere
-   DEC007.
+   Wurzel-Unit. Profile: `precision, bits: 53`, `fixed, width: 32, frac: F`
+   und `adaptive, bits: 24, max_bits: 53`. `precision, bits: 24` ist DEC007.
 
    Abbruchfreiheit: der Aufruf entfaellt und mit ihm seine Abbrueche. Kann die
    Wertfunktion fuer eine Eingabe des Bereichs abbrechen (Divisor null,
-   int32-Ueberlauf bei fixed), meldet die
+   int32-Ueberlauf bei fixed, NUM_ACCURACY_UNPROVEN bei adaptive), meldet die
    Stelle DEC004. lyxc rechnet dafuer jede Eingabe durch, hoechstens 200000;
    darueber DEC004 (bei precision entfaellt das, wenn kein Divisor vom
    Parameter abhaengt).
