@@ -91,7 +91,7 @@ weist "--target=wasm32"           "NUM005" "$Q" --target=wasm32
 weist "--lint-only"               "NUM005" "$Q" --lint-only
 weist "--compile-unit"            "NUM005" "unit f;"$'\n'"pub $ACC $P $F" --compile-unit
 printf 'unit nu;\n%s\n%s\npub %s\n' "$ACC" "$P" "${F/fn d/fn d}" > "$TMP/nu.lyx"
-weist "importierte Unit"          "NUM005" "import nu;"$'\n'"$MAIN"
+geht "importierte Unit (#3660)"     0 "import nu;"$'\n'"$MAIN"
 
 # #3814: ein IMPORTIERTER Typ `num` meint diesen; ohne ihn bleibt NUM001 (auch in einer Unit).
 printf 'unit nty;\npub type num = struct { v: int64; };\n' > "$TMP/nty.lyx"

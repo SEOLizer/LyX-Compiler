@@ -495,8 +495,12 @@ MustUseAttr         = "@must_use" ;
 (* #3648: numerische Praezision (Epic #3646). Freigegeben sind fuer Programme auf
    x86-64 (#3653-#3657) sowie arm64, riscv64 und lyxos (#3659): `precision
    bits=24|53`, `adaptive` und `fixed width=32`; alles andere (andere Ziele und
-   Ausgabeformen, importierte Units, unvertraegliche Attribute, adaptive mit mehr
-   als sechs Parametern auf den IR-Zielen) ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
+   Ausgabeformen, unvertraegliche Attribute, adaptive mit mehr als sechs
+   Parametern auf den IR-Zielen) ist NUM005. #3660: importierte Units duerfen
+   `num` nutzen; die Unit-Direktive gilt nur in ihrer Unit, die Kommandozeile
+   auch fuer Funktionen importierter Units ohne eigenes Profil. Eine `.lyu`
+   traegt nie `num`-Code (ihr Profil waere eingefroren): --compile-unit einer
+   Unit mit `num` und einer Unit, die eine solche importiert, ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
    Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
    (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
@@ -3029,7 +3033,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
-| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Umgesetzt fuer Programme auf x86-64, arm64, riscv64 und lyxos; importierte Units mit `num`, andere Ziele und unvertraegliche Attribute sind NUM005. Ein importierter Typ namens `num` wird nicht vom kontextabhaengigen `num` unterschieden. (#3653-#3659, Epic #3646) |
+| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Umgesetzt fuer Programme auf x86-64, arm64, riscv64 und lyxos; auch in importierten Units (#3660); andere Ziele, .lyu und unvertraegliche Attribute sind NUM005. Ein importierter Typ namens `num` wird nicht vom kontextabhaengigen `num` unterschieden. (#3653-#3659, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | `Set<T>` | 7 | Seit #2825 benutzbar (§7). `T` nur ganzzahlig, `bool`, `char`, Enum; keine Iteration, keine Mengenoperationen. |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
