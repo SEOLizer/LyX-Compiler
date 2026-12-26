@@ -60,5 +60,7 @@ gut g_strict "$G" $S
 gut g_restrict '@capabilities([fs.read])\nimport std.fs restrict [fs.read];\n'"$R" $S
 schlecht g_ueber "erreicht einen Effekt ausserhalb von grant/restrict: fs.write" "@capabilities([fs.read, fs.write, fs.create])\nimport std.fs grant [fs.read];\nfn main(): int64 { var b: int64 := alloc(64); WriteFile(\"cdc.tmp\"c, b as pchar, 1); return 0; }" $S
 schlecht g_eskaliert "nicht in Parent" "@capabilities([fs.read])\nimport std.fs grant [fs.read, fs.write];\n$R" $S
+schlecht g_argument "Argument in grant/restrict" '@capabilities([fs.read])\nimport std.fs grant [fs.read(path: "/etc")];\n'"$R" $S
+schlecht m_heap "CDC001" '@forbid([system.memory.heap])\nfn f(): int64 { var a: int64[512]; a[0] := 1; return a[0] - 1; }\nfn main(): int64 { return f(); }' --gc-functions --effects --evidence-report ev.json
 [ "$FAIL" = 0 ] && echo "ALL PASS"
 exit $FAIL
