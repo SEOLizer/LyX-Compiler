@@ -125,6 +125,14 @@ for c in network.unix network.raw; do
 $M" "Rechnername ist nicht durchsetzbar"
 done
 
+rejects "pin in restrict" \
+  "import std.io restrict [hardware.gpio(pin: 4)];
+$M" "pin: ist nicht durchsetzbar"
+
+rejects "Rechnername in restrict" \
+  "import std.io restrict [network.tcp.connect(host: \"example.com\")];
+$M" "Rechnername ist nicht durchsetzbar"
+
 rejects "Rechnername in grant" \
   "import std.io grant [network.tcp.connect(host: \"example.com\")];
 $M" "Rechnername ist nicht durchsetzbar"
