@@ -35,4 +35,8 @@ lauf "src.std.alloc neben std.string" al.lyx "5 4"
 nein() { rm -f p; "$LYXC" "$TMP/$2" --std-path="$ROOT" -o p > log 2>&1; [ ! -x p ] && grep -q "mehrdeutiges Symbol" log && pass "$1" || fail "$1: $(grep -m1 error log)"; }
 printf '%s\n' 'import u.a;' 'import u.c;' 'fn main(): int64 { return f(); }' > n1.lyx; nein "beide direkt bleibt mehrdeutig" n1.lyx
 printf '%s\n' 'import u.a;' 'import u.e;' 'fn main(): int64 { return f(); }' > n2.lyx; nein "verschiedene Signaturen bleiben mehrdeutig" n2.lyx
+printf '%s\n' 'unit u.g;' 'pub fn f(): int64 { return 5; }' > u/g.lyx
+printf '%s\n' 'unit u.h;' 'import u.g;' 'pub fn gh(): int64 { return f(); }' > u/h.lyx
+for o in 'u.a u.b u.h' 'u.b u.a u.h' 'u.b u.h u.a'; do { for i in $o; do echo "import $i;"; done; echo 'fn main(): int64 { return gb() + gh(); }'; } > n3.lyx; nein "zwei Verlierer ($o)" n3.lyx; done
+printf '%s\n' 'import u.a;' 'import u.b;' 'fn h(f: fn(): int64): int64 { return f(); }' 'fn main(): int64 { return h(gb); }' > n4.lyx; nein "Parameter verdeckt den Namen" n4.lyx
 echo "Summary: $FAIL FAIL"; [ $FAIL = 0 ]
