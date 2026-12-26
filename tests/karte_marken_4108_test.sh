@@ -44,5 +44,13 @@ if command -v addr2line >/dev/null; then
   adr="$(awk '$4=="aussen" && $3==0 {print $1}' "$TMP/d.map")"
   fn="$(addr2line -f -e "$TMP/d" "$(printf '0x%x' $((adr + 4)))" | head -1)"
   if [ "$fn" = "aussen" ]; then echo "PASS addr2line hinter dem Lambda: aussen"; else echo "FAIL addr2line hinter dem Lambda: $fn"; FAIL=1; fi
+  # Die andere Seite: IM Lambda bleibt es das Lambda, und auch verschachtelt genau ein Eintrag.
+  adr="$(awk '$4=="__anon_0" {print $1; exit}' "$TMP/d.map")"
+  fn="$(addr2line -f -e "$TMP/d" "$(printf '0x%x' $((adr + 4)))" | head -1)"
+  if [ "$fn" = "__anon_0" ]; then echo "PASS addr2line im Lambda: __anon_0"; else echo "FAIL addr2line im Lambda: $fn"; FAIL=1; fi
+  printf 'fn main(): int64 {\n  var f: fn(int64): int64 := fn(x: int64): int64 {\n    var g: fn(int64): int64 := fn(y: int64): int64 { return y; };\n    return g(x);\n  };\n  return f(0);\n}\n' > "$TMP/n.lyx"
+  "$LYXC" --std-path="$ROOT" "$TMP/n.lyx" --debug -o "$TMP/n" > "$TMP/o" 2>&1 || { echo "FAIL verschachtelt: $(cat "$TMP/o")"; exit 1; }
+  k="$(readelf --debug-dump=info "$TMP/n" | grep -c 'DW_AT_name.*__anon_0')"
+  if [ "$k" = 1 ]; then echo "PASS __anon_0 genau einmal in .debug_info"; else echo "FAIL __anon_0 ${k}x in .debug_info"; FAIL=1; fi
 else echo "FAIL addr2line fehlt -- NICHT gemessen"; FAIL=1; fi
 exit $FAIL
