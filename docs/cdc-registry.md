@@ -76,6 +76,7 @@ Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_r
 | `process.exec(path:)` | der Proxy startet nur genau diese Zeichenkette | absolut; kein Vergleich der Datei hinter dem Pfad; neben `fs.exec` umgehbar, Meldung |
 | `bus:`, `cs:` | wählen die Gerätedatei der Landlock-Regel | |
 | `pin:` | abgewiesen (#4116) | die Leitung steht hinter einem Zeiger im `ioctl`; `hardware.gpio` gibt `/dev/gpiochip0` frei |
+| `chip:` an `hardware.gpio` | wählt `/dev/gpiochipN` der Landlock-Regel | ohne Angabe Chip 0 (#4127) |
 | `vendor:`, `product:` | beim Start eine Landlock-Regel je passendem Geräteknoten, `/dev/bus/usb` bleibt nur auflistbar | nur Ganzzahlliterale; siehe unten |
 
 Mehrere Angaben desselben Namens vereinigen sich.

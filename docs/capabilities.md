@@ -264,7 +264,7 @@ Danach verhält sich das Programm so, als stünden die Namen einzeln da.
 
 | Capability | Argument | Gerät | Beschreibung |
 |-----------|---------|-------|-------------|
-| `hardware.gpio` | *(keine)* | `/dev/gpiochip0` | GPIO |
+| `hardware.gpio` | `chip: N` (0..255, nur Ganzzahlliteral) | `/dev/gpiochipN`, ohne Angabe `gpiochip0` | GPIO |
 | `hardware.i2c` | `bus: N` | `/dev/i2c-N` | I2C-Bus |
 | `hardware.spi` | `bus: N, cs: M` | `/dev/spidevN.M` | SPI-Bus |
 | `hardware.usb` | *(keine)* | `/dev/bus/usb` | USB-Gerät |
