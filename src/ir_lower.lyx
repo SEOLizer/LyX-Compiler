@@ -2042,9 +2042,13 @@ fn _irRufZeiger(l: IRLower, expr: int64): int64 {
   if basis >= 0 && l._typeNodeIsMethod(l._exprTypeNode(basis)) != 0 {
     return _irMethodenRuf(l, l.lowerExpr(basis), l.nodeC1(expr), dest);
   }
+  // #4100: `gib()(x)` wertet den Aufgerufenen VOR den Argumenten aus (wie x86).
+  var vor: int64 := 0 - 1;
+  if basis >= 0 && l.nodeKind(basis) == NK_CALL { vor := l.lowerExpr(basis); }
   var b: int64 := l._irArgBlock(l.nodeC1(expr), 0);
   var n: int64 := l._irArgsLegen(l.nodeC1(expr), b, 0, 0 - 1, 0 - 1, "?"c, 1);
-  l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, l.lowerExpr(basis), b, n);
+  if vor < 0 { vor := l.lowerExpr(basis); }
+  l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, vor, b, n);
   return dest;
 }
 
@@ -4728,13 +4732,26 @@ self.irAliasRuf := 0;
     return r;
   }
 
+  // #4100: Rueckgabetyp einer Funktion, die ein Local ohne Typangabe haelt, sonst -1.
+  fn _glRueckgabe(np: pchar, nl: int64): int64 {
+    var slot: int64 := self._localIdx(np, nl);
+    if slot < 0 { return 0 - 1; }
+    var i: int64 := self.irGlN - 1;
+    while i >= 0 {
+      var e: int64 := self.irGlBuf + i * 32;
+      if peek64(e) == self.curFunc && peek64(e + 8) == slot { return peek64(e + 24); }
+      i := i - 1;
+    }
+    return 0 - 1;
+  }
+
   // Maske des Locals `name` ohne Typangabe (aus seinem Startwert), sonst 0.
   fn _glLocal(np: pchar, nl: int64): int64 {
     var slot: int64 := self._localIdx(np, nl);
     if slot < 0 { return 0; }
     var i: int64 := self.irGlN - 1;
     while i >= 0 {
-      var e: int64 := self.irGlBuf + i * 24;
+      var e: int64 := self.irGlBuf + i * 32;
       if peek64(e) == self.curFunc && peek64(e + 8) == slot { return peek64(e + 16); }
       i := i - 1;
     }
@@ -4751,6 +4768,7 @@ self.irAliasRuf := 0;
   // #4038: `var u := o.M` / `var z := f` / `var fd := d` -- Maske am Slot merken.
   fn _glVarMerken(init: int64, slot: int64) {
     var m: int64 := 0;
+    var rt: int64 := 0 - 1;   // #4100: Rueckgabetyp bei `var k := d`
     var ik: int64 := self.nodeKind(init);
     if ik == NK_FIELD && self._istMethodenwert(init) != 0 {
       self.irGlTmp := 0;
@@ -4765,6 +4783,7 @@ self.irAliasRuf := 0;
         while d >= 0 {
           if self.nodeKind(d) == NK_FUNC_DECL && self.nodeSLen(d) == nl && self.seq(self.nodeSVal(d), nl, np, nl) != 0 {
             m := self._glMaskeKette(self.nodeC0(d), 1);
+            rt := self.nodeC1(d);
           }
           d := self.nodeNext(d);
         }
@@ -4775,12 +4794,12 @@ self.irAliasRuf := 0;
     // Auch die Maske 0 eintragen: der Local-Index wird wiederverwendet, der neueste Eintrag gilt.
     if self.irGlN >= self.irGlCap {
       var nc: int64 := self.irGlCap * 2 + 16;
-      var nb: int64 := alloc(nc * 24);
-      if self.irGlN > 0 { memcpy(nb, self.irGlBuf, self.irGlN * 24); }
+      var nb: int64 := alloc(nc * 32);
+      if self.irGlN > 0 { memcpy(nb, self.irGlBuf, self.irGlN * 32); }
       self.irGlBuf := nb; self.irGlCap := nc;
     }
-    var e: int64 := self.irGlBuf + self.irGlN * 24;
-    poke64(e, self.curFunc); poke64(e + 8, slot); poke64(e + 16, m);
+    var e: int64 := self.irGlBuf + self.irGlN * 32;
+    poke64(e, self.curFunc); poke64(e + 8, slot); poke64(e + 16, m); poke64(e + 24, rt);
     self.irGlN := self.irGlN + 1;
   }
 
@@ -27467,7 +27486,9 @@ self.irAliasRuf := 0;
           // #2555: `peek32(p) - x` — der linke Blatt ist ein Aufruf; ein Ganzzahl-Builtin
           // (dieselbe Liste wie der Schnellweg, BuiltinLiefertGanzzahl) entscheidet.
           // #4114: ein Methodenaufruf als linkes Blatt (`k.f(3) + 1`) -- Art wie am Blatt selbst.
-          else if (pnLk == NK_CALL && self.nodeIVal(pnL) == 1) { if self._printArt(pnL) == 0 { pnArt := 0; } }
+          else if (pnLk == NK_CALL && (self.nodeIVal(pnL) == 1 || self._localIdx(self.nodeSVal(pnL), self.nodeSLen(pnL)) >= 0)) {
+            if self._printArt(pnL) == 0 { pnArt := 0; }   // #4100: auch Ruf ueber ein Lambda-Local
+          }
           else if (pnLk == NK_CALL && self._istBenutzerFunktion(self.nodeSVal(pnL), self.nodeSLen(pnL)) == 0
                    && BuiltinLiefertGanzzahl(self.nodeSVal(pnL), self.nodeSLen(pnL)) != 0) { pnArt := 0; }
           // #2555: Feldelement und Feld als linkes Blatt (`h.q[1] - 2`, `h.tag + x`): dieselbe
@@ -27689,7 +27710,7 @@ self.irAliasRuf := 0;
       if ct >= 0 && self.seq(self.nodeSVal(ct), self.nodeSLen(ct), "bool", 4) { return 1; }
       return 0;
     }
-    if k == NK_IDENT || k == NK_FIELD || k == NK_INDEX || k == NK_CALL {
+    if k == NK_IDENT || k == NK_FIELD || k == NK_INDEX || k == NK_CALL || k == NK_CALL_PTR {
       var tn: int64 := self._exprTypeNode(nd);
       if tn >= 0 && self.nodeKind(tn) == NK_TYPE_NAME {
         if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "bool", 4) { return 1; }
@@ -29906,7 +29927,12 @@ self.irAliasRuf := 0;
         if fpT >= 0 && self.nodeKind(fpT) == NK_TYPE_NAME && self._clTypIstFnWert(fpT) != 0 {
           fpT := self.nodeC0(self._findTypeDecl(self.nodeSVal(fpT), self.nodeSLen(fpT)));
         }
-        if fpT >= 0 && self.nodeKind(fpT) == NK_FN_PTR { return self.nodeC1(fpT); }
+        // #4100: `var l := fn(..): T {..}` -- das Lambda steht als Typknoten am Local, c1 = T.
+        if fpT >= 0 && (self.nodeKind(fpT) == NK_FN_PTR || self.nodeKind(fpT) == NK_CLOSURE) { return self.nodeC1(fpT); }
+        if fpT < 0 {
+          var fr: int64 := self._glRueckgabe(self.nodeSVal(nd), self.nodeSLen(nd));
+          if fr >= 0 { return fr; }
+        }
       }
       var rtD: int64 := self._callDeclNi(nd);
       if rtD < 0 {

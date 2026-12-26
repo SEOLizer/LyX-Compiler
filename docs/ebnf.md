@@ -2398,6 +2398,7 @@ PostfixSuffix       = IndexSuffix
                     | FieldSuffix
                     | SafeFieldSuffix
                     | IndexCallSuffix
+                    | ResultCallSuffix
                     | ErrorPropSuffix
                     | NonNullSuffix
                     | DerefSuffix ;
@@ -2418,6 +2419,7 @@ PostfixSuffix       = IndexSuffix
 DerefSuffix         = "^" ;
 
 IndexCallSuffix     = IndexSuffix "(" [ ArgList ] ")" ;   (* #1505 *)
+ResultCallSuffix    = "(" [ ArgList ] ")" ;   (* #4100: nur unmittelbar hinter einem Aufruf: `gib()(2)` *)
 (* #3539: Indexglieder je Ausdruck hoechstens 500 (siehe Block). *)
 
 (* Ein Aufruf haengt am NAMEN, nicht an einem beliebigen Ausdruck: `f(a, b)`
