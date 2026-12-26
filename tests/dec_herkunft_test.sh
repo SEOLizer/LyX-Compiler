@@ -109,16 +109,13 @@ fn main(): int64 { var k: K := new K(); k.f(203); return 0; }"
 angenommen "schmaler Typ int8"     "fn main(): int64 { var raw: int8 := 100; $STELLE PrintInt(2); return 0; }" 2
 angenommen "Pruefung als Abhilfe"  "fn main(): int64 { var v: int64 := 5000; var raw: Raw := v; $STELLE return 0; }" B
 
-# Importierter Bereichstyp (nie ohne Bereich weiter) und Stelle in einer importierten Unit.
+# Importierter Bereichstyp: nie ohne Bereich weiter.
 printf 'unit typen;\npub type Fremd = int64 range -10..10;\n' > "$TMP/typen.lyx"
 unit "$TMP/n.lyx" "$P53" "$ZEHNTEL" 'import typen;
 fn main(): int64 { var v: int64 := 3; var raw: Fremd := v; @decision(exact) if (degrees(raw) >= 1) { } return 0; }'
 out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" -o aus 2>&1)"
 if grep -q DEC006 <<<"$out"; then ok "importierter Bereichstyp -> DEC006"; else no "importierter Bereichstyp" "$(grep -E 'error|DEC' <<<"$out" | head -3)"; fi
-printf 'unit mitstelle;\npub fn f(r: int64) { @decision(exact) if (g(r) >= 1) { } }\n' > "$TMP/mitstelle.lyx"
-printf 'import mitstelle;\nfn main(): int64 { f(1); return 0; }\n' > "$TMP/n.lyx"
-out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" -o aus 2>&1)"
-if grep -q DEC007 <<<"$out"; then ok "Stelle in importierter Unit -> DEC007"; else no "importierte Unit" "$(grep -E 'error|DEC' <<<"$out" | head -3)"; fi
+# Stellen und Wertfunktionen importierter Units: tests/dec_import_test.sh (#3701).
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

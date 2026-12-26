@@ -1641,9 +1641,12 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts.
 
    Freigegeben: ein ausfuehrbares Programm fuer linux-x86_64 (Schnellweg),
-   linux-arm64, linux-riscv64 und lyxos (IR-Weg), jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben Unit
-   mit genau einem ganzzahligen Parameter; die Stelle steht in der
-   Wurzel-Unit. Profile: `precision, bits: 53`, `fixed, width: 32, frac: F`
+   linux-arm64, linux-riscv64 und lyxos (IR-Weg), jede Optimierungsstufe; die Funktion ist eine num-Funktion derselben oder
+   einer importierten Unit mit genau einem ganzzahligen Parameter; die Stelle
+   darf auch in einer importierten Quell-Unit stehen. Es gibt keinen Plan-Cache:
+   jede Uebersetzung leitet die Grenze neu ab. Eine .lyu traegt dafuer je
+   num-Funktion die Formel als Quelltext (Art 20), sie wird beim Einbinden neu
+   geprueft; fehlt sie: DEC002. Profile: `precision, bits: 53`, `fixed, width: 32, frac: F`
    und `adaptive, bits: 24, max_bits: 53`. `precision, bits: 24` ist DEC007.
 
    Abbruchfreiheit: der Aufruf entfaellt und mit ihm seine Abbrueche. Kann die

@@ -24,14 +24,15 @@ pub con PL_BREITE: int64 := 32;
 pub con PL_VZ:     int64 := 40;   // 1 = vorzeichenbehaftet
 pub con PL_SZ:     int64 := 48;
 
-var _p: Parser;
+var _p: Parser;                       // Parser der Stelle bzw. kurz: des Modells
+var _stellenP: Parser;                // #3701: Meldungen nennen immer die Stelle
 var _site: int64 := 0;                // laufender Stellensatz
 var _fehler: int64 := 0;
 
 pub fn DecMeld(code: pchar, tok: int64, was: pchar) {
   if (_fehler != 0) { return; }
   _fehler := 1;
-  EPrintStr("error(line "c); EPrintInt(_p.TokLine(tok)); EPrintStr("): "c);
+  EPrintStr("error(line "c); EPrintInt(_stellenP.TokLine(tok)); EPrintStr("): "c);
   EPrintStr(code); EPrintStr(": @decision: "c); EPrintStr(was); EPrintStr("\n"c);
 }
 
@@ -147,7 +148,7 @@ fn _referenz(satz: int64, lo: int64, hi: int64): int64 {
     var a: int64 := 0; var b: int64 := 0; var d: int64 := 0;
     if (art == NOP_PARAM) { a := nbInt(1); b := nbInt(0); d := nbInt(1); }
     else if (art == NOP_KONST) {
-      var q: int64 := NumLit(peek64(o + NO_NODE));
+      var q: int64 := NumLit(_p, peek64(o + NO_NODE));
       a := nbInt(0); b := qZ(q); d := qN(q);
     } else {
       var a1: int64 := peek64(_ref + x * 24);
@@ -546,15 +547,15 @@ fn _opText(op: int64): pchar {
 }
 
 // FNV-1a ueber den Quelltext der Unit: Identitaet, keine Pruefsumme gegen Faelschung.
-fn _fnv(): int64 {
+fn _fnv(q: Parser): int64 {
   var h: int64 := 0xcbf29ce484222325;
-  var s: int64 := _p.QuellText();
+  var s: int64 := q.QuellText();
   var i: int64 := 0;
   while (peek8(s + i) != 0) { h := (h ^ peek8(s + i)) * 1099511628211; i := i + 1; }
   return h;
 }
 
-fn _bericht(fd: int64, lo: int64, hi: int64, t: int64, plan: int64) {
+fn _bericht(mp: Parser, fd: int64, lo: int64, hi: int64, t: int64, plan: int64) {
   var lit: int64 := _feld(DS_LIT);
   var ifNode: int64 := _feld(DS_IF);
   EPrintStr("== decision-report: {\"schema\":\"lyx.decision/0.1\",\"site\":\"Zeile "c);
@@ -563,8 +564,11 @@ fn _bericht(fd: int64, lo: int64, hi: int64, t: int64, plan: int64) {
   EPrintStr(",\"start\":"c); EPrintInt(_p.TokStart(_p.NTokIdx(ifNode)));
   EPrintStr(",\"end\":"c); EPrintInt(_p.TokStart(lit) + _p.TokLen(lit));
   EPrintStr("},\"unit\":"c); _jsonP(decDatei);
-  EPrintStr(",\"unit_identity\":{\"algorithm\":\"fnv1a64\",\"value\":"c); _jsonInt(_fnv());
-  EPrintStr("},\"function\":"c); _jsonText(_p.NSVal(fd) as int64, _p.NSLen(fd));
+  EPrintStr(",\"unit_identity\":{\"algorithm\":\"fnv1a64\",\"value\":"c); _jsonInt(_fnv(_p));
+  if (_feld(DS_MODELL) != 0) {   // #3701: Stand der Unit, aus der der Rumpf stammt
+    EPrintStr("},\"model_unit_identity\":{\"algorithm\":\"fnv1a64\",\"value\":"c); _jsonInt(_fnv(mp));
+  }
+  EPrintStr("},\"function\":"c); _jsonText(mp.NSVal(fd) as int64, mp.NSLen(fd));
   EPrintStr(",\"mode\":\"exact\",\"domain\":{\"min\":"c); _jsonInt(lo);
   EPrintStr(",\"max\":"c); _jsonInt(hi);
   EPrintStr("},\"reference\":{\"a\":"c); _jsonZahl(_a);
@@ -575,7 +579,7 @@ fn _bericht(fd: int64, lo: int64, hi: int64, t: int64, plan: int64) {
   _druckeTok(lit);
   EPrintStr("\",\"numerator\":"c); _jsonZahl(peek64(t));
   EPrintStr(",\"denominator\":"c); _jsonZahl(peek64(t + 8));
-  EPrintStr("},\"value_profile\":{"c); _jsonProfil(peek64(NumFnSatz(_p.QuellText(), fd) + NF_PROF));
+  EPrintStr("},\"value_profile\":{"c); _jsonProfil(peek64(NumFnSatz(mp.QuellText(), fd) + NF_PROF));
   EPrintStr("},\"target\":"c); _jsonP(numZiel);
   EPrintStr(",\"backend\":"c); if (numIrWeg != 0) { EPrintStr("\"ir\""c); } else { EPrintStr("\"direct\""c); }
   EPrintStr(",\"compiler\":"c); _jsonP(decCompiler);
@@ -592,16 +596,200 @@ fn _bericht(fd: int64, lo: int64, hi: int64, t: int64, plan: int64) {
   EPrintStr(",\"proven\":{\"obligations\":{\"domain\":true,\"pure\":true,\"total\":true,\"width\":true},\"proof\":{\"rule\":\"affine_threshold\",\"rechecked\":true}},\"tested\":[],\"measured\":[],\"runtime_fallback\":false}\n"c);
 }
 
+// ── #3701: Wertfunktionen importierter Quell-Units ─────────────────────────
+// Es gibt keinen Plan-Cache: jede Uebersetzung leitet die Grenze aus dem Rumpf
+// ab, den sie auch uebersetzt. sema merkt sich Symbol -> Unit und Knoten,
+// solange der Knotenindex noch gilt (danach steht dort -2).
+
+pub type DecModell = class {
+  p: Parser;
+  kopf: int64;
+  sym: int64;
+  node: int64;
+  offen: int64;   // .lyu: 1 = Symbol noch unbekannt, 2 = in dieser Runde gebunden
+  next: DecModell;
+};
+var _mk: DecModell;
+var _mn: int64 := 0;
+
+pub fn DecModellMerken(p: Parser, kopf: int64, sym: int64, node: int64) {
+  var e: DecModell := new DecModell();
+  e.p := p; e.kopf := kopf; e.sym := sym; e.node := node; e.offen := 0;
+  if (_mn > 0) { e.next := _mk; }
+  _mk := e;
+  _mn := _mn + 1;
+}
+
+// Aus einer .lyu kommt das Modell vor den Symbolen: erst offen ablegen, nach
+// dem Eintragen ueber den Namen binden. Zwei gleichnamige = keines.
+pub fn DecModellOffen(p: Parser, kopf: int64, node: int64) {
+  DecModellMerken(p, kopf, -1, node);
+  _mk.offen := 1;
+}
+
+pub fn DecModellBinden(sym: int64, name: int64, len: int64) {
+  var e: DecModell := _mk;
+  var i: int64 := _mn;
+  while (i > 0) {
+    if (e.offen != 0 && e.p.NSLen(e.node) == len) {
+      var j: int64 := 0;
+      while (j < len && peek8(e.p.NSVal(e.node) as int64 + j) == peek8(name + j)) { j := j + 1; }
+      if (j == len) {
+        if (e.offen == 1) { e.sym := sym; e.offen := 2; } else { e.sym := -3; }
+      }
+    }
+    i := i - 1;
+    if (i > 0) { e := e.next; }
+  }
+}
+
+pub fn DecModelleSchliessen() {
+  var e: DecModell := _mk;
+  var i: int64 := _mn;
+  while (i > 0) {
+    e.offen := 0;
+    i := i - 1;
+    if (i > 0) { e := e.next; }
+  }
+}
+
+// Nummer (ab 1) des Modells zum Symbol, 0 = keines.
+pub fn DecModellNr(sym: int64): int64 {
+  var e: DecModell := _mk;
+  var i: int64 := _mn;
+  while (i > 0) {
+    if (e.sym == sym) { return i; }
+    i := i - 1;
+    if (i > 0) { e := e.next; }
+  }
+  return 0;
+}
+
+fn _modell(nr: int64): DecModell {
+  var e: DecModell := _mk;
+  var i: int64 := _mn;
+  while (i > nr) { e := e.next; i := i - 1; }
+  return e;
+}
+
+// ── #3701: .lyu-Modell (Art 20) ───────────────────────────────────────────
+// Kein Plan und keine Koeffizienten in der Datei: nur die Formel als Quelltext
+// (Profil, Bereichstyp, Funktion). Der Verbraucher prueft sie neu wie eine
+// Quell-Unit. Sie stammt aus demselben Lauf wie der Code der .lyu; den
+// Compilerstand haelt NUM005 (#4105) fest.
+
+pub var decTextTab: int64 := 0;   // je 16 Byte: Zeiger, Laenge
+pub var decTextN:   int64 := 0;
+var _textCap: int64 := 0;
+
+fn _anfang(q: Parser, t: int64): int64 {
+  while (t > 0) {
+    var k: int64 := q.TokKind(t - 1);
+    if (k == TK_SEMI || k == TK_RBRACE) { return t; }
+    t := t - 1;
+  }
+  return 0;
+}
+
+fn _ende(q: Parser, t: int64, klammern: bool): int64 {
+  var tiefe: int64 := 0;
+  while (q.TokKind(t) != TK_EOF) {
+    var k: int64 := q.TokKind(t);
+    if (!klammern && k == TK_SEMI) { return t; }
+    if (klammern && k == TK_LBRACE) { tiefe := tiefe + 1; }
+    if (klammern && k == TK_RBRACE) { tiefe := tiefe - 1; if (tiefe == 0) { return t; } }
+    t := t + 1;
+  }
+  return t;
+}
+
+fn _anhaengen(buf: int64, len: int64, s: int64, n: int64): int64 {
+  memcpy(buf + len, s, n);
+  poke8(buf + len + n, 10);
+  return len + n + 1;
+}
+
+fn _ausschnitt(q: Parser, buf: int64, len: int64, node: int64, klammern: bool): int64 {
+  var a: int64 := _anfang(q, q.NTokIdx(node));
+  var e: int64 := _ende(q, q.NTokIdx(node), klammern);
+  var s: int64 := q.TokStart(a);
+  return _anhaengen(buf, len, q.QuellText() + s, q.TokStart(e) + q.TokLen(e) - s);
+}
+
+fn _nameGleich(q: Parser, a: int64, b: int64): bool {
+  if (q.NSLen(a) != q.NSLen(b)) { return false; }
+  var i: int64 := 0;
+  while (i < q.NSLen(a)) {
+    if (peek8(q.NSVal(a) as int64 + i) != peek8(q.NSVal(b) as int64 + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+pub fn DecLyuSammeln(q: Parser, wurzel: int64) {
+  var d: int64 := wurzel;
+  while (d >= 0) {
+    var satz: int64 := 0;
+    if (q.NKind(d) == NK_FUNC_DECL) { satz := NumFnSatz(q.QuellText(), d); }
+    if (satz != 0 && peek64(satz + NF_NPAR) == 1) {
+      var prof: int64 := peek64(satz + NF_PROF);
+      var kopf: pchar := "@numeric(mode: precision, bits: 53);\n"c;
+      if (prof == DEC_AD) { kopf := "@numeric(mode: adaptive, bits: 24, max_bits: 53);\n"c; }
+      else if (prof != DEC_P53) { kopf := "@numeric(mode: fixed, width: 32, frac: 00);\n"c; }
+      if (_profilFrei(prof)) {
+        var buf: int64 := alloc(StrLen(q.QuellText() as pchar) * 2 + 256);
+        var len: int64 := StrLen(kopf);
+        memcpy(buf, kopf as int64, len);
+        if (prof != DEC_P53 && prof != DEC_AD) {   // F (< 100) in die beiden Nullen
+          poke8(buf + len - 5, 48 + (prof >> 16) / 10);
+          poke8(buf + len - 4, 48 + (prof >> 16) % 10);
+        }
+        // Bereichstyp des Parameters, falls er in dieser Unit steht.
+        var tn: int64 := q.NChild0(q.NChild0(d));
+        var t: int64 := wurzel;
+        while (t >= 0 && tn >= 0) {
+          if (q.NKind(t) == NK_TYPE_DECL && _nameGleich(q, t, tn)) {
+            len := _ausschnitt(q, buf, len, t, false);
+          }
+          t := q.NNext(t);
+        }
+        len := _ausschnitt(q, buf, len, d, true);
+        if (decTextN >= _textCap) {
+          var nc: int64 := decTextN * 2 + 8;
+          var nt: int64 := alloc(nc * 16);
+          if (decTextN > 0) { memcpy(nt, decTextTab, decTextN * 16); }
+          decTextTab := nt; _textCap := nc;
+        }
+        poke64(decTextTab + decTextN * 16, buf);
+        poke64(decTextTab + decTextN * 16 + 8, len);
+        decTextN := decTextN + 1;
+      }
+    }
+    d := q.NNext(d);
+  }
+}
+
 // ── Eine Stelle ───────────────────────────────────────────────────────────
 
 fn _stelle(wurzel: int64): int64 {
   NbStart();
   var fd: int64 := _feld(DS_FNDECL);
-  if (fd < 0 || _p.NKind(fd) != NK_FUNC_DECL || !_istOberste(wurzel, fd)) {
-    _meld("DEC002"c, "links muss eine in dieser Unit definierte num-Funktion direkt aufgerufen werden (kein Import, keine Methode, keine Variable)"c);
+  // mp/mkopf: Parser und Wurzelknoten der Unit, in der die Wertfunktion steht.
+  var mp: Parser := _p;
+  var mkopf: int64 := wurzel;
+  if (_feld(DS_MODELL) != 0) {
+    var m: DecModell := _modell(_feld(DS_MODELL));
+    mp := m.p; mkopf := m.kopf; fd := m.node;
+  }
+  var sp: Parser := _p;
+  _p := mp;
+  var fdOk: bool := fd >= 0 && _p.NKind(fd) == NK_FUNC_DECL && _istOberste(mkopf, fd);
+  _p := sp;
+  if (!fdOk) {
+    _meld("DEC002"c, "links muss eine num-Funktion direkt aufgerufen werden, definiert in dieser Unit oder in einer importierten mit Quelltext (kein .lyu, keine Methode, keine Variable)"c);
     return 1;
   }
-  var satz: int64 := NumFnSatz(_p.QuellText(), fd);
+  var satz: int64 := NumFnSatz(mp.QuellText(), fd);
   if (satz == 0) { _meld("DEC002"c, "die aufgerufene Funktion ist keine num-Funktion (keine mathematische Referenz)"c); return 1; }
 
   var ad: int64 := _feld(DS_ARGDECL);
@@ -618,7 +806,11 @@ fn _stelle(wurzel: int64): int64 {
 
   var um: int64 := _feld(DS_UMGEBUNG);
   if (um < 0 || _p.NChild3(um) >= 0) { _meld("DEC007"c, "nur in gewoehnlichen Funktionen (nicht in Lambdas oder generischen Funktionen)"c); return 1; }
-  if (_attributSperrt(um) || _attributSperrt(fd)) { _meld("DEC007"c, "Attributkombination nicht freigegeben (@flight_crit, @redundant, @integrity, @dal)"c); return 1; }
+  var sperrt: bool := _attributSperrt(um);
+  _p := mp;
+  if (_attributSperrt(fd)) { sperrt := true; }
+  _p := sp;
+  if (sperrt) { _meld("DEC007"c, "Attributkombination nicht freigegeben (@flight_crit, @redundant, @integrity, @dal)"c); return 1; }
 
   // Freigegeben je Profil einzeln (#3694, #3696, #3697); die Entscheidung
   // selbst haengt nicht am Profil, nur die Totalitaet (unten).
@@ -640,7 +832,7 @@ fn _stelle(wurzel: int64): int64 {
     return 1;
   }
   var arg: int64 := alloc(NP_SZ);
-  if (NumBereich(tn, arg) == 0) {
+  if (NumBereich(_p, wurzel, tn, arg) == 0) {
     _meld("DEC006"c, "der Bereich des Argumenttyps ist unbekannt (importierter Typ, `wraps`, kein Ganzzahltyp)"c);
     return 1;
   }
@@ -654,11 +846,14 @@ fn _stelle(wurzel: int64): int64 {
   var umgehbar: pchar := _bereichUmgehbar(ad, istParam);
   if (umgehbar != 0 as pchar) { _meld("DEC004"c, umgehbar); return 1; }
 
-  if (_referenz(satz, lo, hi) == 0) { return 1; }
+  _p := mp;
+  var refOk: int64 := _referenz(satz, lo, hi);
+  _p := sp;
+  if (refOk == 0) { return 1; }
   // Der Aufruf entfaellt: er darf auf dem Bereich nicht abbrechen koennen.
   var merkT: int64 := NbMarke();
   var wo: int64 := alloc(8);
-  var tot: int64 := NumTotal(_p, satz, lo, hi, wo);
+  var tot: int64 := NumTotal(mp, satz, lo, hi, wo);
   NbZurueck(merkT);
   if (tot == 1) {
     _meld("DEC004"c, "die Wertfunktion kann fuer eine zulaessige Eingabe zur Laufzeit abbrechen; die Markierung duerfte den Abbruch nicht entfernen"c);
@@ -678,7 +873,10 @@ fn _stelle(wurzel: int64): int64 {
   var plan: int64 := alloc(PL_SZ);
   DecPlane(_a, _b, _d, peek64(t), peek64(t + 8), _feld(DS_OP), lo, hi, plan);
   if (NbUeber() != 0) { _meld("DEC006"c, "die Normalisierung braucht mehr als 6000 Bit"c); return 1; }
-  if (DecGegen(_gegenOps(satz), peek64(satz + NF_NOPS), peek64(satz + NF_ERGEBNIS), _p.QuellText() + _p.TokStart(lit),
+  _p := mp;
+  var gops: int64 := _gegenOps(satz);
+  _p := sp;
+  if (DecGegen(gops, peek64(satz + NF_NOPS), peek64(satz + NF_ERGEBNIS), _p.QuellText() + _p.TokStart(lit),
                _p.TokLen(lit), _feld(DS_NEG), _feld(DS_OP), lo, hi, plan) == 0) {
     _meld("DEC008"c, "die Gegenpruefung widerspricht dem Plan (Compilerfehler) -- keine Ausgabe"c);
     EPrintStr("  Referenz a="c); NbDrucke(_a); EPrintStr(" b="c); NbDrucke(_b); EPrintStr(" d="c); NbDrucke(_d);
@@ -687,7 +885,7 @@ fn _stelle(wurzel: int64): int64 {
     return 1;
   }
   poke64(_site + DS_PLAN, plan);
-  if (numBericht != 0) { _bericht(fd, lo, hi, t, plan); }
+  if (numBericht != 0) { _bericht(mp, fd, lo, hi, t, plan); }
   return 0;
 }
 
@@ -731,7 +929,7 @@ pub fn DecAbweichung(p: Parser, wurzel: int64, i: int64, aus: int64): int64 {
   // Nur Eingaben, die das Argument nach seinem Typ annehmen kann.
   var tn: int64 := p.NChild0(ad);
   var arg: int64 := alloc(NP_SZ);
-  if (tn >= 0 && p.NKind(tn) == NK_TYPE_NAME && NumBereich(tn, arg) != 0) {
+  if (tn >= 0 && p.NKind(tn) == NK_TYPE_NAME && NumBereich(p, wurzel, tn, arg) != 0) {
     if (peek64(arg + NP_LO) > lo) { lo := peek64(arg + NP_LO); }
     if (peek64(arg + NP_HI) < hi) { hi := peek64(arg + NP_HI); }
   }
@@ -750,6 +948,7 @@ pub fn DecAbweichung(p: Parser, wurzel: int64, i: int64, aus: int64): int64 {
 // besuchte Stellen behalten NK_DECISION; erreicht die Codeerzeugung eine, bricht sie ab.
 pub fn DecPruefen(p: Parser, wurzel: int64): int64 {
   _p := p;
+  _stellenP := p;
   _fehler := 0;
   var i: int64 := 0;
   while (i < p.decAnzahl) {

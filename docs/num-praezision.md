@@ -179,8 +179,13 @@ Ausgabe: `an`. Ohne die Markierung bleibt die Ausgabe leer.
 | --- | --- |
 | Ziele | ausführbares Programm für Linux x86-64, arm64, riscv64 und lyxos |
 | Profile | precision 53, fixed 32/F, adaptive 24 nach 53 |
-| Funktion | `num`-Funktion derselben Unit, ein ganzzahliger Parameter |
+| Funktion | `num`-Funktion derselben oder einer importierten Unit, ein ganzzahliger Parameter |
 | Bedingung | `f(x) OP Literal` mit `>=`, `>`, `<=`, `<`, `==`, `!=` |
+
+Auch eine importierte Unit darf markierte Bedingungen enthalten.
+Bei jeder Übersetzung berechnet `lyxc` die Grenze neu aus der Funktion.
+Eine `.lyu` enthält dafür die Funktion samt Profil und Bereichstyp als Quelltext.
+Liegt die Quelle neben der `.lyu`, gilt die Quelle.
 
 Alles andere endet mit einer Diagnose `DEC001` bis `DEC008`.
 Die Grammatik und die Bedeutung der Codes stehen in `docs/ebnf.md`.

@@ -17,6 +17,7 @@ import src.lyu_reader;   // #1971/#2142: LYU_MAX_BYTES, Anhangverzeichnis
 import src.error_collector;  // WP-KI-02
 import src.parse_cache;   // #2176: Unit einmal lesen und parsen
 import src.num_pruefung;   // #3660
+import src.dec_pruefung;   // #3701
 import src.security.capabilities;
 import src.security.proxy_gen;
 import src.security.capability_resolver;
@@ -4866,12 +4867,16 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         self._numLyuPruefen(sdR);   // #4105
         if (self.hadError != 0) { return; }
         if (sdTxt == 0) {
+          var dsVor: int64 := self.symCount;
           self._sema_parseLyuSyms(lyuSrc, lyuSize, sdR, 0);
+          self._decLyuModelle(sdR, modName, modLen);   // #3701
+          self._decBinden(dsVor);
           self._sema_lyuEnums(lyuSrc, lyuSize);   // #2142
           self.feldLyu := 1;   // #4046
           return;
         }
         self._sema_parseLyuSyms(lyuSrc, lyuSize, sdR, 1);
+        self._decLyuModelle(sdR, modName, modLen);   // #3701: gebunden nach Pass1
         self._sema_lyuEnums(lyuSrc, lyuSize);   // #2142
         src := sdTxt as pchar;
         semaAusLyu := 1;
@@ -4961,7 +4966,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     p.Init(src, StrLen(src));
     if (semaAusLyu != 0) { p.lyuDekl := 1; }   // #2014: rumpflose Methoden erlaubt
     // #3660: eine Quell-Unit darf num nutzen, wenn dieser Lauf es darf.
-    if (self.gtRootAktiv != 0 && semaAusLyu == 0) { p.numFreigabe := self.gtRoot.numFreigabe; }
+    if (self.gtRootAktiv != 0 && semaAusLyu == 0) { p.numFreigabe := self.gtRoot.numFreigabe; p.decFreigabe := self.gtRoot.decFreigabe; }
     var head: int64 := p.Parse();
     // #3660: die Laufzeitpruefung (adaptiv) haengt sonst nur an der Wurzel. Die
     // Unit bekommt ihre eigene, private Kopie -- wie lyxc.lyx an der Wurzel.
@@ -4970,6 +4975,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       p := new Parser();
       p.Init(src, StrLen(src));
       p.numFreigabe := 1;
+      if (self.gtRootAktiv != 0) { p.decFreigabe := self.gtRoot.decFreigabe; }
       head := p.Parse();
     }
     // Schon im Cache: die Unit ist geprueft, der Codegen nimmt den ersten Baum.
@@ -5342,10 +5348,27 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.nutzUmbau := nuVor;
     // Auch Funktionsindizes gelten nur im Baum dieser Unit. Erst NACH Pass2
     // entwerten, der liest sie noch (Stelligkeit). Schwester der Schleife oben.
+    if (semaAusLyu != 0) { self._decBinden(symsBefore); }   // #3701
     var fi: int64 := symsBefore;
+    var pBehalten: bool := false;   // #3701: dec_pruefung liest den Parser noch
     while (fi < self.symCount) {
-      if (self.SymKind(fi) == SYM_FUNC && self.SymNodeIdx(fi) >= 0) { self.SetSymNodeIdx(fi, 0 - 2); }
+      if (self.SymKind(fi) == SYM_FUNC && self.SymNodeIdx(fi) >= 0) {
+        if (numNeu != 0 && NumFnSatz(p.QuellText(), self.SymNodeIdx(fi)) != 0) { DecModellMerken(p, head, fi, self.SymNodeIdx(fi)); pBehalten := true; }   // #3701
+        self.SetSymNodeIdx(fi, 0 - 2);
+      }
       fi += 1;
+    }
+
+    // #3701: Stellen dieser Unit pruefen und einsetzen (Pass2 hat sie aufgeloest).
+    if (semaAusLyu == 0 && p.decAnzahl > 0 && self.hadError == 0) {
+      decDatei := self.lastReadPath as pchar;   // Bericht nennt die Unit
+      if (DecPruefen(p, head) != 0) {
+        EPrintStr("  in Unit "c); sys_write(2, modName as int64, modLen); EPrintStr("\n"c);
+        self.hadError := 1; self.errorCount += 1;
+      } else {
+        DecAnwenden(p);
+        pcMarkiert(p.nodes);
+      }
     }
 
     self.ffiTrusted := savedTrust;
@@ -5363,7 +5386,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.gtCur       := savedGtCur;      // #3276
     self.gtCurAktiv  := savedGtCurA;
 
-    dispose p;
+    if (!pBehalten) { dispose p; }
   }
 
   // ------------------------------------------------------------------
@@ -13645,14 +13668,22 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // #3691: Funktion und Argument einer @decision-Stelle aufloesen, solange die
   // Geltungsbereiche stehen -- src/dec_pruefung sieht spaeter keine Namen mehr.
   fn _decAufloesen(dn: int64) {
-    if (self.gtRootAktiv == 0 || self.pNodes != self.gtRoot.nodes) { return; }
-    var s: int64 := self.gtRoot.decTab + self.gtRoot.NIVal(dn) * DS_SZ;
+    if (self.gtRootAktiv == 0) { return; }
+    var dp: Parser := self.gtRoot;   // #3701: Stellen auch in Quell-Units
+    if (self.pNodes != dp.nodes) {
+      if (self.gtCurAktiv == 0 || self.pNodes != self.gtCur.nodes) { return; }
+      dp := self.gtCur;
+    }
+    var s: int64 := dp.decTab + dp.NIVal(dn) * DS_SZ;
     var ruf: int64 := self.sn_c0(self.sn_c0(dn));
     var arg: int64 := self.sn_c0(ruf);
     poke64(s + DS_GESEHEN, 1);
     poke64(s + DS_UMGEBUNG, self.decFnNi);
     var fi: int64 := self.Lookup(self.sn_sVal(ruf), self.sn_sLen(ruf));
-    if (fi >= 0 && self.SymKind(fi) == SYM_FUNC) { poke64(s + DS_FNDECL, self.SymNodeIdx(fi)); }
+    if (fi >= 0 && self.SymKind(fi) == SYM_FUNC) {
+      if (self.SymNodeIdx(fi) >= 0) { poke64(s + DS_FNDECL, self.SymNodeIdx(fi)); }
+      else { poke64(s + DS_MODELL, DecModellNr(fi)); }
+    }
     var ai: int64 := self.Lookup(self.sn_sVal(arg), self.sn_sLen(arg));
     if (ai >= 0 && (self.SymKind(ai) == SYM_VAR || self.SymKind(ai) == SYM_PARAM)) {
       poke64(s + DS_ARGDECL, self.SymNodeIdx(ai));
@@ -20381,6 +20412,49 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       memcpy(k, p, l);
       NumSatzMerken(k, l);
     }
+  }
+
+  // #3701: Formeln einer .lyu (Art 20) neu pruefen und bis zum Eintragen der
+  // Symbole offen halten. Ohne oder mit unbrauchbarer Formel bleibt es DEC002.
+  fn _decLyuModelle(rdr: LyuReader, modName: pchar, modLen: int64) {
+    if (self.gtRootAktiv == 0 || self.gtRoot.decFreigabe == 0 || self.gtRoot.decAnzahl == 0) { return; }
+    var lb: int64 := alloc(8);
+    var i: int64 := 0;
+    while (true) {
+      var t: int64 := rdr.LyrArtSatz(20, i, lb);
+      if (t == 0) { break; }
+      i := i + 1;
+      var l: int64 := peek64(lb);
+      var q: int64 := alloc(l + 1);
+      memcpy(q, t, l);
+      poke8(q + l, 0);
+      var mq: Parser := new Parser();
+      mq.Init(q as pchar, StrLen(q as pchar));
+      mq.numFreigabe := 1;
+      var kopf: int64 := mq.Parse();
+      if (mq.hadError != 0) { continue; }
+      var nName: int64 := alloc(modLen + 1);
+      memcpy(nName, modName as int64, modLen);
+      poke8(nName + modLen, 0);
+      numUnit := nName as pchar;
+      var rc: int64 := NumPruefen(mq, kopf);
+      numUnit := 0 as pchar;
+      if (rc != 0) { self.hadError := 1; self.errorCount += 1; return; }
+      var d: int64 := kopf;
+      while (d >= 0) {
+        if (mq.NKind(d) == NK_FUNC_DECL) { DecModellOffen(mq, kopf, d); }
+        d := mq.NNext(d);
+      }
+    }
+  }
+
+  fn _decBinden(ab: int64) {
+    var s: int64 := ab;
+    while (s < self.symCount) {
+      if (self.SymKind(s) == SYM_FUNC) { DecModellBinden(s, self.SymName(s) as int64, self.SymNameLen(s)); }
+      s += 1;
+    }
+    DecModelleSchliessen();
   }
 
   fn _numSpaet(p: Parser) {
