@@ -68,6 +68,17 @@ if command -v strace >/dev/null; then
     && { strace -f -e trace=execve,mmap,brk "$TMP/a" > "$TMP/st" 2>&1; n=$(grep -c '^mmap(\|^brk(' "$TMP/st"); grep -q '^execve(' "$TMP/st" && [ "$n" -le 3 ] && ok "flight_crit ohne Allokation ($n mmap/brk)" || no "Allokation" "$n"; } || no "Bau strace" "$(fehlt)"
 fi
 
+# Importierte Unit: dieselben Schranken, sonst gelten sie nur in der Wurzel.
+cd "$TMP"   # Importe werden im Arbeitsverzeichnis gesucht
+unit() { printf '%s\n' "unit $1;" "$2" > "$TMP/$1.lyx"; }
+unit us "$A $AD @stack_limit(200) pub fn dS(a: int8): f64 { var x: num := a as num; return (x / 10) as f64; }"
+weist "stack_limit adaptiv in importierter Unit" "NUM005" 'import us;'$'\n''fn main(): int64 { var y: f64 := dS(5); return 0; }'
+unit uf "$A $AD fn dF(a: int8): f64 { var x: num := a as num; return (x / 10) as f64; }"$'\n''@flight_crit pub fn g(): f64 { return dF(5); }'
+weist "flight_crit ruft adaptive in importierter Unit" "adaptive num-Funktionen" 'import uf;'$'\n''fn main(): int64 { var y: f64 := g(); return 0; }'
+# @energy hat keinen eigenen Code: nachgewiesen ist es durch den Vertragsbeweis.
+weist "energy laesst keine vertragsbrechende Umsetzung zu" "NUM003" "$A @energy(1) @numeric(mode: precision, bits: 24) fn d(raw: int64): f64 { var x: num := 999 as num; var t: num := 10; return (x / t) as f64; }"$'\n''fn main(): int64 { return 0; }'
+cd "$ROOT"
+
 # ── @dal ─────────────────────────────────────────────────────────────────
 N='@dal(B) @accuracy(abs: 0.000001) @numeric(mode: precision, bits: 53)'
 baut "dal statisch" "$N $F"$'\n''@dal(B) fn main(): int64 { if (d(5) == 0.5) { return 42; } return 1; }'
