@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/dec_import_test.sh — #3701: @decision(exact) mit Wertfunktion aus einer
 # importierten Unit und Stellen in Units. Die Grenze entsteht bei jeder
-# Uebersetzung aus der Formel: aus dem Rumpf der Quell-Unit oder aus Art 20 der .lyu.
+# Uebersetzung aus der Formel: aus dem Rumpf der Quell-Unit oder aus Art 21 der .lyu.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -48,7 +48,7 @@ modell 10
 [ -s "$TMP/m.lyu" ] || no "compile-unit" "keine m.lyu"
 modell 20; grenze "veraltete .lyu neben der Quelle" 406
 
-# Nur .lyu: die Formel (Art 20) stammt aus demselben Lauf wie ihr Code und
+# Nur .lyu: die Formel (Art 21) stammt aus demselben Lauf wie ihr Code und
 # wird neu geprueft.
 modell 10
 mv "$TMP/m.lyx" "$TMP/m.weg"

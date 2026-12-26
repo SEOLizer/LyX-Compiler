@@ -1645,7 +1645,7 @@ DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
    einer importierten Unit mit genau einem ganzzahligen Parameter; die Stelle
    darf auch in einer importierten Quell-Unit stehen. Es gibt keinen Plan-Cache:
    jede Uebersetzung leitet die Grenze neu ab. Eine .lyu traegt dafuer je
-   num-Funktion die Formel als Quelltext (Art 20), sie wird beim Einbinden neu
+   num-Funktion die Formel als Quelltext (Art 21), sie wird beim Einbinden neu
    geprueft; fehlt sie: DEC002.
    Schutzattribute: @flight_crit, @dal, @integrity und @redundant sind DEC007
    (der direkte Vergleich liefe an Voter und Pruefungen vorbei). @wcet zaehlt
