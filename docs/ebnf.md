@@ -828,11 +828,13 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
                       [ ":" Type ]
                       "link"
                       StringLiteral
-                      [ "grant" ( CapabilityList | CapabilityPath ) ]
-                      [ "restrict" ( CapabilityList | CapabilityPath ) ]
+                      [ "grant" ( "[" CapabilityList "]" | CapabilityPath ) ]
+                      [ "restrict" ( "[" CapabilityList "]" | CapabilityPath ) ]
                       [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Die Deklaration endet mit dem
-   Linkstring; danach liest der Parser keinen Code mehr ueber. *)
+   Linkstring; danach liest der Parser keinen Code mehr ueber.
+   `grant` und `restrict` an `extern fn` werden geprueft gelesen und wirken
+   nicht; der Uebersetzer warnt. *)
 
 (* WSP-07: externes Daten-Symbol. Der Linkage-String steht DIREKT nach `extern`
    (Unterscheidung von ExternFnDecl, wo `fn` folgt). Der Bezeichner liefert an
