@@ -141,6 +141,9 @@ SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf lyxos, wasm32, arm-cm und
 `ro` nur die Prüfung des Compilers, kein MMU-Schutz. `ro` mit `--emit=obj` oder `--shared`
 weist der Übersetzer ab. arm64 rechnet mit 4096-Byte-Seiten: Ein Kernel mit 16- oder
 64-KiB-Seiten lehnt `mprotect` ab, und das Programm endet beim Start.
+Auf arm64 liegt ein `ro`-Block auf einer 64-KiB-Grenze (Kerne mit 16K- oder 64K-Seiten, #4115). Eine
+Region mit `base=` muss auf solchen Kernen selbst auf die Seitengröße des Kerns ausgerichtet sein:
+der Übersetzer verlangt nur 4096.
 
 **Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
 Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
@@ -148,6 +151,10 @@ entspricht einer lokalen Variablen nur, wenn die Funktion nie zweimal zugleich l
 Zulässig sind deshalb `main` und private freie Funktionen, deren Aufrufer alle direkt
 und ohne Rekursion bis `main` führen. Der Parser prüft das je Datei
 (`tests/speicherregionen_lokal_4021_test.sh`).
+
+**Ohne Region auf arm-cm und xtensa (#4115).** Modul-Arrays und -Structs liegen als feste,
+genullte Blöcke in den Modulvariablen. `@align` über 8 Byte wird abgewiesen.
+(`tests/modul_aggregate_4115_test.sh`, qemu.)
 
 **Feste Adresse, `base=` (#4021).** Auf arm-cm und xtensa/esp32 legt
 `region NAME size=N base=0x...` die Region an diese Adresse (durch 8 teilbar). Jede Zelle
@@ -262,10 +269,6 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
   `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
   Das ist die Festlegung (#4044): Ein schreibender Behandler während `move` zählt wie jede
   Abweichung. Nachweis: `tests/move_behandler_4044_test.sh`.
-- **Modul-Arrays und -Structs ohne Region auf arm-cm und xtensa:** Sie bräuchten `alloc`, und
-  das gibt es dort nicht; der Übersetzer weist sie ab. Lösungsweg: einen statischen Block in
-  den Modulvariablen anlegen, wie bei einer Region. Mit Region (mit und ohne `base=`) gehen
-  Arrays und Structs (`tests/speicherregionen_base_4021_test.sh`).
 - **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie
   brauchen je Region einen Stapel zur Laufzeit (je Thread einen) und eine zweite
   Adressform für jeden Zugriff. Das ist eine Sprachentscheidung: Was gilt bei

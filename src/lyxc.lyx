@@ -1442,6 +1442,18 @@ pub type CompilerConfig = class {
     }
   }
 
+  // #4115: 1, wenn im Datenbereich ein ro-Block liegt, den main per mprotect schuetzt. Dann
+  // beginnt der Datenbereich auf einer 64-KiB-Grenze (arm64-Kerne mit 16K/64K-Seiten);
+  // ir_lower richtet den Block innerhalb davon ebenso aus -- die beiden muessen uebereinstimmen.
+  fn _roBlockImBild(): bool {
+    var i: int64 := 0;
+    while spRoSchutz != 0 && spAktiv != 0 && i < spAnz {
+      if SpSchreibgeschuetzt(i) != 0 && SpBase(i) >= 0 { return true; }
+      i += 1;
+    }
+    return false;
+  }
+
   fn mcdcPutS(out: int64, pos: int64, s: pchar): int64 {
     var k: int64 := 0;
     while (peek8(s + k) != 0) {
@@ -7973,6 +7985,7 @@ pub type CompilerConfig = class {
     var gblCountD: int64 := 0;
     if self.irModulePtr != 0 { gblCountD := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALLEN); }
     var gblOffD: int64 := ((litOffD + litLenD + 4095) >> 12) << 12;   // #3823: @align gilt ab hier
+    if self._roBlockImBild() { gblOffD := ((gblOffD + 65535) >> 16) << 16; }   // #4115
     var fileSize: int64 := gblOffD + gblCountD * 8;
 
     var buf: int64 := alloc(fileSize);
@@ -8169,6 +8182,12 @@ pub type CompilerConfig = class {
     // die Zeile zwischen Daten- und Befehlscache abgleichen. Die Arena der
     // Struct-Belegung schreibt zwei Globale je Belegung.
     if rwUsed { gblFileOff := ((codeFileOffset + size + 4095) / 4096) * 4096; }
+    if rwUsed && self._roBlockImBild() { gblFileOff := ((gblFileOff + 65535) / 65536) * 65536; }   // #4115
+    // #4115: Code (R-X) und Daten (RW) duerfen bei 16K/64K-Seiten nicht in derselben Seite
+    // liegen -- das RW-Mapping ersetzte sonst den Code. Die VA der Daten liegt darum
+    // 64 KiB hoeher als der Datei-Offset (offset % 64K bleibt == vaddr % 64K).
+    var rwVerschub: int64 := 0;
+    if gblIsArm { rwVerschub := 0x10000; }
     var gblSize:    int64 := gblCount * 8;
     var litFileOff: int64 := gblFileOff + gblSize;   // #3611: Pool hinter den Modulvariablen
     var rwLen:      int64 := gblSize + litLen;
@@ -8261,22 +8280,24 @@ pub type CompilerConfig = class {
     poke64(elfBuf + ph, loadVA - codeFileOffset); ph := ph + 8;
     poke64(elfBuf + ph, seg1Len); ph := ph + 8;
     poke64(elfBuf + ph, seg1Len); ph := ph + 8;
-    poke64(elfBuf + ph, 4096); ph := ph + 8;       // p_align
+    var segAlign: int64 := 4096;
+    if gblIsArm { segAlign := 0x10000; }   // #4115
+    poke64(elfBuf + ph, segAlign); ph := ph + 8;   // p_align
     if armGblSeg {
       // Segment 2: Modulvariablen, eigene Seite, RW-; VA = Datei-Offset + Basis
       poke32(elfBuf + ph, 1); ph := ph + 4;        // p_type: PT_LOAD
       poke32(elfBuf + ph, 6); ph := ph + 4;        // p_flags: R|W
       poke64(elfBuf + ph, gblFileOff); ph := ph + 8;
-      poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset)); ph := ph + 8;
-      poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset)); ph := ph + 8;
+      poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset) + rwVerschub); ph := ph + 8;
+      poke64(elfBuf + ph, loadVA + (gblFileOff - codeFileOffset) + rwVerschub); ph := ph + 8;
       poke64(elfBuf + ph, rwLen); ph := ph + 8;
       poke64(elfBuf + ph, rwLen); ph := ph + 8;
-      poke64(elfBuf + ph, 4096);                   // p_align
+      poke64(elfBuf + ph, segAlign);               // p_align
     }
 
     // ARM64-FIX: globals-.data init + literal-pool-Slots auf absolute VA backen.
     if gblIsArm && gblCount > 0 {
-      var gblVABase: int64 := loadVA + (gblFileOff - codeFileOffset);  // file-off→vaddr
+      var gblVABase: int64 := loadVA + (gblFileOff - codeFileOffset) + rwVerschub;  // file-off→vaddr
       // Init-Werte aus dem IR-globalBuffer
       var gbuf: int64 := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALBUF);
       var dgi: int64 := 0;
@@ -8303,7 +8324,7 @@ pub type CompilerConfig = class {
       while lri < self.litRecCount {
         var lrec: int64 := self.litRecBuf + lri * 16;
         var lAt: int64 := codeFileOffset + self.codeStubOff + peek64(lrec);
-        self._a64PatchAdrp(elfBuf, lAt, litFileOff + peek64(lrec + 8), 0);
+        self._a64PatchAdrp(elfBuf, lAt, litFileOff + rwVerschub + peek64(lrec + 8), 0);
         lri += 1;
       }
     }

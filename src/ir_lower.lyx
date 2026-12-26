@@ -2871,6 +2871,9 @@ pub type IRLower = class {
   irAlN:         int64;
   irAlMax:       int64;
   modInitNoetig: int64;
+  // #4115: 1 waehrend der Modul-Anfangswerte auf arm-cm/xtensa -- dort gibt es kein alloc,
+  // Aggregate liegen als feste Bloecke in den Modulvariablen (wie eine Region).
+  _statInit: int64;
   modInitBuf:    int64;
   modInitN:      int64;
   modInitCap:    int64;
@@ -3083,6 +3086,7 @@ self.irAliasRuf := 0;
     self.irAlN := 0;
     self.irAlMax := 0;
     self.modInitNoetig := 0;
+    self._statInit := 0;
     self.modInitCap := 16;
     self.modInitBuf := alloc(self.modInitCap * 16);
     self.modInitN := 0;
@@ -15677,6 +15681,16 @@ self.irAliasRuf := 0;
     self.globalNameCnt := neu;
   }
 
+  // #4115: neuer Block von `bytes` Byte in den Modulvariablen (genullt vom Start wie jede
+  // Zelle), Adresse als Temp. Jede Stelle im Modulanfang laeuft genau einmal.
+  fn _statBlock(bytes: int64): int64 {
+    var z: int64 := self.globalNameCnt;
+    self._leerePlaetze((bytes + 7) / 8);
+    var a: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, a, z, -1, 0);
+    return a;
+  }
+
   // #3879: Platz in Region ri, EIN Block je Region fuer das ganze Programm (auch ueber
   // Units), ab einer Seitengrenze, wie cg_regionPlatz auf x86. Liefert den Index der Zelle A.
   fn _regionPlatz(ri: int64, tmr: bool): int64 {
@@ -15700,14 +15714,18 @@ self.irAliasRuf := 0;
       // wasm32: der Datenblock beginnt bei 1024 (WASM_DATA_BASE), nicht auf einer Seite.
       var basis: int64 := 0;
       if self.target == LYX_TC_WASM32 { basis := 1024; }
-      self._leerePlaetze(((4096 - (basis + self.globalNameCnt * 8) % 4096) % 4096) / 8);
+      // #4115: ein ro-Block auf arm64 liegt auf einer 64-KiB-Grenze (Kerne mit 16K/64K-Seiten,
+      // mprotect verlangt die Seitengrenze); siehe _roBlockImBild in lyxc.lyx.
+      var seite: int64 := 4096;
+      if SpSchreibgeschuetzt(ri) != 0 && self.target == LYX_TC_ARM64 { seite := 65536; }
+      self._leerePlaetze(((seite - (basis + self.globalNameCnt * 8) % seite) % seite) / 8);
       poke64(r, self.globalNameCnt + 1);
       SpSetBase(ri, self.globalNameCnt);   // #4021: fuer SpSlotAdresse im Backend
       var rn: int64 := SpGroesse(ri);
       // #4021: eine ro-Region belegt ganze Seiten, sonst traefe mprotect die Nachbarn
       // (dieselbe Rechnung wie cg_regionAnlegen).
       if SpSchreibgeschuetzt(ri) != 0 && (self.target == LYX_TC_ARM64 || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64) {
-        rn := (rn + 4095) / 4096 * 4096;
+        rn := (rn + seite - 1) / seite * seite;
       }
       self._leerePlaetze((rn + 7) / 8);
     }
@@ -15918,6 +15936,7 @@ self.irAliasRuf := 0;
   // xtensa) noch nicht -- dort gibt es keine Atomics im Backend bzw. keinen
   // Thread-Pfad.
   fn _arenaAlloc(bytes: int64): int64 {
+    if self._statInit != 0 { return self._statBlock(bytes); }   // #4115
     var n: int64 := (bytes + 15) / 16 * 16;
     if n <= 0 { n := 16; }
     if n > 262144 {
@@ -18560,6 +18579,7 @@ self.irAliasRuf := 0;
         if self.nodeKind(vdInit) == NK_ARRAY_LIT {
           self.litIdxW := self._idxBreiteTyp(self._arrElemTyp(self._genSubst(self.nodeC0(stmt))));
         }
+        self._feldLitZeiger(self._genSubst(self.nodeC0(stmt)), vdInit);   // #4115
         var vdTemp: int64 := 0;
         if self._clTypIstClosure(self.nodeC0(stmt)) != 0 { vdTemp := self._clAlsSatz(vdInit); }   // #3171
         else { vdTemp := self.lowerExpr(vdInit); }
@@ -19924,6 +19944,7 @@ self.irAliasRuf := 0;
   // Seitengrenze, damit ein munmap darauf (push-Wachstum, dispose) EINVAL liefert.
   // shortcut: Arena-Bloecke werden nie freigegeben, wie auf x86.
   fn _litBlock(bytes: int64): int64 {
+    if self._statInit != 0 { return self._statBlock(bytes); }   // #4115
     if self.poolDepth > 0 {
       var pp: int64 := self.allocTemp();
       self._poolAllocIr(self._konst((bytes + 15) / 16 * 16), pp);
@@ -19944,6 +19965,15 @@ self.irAliasRuf := 0;
     self.irAddInstrDirect(IRO_STORE_LOCAL, r, self._t1Rechnung(IRO_ADD, q, self._konst(8)), -1, 0);
     self.irEmitLabel(lEnde);
     return r;
+  }
+
+  // #4115: `[N]S` haelt ZEIGER-Slots je Element (wie ohne Startwert), das Literal legte die
+  // Structs aber inline ab -- `a[i].x` las den Wert als Zeiger (SIGSEGV). iVal-Bit 256 ist
+  // der Schalter aus #4061 fuer `[N][M]S`.
+  fn _feldLitZeiger(ty: int64, lit: int64) {
+    if ty < 0 || lit < 0 || self.nodeKind(ty) != NK_TYPE_ARRAY_FIXED || self.nodeKind(lit) != NK_ARRAY_LIT { return; }
+    if self._wertStructBytes(self._inlLeafTyp(ty)) <= 0 { return; }
+    poke64(self.nodeOff(lit) + NODE_OFF_IVAL, self.nodeIVal(lit) | 256);
   }
 
   // #2080: Ruft `call` eine Nutzerfunktion oder -methode mit Tupel-
@@ -23846,6 +23876,14 @@ self.irAliasRuf := 0;
     return n;
   }
 
+  // #4115: die Zellen der Modulvariablen sind nur auf 8 Byte ausgerichtet.
+  fn _statAlignAus(d: int64) {
+    EPrintStr("lyxc: @align ueber 8 Byte fuer ein Modul-Aggregat ist auf arm-cm/xtensa nicht umgesetzt, Variable '"c);
+    sys_write(2, self.nodeSVal(d) as int64, self.nodeSLen(d));
+    EPrintStrLn("' (#4115)"c);
+    exit(1);
+  }
+
   fn _modInitEinheit(decls: int64) {
     var hat: int64 := 0;
     var d: int64 := decls;
@@ -23928,6 +23966,8 @@ self.irAliasRuf := 0;
       d := self.nodeNext(d);
     }
 
+    if self.target == LYX_TC_ARM_CM4 || self.target == LYX_TC_XTENSA { self._statInit := 1; }   // #4115
+
     // #4060: ZWEI Durchgaenge. Im ersten entstehen alle Bloecke ohne Anfangswert (art 2) und die
     // eigenen Bloecke der Strukturen, die kopiert werden -- so ist eine weiter unten deklarierte
     // Quelle da, wie auf x86 (dort liegen die Bloecke im Datenbereich).
@@ -23977,6 +24017,7 @@ self.irAliasRuf := 0;
         if art == 3 {
           wert := self._mapNeu(16);
         } else if art == 1 {
+          self._feldLitZeiger(self.nodeC0(d), self.nodeC1(d));   // #4115
           wert := self.lowerExpr(self.nodeC1(d));
           // #2139: auf die deklarierte Breite — `var e8: int8 := f() * 60`
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.
@@ -24017,6 +24058,9 @@ self.irAliasRuf := 0;
             if ausr > 16 { gRes := ausr; }
             if reg != 0 {
               wert := self._regionAdr(d, 16 + gr);
+            } else if self._statInit != 0 {
+              if ausr > 8 { self._statAlignAus(d); }
+              wert := self._statBlock(16 + gr);
             } else {
               var grT: int64 := self.allocTemp();
               self.irAddInstrDirect(IRO_CONST_INT, grT, -1, -1, gRes + gr);
@@ -24038,6 +24082,9 @@ self.irAliasRuf := 0;
             }
           } else if reg != 0 {
             wert := self._regionAdr(d, gr);
+          } else if self._statInit != 0 {
+            if ausr > 8 { self._statAlignAus(d); }
+            wert := self._statBlock(gr);
           } else {
             var grT2: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_CONST_INT, grT2, -1, -1, gr);
@@ -24056,6 +24103,7 @@ self.irAliasRuf := 0;
       d := self.nodeNext(d);
     }
 
+    self._statInit := 0;
     self.irEmitLabel(self.funcExitLabel);
     self.irAddInstrDirect(IRO_LOAD_LOCAL, 0, self.retValTemp, -1, 0);
 
