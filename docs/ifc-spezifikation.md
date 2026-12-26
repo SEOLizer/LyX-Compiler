@@ -283,5 +283,5 @@ Stufe 1 sind die Pakete #3708 bis #3716, Stufe 2 die Pakete #3717 bis #3722, Stu
 Offene Punkte für neue Issues:
 
 1. #3708 auf `@local_only` umbenennen.
-2. Senken-Sonden für 25 sendende Builtins ohne Markersonde (`docs/ifc-bestand.md`).
-3. Zusammenfassungen für 332 nicht gemessene `std`-Funktionen (#3714 prüfen).
+2. Senken-Sonden: 50 von 50 sendenden Builtins belegt (`docs/ifc-bestand.md`).
+3. Zusammenfassungen für 11 nicht gemessene Klassenmethoden der `std` (#3714 prüfen).

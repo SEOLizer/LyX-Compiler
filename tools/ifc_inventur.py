@@ -244,35 +244,63 @@ def klasse(neu):
     return ", ".join(k) or "kein Ein-/Ausgabe-Syscall"
 
 
-def stdTabelle():
+def proben(params):
+    """Argumentvarianten je Parametertyp; die erste uebersetzbare zaehlt."""
+    lit = {"pchar": '"x"c', "bool": "false", "f32": "0.0", "f64": "0.0"}
+    einfach, vars_, null, cast = [], [], [], []
+    for i, t in enumerate(x.split(":", 1)[1].split(":=")[0].strip() for x in params):
+        if t in lit or re.fullmatch(r"u?int\d*|isize|usize|char|byte", t):
+            w = lit.get(t, "0")
+            einfach.append(w)
+            vars_.append(("", w)); null.append(("", w)); cast.append(("", w))
+        else:
+            einfach.append("0")
+            vars_.append(("var a%d: %s;\n  " % (i, t), "a%d" % i))
+            null.append(("var a%d: %s := null;\n  " % (i, t), "a%d" % i))
+            cast.append(("", "0 as %s" % t))
+    yield "", ", ".join(einfach)
+    for v in (vars_, null, cast):
+        yield "".join(d for d, _ in v), ", ".join(n for _, n in v)
+
+
+def messeDatei(datei):
     d = tempfile.mkdtemp(prefix="ifc")
-    zeilen = []
-    zahl = collections.Counter()
-    for datei in stdDateien():
-        text = open(os.path.join(ROOT, datei), errors="replace").read()
-        unit = datei[:-4].replace("/", ".")
-        methoden = len(re.findall(r"^[ \t]+(?:pub )?(?:static )?fn \w+", text, re.M))
-        zahl["methoden"] += methoden
-        kopf = "import %s;\n" % unit
-        rc, z = uebersetze(d, kopf + "fn main(): int64 { return 0; }\n", ("--gc-functions", "--map-file"))
-        funktionen = re.findall(r"^pub fn (\w+)\s*\(([^)]*)\)", text, re.M)
-        if rc:
-            zeilen.append("| `%s` | (%d Funktionen) | - | NICHT GEMESSEN: Import uebersetzt nicht |" % (datei, len(funktionen)))
-            zahl["nicht"] += len(funktionen)
-            continue
+    zeilen, zahl = [], collections.Counter()
+    text = open(os.path.join(ROOT, datei), errors="replace").read()
+    unit = datei[:-4].replace("/", ".")
+    zahl["methoden"] += len(re.findall(r"^[ \t]+(?:pub )?(?:static )?fn \w+", text, re.M))
+    kopf = "import %s;\n" % unit
+    rc, z = uebersetze(d, kopf + "fn main(): int64 { return 0; }\n", ("--gc-functions", "--map-file"))
+    funktionen = re.findall(r"^pub fn (\w+)\s*\(([^)]*)\)", text, re.M)
+    if rc:
+        zeilen.append("| `%s` | (%d Funktionen) | - | NICHT GEMESSEN: Import uebersetzt nicht |" % (datei, len(funktionen)))
+        zahl["nicht"] += len(funktionen)
+    else:
         basis = effekt_scan.zaehle((os.path.join(d, "p"), os.path.join(d, "p.map")))
         for name, params in funktionen:
             ps = [x.strip() for x in params.split(",") if ":" in x]
-            args = ['"x"c' if t.split(":", 1)[1].strip() == "pchar" else "false" if t.split(":", 1)[1].strip() == "bool" else "0" for t in ps]
-            rc, z = uebersetze(d, kopf + "fn main(): int64 {\n  %s(%s);\n  return 0;\n}\n" % (name, ", ".join(args)), ("--gc-functions", "--map-file"))
+            for dekl, args in proben(ps):
+                rc, z = uebersetze(d, kopf + "fn main(): int64 {\n  %s%s(%s);\n  return 0;\n}\n" % (dekl, name, args), ("--gc-functions", "--map-file"))
+                if not rc:
+                    break
             if rc:
-                zeilen.append("| `%s` | `%s` | %s | NICHT GEMESSEN: Probe uebersetzt nicht |" % (datei, name, "; ".join(ps) or "-"))
+                grund = re.sub(r" \[Spalte \d+\]|^.*?error[^:]*: ", "", z).replace("|", "/")[:100]
+                zeilen.append("| `%s` | `%s` | %s | NICHT GEMESSEN: %s |" % (datei, name, "; ".join(ps) or "-", grund))
                 zahl["nicht"] += 1
                 continue
             neu = effekt_scan.zaehle((os.path.join(d, "p"), os.path.join(d, "p.map"))) - basis
             zeilen.append("| `%s` | `%s` | %s | %s |" % (datei, name, "; ".join(ps) or "-", klasse({n for n in neu if isinstance(n, int)})))
             zahl["gemessen"] += 1
     shutil.rmtree(d)
+    return zeilen, zahl
+
+
+def stdTabelle():
+    zeilen, zahl = [], collections.Counter()
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for z, n in pool.map(messeDatei, stdDateien()):
+            zeilen += z
+            zahl += n
     print("Gemessen: %d Funktionen, nicht messbar: %d, Klassenmethoden (nicht erfasst): %d.\n" % (zahl["gemessen"], zahl["nicht"], zahl["methoden"]))
     print("| Datei | Funktion | Parameter | Kanal (erreichbare Syscalls ueber der Import-Grundlinie) |\n|---|---|---|---|")
     print("\n".join(zeilen))
