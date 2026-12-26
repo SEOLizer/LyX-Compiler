@@ -1365,6 +1365,8 @@ pub type Codegen = class {
   localFrameArr:   int64;  // #3202: 1 = das Array `[N]T` liegt im RAHMEN (nicht per mmap)
   arrNeuObjekte: int64;   // #3527: das anzumeldende Local kommt aus `new K[n]`
   arrPushOk:       int64;  // #3387: 1 = cg_arrFlucht lasse `push(a, x)`/`pop(a)` auf dem Array zu (Freigabe am Blockende)
+  efxRumpfAdr:     int64;  // --effects: Rumpf der laufenden Funktion (0 = keiner)
+  efxImHelfer:     int64;  // --effects: fester Helferblock, zaehlt nicht
   curBodyNode:     int64;  // #3202: Rumpf der Funktion, die gerade uebersetzt wird (Fluchtanalyse)
   localElemU64: int64;   // #2889: 1 = Elementtyp des lokalen Arrays ist uint64
   conIsBool: int64;    // #3208: 1 = Konstante vom Typ bool
@@ -5908,6 +5910,7 @@ pub type Codegen = class {
     self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
     self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
     self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+    self.cg_efxHeap();
     self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
     self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = Satz
     self.cg_popRcx();
@@ -7338,6 +7341,7 @@ pub type Codegen = class {
   }
 
   fn cg_helferRel32(pp: int64, hOff: int64) {
+    if (hOff == CG_H_MAP_NEW || hOff == CG_H_BUMP) { self.cg_efxHeap(); }
     poke32(self.code + pp, hOff - pp - 4);
     self.cg_addPatch(pp, hOff, 0, CG_PATCH_HELFER);
   }
@@ -16088,6 +16092,7 @@ pub type Codegen = class {
   // Ohne Nullen: rax = Puffer, Inhalt unbestimmt (nur wo der Aufrufer ihn ganz
   // schreibt, etwa Kopf und Kapazitaet eines leeren Arrays).
   fn cg_emitPoolAllocRoh(groesse: int64) {
+    self.cg_efxHeap();
     self.cg_e8(0xBF); self.cg_e32(groesse);                                   // mov edi, groesse
     var paPp: int64 := self.cg_emitCall();
     self.cg_addPatch(paPp, "alloc"c as int64, 5, CG_PATCH_CALL);
@@ -16235,6 +16240,7 @@ pub type Codegen = class {
                   self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
                   self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec r8 → -1
                   self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor r9, r9
+                  self.cg_efxHeap();
                   self.cg_movRaxImm(9);
                   self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
                   if (self.cg_hatKennung(eci) != 0) { self.cg_emitKennung(eci); }   // #3475
@@ -17114,8 +17120,19 @@ pub type Codegen = class {
     self.cg_emitBumpAtomarIn(groesse, block, CG_HEAP_PTR, CG_HEAP_END, 65536);
   }
 
+  // --effects: die laufende Funktion fordert Speicher an. Jede Emission, die
+  // zur Laufzeit belegt, geht durch einen der Rufer dieser Stelle
+  // (Arena-Folge, geprueftes mmap, Laufzeithelfer, `alloc`).
+  // Ausgenommen ist nur der feste Helferblock: seine Aufrufer melden selbst
+  // (cg_helferRel32). Ohne laufende Funktion (Anfangswerte) wird 0 gemerkt,
+  // das zaehlt immer.
+  fn cg_efxHeap() {
+    if (erHeapAn != 0 && self.efxImHelfer == 0) { ErHeapMerke(self.efxRumpfAdr); }
+  }
+
   fn cg_emitBumpAtomarIn(groesse: int64, block: int64,
                          ptrOff: int64, endOff: int64, minBlock: int64) {
+    self.cg_efxHeap();
     var oben: int64 := self.codeLen;
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x05); self.cg_bumpRip(ptrOff);   // mov rax, [PTR]
     if (groesse > 0) {
@@ -22824,6 +22841,13 @@ pub type Codegen = class {
   }
 
   fn cg_genMethodDecl(ni: int64, className: pchar, classNameLen: int64) {
+    var alt: int64 := self.efxRumpfAdr;
+    self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
+    self.cg_genMethodDeclEine(ni, className, classNameLen);
+    self.efxRumpfAdr := alt;
+  }
+
+  fn cg_genMethodDeclEine(ni: int64, className: pchar, classNameLen: int64) {
     var mname: pchar := self.cg_nsval(ni);
     var mlen:  int64 := self.cg_nslen(ni);
     self.genCurFd := 0 - 1;   // #2134: Methode, kein generischer Rumpf
@@ -25051,6 +25075,7 @@ pub type Codegen = class {
         self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
         self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
         self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+        self.cg_efxHeap();
         self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
         self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = env ptr
 
@@ -25110,6 +25135,7 @@ pub type Codegen = class {
       self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
       self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = closure ptr
 
@@ -32313,6 +32339,7 @@ pub type Codegen = class {
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC2); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax=buf
       self.cg_e8(0x50);  // push rax (buf)
@@ -32560,6 +32587,7 @@ pub type Codegen = class {
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC2); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x0F); self.cg_e8(0x05);  // → rax=buf
       self.cg_e8(0x50);  // push rax (buf)
@@ -44122,6 +44150,13 @@ pub type Codegen = class {
   }
 
   fn cg_genFuncDeclEine(ni: int64) {
+    var alt: int64 := self.efxRumpfAdr;
+    self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
+    self.cg_genFuncDeclInnen(ni);
+    self.efxRumpfAdr := alt;
+  }
+
+  fn cg_genFuncDeclInnen(ni: int64) {
     self.mcdcFnNi := ni;   // #2943 Teil 2: Name fuer die Arena-Bloecke
     self.cg_fnRecord(self.codeLen);   // #2911 LF-05: Funktionsbeginn fuer die Integritaetstabelle
     // Register label for this function
@@ -44667,6 +44702,12 @@ pub type Codegen = class {
   // ------------------------------------------------------------------
 
   fn cg_emitHelpers() {
+    self.efxImHelfer := 1;
+    self.cg_emitHelpersInnen();
+    self.efxImHelfer := 0;
+  }
+
+  fn cg_emitHelpersInnen() {
     var sStart: int64 := self.codeLen;   // #1389
     if self.kernelMode != 0 {
       // #1389/#1410: freistehendes _start.
@@ -49572,11 +49613,7 @@ pub type Codegen = class {
                 var valNode: int64 := self.cg_nc0(argNode);
                 if valNode >= 0 && self.cg_nkind(valNode) == 40 {  // NK_LIT_INT = 40
                   var argVal: int64 := self.cg_nival(valNode);
-                  // "pin" [p=112,i=105,n=110] oder "bus" [b=98,u=117,s=115] → arg0
-                  if keyLen == 3 && (StrCharAt(keyPtr, 0) & 255) == 112 &&
-                     (StrCharAt(keyPtr, 1) & 255) == 105 && (StrCharAt(keyPtr, 2) & 255) == 110 {
-                    hwArg0 := argVal;  // pin
-                  }
+                  // "bus" [b=98,u=117,s=115] → arg0 (`pin:` weist sema ab, #4116)
                   if keyLen == 3 && (StrCharAt(keyPtr, 0) & 255) == 98 &&
                      (StrCharAt(keyPtr, 1) & 255) == 117 && (StrCharAt(keyPtr, 2) & 255) == 115 {
                     hwArg0 := argVal;  // bus
@@ -50516,11 +50553,14 @@ pub type Codegen = class {
     var jSkip1: int64 := self.codeLen; self.cg_e32(0);  // Placeholder jump 1
 
     // handled_access_fs → [rsp+0]
+    // rax = Landlock-ABI der Versionsprobe. Unter ABI 3 gibt es TRUNCATE
+    // (Bit 14) nicht; die Regeln unten werden mit [rsp+0] geschnitten.
     var hfs: int64 := self.lcbsLandlockHandled;
-    self.cg_e8(0xB8);
-    self.cg_e8(hfs & 0xFF); self.cg_e8((hfs >> 8) & 0xFF);
-    self.cg_e8((hfs >> 16) & 0xFF); self.cg_e8((hfs >> 24) & 0xFF);            // mov eax, hfs
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0x24);    // mov [rsp+0], rax
+    self.cg_e8(0xB9); self.cg_e32(hfs);                                        // mov ecx, hfs
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x03);    // cmp rax, 3
+    self.cg_e8(0x7D); self.cg_e8(0x06);                                        // jge +6
+    self.cg_e8(0x81); self.cg_e8(0xE1); self.cg_e32(0xFFFFBFFF);               // and ecx, ~TRUNCATE
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov [rsp+0], rcx
 
     // landlock_create_ruleset([rsp], 8, 0) → ruleset_fd
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                       // mov rdi, rsp
@@ -50567,6 +50607,7 @@ pub type Codegen = class {
       self.cg_e8(0xB8);
       self.cg_e8(afs & 0xFF); self.cg_e8((afs >> 8) & 0xFF);
       self.cg_e8((afs >> 16) & 0xFF); self.cg_e8((afs >> 24) & 0xFF);          // mov eax, allowed_access
+      self.cg_e8(0x23); self.cg_e8(0x04); self.cg_e8(0x24);                    // and eax, [rsp+0]
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08); // mov [rsp+8], rax
       self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x28);  // mov eax, [rsp+40]
       self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x10);  // mov [rsp+16], eax (parent_fd)
@@ -50684,6 +50725,7 @@ pub type Codegen = class {
         self.cg_e8(0xB8);
         self.cg_e8(fsAllow & 0xFF); self.cg_e8((fsAllow >> 8) & 0xFF);
         self.cg_e8((fsAllow >> 16) & 0xFF); self.cg_e8((fsAllow >> 24) & 0xFF);
+        self.cg_e8(0x23); self.cg_e8(0x04); self.cg_e8(0x24);                  // and eax, [rsp+0]
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);
         // mov eax, [rsp+40]; mov [rsp+16], eax (parent_fd = path_fd)
         self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x28);
@@ -50854,6 +50896,8 @@ pub type Codegen = class {
     EPrintStrLn(""c);
 
     // Explizite Capabilities
+    if ((parserCapGruppen & 1) != 0) { EPrintStrLn("Gruppe: network@1"c); }
+    if ((parserCapGruppen & 2) != 0) { EPrintStrLn("Gruppe: fs.mutate@1"c); }
     if self.lcbsEnabled != 0 && self.lcbsCapCount > 0 {
       EPrintStrLn("Explizite Capabilities:"c);
       var ci: int64 := 0;
@@ -55230,6 +55274,7 @@ pub type Codegen = class {
   // Der Sprung ist ein LANGER (rel32): der uebersprungene Block traegt die
   // Meldung und den Panic-Rumpf und liegt weit ueber 127 Byte (#1915).
   fn cg_emitMmapGeprueft() {
+    self.cg_efxHeap();
     // NUR auf dem SysV-Pfad. Der Meldeweg unten benutzt rohe Linux-Syscalls
     // (write, exit_group); in einer PE-Datei riefe derselbe Befehl einen
     // NT-Dienst mit ganz anderer Bedeutung auf, und die Argumente stuenden in

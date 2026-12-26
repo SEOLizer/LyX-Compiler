@@ -453,6 +453,7 @@ con GI_MAX:           int64 := 4096;
 // `--compile-unit` und in jedem Programm, das .lyu-Deklarationen liest, traegt
 // deshalb JEDE `pub` Klasse die Kennung (pKetteOeffentlich) -- beide Seiten
 // rechnen so dasselbe Layout, egal wer erbt oder `as` schreibt.
+pub var parserCapGruppen: int64 := 0;   // #3668: aufgeloeste Gruppen, fuer den Bericht
 var _pKetteKopf: int64 := 0;
 // Ebenso alle Interface-Namen: `x as I` wird nicht geprueft.
 var _pIfaceKopf: int64 := 0;
@@ -9075,6 +9076,14 @@ pub type Parser = class {
     var pathLen: int64 := packed >> 32;
     var n: int64 := self._alloc(NK_CAPABILITY_DECL, ti);
     self._ssv(n, pathOff, pathLen);
+    var gruppe: int64 := self._capGruppe(pathOff, pathLen);
+    if (gruppe != 0) {
+      // Argumente und @fastpath gelten je Recht; an einer Gruppe waere offen, welches.
+      if (self.Check(TK_LPAREN) != 0 || self.Check(TK_AT) != 0) {
+        self._err("CDC005: eine Capability-Gruppe nimmt weder Argumente noch @fastpath -- die Mitglieder einzeln nennen"c);
+      }
+      return self._capGruppeAufloesen(n, ti, gruppe);
+    }
     if (self.Match(TK_LPAREN) != 0) {
       var head: int64 := -1;
       var tail: int64 := -1;
@@ -9097,19 +9106,97 @@ pub type Parser = class {
     return n;
   }
 
+  // Versionierte Gruppen (#3668, cdc-spezifikation.md Abschnitt 5). Exakter Name,
+  // keine Praefixregel; neue Mitglieder heissen neue Gruppenversion.
+  fn _bytesGleich(p: int64, lit: pchar, len: int64): int64 {
+    var i: int64 := 0;
+    while (i < len) {
+      if ((peek8(p + i) & 255) != (StrCharAt(lit, i) & 255)) { return 0; }
+      i := i + 1;
+    }
+    return 1;
+  }
+
+  fn _capGruppe(off: int64, len: int64): int64 {
+    var p: int64 := (self.src as int64) + off;
+    if (len == 7 && self._bytesGleich(p, "network"c, 7) != 0) { return 1; }
+    if (len == 9 && self._bytesGleich(p, "fs.mutate"c, 9) != 0) { return 2; }
+    return 0;
+  }
+
+  fn _capMitglied(n: int64, nm: pchar) {
+    self._ssv(n, (nm as int64) - (self.src as int64), StrLen(nm));
+  }
+
+  fn _capWeiteres(tail: int64, ti: int64, nm: pchar): int64 {
+    var m: int64 := self._alloc(NK_CAPABILITY_DECL, ti);
+    self._capMitglied(m, nm);
+    self._sn(tail, m);
+    return m;
+  }
+
+  fn _capGruppeAufloesen(n: int64, ti: int64, gruppe: int64): int64 {
+    var t: int64 := n;
+    parserCapGruppen := parserCapGruppen | gruppe;
+    if (gruppe == 1) {   // network@1
+      self._capMitglied(n, "network.tcp.bind"c);
+      t := self._capWeiteres(t, ti, "network.tcp.connect"c);
+      t := self._capWeiteres(t, ti, "network.udp.bind"c);
+      t := self._capWeiteres(t, ti, "network.udp.connect"c);
+      t := self._capWeiteres(t, ti, "network.unix"c);
+      t := self._capWeiteres(t, ti, "network.raw"c);
+    } else {             // fs.mutate@1
+      self._capMitglied(n, "fs.write"c);
+      t := self._capWeiteres(t, ti, "fs.create"c);
+      t := self._capWeiteres(t, ti, "fs.delete"c);
+      t := self._capWeiteres(t, ti, "fs.perm"c);
+      t := self._capWeiteres(t, ti, "fs.xattr"c);
+    }
+    return n;
+  }
+
+  // Eine Gruppe und dasselbe Mitglied mit Argumenten: die Gruppe gaebe das
+  // Recht ohne Einschraenkung, die Angabe `path:` entfiele still.
+  fn _capGruppeGegenArgumente(head: int64) {
+    var a: int64 := head;
+    while (a >= 0) {
+      if (self.NChild0(a) >= 0) {
+        var b: int64 := head;
+        while (b >= 0) {
+          if (b != a && self.NSLen(b) == self.NSLen(a) && self._bytesGleich(self.NSVal(b) as int64, self.NSVal(a), self.NSLen(a)) != 0) {
+            self._err("CDC005: Recht mit Argumenten und zugleich ueber eine Gruppe -- die Einschraenkung entfiele"c);
+            return;
+          }
+          b := self.NNext(b);
+        }
+      }
+      a := self.NNext(a);
+    }
+  }
+
   // Parse [ CapabilityDecl { "," CapabilityDecl } ] inside "[" "]"
   fn _parseCapabilityList(): int64 {
     self.Expect(TK_LBRACK);
     var head: int64 := -1;
     var tail: int64 := -1;
+    var mitGruppe: int64 := 0;
     while (self.Check(TK_RBRACK) == 0 && self.Check(TK_EOF) == 0) {
       var d: int64 := self._parseCapabilityDecl();
+      if (self.NNext(d) >= 0) { mitGruppe := 1; }
       if (head == -1) { head := d; tail := d; }
       else { self._sn(tail, d); tail := d; }
+      while (self.NNext(tail) >= 0) { tail := self.NNext(tail); }   // Gruppe = Kette
       if (self.Match(TK_COMMA) == 0) { break; }
     }
     self.Expect(TK_RBRACK);
+    if (mitGruppe != 0) { self._capGruppeGegenArgumente(head); }
     return head;
+  }
+
+  // @cap steht nicht im Vertragsregister, _annoZiel sieht die Doppelung nicht;
+  // @capabilities/@uses_caller_cap meldet _annoDoppelt.
+  fn _capEinmal(alt: int64) {
+    if (alt > 0) { self._err("CDC005: @cap steht doppelt an derselben Deklaration"c); }
   }
 
   // Parse @capabilities( "[" ... "]" | "dynamic" ) — called after "@" ident consumed
@@ -12880,6 +12967,8 @@ pub type Parser = class {
         } else if (flag == ANNO_CAP_EXTERN) {     // WP-L1: @cap(path)
           self.Advance();  // consume "("
           var capPacked: int64 := self._parseCapDotPath();
+          self._capEinmal(self._pendingCapExternLen);
+          if (self._capGruppe(capPacked & 0xFFFFFFFF, capPacked >> 32) != 0) { self._err("CDC005: @cap nimmt ein einzelnes Recht, keine Gruppe"c); }
           self._pendingCapExternOff := capPacked & 0xFFFFFFFF;
           self._pendingCapExternLen := capPacked >> 32;
           self.Expect(TK_RPAREN);
@@ -12950,6 +13039,8 @@ pub type Parser = class {
         } else if (flag2 == ANNO_CAP_EXTERN) {     // WP-L1
           self.Advance();
           var packed3: int64 := self._parseCapDotPath();
+          self._capEinmal(self._pendingCapExternLen);
+          if (self._capGruppe(packed3 & 0xFFFFFFFF, packed3 >> 32) != 0) { self._err("CDC005: @cap nimmt ein einzelnes Recht, keine Gruppe"c); }
           self._pendingCapExternOff := packed3 & 0xFFFFFFFF;
           self._pendingCapExternLen := packed3 >> 32;
           self.Expect(TK_RPAREN);

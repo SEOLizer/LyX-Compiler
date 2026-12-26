@@ -6,8 +6,8 @@ Ziel ist Linux x86-64. Status: Entwurf, Fachprüfung offen.
 ## Aufruf
 
 `lyxc prog.lyx --effects -o prog` gibt je Effekt einen Aufrufpfad aus, dazu
-die Effektmenge E und `Effektergebnis: PASS` oder `UNPROVEN`. Der Schalter ändert das
-Erzeugnis und den Exit-Code nicht. Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
+die Effektmenge E und `Effektergebnis: PASS`, `PASS (ASSUMED)` oder `UNPROVEN`. Der Schalter
+ändert das Erzeugnis und den Exit-Code nicht. Auf anderen Zielen bricht er ab (Exit-Code 1). Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
 Profile sind nicht Teil davon (#3669, #3672).
 
 ## Effekttabelle (#3670)
@@ -22,8 +22,8 @@ den seccomp-Filter (`seccomp_gen.lyx`, gemessen über `tools/cap_inventur.py`).
 |---|---|
 | `open`, `sys_open` | Flags konstant (Literal, `con`, `\|`, parameterlose Funktion mit konstanten Rückgaben): `fs.read`/`fs.write`/`fs.create` nach Zugriffsart, `O_CREAT`, `O_TRUNC`. Sonst alle drei. |
 | `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei `PROT_EXEC` oder unbekanntem `prot`. |
-| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`. |
-| `read` & Co. | Deskriptor konstant 0: kein Effekt. Sonst `fs.read`. |
+| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`; erzeugt das Programm Sockets (oder empfängt Deskriptoren) und stammt der Deskriptor nicht nachweislich aus `open`, zusätzlich `unbekannt`. Ohne Socket: `ASSUMED`, geerbte Deskriptoren sind keine Sockets. |
+| `read` & Co. | `fs.read`, auch auf Deskriptor 0: der seccomp-Filter gibt `read` ohne dieses Recht nicht frei. |
 | `sys_socket` | Netzrechte nach Domäne und Art; unbekannt: alle `network.*`. |
 | `ioctl`, `prctl`, `io_uring`, `seccomp` | `unbekannt` |
 
@@ -71,7 +71,8 @@ Funktionsvertrag, berechnet `src/cg_effekte.lyx` zusätzlich ihre Hülle: alle v
 erreichbaren Funktionen und Methoden, deren Effekte und die erste offene Kante.
 Die Einordnung ist dieselbe wie für die Effektmenge; ein zweiter Graph ist nicht entstanden.
 
-- Offen ist alles aus dem Abschnitt „Offene Ziele“, dazu der Aufruf einer geschachtelten Funktion.
+- Offen ist alles aus dem Abschnitt „Offene Ziele“, dazu der Aufruf einer geschachtelten Funktion
+  und jede `extern fn`, auch eine angenommene aus dem vertrauten Baum: eine Annahme trägt keine Schranke.
 - Rekursion, auch indirekte, macht die Hülle unbekannt.
 - Methodenaufrufe und `new`/`dispose` zählen zu jeder Methode des Namens (`Create`, `Destroy`).
   Das kann eine Rekursion oder offene Kante melden, die der Lauf nie nimmt.
@@ -79,11 +80,19 @@ Die Einordnung ist dieselbe wie für die Effektmenge; ein zweiter Graph ist nich
   mit der ersten offenen Kante.
 - Nicht erfasst: die Laufzeithelfer, die der Codegen als Maschinencode einsetzt.
 
+## Speicheranforderungen (erst nach dem Codegen)
+
+Lokale Felder, `pchar + pchar`, Laufzeithelfer und Anfangswerte fordern Speicher an,
+ohne dass ein Builtin im Quelltext steht. Der Codegen merkt sich je Funktion, dass er
+eine Anforderung erzeugt hat; daraus wird `system.memory.heap`. Eine Anforderung
+außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` und
+`PASS` erst nach dem Codegen; bricht er ab, gibt es kein `PASS`.
+
 ## Offene Ziele: UNPROVEN (#3676)
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
-- Aufruf einer `extern fn` (ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
+- Aufruf einer fremden `extern fn` (vertraute siehe unten; ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
 - Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
 - virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
   Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
@@ -94,6 +103,21 @@ E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
+
+## `extern fn` aus dem vertrauten Baum
+
+Vertraut ist eine Unit `std.*` oder `src.*`, deren Datei im maßgeblichen Baum liegt
+(`--std-path`, sonst die Installation; `cdc-spezifikation.md` Abschnitt 9).
+Der Aufruf ist dann nicht `unbekannt`, sondern eine Annahme. Als Effekt zählt die
+Angabe an der Deklaration, sonst die Angabe der Unit. Der Bericht nennt jede
+Annahme mit einer Zeile `ASSUMED` und Pfad.
+
+| Lage | Ergebnis, wenn sonst nichts `unbekannt` ist |
+|---|---|
+| jede Annahme mit Angabe, auch die Deskriptor-Annahme | `PASS (ASSUMED)` |
+| mindestens eine ohne Angabe | `UNPROVEN` |
+
+Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
 
 ## Entfernen (#3673)
 

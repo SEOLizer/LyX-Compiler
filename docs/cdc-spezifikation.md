@@ -106,7 +106,7 @@ Mitglieder (Entwurf), einzeln aufgezählt und aus der Registry geprüft:
 | beschreibbare Abbildung | als `fs.write` erfasst | `docs/cdc-effekte.md` |
 
 Herkunft dieser Tabellen: Gruppen **Nutzer**, Mitglieder und Regeln **Entwurf**.
-Die Gruppen setzt #3668 um.
+Die Gruppen sind umgesetzt (#3668). Der Bericht nennt Gruppe und Version.
 
 ## 6. Plattformanforderungen von `strict`
 
@@ -121,7 +121,8 @@ Heute bricht nur ein Programm mit `path:` oder Hardwarerecht beim Start ab (#381
 `/usr/include/linux/landlock.h` sagt zu `LANDLOCK_ACCESS_FS_TRUNCATE`:
 „available since the third version of the Landlock ABI“.
 Welche Kernelversion ABI 3 liefert, ist hier nicht geprüft. Auf einem alten Kernel ist nichts gemessen.
-Die heutigen Zugriffsmasken enden bei ABI 1. `strict` muss `TRUNCATE` in die Maske aufnehmen.
+Die Masken führen `TRUNCATE` inzwischen; unter ABI 3 nimmt der Startcode das Bit heraus.
+Die Mindestversion selbst (Abbruch unter ABI 3) gehört zu `strict` und fehlt noch.
 
 ## 7. `grant` und `restrict`
 
@@ -244,8 +245,8 @@ Stufe 1 sind die Pakete #3667 bis #3683, Stufe 2 die Pakete #3684 bis #3686.
 
 Offene Punkte für neue Issues:
 
-1. Doppeltes `@capabilities` meldet nichts; die erste Angabe entfällt.
-2. `system.memory.heap` ist deklarierbar, die Referenz sagt „nicht deklarierbar“.
-3. Startcode: Landlock-ABI-Version vergleichen und `TRUNCATE` in die Maske aufnehmen.
-4. `std/`: Capability-Angaben für die 516 `extern fn` ohne Angabe ergänzen.
-5. Die drei Lücken der Effekttabelle in `docs/edp-rahmen.md`, Abschnitt 3.
+1. Erledigt: doppeltes `@capabilities` ist `CDC005`.
+2. Erledigt: die Referenz nennt `system.memory.heap` deklarierbar.
+3. Teilweise: `TRUNCATE` steht in der Maske. Der Abbruch unter Landlock-ABI 3 fehlt (#3669).
+4. `std/`: Capability-Angaben für `extern fn` ohne Angabe ergänzen. `--effects` meldet sie als `ASSUMED`.
+5. Erledigt: die drei Lücken in `docs/edp-rahmen.md`, Abschnitt 3, sind geschlossen.

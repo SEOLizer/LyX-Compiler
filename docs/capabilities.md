@@ -66,7 +66,11 @@ fn main(): int64 {
 
 ## 3. Capability-Hierarchie
 
-### 3.1 Implizite Capabilities (immer aktiv, nicht deklarierbar)
+### 3.1 Implizite Capabilities (immer aktiv)
+
+Sie brauchen keine Deklaration. Wer sie trotzdem nennt, schaltet wie mit jedem
+Namen die Sandbox ein; der Filter ist derselbe wie mit `system.exit` allein
+(`system.rand` gibt zusätzlich `getrandom` frei).
 
 Diese Capabilities sind in jedem Lyx-Programm automatisch aktiv:
 
@@ -239,6 +243,23 @@ Manifest geregelt.
 
 Jede dieser Capabilities (außer `network.raw`) gibt zusätzlich die Datenübertragung auf bestehenden Sockets frei: `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`/`getsockopt`, `getsockname`/`getpeername`, `close`. Welche Sockets entstehen dürfen, bestimmen `socket()`, `connect()` und `bind()` der jeweiligen Capability (#2120: `sendto`/`recvfrom` fehlten bis 1.2.14C bei `network.unix` und `network.tcp.bind`).
 
+#### Gruppen (versioniert)
+
+Eine Gruppe steht für eine feste Liste von Rechten. Der Compiler setzt die Liste ein.
+Danach verhält sich das Programm so, als stünden die Namen einzeln da.
+
+| Gruppe | Version | Mitglieder |
+|---|---:|---|
+| `network` | 1 | `network.tcp.bind`, `network.tcp.connect`, `network.udp.bind`, `network.udp.connect`, `network.unix`, `network.raw` |
+| `fs.mutate` | 1 | `fs.write`, `fs.create`, `fs.delete`, `fs.perm`, `fs.xattr` |
+
+- Nur diese zwei Namen sind Gruppen. Es gibt keine Präfixregel.
+- Eine Gruppe nimmt keine Argumente und kein `@fastpath` (`CDC005`).
+- Ein Mitglied mit Argumenten neben seiner Gruppe ist ein Fehler (`CDC005`).
+- `@cap` nimmt keine Gruppe (`CDC005`).
+- Audit und `--effects` nennen die Gruppe mit Version, zum Beispiel `network@1`.
+- Neue Mitglieder bekommen eine neue Gruppenversion.
+
 #### Hardware
 
 | Capability | Argument | Gerät | Beschreibung |
@@ -262,6 +283,12 @@ Ohne Landlock bricht das Programm beim Start ab.
 `hardware.block` nennt keinen Gerätepfad und erlaubt deshalb kein `open`.
 Der Compiler meldet das.
 Die Messwerte je Capability stehen in [cdc-registry.md](cdc-registry.md).
+
+##### `path:` und Kürzen (Linux x86-64)
+
+`fs.write(path:)` beschränkt auch `truncate`. Das braucht Landlock-ABI 3.
+Auf einem Kernel mit älterem ABI bleibt das Kürzen außerhalb des Pfads möglich;
+das Programm startet trotzdem (`--capability-profile=strict` gibt es noch nicht).
 
 ##### Was davon im LBF-Ziel ankommt (#1755)
 

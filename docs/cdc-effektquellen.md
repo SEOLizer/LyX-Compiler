@@ -19,12 +19,12 @@ Die Liste nennt Syscalls, keine Flags. Ob `open` liest oder schreibt, entscheide
 
 Jeder Befund ist ein Kandidat für ein eigenes Issue.
 
-- `std.fs.Symlink` endet mit SIGSYS, obwohl das Programm alle Rechte von `std.fs` erklärt.
-  Kein Capability-Name gibt `symlink` (88) frei, auch keine Zweierkombination.
+- `symlink` (88) gibt `fs.create` frei (#3817). Die Tabelle ist mit diesem Stand neu gemessen.
 - `std.fs.Rename` braucht `fs.create` und `fs.delete` zusammen. Einzeln gibt keines `rename` frei.
   Das steht so auch in `docs/capabilities.md`.
 - Das Konzept nennt `RenameFile`. Die Funktion heißt `Rename`.
-- Mehrere `std.fs`-Funktionen erreichen `madvise` über den Allokator. Nur `memory.mmap` gibt es frei.
+- Mehrere `std.fs`-Funktionen erreichen `madvise` über den Allokator.
+  `memory.mmap` und `process.fork` geben es frei (#4127).
   Ob der Aufruf im Lauf eintritt, ist nicht gemessen.
 - `std.fs` deklariert `system.time`. Gebraucht wird es von `MkTemp` und `TmpFile`.
 - Die Karte aus `--map-file` führt Helferblock (`__lyx_h_*`) und Proxy (`__lyx_proxy*`) eigens (#4108).
@@ -447,54 +447,54 @@ Die Rechtespalte nennt \`fs.*\`-Namen, sobald einer den Syscall freigibt.
 | `Remove` | rmdir (84), unlink (87) | rmdir: `fs.delete`; unlink: `fs.delete` |
 | `Rename` | rename (82) | rename: `fs.create` und `fs.delete` |
 | `Chmod` | chmod (90) | chmod: `fs.perm` |
-| `FileCopy` | read (0), write (1), munmap (11), gettid (186), open (2), exit_group (231), newfstatat (262), madvise (28), close (3), stat (4), mmap (9), chmod (90) | read: `fs.read` oder `fs.write`; open: `fs.read` oder `fs.write` oder `fs.create`; newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write`; stat: `fs.meta`; chmod: `fs.perm` |
-| `FileMove` | read (0), write (1), munmap (11), gettid (186), open (2), exit_group (231), newfstatat (262), madvise (28), close (3), stat (4), rename (82), rmdir (84), unlink (87), mmap (9), chmod (90) | read: `fs.read` oder `fs.write`; open: `fs.read` oder `fs.write` oder `fs.create`; newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write`; stat: `fs.meta`; rename: `fs.create` und `fs.delete`; rmdir: `fs.delete`; unlink: `fs.delete`; chmod: `fs.perm` |
+| `FileCopy` | read (0), write (1), munmap (11), gettid (186), open (2), exit_group (231), newfstatat (262), madvise (28), close (3), stat (4), mmap (9), chmod (90) | read: `fs.read` oder `fs.write`; open: `fs.read` oder `fs.write` oder `fs.create`; newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write`; stat: `fs.meta`; chmod: `fs.perm` |
+| `FileMove` | read (0), write (1), munmap (11), gettid (186), open (2), exit_group (231), newfstatat (262), madvise (28), close (3), stat (4), rename (82), rmdir (84), unlink (87), mmap (9), chmod (90) | read: `fs.read` oder `fs.write`; open: `fs.read` oder `fs.write` oder `fs.create`; newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write`; stat: `fs.meta`; rename: `fs.create` und `fs.delete`; rmdir: `fs.delete`; unlink: `fs.delete`; chmod: `fs.perm` |
 | `FileReadFree` | munmap (11), mmap (9) | - |
 | `ReadFile` | read (0), open (2), close (3) | read: `fs.read` oder `fs.write`; open: `fs.read` oder `fs.write` oder `fs.create`; close: `fs.read` oder `fs.write` |
 | `WriteFile` | write (1), open (2), close (3) | open: `fs.read` oder `fs.write` oder `fs.create`; close: `fs.read` oder `fs.write` |
 | `AppendFile` | write (1), open (2), close (3) | open: `fs.read` oder `fs.write` oder `fs.create`; close: `fs.read` oder `fs.write` |
 | `DeleteFile` | unlink (87) | unlink: `fs.delete` |
-| `FileSize` | write (1), munmap (11), gettid (186), exit_group (231), newfstatat (262), madvise (28), stat (4), mmap (9) | newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap`; stat: `fs.meta` |
+| `FileSize` | write (1), munmap (11), gettid (186), exit_group (231), newfstatat (262), madvise (28), stat (4), mmap (9) | newfstatat: `fs.read` oder `fs.write` oder `fs.meta`; madvise: `memory.mmap` oder `process.fork`; stat: `fs.meta` |
 | `StdoutWrite` | write (1) | - |
 | `StderrWrite` | write (1) | - |
-| `PutChar` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` |
-| `PathNormalize` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` |
-| `PathContainedIn` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` |
+| `PutChar` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` oder `process.fork` |
+| `PathNormalize` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` oder `process.fork` |
+| `PathContainedIn` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` oder `process.fork` |
 | `PathDir` | - | - |
 | `PathExt` | - | - |
 | `PathBase` | - | - |
-| `DirList` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write` |
+| `DirList` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write` |
 | `DirListTruncated` | - | - |
 | `DirEntryCount` | - | - |
 | `DirEntryType` | - | - |
 | `DirEntryName` | - | - |
 | `DirEntryTypeAt` | - | - |
 | `DirFree` | munmap (11), mmap (9) | - |
-| `PathResolve` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` |
+| `PathResolve` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), mmap (9) | madvise: `memory.mmap` oder `process.fork` |
 | `PathJoin` | - | - |
 | `IsAbsolutePath` | - | - |
 | `FileStat` | stat (4) | stat: `fs.meta` |
-| `FileSizeFast` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap`; stat: `fs.meta` |
-| `FileModTime` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap`; stat: `fs.meta` |
-| `FileAccessTime` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap`; stat: `fs.meta` |
-| `FilePerm` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap`; stat: `fs.meta` |
-| `IsLink` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), lstat (6), mmap (9) | madvise: `memory.mmap`; lstat: `fs.meta` |
-| `Symlink` | symlink (88) | symlink: **keines gibt ihn frei** |
+| `FileSizeFast` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap` oder `process.fork`; stat: `fs.meta` |
+| `FileModTime` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap` oder `process.fork`; stat: `fs.meta` |
+| `FileAccessTime` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap` oder `process.fork`; stat: `fs.meta` |
+| `FilePerm` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), stat (4), mmap (9) | madvise: `memory.mmap` oder `process.fork`; stat: `fs.meta` |
+| `IsLink` | write (1), munmap (11), gettid (186), exit_group (231), madvise (28), lstat (6), mmap (9) | madvise: `memory.mmap` oder `process.fork`; lstat: `fs.meta` |
+| `Symlink` | symlink (88) | symlink: `fs.create` |
 | `ReadLink` | readlink (89) | readlink: `fs.read` |
 | `ReadLinkStr` | readlink (89) | readlink: `fs.read` |
 | `MkdirAll` | open (2), close (3), mkdir (83) | open: `fs.read` oder `fs.write` oder `fs.create`; close: `fs.read` oder `fs.write`; mkdir: `fs.create` |
-| `DirWalk` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write` |
+| `DirWalk` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write` |
 | `DirWalkTruncated` | - | - |
 | `DirWalkCount` | - | - |
 | `DirWalkPath` | - | - |
 | `DirWalkType` | - | - |
 | `DirWalkFree` | munmap (11), mmap (9) | - |
-| `MkDirAll` | write (1), munmap (11), gettid (186), open (2), exit_group (231), madvise (28), close (3), mkdir (83), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write`; mkdir: `fs.create` |
+| `MkDirAll` | write (1), munmap (11), gettid (186), open (2), exit_group (231), madvise (28), close (3), mkdir (83), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write`; mkdir: `fs.create` |
 | `Readlink` | readlink (89) | readlink: `fs.read` |
-| `MkTemp` | write (1), munmap (11), gettid (186), open (2), clock_gettime (228), exit_group (231), madvise (28), getpid (39), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; clock_gettime: `system.time`; madvise: `memory.mmap` |
-| `TmpFile` | write (1), munmap (11), gettid (186), open (2), clock_gettime (228), exit_group (231), madvise (28), close (3), getpid (39), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; clock_gettime: `system.time`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write` |
+| `MkTemp` | write (1), munmap (11), gettid (186), open (2), clock_gettime (228), exit_group (231), madvise (28), getpid (39), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; clock_gettime: `system.time`; madvise: `memory.mmap` oder `process.fork` |
+| `TmpFile` | write (1), munmap (11), gettid (186), open (2), clock_gettime (228), exit_group (231), madvise (28), close (3), getpid (39), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; clock_gettime: `system.time`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write` |
 | `GlobMatch` | - | - |
-| `FileGlob` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap`; close: `fs.read` oder `fs.write` |
+| `FileGlob` | write (1), munmap (11), gettid (186), open (2), getdents64 (217), exit_group (231), madvise (28), close (3), mmap (9) | open: `fs.read` oder `fs.write` oder `fs.create`; getdents64: `fs.meta`; madvise: `memory.mmap` oder `process.fork`; close: `fs.read` oder `fs.write` |
 | `GlobTruncated` | - | - |
 | `GlobCount` | - | - |
 | `GlobGet` | - | - |

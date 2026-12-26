@@ -3391,6 +3391,9 @@ CapabilityAttr    = "@capabilities" "(" ( "[" CapabilityList "]" | "dynamic" ) "
 
 UsesCallerCap     = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
 
+(* Je Deklaration hoechstens eine CapabilityAttr, eine UsesCallerCap und ein
+   "@cap"; eine zweite Angabe ist der Fehler CDC005. *)
+
 CapabilityList    = CapabilityDecl { "," CapabilityDecl } ;
 
 CapabilityDecl    = CapabilityPath
@@ -3398,6 +3401,10 @@ CapabilityDecl    = CapabilityPath
                     [ "@fastpath" ] ;
 
 CapabilityPath    = CapSegment { "." CapSegment } ;
+
+(* Gruppen: die Pfade "network" und "fs.mutate" stehen fuer feste Listen von
+   Rechten (docs/capabilities.md). Sie nehmen weder CapabilityArgList noch
+   "@fastpath" (CDC005). *)
 
 (* Ein Segment ist ein NAME, keine Ausdrucksform: auch reservierte Woerter
    sind zulaessig. `process.signal` ist der gaengige Fall — `signal` ist ein

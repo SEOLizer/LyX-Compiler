@@ -35,7 +35,6 @@ def masken(namen):
          "    if (a == EFA_OPEN) { e := e | EffektOpen(0, 0); }",
          "    if (a == EFA_MMAP) { e := e | EffektMmap(0 - 1, 0 - 1); }",
          "    if (a == EFA_WRITE) { e := e | EffektWrite(0, 0); }",
-         "    if (a == EFA_READ) { e := e | EffektRead(0, 0); }",
          "    if (a == EFA_SOCKET) { e := e | EffektSocket(0, 0, 0); }",
          "    if (a == EFA_FCNTL) { e := e | EffektFcntl(0, 0); }",
          "  }",
