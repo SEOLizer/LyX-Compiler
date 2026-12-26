@@ -27,6 +27,7 @@ import src.frontend.linter;
 import src.frontend.wcet;
 import src.frontend.depth_guard;   // #1509
 import src.ir;
+import src.backend.sl_tiefe;   // #4087
 import src.ir_lower;
 import src.ir_optimize;
 import src.ir_cfg;   // #3152: --dump-cfg
@@ -643,6 +644,16 @@ pub type CompilerConfig = class {
 
   // WP-BC-50: .lyu pre-compiled unit format
   compileUnit:   bool;    // --compile-unit: write .lyu after sema
+  // #4087: @stack_limit auf den IR-Zielen -- Zustand fuer die Pruefung nach dem Emittieren.
+  slIr:      int64;    // 1: Rahmen kommen aus slIrTab statt aus dem x86-Codegen
+  slAktiv:   int64;    // 1: das Programm traegt @stack_limit
+  slParser:  Parser;
+  slSema:    Sema;
+  slSource:  pchar;
+  slAst:     int64;
+  slIrTab:   int64;    // 24 Byte je Eintrag: Name, Laenge, Stapelbedarf
+  slIrN:     int64;
+  slIrCap:   int64;
   unitInfoFile:  int64;   // --unit-info: 0=unset, 1=sentinel, 2=set (path in unitInfoPath)
   unitInfoPath:  int64;   // --unit-info <file> path (stored as int64, cast to pchar)
 
@@ -4080,7 +4091,7 @@ pub type CompilerConfig = class {
     var nmPtr: int64 := gr.FuncNamePtr(idx);
     var nmLen: int64 := gr.FuncNameLen(idx);
     if (nmPtr == 0 || nmLen <= 0) { poke64(pfad, pn); return 0; }
-    var eigen: int64 := cg.SlFrameGroesse(nmPtr as pchar, nmLen);
+    var eigen: int64 := self._slGroesse(cg, nmPtr as pchar, nmLen);
     if (eigen < 0) {
       // Nicht uebersetzt: Name merken und mit 0 weiterrechnen -- der Aufrufer
       // meldet den Fehler, die Zahl wird dann gar nicht verwendet.
@@ -4107,9 +4118,24 @@ pub type CompilerConfig = class {
     // #3661: eine adaptive num-Funktion ruft __lyx_num_pruef, das im Aufrufgraphen
     // nicht steht (der Aufruf entsteht im Codegen) -- sein Stapel zaehlt mit.
     if (NumAdaptivName(source as int64, nmPtr, nmLen) != 0) {
-      var pi: int64 := gr.FuncIndex("__lyx_num_pruef"c, 15);
-      if (pi < 0) { poke64(fehlt, "__lyx_num_pruef"c as int64); poke64(fehlt + 8, 15); }
-      else { max := self._slKetteTiefe(gr, sema, parser, source, cg, pi, tiefe + 1, fehlt, pfad); }
+      // #4087: die IR-Ziele rufen die Koordinatenfassungen pruefk/pruefw statt
+      // pruef; gezaehlt wird die groesste uebersetzte.
+      var da: int64 := 0;
+      var na: int64 := 0;
+      while (na < 3) {
+        var hn: pchar := "__lyx_num_pruef"c;
+        if (na == 1) { hn := "__lyx_num_pruefk"c; }
+        if (na == 2) { hn := "__lyx_num_pruefw"c; }
+        var hl: int64 := StrLen(hn);
+        var pi: int64 := gr.FuncIndex(hn, hl);
+        if (pi >= 0 && self._slGroesse(cg, hn, hl) >= 0) {
+          var t: int64 := self._slKetteTiefe(gr, sema, parser, source, cg, pi, tiefe + 1, fehlt, pfad);
+          if (t > max) { max := t; }
+          da := 1;
+        }
+        na := na + 1;
+      }
+      if (da == 0) { poke64(fehlt, "__lyx_num_pruef"c as int64); poke64(fehlt + 8, 15); }
     }
     var ec: int64 := gr.GetEdgeCount();
     var i: int64 := 0;
@@ -4159,6 +4185,25 @@ pub type CompilerConfig = class {
           var nm:  pchar  := (source as int64 + peek64(nb + NODE_OFF_SVAL)) as pchar;
           var nl:  int64  := peek64(nb + NODE_OFF_SLEN);
           var idx: int64  := gr.FuncIndex(nm, nl);
+          // #4087: auf den IR-Zielen prueft keiner sonst den eigenen Rahmen.
+          if (self.slIr != 0) {
+            var eig: int64 := self._slGroesse(cg, nm, nl);
+            if (eig < 0 || eig > grenze) {
+              EPrintStr("error: "c);
+              sys_write(2, nm as int64, nl);
+              if (eig < 0) {
+                EPrintStrLn(": @stack_limit ist nicht nachweisbar -- der Rahmen dieser Funktion liegt nicht vor (#4087)"c);
+              } else {
+                EPrintStr(": @stack_limit("c);
+                EPrintInt(grenze);
+                EPrintStr(") verletzt -- der Rahmen belegt "c);
+                EPrintInt(eig);
+                EPrintStrLn(" Byte"c);
+                EPrintStrLn("  (Prolog samt gesicherter Register und Zwischenablagen; Laufzeithelfer nicht erfasst)"c);
+              }
+              return 1;
+            }
+          }
           if (idx >= 0) {
             poke64(fehlt, 0);
             poke64(fehlt + 8, 0);
@@ -4210,6 +4255,155 @@ pub type CompilerConfig = class {
       ni := ni + 1;
     }
     return 0;
+  }
+
+  fn _slGleich(a: int64, b: int64, n: int64): int64 {
+    var i: int64 := 0;
+    while (i < n) { if (peek8(a + i) != peek8(b + i)) { return 0; } i := i + 1; }
+    return 1;
+  }
+
+  // Stapelbedarf einer Funktion, -1 = nicht uebersetzt bzw. nicht messbar.
+  fn _slGroesse(cg: Codegen, nm: pchar, nl: int64): int64 {
+    if (self.slIr == 0) { return cg.SlFrameGroesse(nm, nl); }
+    var i: int64 := 0;
+    while (i < self.slIrN) {
+      var e: int64 := self.slIrTab + i * 24;
+      if (peek64(e + 8) == nl && self._slGleich(peek64(e), nm as int64, nl) != 0) { return peek64(e + 16); }
+      i := i + 1;
+    }
+    return 0 - 1;
+  }
+
+  // Gleiche Regel wie cg_slFrmMerken: bei Namensgleichheit gewinnt der groessere Rahmen.
+  fn _slMerken(nm: int64, nl: int64, gr: int64) {
+    var i: int64 := 0;
+    while (i < self.slIrN) {
+      var e: int64 := self.slIrTab + i * 24;
+      if (peek64(e + 8) == nl && self._slGleich(peek64(e), nm, nl) != 0) {
+        if (gr > peek64(e + 16)) { poke64(e + 16, gr); }
+        return;
+      }
+      i := i + 1;
+    }
+    if (self.slIrN >= self.slIrCap) {
+      var nc: int64 := self.slIrCap * 2 + 64;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.slIrTab, self.slIrN * 24);
+      self.slIrTab := nb;
+      self.slIrCap := nc;
+    }
+    var b: int64 := self.slIrTab + self.slIrN * 24;
+    poke64(b, nm);
+    poke64(b + 8, nl);
+    poke64(b + 16, gr);
+    self.slIrN := self.slIrN + 1;
+  }
+
+  // Unerreichbares faellt auch hier weg -- ausser es traegt @stack_limit: die
+  // Zusage wird auch fuer eine nie gerufene Funktion geprueft (wie auf x86).
+  fn _slLebend(irMod: int64): int64 {
+    var lebt: int64 := IrErreichbare(irMod, "main"c, 4);
+    if (lebt == 0 || self.slAktiv == 0) { return lebt; }
+    var strBuf: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
+    var funcBuf: int64 := peek64(irMod + IR_MOD_OFF_FUNCBUF);
+    var fn_: int64 := 0;
+    while (fn_ < peek64(irMod + IR_MOD_OFF_FUNCLEN)) {
+      var np: int64 := strBuf + peek64(funcBuf + fn_ * IR_FUNC_SIZE);
+      var nl: int64 := peek64(funcBuf + fn_ * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN);
+      var ni: int64 := 0;
+      while (ni < self.slParser.nodeCount) {
+        var b: int64 := self.slParser.nodes + ni * PARSER_NODE_SIZE;
+        if (peek64(b) == NK_FUNC_DECL && (peek64(b + NODE_OFF_IVAL) & ANNO_EXPORT) == 0
+            && ((peek64(b + NODE_OFF_IVAL) >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0
+            && peek64(b + NODE_OFF_SLEN) == nl
+            && self._slGleich(self.slSource as int64 + peek64(b + NODE_OFF_SVAL), np, nl) != 0) {
+          IrErreichbareAb(irMod, lebt, fn_);
+        }
+        ni := ni + 1;
+      }
+      fn_ := fn_ + 1;
+    }
+    return lebt;
+  }
+
+  // Der Aufrufgraph kennt den blanken Deklarationsnamen (wie cg_slFrmMerken), die
+  // IR dagegen `g<int64>` (Instanz) und `K_m` (Methode): beide zusaetzlich unter
+  // dem blanken Namen fuehren, bei Gleichheit gewinnt der groessere.
+  fn _slAlias() {
+    var src: int64 := self.slSource as int64;
+    var ni: int64 := 0;
+    while (ni < self.slParser.nodeCount) {
+      var b: int64 := self.slParser.nodes + ni * PARSER_NODE_SIZE;
+      var k: int64 := peek64(b);
+      if (k == NK_FUNC_DECL) {
+        var np: int64 := src + peek64(b + NODE_OFF_SVAL);
+        var nl: int64 := peek64(b + NODE_OFF_SLEN);
+        var i: int64 := 0;
+        while (i < self.slIrN) {
+          var e: int64 := self.slIrTab + i * 24;
+          if (peek64(e + 8) > nl && self._slGleich(peek64(e), np, nl) != 0 && peek8(peek64(e) + nl) == 60) {   // `g<int64>`
+            self._slMerken(np, nl, peek64(e + 16));
+          }
+          i := i + 1;
+        }
+      } else if (k == NK_TYPE_DECL) {
+        var cl: int64 := peek64(b + NODE_OFF_SLEN);
+        var m: int64 := peek64(b + NODE_OFF_C1);
+        while (m >= 0) {
+          var mb: int64 := self.slParser.nodes + m * PARSER_NODE_SIZE;
+          if (peek64(mb) == NK_FUNC_DECL) {
+            var ml: int64 := peek64(mb + NODE_OFF_SLEN);
+            var j: int64 := 0;
+            while (j < self.slIrN) {
+              var f: int64 := self.slIrTab + j * 24;
+              if (peek64(f + 8) == cl + 1 + ml && self._slGleich(peek64(f), src + peek64(b + NODE_OFF_SVAL), cl) != 0
+                  && peek8(peek64(f) + cl) == 95 && self._slGleich(peek64(f) + cl + 1, src + peek64(mb + NODE_OFF_SVAL), ml) != 0) {
+                self._slMerken(src + peek64(mb + NODE_OFF_SVAL), ml, peek64(f + 16));
+              }
+              j := j + 1;
+            }
+          }
+          m := peek64(mb + NODE_OFF_NEXT);
+        }
+      }
+      ni := ni + 1;
+    }
+  }
+
+  // #4087: Rahmen aus dem fertigen Code messen und dieselbe Pruefung fahren wie
+  // auf x86-64 (_slKette). art: 0 = arm64, 1 = riscv64, 2 = lyxos. Verletzt:
+  // Abbruch, bevor eine Ausgabedatei entsteht.
+  fn _slIrPruefen(irMod: int64, info: int64, code: int64, art: int64) {
+    if (self.slAktiv == 0) { return; }
+    var strBuf: int64 := peek64(irMod + IR_MOD_OFF_STRBUF);
+    var funcBuf: int64 := peek64(irMod + IR_MOD_OFF_FUNCBUF);
+    var x86: Codegen := new Codegen();
+    self.slIr := 1;
+    self.slIrN := 0;
+    var fid: int64 := 0;
+    while (fid < peek64(irMod + IR_MOD_OFF_FUNCLEN)) {
+      var e: int64 := info + fid * 32;
+      var bis: int64 := peek64(e + 8);
+      if (bis > 0) {
+        var gr: int64 := 0;
+        if (art == 0) { gr := SlTiefeArm64(code, peek64(e), bis, peek64(e + 16)); }
+        else if (art == 1) { gr := SlTiefeRiscv(code, peek64(e), bis, peek64(e + 16), peek64(e + 24)); }
+        else {
+          gr := x86.SlTiefeFremd(code, peek64(e), bis, peek64(e + 16));
+          if (gr >= 0) { gr := gr + 8; }   // Ruecksprungadresse
+        }
+        // Nicht messbar: nicht vermerken -- die Pruefung meldet das Ziel als fehlend.
+        if (gr >= 0) {
+          self._slMerken(strBuf + peek64(funcBuf + fid * IR_FUNC_SIZE),
+                         peek64(funcBuf + fid * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN), gr);
+        }
+      }
+      fid := fid + 1;
+    }
+    self._slAlias();
+    if (self._slKette(self.slParser, self.slSema, self.slSource, self.slAst, x86) != 0) { exit(1); }
+    self.slIr := 0;
   }
 
   pub fn Compile(inputFile: pchar, outputFile: pchar): int64 {
@@ -5244,7 +5438,22 @@ pub type CompilerConfig = class {
       }
       slScan := peek64(parser.nodes + slScan * PARSER_NODE_SIZE + NODE_OFF_NEXT);
     }
+    self.slAktiv := slAny;
+    self.slParser := parser;
+    self.slSema := sema;
+    self.slSource := source;
+    self.slAst := astRoot;
     if slAny != 0 {
+      // #4087: nur wo der Rahmen auch gemessen wird. Alles andere laut statt still.
+      if self.target != 0 && self.target != LYX_TC_X86_64 && self.target != LYX_TC_MACOS_X86_64
+          && self.target != LYX_TC_WINDOWS_X86_64 && self.target != LYX_TC_ANDROID_X86_64
+          && self.target != LYX_TC_ARM64 && self.target != LYX_TC_ANDROID_ARM64 && self.target != LYX_TC_MACOS_ARM64
+          && self.target != LYX_TC_WINDOWS_ARM64 && self.target != LYX_TC_RISCV64 && self.target != LYX_TC_LINUX_RISCV64
+          && self.target != LYX_TC_LYXOS {
+        EPrintStrLn("error: @stack_limit ist auf diesem Ziel nicht umgesetzt -- x86-64, arm64, riscv64 und lyxos (#4087)"c);
+        self.exitCode := 1;
+        return self.exitCode;
+      }
       var slGraph: CallGraph := new CallGraph();
       slGraph.Init();
       slGraph.Build(astRoot, parser.nodes, source, parser.nodeCount);
@@ -5702,7 +5911,12 @@ pub type CompilerConfig = class {
       if (cg.globalEnergyLevel == 0 && sema.energyLevel > 0) {
         cg.globalEnergyLevel  := sema.energyLevel;           // WP-EN-03: top-level @energy
       }
+      if slAny != 0 { cg.slMessen := 1; }   // #4087
       cg.Generate(astRoot);
+      if self._slKette(parser, sema, source, astRoot, cg) != 0 {
+        self.exitCode := 1;
+        return self.exitCode;
+      }
       var mxb: MacosX86Backend := new MacosX86Backend();
       mxb.Init();
       mxb.Build(cg.code, cg.codeLen);
@@ -5774,7 +5988,12 @@ pub type CompilerConfig = class {
         cg.globalEnergyLevel  := sema.energyLevel;           // WP-EN-03: top-level @energy
       }
       cg.msAbi := 1;   // #1674: FFI-Aufrufe nach Microsoft-x64-Konvention
+      if slAny != 0 { cg.slMessen := 1; }   // #4087
       cg.Generate(astRoot);
+      if self._slKette(parser, sema, source, astRoot, cg) != 0 {
+        self.exitCode := 1;
+        return self.exitCode;
+      }
       var wxb: WinX86Backend := new WinX86Backend();
       wxb.Init();
       wxb.SetSyscallsNurWarnen(self.win64SyscallsWarnen);   // #2519
@@ -5927,6 +6146,11 @@ pub type CompilerConfig = class {
       }
       var outFile: pchar := self.outputFile;
       if outFile == 0 { outFile := "a.lbf"c; }
+      if self.slAktiv != 0 {
+        EPrintStrLn("error: @stack_limit ist mit --emit=lbf nicht umgesetzt (#4087)"c);
+        self.exitCode := 1;
+        return self.exitCode;
+      }
       var lbfw: LBFWriter := new LBFWriter();
       if !lbfw.serialize(irMod as int64, outFile) {
         EPrintStrLn("error: failed to write .lbf file");
@@ -5937,6 +6161,13 @@ pub type CompilerConfig = class {
     }
 
     var codeBuffer: int64 := 0;
+
+    // #4087: diese Wege messen keinen Rahmen.
+    if self.slAktiv != 0 && (self.target == LYX_TC_X86_64 || self.target == LYX_TC_ANDROID_X86_64) {
+      EPrintStrLn("error: @stack_limit ist auf diesem Uebersetzungsweg nicht umgesetzt (#4087)"c);
+      self.exitCode := 1;
+      return self.exitCode;
+    }
 
     if self.target == LYX_TC_X86_64 {
       codeBuffer := self.emitX86_64(irMod as int64, lower);
@@ -6178,9 +6409,10 @@ pub type CompilerConfig = class {
       // kein Gewinn. Findet IrErreichbare `main` nicht, liefert es 0, und
       // dann wird nichts weggelassen.
       if self.outputType != OUTPUT_TYPE_SHARED_LIB && !self.emitObj {
-        emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
+        emitter.setLebend(self._slLebend(irMod));
       }
       emitter.emit();
+      self._slIrPruefen(irMod, emitter.slInfo, emitter.getCodeBuf(), 0);   // #4087
       // #2149: Huellen fuer Exporte mit Gleitkomma — hinter dem Code, BEVOR
       // dessen Laenge abgeholt wird.
       self.irModulePtr := irMod;
@@ -6440,6 +6672,7 @@ pub type CompilerConfig = class {
       emitter.setMacMode(1);                       // #3600: Syscalls brechen laut ab (brk), keine Linux-Nummer
       emitter.setSharedLib(1);                     // #3808: Modulvariablen per ADRP, writeMachO traegt sie nach
       emitter.emit();
+      self._slIrPruefen(irMod, emitter.slInfo, emitter.getCodeBuf(), 0);   // #4087
       self.irModulePtr      := irMod;              // #3808
       self.codeStubOff      := 16;
       self.globalRelocBuf   := emitter.getGlobalRelocBuf();
@@ -6524,6 +6757,7 @@ pub type CompilerConfig = class {
       // WP-D2: Windows mode — replace Linux syscalls with Windows API helper calls
       emitter.setWinMode(1);
       emitter.emit();
+      self._slIrPruefen(irMod, emitter.slInfo, emitter.getCodeBuf(), 0);   // #4087
       wab.Build(emitter.getCodeBuf(), emitter.getCodeLen(),
                 emitter.getWinPatchBuf(), emitter.getWinPatchCount());
       // #3792: Literale in .data (RW) statt inline im Code.
@@ -6629,7 +6863,7 @@ pub type CompilerConfig = class {
       // #2451: wie im arm64-Zweig -- nur fuer ein Programm, nicht fuer eine
       // Shared Library oder ein ET_REL-Objekt.
       if self.outputType != OUTPUT_TYPE_SHARED_LIB && !self.emitObj {
-        emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
+        emitter.setLebend(self._slLebend(irMod));
       }
       // #2162: --shared. Bis 1.2.17B schrieb riscv dafuer still ein
       // statisches Programm. Huellen fuer Exporte mit Gleitkomma wie auf
@@ -6655,6 +6889,7 @@ pub type CompilerConfig = class {
         }
       }
       emitter.emit();
+      self._slIrPruefen(irMod, emitter.slInfo, emitter.getCodeBuf(), 1);   // #4087
       if istSo != 0 {
         var hu2: int64 := 0;
         while hu2 < self.armSoHuCount {
@@ -6926,7 +7161,7 @@ pub type CompilerConfig = class {
     emitter.init(irMod);
     // #2451: Unerreichbares nicht emittieren. Fuer lyxos gibt es weder eine
     // Shared Library noch --emit=obj, das Erzeugnis ist immer ein Programm.
-    emitter.setLebend(IrErreichbare(irMod, "main"c, 4));
+    emitter.setLebend(self._slLebend(irMod));
 
     // LX-36: choose _start variant by lifecycle kind.
     // REACTIVE (3): no _start needed (kernel jumps to handler directly).
@@ -6953,6 +7188,7 @@ pub type CompilerConfig = class {
     // Patch CALL rel32 in _start now that mainOff is known (#1754).
     emitter.patchCallRel32(emitter.startCallRel32Off(),
                            mainOff - emitter.startCallNextIP());
+    self._slIrPruefen(irMod, emitter.slInfo, emitter.getCodeBuf(), 2);   // #4087
 
     var lbf: LBFNativeWriter := new LBFNativeWriter();
     lbf.setLifecycle(self.lifecycleKind, 0, 0);  // LX-36: no events at compile time (handler VAs unknown)

@@ -87,7 +87,8 @@ while IFS=$'\t' read -r id attr fall ziel sonde opt erw stand notiz <&3; do
   case "$erw" in gleich:*|ungleich:*) GENANNT["${erw#*:}"]=1 ;; esac
   if [ ! -f "$FDC/$sonde" ]; then echo "FAIL $id: Sonde $sonde fehlt"; FAIL=$((FAIL+1)); continue; fi
   emu="$(emulator "$ziel")"
-  if [ "$ziel" != linux ] && [ -z "$emu" ]; then echo "OFFEN $id: kein qemu fuer $ziel"; OFFEN=$((OFFEN+1)); continue; fi
+  # Uebersetzen geht ohne Emulator; nur Ausfuehren (lauf, beleg) braucht ihn.
+  case "$erw" in lauf:*|beleg:*) if [ "$ziel" != linux ] && [ -z "$emu" ]; then echo "OFFEN $id: kein qemu fuer $ziel"; OFFEN=$((OFFEN+1)); continue; fi ;; esac
   baue "$sonde" "$ziel" "$opt" "$d"
   art="${erw%%:*}"; rest="${erw#*:}"
   case "$art" in
