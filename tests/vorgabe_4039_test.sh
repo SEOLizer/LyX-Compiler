@@ -126,10 +126,10 @@ weist() { # name, meldung, quelle
 }
 weist "Pflichtparameter fehlt (importiert)" "Parameter ohne Argument" 'import ul; fn main(): int64 { var w: W := new W(); w.m(c: 2); return 0; }'
 weist "importiert, Name ueber Luecke" "falschem Typ" 'import ul; fn main(): int64 { var w: W := new W(); w.p(t: 5); return 0; }'
-weist "static einer lokalen Klasse" "falschem Typ" 'type C = class { static fn t(s: pchar) { } }; fn main(): int64 { C.t(5); return 0; }'
+weist "static einer lokalen Klasse" "pchar erwartet, int64 gegeben" 'type C = class { static fn t(s: pchar) { } }; fn main(): int64 { C.t(5); return 0; }'
 weist "fremdes Struct an lokaler Methode" "anderer benannter Typ" 'type S = struct { q: int64; }; type U = struct { s: pchar; }; type C = class { fn u(v: S) { } }; fn main(): int64 { var c: C := new C(); var v: U; c.u(v); return 0; }'
-weist "pchar-Parameter einer lokalen Methode" "falschem Typ" 'type C = class { fn t(a: int64, s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(); c.t(1, 5); return 0; }'
-weist "pchar-Parameter eines Konstruktors" "falschem Typ" 'type C = class { fn Create(s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(5); return 0; }'
+weist "pchar-Parameter einer lokalen Methode" "pchar erwartet, int64 gegeben" 'type C = class { fn t(a: int64, s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(); c.t(1, 5); return 0; }'
+weist "pchar-Parameter eines Konstruktors" "pchar erwartet, int64 gegeben" 'type C = class { fn Create(s: pchar) { PrintLn(s); } }; fn main(): int64 { var c: C := new C(5); return 0; }'
 weist "freie Funktion, Name ueber Luecke" "Argument" 'fn t(a: int64 = 1, s: pchar = "x"c) { PrintLn(s); } fn main(): int64 { t(s: 5); return 0; }'
 printf 'fn t(a: f64 = 1.5, s: pchar = "x"c, z: int64 = 2) { PrintLn(a); PrintLn(s); PrintLn(z); }\ntype C = class { fn t(a: int64 = 1, s: pchar = "y"c) { PrintLn(a); PrintLn(s); } };\nfn main(): int64 { t(z: 5); t(s: "q"c); var c: C := new C(); c.t(s: "r"c); return 0; }\n' > "$TMP/ok.lyx"
 ziele_lauf "$TMP/ok.lyx" --std-path="$ROOT"
