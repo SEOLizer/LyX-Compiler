@@ -53,11 +53,11 @@ gesperrt() { # <name> <schalter...>
 }
 for z in arm_cm arm-cm4 arm-cm33 macos-x86_64 macosx64 macos-arm64 \
          windows-x86_64 win64 windows-arm64 i386 linux-i386 arm32 armhf linux-arm32 esp32 esp32s3 wasm32 wasm \
-         stablehlo mlir android android-arm64 android-x86_64 lyxos lyxos-kernel; do
+         stablehlo mlir android android-arm64 android-x86_64 lyxos-kernel; do
   gesperrt "--target=$z" --target="$z"
 done
 gesperrt "--emit=obj" --emit=obj
-gesperrt "--emit=lbf" --target=lyxos --emit=lbf
+gesperrt "--emit=lbf" --emit=lbf
 gesperrt "--compile-unit" --compile-unit
 gesperrt "--shared" --shared
 gesperrt "--mcdc" --mcdc

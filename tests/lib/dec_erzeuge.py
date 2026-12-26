@@ -3,6 +3,7 @@
 # Die Orakel stehen IM Erzeugnis und rechnen zur Laufzeit (raw >= k bzw. std.rat),
 # nicht mit lyxc.
 #   raster <aus.lyx> [profil [ohne]]   2001 Stellen `degrees(raw) >= k/10`, je ein eigenes Literal
+#   geraet <aus.lyx>   Raster je Profil und weite Grenzen in einem Programm (LyxOS)
 #   formen <aus.lyx>   Grenzfaelle und Umformungen: Steigung, Nenner, Offset, sechs Operatoren
 import sys
 
@@ -35,6 +36,34 @@ def raster(aus, profil=P53, markiert=True):
     for g in range(21):
         q.append("    falsch := falsch + g%d(raw);\n" % g)
     q.append("    n := n + 2001; v := v + 1;\n  }\n  PrintInt(n); PrintStr(\" \"c); PrintInt(falsch);\n  return 0;\n}\n")
+    open(aus, "w").write("".join(q))
+
+# Ein Programm fuer EINEN Boot auf dem Geraet: das Raster je Profil und die
+# weiten Grenzen (dec_weit.lyx), jede Zeile mit Marke.
+def geraet(aus):
+    import os
+    profile = [P53, "mode: adaptive, bits: 24, max_bits: 53", "mode: fixed, width: 32, frac: 19"]
+    q = [KOPF]
+    for n, p in enumerate(profile):
+        q.append(fn("degrees%d" % n, "x / 10", p))
+        for i, k in enumerate(range(-1000, 1001)):
+            q.append("fn s%d_%d(raw: Raw): int64 { @decision(exact) if (degrees%d(raw) >= %s) { return 1; } return 0; }\n" % (n, i, n, dez(k)))
+        for g in range(21):
+            q.append("fn g%d_%d(raw: Raw): int64 {\n  var f: int64 := 0;\n" % (n, g))
+            for i in range(g * 100, min(g * 100 + 100, 2001)):
+                q.append("  if (s%d_%d(raw) != ((raw >= %d) as int64)) { f := f + 1; }\n" % (n, i, i - 1000))
+            q.append("  return f;\n}\n")
+    w = open(os.path.join(os.path.dirname(__file__), "dec_weit.lyx")).read()
+    q.append(w.replace("import std.io;\n", "").replace("fn main(): int64 {", "fn weit(): int64 {"))
+    q.append("fn main(): int64 {\n  PrintStr(\"DEC-START\\n\"c);\n")
+    for n in range(len(profile)):
+        q.append("  var falsch%d: int64 := 0; var n%d: int64 := 0; var v%d: int64 := -1000;\n"
+                 "  while (v%d <= 1000) {\n    var raw: Raw := v%d;\n" % (n, n, n, n, n))
+        for g in range(21):
+            q.append("    falsch%d := falsch%d + g%d_%d(raw);\n" % (n, n, n, g))
+        q.append("    n%d := n%d + 2001; v%d := v%d + 1;\n  }\n"
+                 "  PrintStr(\"DEC-RASTER%d \"c); PrintInt(n%d); PrintStr(\" \"c); PrintInt(falsch%d); PrintStr(\"\\n\"c);\n" % (n, n, n, n, n, n, n))
+    q.append("  PrintStr(\"DEC-WEIT \"c); weit(); PrintStr(\"\\n\"c);\n  PrintStr(\"DEC-ENDE\\n\"c);\n  return 0;\n}\n")
     open(aus, "w").write("".join(q))
 
 OPS = [">=", ">", "<=", "<", "==", "!="]
@@ -79,5 +108,7 @@ def formen(aus):
 
 if sys.argv[1] == "raster":
     raster(sys.argv[2], *sys.argv[3:4], markiert=sys.argv[4:5] != ["ohne"])
+elif sys.argv[1] == "geraet":
+    geraet(sys.argv[2])
 else:
     formen(sys.argv[2])
