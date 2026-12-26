@@ -7,8 +7,7 @@ Ziel ist Linux x86-64. Status: Entwurf, Fachprüfung offen.
 
 `lyxc prog.lyx --effects -o prog` gibt je Effekt einen Aufrufpfad aus, dazu
 die Effektmenge E und `Effektergebnis: PASS`, `PASS (ASSUMED)` oder `UNPROVEN`. Der Schalter
-ändert das Erzeugnis und den Exit-Code nicht. Auf anderen Zielen bricht er ab (Exit-Code 1). Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
-Profile sind nicht Teil davon (#3669, #3672).
+ändert das Erzeugnis und den Exit-Code nicht. Auf anderen Zielen bricht er ab (Exit-Code 1). Die Freigaberegel steht unten.
 
 ## Effekttabelle (#3670)
 
@@ -118,6 +117,37 @@ Annahme mit einer Zeile `ASSUMED` und Pfad.
 | mindestens eine ohne Angabe | `UNPROVEN` |
 
 Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
+
+## Freigaberegel und Profile (#3669, #3672, #3677)
+
+`--capability-profile=legacy|strict|audit`, Vorgabe `legacy`. Nur linux-x86_64, sonst `CDC006`.
+Die Prüfung läuft, sobald ein Profil ungleich `legacy` oder ein `@forbid` vorliegt.
+Sie läuft nach der Codeerzeugung und vor dem Schreiben: Ein Verstoß hinterlässt kein Erzeugnis.
+
+| Befund | `legacy` | `strict` | `audit` |
+|---|---|---|---|
+| `CDC001` verbotener Effekt, mit Aufrufkette | Fehler | Fehler | Fehler |
+| `CDC002` Erlaubnis gegen Verbot | Fehler | Fehler | Fehler |
+| `CDC003` Effekt ohne Recht | keine Prüfung | Fehler | Bericht |
+| `CDC004` Effekt unbekannt | Warnung, nur mit `@forbid` | Fehler | Bericht |
+
+A ist die Vereinigung aller `@capabilities` der Wurzeldatei.
+Immer erlaubt sind Konsole, `system.exit`, `system.memory.heap` und `system.memory.stack`.
+Das anonyme `mmap` von `std.alloc` und `src.std.alloc` zählt als `system.memory.heap`.
+
+`strict` zusätzlich:
+
+- Die Sandbox wird auch ohne `@capabilities` installiert. Unter Landlock-ABI 3 bricht das Programm mit 126 ab.
+- Nicht durchsetzbare Angaben sind Fehler (`CDC005`), ebenso `@capabilities(dynamic)` und `--capabilities=compat`.
+- An `extern fn` bleiben `system.ffi` und `system.unsafe.ffi` eine Warnung.
+- `grant` darf enger sein als die Deklaration der Unit. Geprüft werden die erreichbaren Effekte der Unit
+  und ihrer Importe; bei `restrict` gilt `restrict` ∩ A.
+- Erreichbare fremde `extern fn` und erreichbarer Assembler sind `CDC004` mit Aufrufpfad. `extern fn` aus dem
+  vertrauten Baum bleiben Annahmen und stehen im Bericht.
+
+Grenzen: `--compile-unit`, `--emit=obj` und `--shared` werden statisch geprüft, installieren aber keine
+Sandbox für den Aufrufer. Bei `--compile-unit` fehlen die Speicheranforderungen des Codegens.
+Alle Methoden importierter Units gelten als erreichbar.
 
 ## Entfernen (#3673)
 

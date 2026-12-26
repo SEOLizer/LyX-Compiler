@@ -734,6 +734,7 @@ pub type Sema = class {
   // WP-KM-01: --target=lyxos-kernel: 1 = reject POSIX-dependent imports
   kernelMode: int64;
   capSandbox: int64;   // #3890: 1 = das Erzeugnis traegt eine Sandbox (x86-64 Linux ohne compat)
+  capStreng:  int64;   // #3669: --capability-profile=strict, nicht Durchsetzbares ist Fehler
   capArgTot:  int64;   // #4023: Argumente sammelt kein Codegen: 1 = Methode/@uses_caller_cap, 2 = extern fn
   rootNodes:  int64;   // #3890: Knoten des Hauptmoduls (nur dort sammelt der Codegen Argumente)
 
@@ -4626,6 +4627,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // Pruning-Entscheidung und las damit einen Knoten des importierten
     // Moduls; hatGrant war immer falsch, und das Pruning fiel ganz aus.
     var hatGrant: bool := false;
+    var wurzelImport: bool := self.pNodes == self.rootNodes;
     var grantCaps: CapSet := new CapSet();
     grantCaps.Init();
     var grantZeile: int64 := 0;
@@ -5100,7 +5102,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if lueckeId < 0 && !grantCaps.ContainsId(wantId) { lueckeId := wantId; }
         luecke := luecke + 1;
       }
-      if lueckeId >= 0 {
+      // #3669: strict prueft statt der Deklaration die erreichbaren Effekte.
+      if lueckeId >= 0 && !(self.capStreng != 0 && wurzelImport) {
         var lName: pchar := cap_nameOf(lueckeId);
         var lMsg: int64 := alloc(96);
         var lPre: pchar := "grant fuehrt nicht, was das Modul deklariert: "c;
@@ -14672,7 +14675,13 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if !capReg.IsKnown(capId) && self.capArgTot == 2 {
         // #4023: Namen wie system.ffi sind im Bestand ueblich und bleiben
         // gueltig, gewaehren und beschraenken aber nichts -- samt Argumenten.
-        self._warnNode("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        // #3669: die eingefuehrten FFI-Marken bleiben auch in strict eine Warnung --
+        // ein erreichbarer fremder Aufruf scheitert dort ohnehin (CDC004).
+        if (pathLen == 10 && self._strNEq(path, pathLen, "system.ffi"c, 10)) || (pathLen == 17 && self._strNEq(path, pathLen, "system.unsafe.ffi"c, 17)) {
+          self._warnNode("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        } else {
+          self._capMangel("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        }
       } else if !capReg.IsKnown(capId) {
         self._errorNode("unbekannte Capability"c, capDecl);
       } else {
@@ -14709,6 +14718,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
   }
 
+  // #3669: im strengen Profil ist eine wirkungslose Angabe ein Fehler.
+  fn _capMangel(msg: pchar, ni: int64): void {
+    if self.capStreng != 0 { self._errorNode(StrConcat("CDC005: "c, msg), ni); }
+    else { self._warnNode(msg, ni); }
+  }
+
   // #4116: Rechnername als `host` und `pin` sind Zusagen, die niemand haelt --
   // weder Kernel noch Proxy sehen den Namen oder die Leitung. Laut abweisen,
   // an der Deklaration wie an der grant-Klausel.
@@ -14742,6 +14757,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var cur: int64 := declHead;
     while cur >= 0 {
       var capId: int64 := reg.LookupId(self.sn_sVal(cur), self.sn_sLen(cur));
+      // #3669: grant/restrict mit unbekanntem Namen fiel still weg.
+      if capId < 0 && self.capStreng != 0 { self._errorNode("CDC005: unbekannte Capability"c, cur); }
       var arg: int64 := self.sn_c0(cur);
       while arg >= 0 {
         self._capArgAbweisen(capId, self.sn_sVal(arg), self.sn_sLen(arg), self.sn_c0(arg), arg);
@@ -14765,26 +14782,31 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // importierten Unit sammelt kein Codegen die Angabe ein.
     // #4023: cg_collectCaps liest nur Listen der obersten Ebene.
     if self.capArgTot != 0 {
-      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur an einer Deklaration der obersten Ebene, nicht an extern fn, Methoden oder @uses_caller_cap (#4023)"c, argNode);
+      self._capMangel("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur an einer Deklaration der obersten Ebene, nicht an extern fn, Methoden oder @uses_caller_cap (#4023)"c, argNode);
       return;
     }
     if self.capSandbox == 0 || self.pNodes != self.rootNodes {
-      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur im Hauptmodul auf x86-64 Linux ohne compat (#3890)"c, argNode);
+      self._capMangel("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur im Hauptmodul auf x86-64 Linux ohne compat (#3890)"c, argNode);
       return;
     }
     // fs-`path:` wird seit 1.0.15E je Pfad als Landlock-Regel durchgesetzt (#1173).
     // fs.perm traegt keine Landlock-Rechte (kein chmod-Recht in Landlock) und
     // faellt unten in die allgemeine Meldung.
     if self._strNEq(key, klen, "path"c, 4) && self._capIdIsFs(capId) != 0 && capId != CAP_FS_PERM {
+      // Landlock begrenzt bei fs.meta nur das Auflisten, `stat` bleibt ueberall frei.
+      if capId == CAP_FS_META && self.capStreng != 0 {
+        self._errorNode("CDC005: fs.meta(path:) ist nicht durchsetzbar -- stat bleibt ueberall erlaubt"c, argNode);
+        return;
+      }
       if vk != SNK_LIT_STR_CAP {
-        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+        self._capMangel("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
       }
       return;
     }
     var netz: bool := capId == CAP_NETWORK_TCP_CONNECT || capId == CAP_NETWORK_TCP_BIND || capId == CAP_NETWORK_UDP_BIND || capId == CAP_NETWORK_UDP_CONNECT;
     if self._strNEq(key, klen, "path"c, 4) && capId == CAP_PROCESS_EXEC {
       if vk != SNK_LIT_STR_CAP {
-        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+        self._capMangel("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
       } else if self.sn_sLen(val) == 0 || (StrCharAt(self.sn_sVal(val), 0) & 255) != 47 {
         // verglichen wird die Zeichenkette, nicht die Datei -- ein relativer
         // Pfad haette je nach Arbeitsverzeichnis eine andere Bedeutung
@@ -14813,10 +14835,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if self.sn_iVal(val) < 0 || self.sn_iVal(val) > 65535 { self._errorNode("vendor:/product: liegt ausserhalb 0..65535"c, argNode); }
         return;
       }
-      self._warnNode("vendor:/product: wird NICHT durchgesetzt -- nur Ganzzahlliterale (#4023)"c, argNode);
+      self._capMangel("vendor:/product: wird NICHT durchgesetzt -- nur Ganzzahlliterale (#4023)"c, argNode);
       return;
     }
-    self._warnNode("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
+    self._capMangel("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
   }
 
   // WP-L3: djb2-Hash eines längengebundenen Strings (für paramFp-Berechnung)
@@ -15049,7 +15071,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           }
 
           // Breaking-Change-Prüfung (Kriterium 5)
-          if moduleDecl != 0 as CapSet {
+          if moduleDecl != 0 as CapSet && self.capStreng == 0 {
             var breakId: int64 := resolver.DetectBreakingChange(grantSet, moduleDecl);
             if breakId >= 0 {
               self._errorNode("Breaking Change: grant-Parameter stimmt nicht mit Modul-Deklaration ueberein"c, grantNi);
@@ -15091,7 +15113,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           // etwas ausserhalb der restrict-Menge, ist die Zusage nicht zu halten.
           // Bis dahin wurde die geschnittene Menge berechnet und verworfen.
           var rGap: int64 := resolver.ComputeGrantGap(restrictSet, effectiveCaps);
-          if rGap >= 0 {
+          if rGap >= 0 && self.capStreng == 0 {
             var rName: pchar := cap_nameOf(rGap);
             var rMsg: int64 := alloc(112);
             var rPre: pchar := "restrict schliesst nicht aus, was das Modul deklariert: "c;

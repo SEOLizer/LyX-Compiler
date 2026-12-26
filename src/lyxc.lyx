@@ -20,6 +20,7 @@ import src.cg_erreichbar;   // #2551
 import src.cg_effekte;      // #3671
 import src.frontend.vertraege_pruefen;
 import src.frontend.evidence;   // #3754
+import src.frontend.cdc_regel;  // #3669/#3672
 import src.frontend.fdc_modell; // #3769   // #3753/#3730
 import src.frontend.pflichten;           // #3769
 import src.sema;
@@ -644,6 +645,10 @@ pub type CompilerConfig = class {
 
   // WP-T14: Migration Tool + Compat-Modus
   migrateCaps: bool;  // --migrate-capabilities: Manifest generieren und ausgeben
+  capProfil:   int64; // #3669: CDC_LEGACY/STRICT/AUDIT
+  capProfilN:  int64; // Zahl der verschiedenen Angaben
+  cdcNoetig:   bool;  // #3672: Freigaberegel laeuft
+  cdcGeprueft: bool;
   capCompat:   bool;  // --capabilities=compat: kein seccomp/landlock trotz @capabilities
   // #1526: Dieses Feld FEHLTE hier. `seccompTrap` gab es nur in CLIOptions —
   // gearbeitet wird aber mit CompilerConfig. Sowohl das Setzen (--seccomp-trap)
@@ -912,6 +917,7 @@ pub type CompilerConfig = class {
     self.arm64LibcStartMainUsed := false;
     self.migrateCaps    := false;
     self.capCompat      := false;
+    self.capProfil := 0; self.capProfilN := 0; self.cdcNoetig := false; self.cdcGeprueft := false;
     self.selfTest       := false;
     self.compileUnit    := false;
     self.withObjcode    := false;   // #2146 Stufe B
@@ -3294,6 +3300,24 @@ pub type CompilerConfig = class {
       self.migrateCaps := true;
       return;
     }
+    // #3669: --capability-profile=legacy|strict|audit
+    if StrStartsWith(arg, "--capability-profile"c) {
+      var prof: int64 := 0 - 1;
+      if StrCmp(arg, "--capability-profile=legacy"c) == 0 { prof := CDC_LEGACY; }
+      if StrCmp(arg, "--capability-profile=strict"c) == 0 { prof := CDC_STRICT; }
+      if StrCmp(arg, "--capability-profile=audit"c) == 0 { prof := CDC_AUDIT; }
+      if prof < 0 {
+        EPrintStrLn("error: CDC005: --capability-profile erwartet =legacy, =strict oder =audit"c);
+        exit(1);
+      }
+      if self.capProfilN != 0 && self.capProfil != prof {
+        EPrintStrLn("error: CDC005: zwei verschiedene --capability-profile"c);
+        exit(1);
+      }
+      self.capProfil := prof;
+      self.capProfilN := 1;
+      return;
+    }
     if StrCmp(arg, "--capabilities=compat"c) == 0 {
       self.capCompat := true;
       // WP-25.1: prominente Compiler-Warnung
@@ -3816,6 +3840,7 @@ pub type CompilerConfig = class {
     PrintStrLn("  --call-graph           Statischer Aufrufgraph (WCET, Rekursions-Erkennung)");
     PrintStrLn("  --fdc-model <f>        typisierte Testbeschreibung pruefen (#3769, docs/fdc-testbeschreibung.md)"c);
     PrintStrLn("  --evidence-report <f>  Belegbericht lyx.evidence/1.0 zum Erzeugnis (#3754)"c);
+    PrintStrLn("  --capability-profile=P legacy (Vorgabe) | strict | audit: Freigaberegel und Rechtepruefung (#3669, nur linux-x86_64)"c);
     PrintStrLn("  --effects              Effektmenge E mit Aufrufpfaden, PASS/UNPROVEN (nur linux-x86_64, #3671)"c);
     PrintStrLn("  --gc-functions         Unerreichbare Funktionen importierter Units weglassen (#2551)");
     PrintStrLn("  --gc-functions-bericht dasselbe, nennt jede weggelassene Funktion");
@@ -4954,6 +4979,7 @@ pub type CompilerConfig = class {
     // #3890: nur dieses Ziel traegt seccomp/Landlock/Proxy
     if (self.target == 0 || self.target == LYX_TC_X86_64) && !self.capCompat && !self.compileUnit { sema.capSandbox := 1; }
     else { sema.capSandbox := 0; }
+    if self.capProfil == CDC_STRICT { sema.capStreng := 1; }   // #3669
     // FFI-Trust für --compile-unit: eine stdlib-Unit ist als Root-Modul dieselbe
     // TCB wie beim Import. Ohne das scheitert `--compile-unit` an genau den
     // Externs, die importiert längst erlaubt sind (make package, 15 Units).
@@ -5051,6 +5077,19 @@ pub type CompilerConfig = class {
       self.exitCode := 1;
       return self.exitCode;
     }
+    // #3669/#3672: Profil und @forbid -- nur auf x86-64 Linux pruefbar.
+    self.cdcNoetig := self.capProfil != CDC_LEGACY || semaVerboten != 0;
+    if self.cdcNoetig {
+      if self.target != 0 && self.target != LYX_TC_X86_64 {
+        EPrintStrLn("error: CDC006: @forbid und --capability-profile gibt es nur fuer linux-x86_64"c);
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+      if CdcWiderspruch(parser, astRoot, source as int64, self.capProfil) != 0 {
+        self.exitCode := 1;
+        return self.exitCode;
+      }
+    }
     // #3753/#3730: Vertraege zu Verpflichtungen normalisieren, @performance pruefen.
     var vpL: int64 := 0;
     if self.compileUnit { vpL := 1; }
@@ -5067,6 +5106,18 @@ pub type CompilerConfig = class {
       ErVorpass(vpCu, parser.nodes, source as int64, parser.nodeCount, astRoot);
       EffektAnalyse(self.inputFile as pchar, astRoot, self.stdPath as pchar);
       VertraegeBilanz();
+    }
+    if self.cdcNoetig {
+      var cdcCu: int64 := 0;
+      if self.compileUnit || self.emitObj || self.outputType == OUTPUT_TYPE_SHARED_LIB { cdcCu := 1; }
+      ErVorpass(cdcCu, parser.nodes, source as int64, parser.nodeCount, astRoot);
+      EffektAnalyse(self.inputFile as pchar, astRoot, self.stdPath as pchar);
+      erHeapAn := 1;
+      // --compile-unit erzeugt kein Programm: ohne Codegen pruefen.
+      if self.compileUnit {
+        self.cdcGeprueft := true;
+        if CdcPruefen(parser, astRoot, source as int64, self.capProfil) != 0 { self.exitCode := 1; return self.exitCode; }
+      }
     }
     if self.fdcModell > 1 {
       self.fdcGeprueft := true;
@@ -5850,8 +5901,19 @@ pub type CompilerConfig = class {
       if self.capCompat { cg.lcbsCompatMode := 1; }  // WP-T14: kein seccomp/landlock
       if self.seccompTrap { cg.lcbsSeccompTrap := 1; }  // #1348
       if self.emitObj { cg.objMode := 1; }   // WSP-07: extern "asm" nur im Objektmodus
+      if self.capProfil == CDC_STRICT { cg.lcbsStreng := 1; }   // #3669
       if slAny != 0 || self.staticAnalysis { cg.slMessen := 1; }   // #3820
       cg.Generate(astRoot);
+
+      // #3672: VOR dem Schreiben des Erzeugnisses -- ein Verstoss hinterlaesst keines.
+      if self.cdcNoetig {
+        EffektSpeicher(0);
+        self.cdcGeprueft := true;
+        if CdcPruefen(parser, astRoot, source as int64, self.capProfil) != 0 {
+          self.exitCode := 1;
+          return self.exitCode;
+        }
+      }
 
       // #2919: Stapel-KETTENSUMME. Bis hierher sagte @stack_limit(N) nur zu,
       // dass der EIGENE Rahmen unter N bleibt (Codegen) und dass die Funktion
@@ -11602,7 +11664,16 @@ pub fn main(argc: int64, argv: pchar): int64 {
     EPrintStrLn("error: --fdc-model braucht einen Pfad"c);
     return 1;
   }
+  if cfg.capProfil == CDC_STRICT && cfg.capCompat {
+    EPrintStrLn("error: CDC005: --capability-profile=strict verlangt Durchsetzung, nicht --capabilities=compat"c);
+    return 1;
+  }
   cfg.Compile(inputFile, outputFile);
+  // Ein Uebersetzungsweg, der vor der Pruefung zurueckkehrt, ist kein PASS.
+  if cfg.exitCode == 0 && not cfg.cdcGeprueft && (cfg.cdcNoetig || cfg.capProfil != CDC_LEGACY) {
+    EPrintStrLn("error: CDC006: dieser Uebersetzungsweg prueft die Rechte nicht"c);
+    cfg.exitCode := 1;
+  }
   if cfg.fdcModell != 0 && cfg.exitCode == 0 && not cfg.fdcGeprueft {
     EPrintStrLn("error: --fdc-model: dieser Uebersetzungsweg prueft die Beschreibung nicht"c);
     cfg.exitCode := 1;

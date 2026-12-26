@@ -5,8 +5,8 @@ Dieses Dokument entscheidet die offenen Punkte vor der Implementierung.
 Der gemeinsame Rahmen steht in `docs/edp-rahmen.md`.
 Zwei Kurzformen: Aufrufe fremder Bibliotheken (FFI) und die versionierte Kernelschnittstelle (ABI).
 
-Status: Entwurf, Fachprüfung offen. Es enthält keine Implementierung.
-Die neuen Schalter und `@forbid` gibt es noch nicht.
+Status: Entwurf, Fachprüfung offen.
+`@forbid`, `--capability-profile` und die Freigaberegel sind umgesetzt (#3667, #3669, #3672, #3677, siehe `docs/cdc-effekte.md`).
 
 Gemessen mit lyxc 1.3.15A, Quellstand d0e43ca96, Linux x86-64, Kernel 7.0.
 
@@ -122,7 +122,7 @@ Heute bricht nur ein Programm mit `path:` oder Hardwarerecht beim Start ab (#381
 „available since the third version of the Landlock ABI“.
 Welche Kernelversion ABI 3 liefert, ist hier nicht geprüft. Auf einem alten Kernel ist nichts gemessen.
 Die Masken führen `TRUNCATE` inzwischen; unter ABI 3 nimmt der Startcode das Bit heraus.
-Die Mindestversion selbst (Abbruch unter ABI 3) gehört zu `strict` und fehlt noch.
+Unter `strict` bricht das Programm unter ABI 3 vor `main` ab (Rückgabewert 126).
 
 ## 7. `grant` und `restrict`
 
@@ -247,6 +247,6 @@ Offene Punkte für neue Issues:
 
 1. Erledigt: doppeltes `@capabilities` ist `CDC005`.
 2. Erledigt: die Referenz nennt `system.memory.heap` deklarierbar.
-3. Teilweise: `TRUNCATE` steht in der Maske. Der Abbruch unter Landlock-ABI 3 fehlt (#3669).
+3. Erledigt: `TRUNCATE` steht in der Maske, `strict` bricht unter Landlock-ABI 3 ab (#3669).
 4. `std/`: Capability-Angaben für `extern fn` ohne Angabe ergänzen. `--effects` meldet sie als `ASSUMED`.
 5. Erledigt: die drei Lücken in `docs/edp-rahmen.md`, Abschnitt 3, sind geschlossen.
