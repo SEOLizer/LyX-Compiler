@@ -34,6 +34,14 @@ fn main(): int64 { return 0; }' "system.memory.heap"
 menge lambda      'fn mk(): fn(int64): int64 { return fn(x: int64): int64 { var a: int64[512]; a[0] := x; return a[0]; }; }
 fn main(): int64 { var f: fn(int64): int64 := mk(); return 0; }' "system.memory.heap"
 
+# Schreibziel: mit Socket im Programm ist ein fremder Deskriptor unbekannt,
+# einer aus `open` nicht; ohne Socket bleibt es fs.write.
+w() { printf 'fn f(d: int64) { write(d, "x"c, 1); }\nfn main(): int64 { %s return 0; }' "$1"; }
+menge fd_param       "$(w 'f(3);')" "fs.write"
+menge fd_socket      "$(w 'var s: int64 := sys_socket(2, 1, 0); f(s);')" "fs.write, network.tcp.bind, network.tcp.connect, unbekannt"
+menge fd_open        'fn main(): int64 { var s: int64 := sys_socket(2, 1, 0); var d: int64 := open("x"c, 1, 0); write(d, "x"c, 1); return 0; }' "fs.write, network.tcp.bind, network.tcp.connect"
+menge fd_neu_belegt  'fn main(): int64 { var s: int64 := sys_socket(2, 1, 0); var d: int64 := open("x"c, 1, 0); d := s; write(d, "x"c, 1); return 0; }' "fs.write, network.tcp.bind, network.tcp.connect, unbekannt"
+
 # read auf fd 0 braucht fs.read; unter system.exit allein endet es mit SIGSYS.
 menge stdin 'fn main(): int64 { var p: int64 := 0; return read(0, p as pchar, 0); }' "fs.read"
 bau stdinl '@capabilities([system.exit])

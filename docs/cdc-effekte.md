@@ -22,7 +22,7 @@ den seccomp-Filter (`seccomp_gen.lyx`, gemessen über `tools/cap_inventur.py`).
 |---|---|
 | `open`, `sys_open` | Flags konstant (Literal, `con`, `\|`, parameterlose Funktion mit konstanten Rückgaben): `fs.read`/`fs.write`/`fs.create` nach Zugriffsart, `O_CREAT`, `O_TRUNC`. Sonst alle drei. |
 | `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei `PROT_EXEC` oder unbekanntem `prot`. |
-| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`. |
+| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`; erzeugt das Programm Sockets (oder empfängt Deskriptoren) und stammt der Deskriptor nicht nachweislich aus `open`, zusätzlich `unbekannt`. Ohne Socket: `ASSUMED`, geerbte Deskriptoren sind keine Sockets. |
 | `read` & Co. | `fs.read`, auch auf Deskriptor 0: der seccomp-Filter gibt `read` ohne dieses Recht nicht frei. |
 | `sys_socket` | Netzrechte nach Domäne und Art; unbekannt: alle `network.*`. |
 | `ioctl`, `prctl`, `io_uring`, `seccomp` | `unbekannt` |

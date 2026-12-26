@@ -44,6 +44,16 @@ var efxLokal:   int64 := 0;       // {name, len} der Parameter/Lokalen des Rumpf
 var efxLokalN:  int64 := 0;
 var efxLokalC:  int64 := 0;
 
+// Schreibzugriffe auf einen Deskriptor, der nicht nachweislich aus `open` kommt
+// (docs/edp-rahmen.md Abschnitt 3): {Eintrag, Knoten, Name, Laenge}. Ob das
+// zaehlt, steht erst fest, wenn E vollstaendig ist (gibt es einen Socket?).
+var efxFd:      int64 := 0;
+var efxFdN:     int64 := 0;
+var efxFdMehr:  int64 := 0;       // Liste voll: trotzdem nie "bekannt"
+var efxFdGeraet: int64 := 0;      // sys_pidfd_getfd empfaengt Deskriptoren
+var efxDekl:    int64 := 0;       // Deklaration der laufenden Funktion
+var efxAnnahme: int64 := 0;
+
 var efxNodes: int64 := 0;
 var efxSrc:   int64 := 0;
 var efxNc:    int64 := 0;
@@ -398,6 +408,54 @@ fn _efxUnbewiesen(grund: int64, n: int64, nm: int64, nl: int64) {
   efxOffenN := efxOffenN + 1;
 }
 
+fn _efxIstOpenRuf(n: int64): int64 {
+  while (n >= 0 && n < efxNc && erNk(efxNodes, n) == NK_CAST) { n := erNc(efxNodes, n, 0); }
+  if (n < 0 || n >= efxNc || erNk(efxNodes, n) != NK_CALL || (erNival(efxNodes, n) & 255) != 0) { return 0; }
+  var nl: int64 := erNslen(efxNodes, n);
+  var nm: int64 := _efxKnotenName(n);
+  if (nl > 0 && (_efxFlags(nm, nl) & (EFX_NF_FN | EFX_NF_EXTERN)) != 0) { return 0; }
+  return EffektArgArt(nm, nl) == EFA_OPEN;
+}
+
+// Zaehlt unter n: aus[0] Deklarationen des Namens, aus[8] davon mit `open`
+// als Startwert, aus[16] Zuweisungen an ihn.
+fn _efxFdLauf(ni: int64, tiefe: int64, nm: int64, nl: int64, aus: int64) {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < efxNc) {
+    if (tiefe >= 1024) { poke64(aus + 16, 1); return; }
+    var k: int64 := erNk(efxNodes, cur);
+    if ((k == NK_PARAM || k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_PATTERN_BIND || k == NK_FOR || k == NK_FOR_RANGE)
+        && erNslen(efxNodes, cur) == nl && _efxGleich(_efxKnotenName(cur), nm, nl) != 0) {
+      poke64(aus, peek64(aus) + 1);
+      if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+        if (_efxIstOpenRuf(erNc(efxNodes, cur, 1)) != 0) { poke64(aus + 8, peek64(aus + 8) + 1); }
+      }
+    }
+    if (k == NK_ASSIGN) {
+      var z: int64 := erNc(efxNodes, cur, 0);
+      if (z >= 0 && z < efxNc && erNk(efxNodes, z) == NK_IDENT && erNslen(efxNodes, z) == nl
+          && _efxGleich(_efxKnotenName(z), nm, nl) != 0) { poke64(aus + 16, 1); }
+    }
+    var c: int64 := 0;
+    while (c < 4) { _efxFdLauf(erNc(efxNodes, cur, c), tiefe + 1, nm, nl, aus); c := c + 1; }
+    if (tiefe == 0) { return; }
+    cur := erNnext(efxNodes, cur);
+  }
+}
+
+// Kommt das Argument nachweislich aus `open`? Nur ein Aufruf selbst oder ein
+// einmal deklariertes, nie neu zugewiesenes Local mit `open` als Startwert.
+fn _efxFdAusOpen(a: int64): int64 {
+  while (a >= 0 && a < efxNc && erNk(efxNodes, a) == NK_CAST) { a := erNc(efxNodes, a, 0); }
+  if (_efxIstOpenRuf(a) != 0) { return 1; }
+  if (a < 0 || a >= efxNc || erNk(efxNodes, a) != NK_IDENT || erNslen(efxNodes, a) <= 0) { return 0; }
+  var aus: int64 := alloc(24);
+  _efxFdLauf(efxDekl, 0, _efxKnotenName(a), erNslen(efxNodes, a), aus);
+  var ok: int64 := peek64(aus) == 1 && peek64(aus + 8) == 1 && peek64(aus + 16) == 0;
+  free(aus, 24);
+  return ok;
+}
+
 // Definiert die Unit des laufenden Rumpfs selbst eine Funktion dieses Namens?
 // Dann verdeckt sie den Builtin (#2082, wie cg_genCall).
 fn _efxEigene(nm: int64, nl: int64): int64 {
@@ -433,6 +491,16 @@ fn _efxRuf(n: int64) {
     var art: int64 := EffektArgArt(nm, nl);
     if (art != EFA_KEINE) { e := e | _efxArgEffekt(art, erNc(efxNodes, n, 0)); }
     _efxNimm(e, n, nm, nl);
+    if (nl == 15 && _efxGleich(nm, "sys_pidfd_getfd"c as int64, 15) != 0) { efxFdGeraet := 1; }
+    var fd: int64 := erNc(efxNodes, n, 0);
+    if (art == EFA_WRITE && (e & (1 << CAP_FS_WRITE)) != 0 && _efxFdAusOpen(fd) == 0) {
+      if (efxFdN >= EFX_MAXOFFEN) { efxFdMehr := 1; }
+      else {
+        var o: int64 := efxFd + efxFdN * 32;
+        poke64(o, efxEintrag); poke64(o + 8, n); poke64(o + 16, nm); poke64(o + 24, nl);
+        efxFdN := efxFdN + 1;
+      }
+    }
     if ((e & EFF_UNBEKANNT) != 0) {
       // _indirect_call_N ist ein Aufruf ueber einen Zeiger, kein Builtin im engeren Sinn.
       var g: int64 := 7;
@@ -506,6 +574,8 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
   efxOrt := alloc(64 * 32);
   efxOffen := alloc(EFX_MAXOFFEN * 40);
   efxOffenN := 0;
+  efxFd := alloc(EFX_MAXOFFEN * 32);
+  efxFdN := 0; efxFdMehr := 0; efxFdGeraet := 0; efxAnnahme := 0;
   efxLokalC := 256;
   efxLokal := alloc(efxLokalC * 16);
   var u: int64 := 0 - 1;
@@ -517,6 +587,7 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
       efxEintrag := i;
       _efxBaum(peek64(e + ER_OFF_UNIT));
       efxLokalN := 0;
+      efxDekl := peek64(e + ER_OFF_DEKL);
       var fl: int64 := peek64(e + ER_OFF_FLAGS);
       if ((fl & ER_F_WURZELKNOTEN) == 0) { _efxLauf(peek64(e + ER_OFF_DEKL), 0, 1); }
       var start: int64 := peek64(e + ER_OFF_RUMPF);
@@ -529,6 +600,20 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
       }
     }
     i := i + 1;
+  }
+  // Unbekannter Deskriptor: ohne Socket kann der Schreibzugriff kein Netz
+  // erreichen (nur Annahme ueber geerbte), sonst ist sein Ziel unbekannt.
+  if (efxFdN > 0 || efxFdMehr != 0) {
+    if ((efxE & EffektNetzAlle()) != 0 || efxFdGeraet != 0) {
+      var f: int64 := 0;
+      while (f < efxFdN) {
+        var q: int64 := efxFd + f * 32;
+        efxEintrag := peek64(q);
+        _efxUnbewiesen(8, peek64(q + 8), peek64(q + 16), peek64(q + 24));
+        f := f + 1;
+      }
+      efxE := efxE | EFF_UNBEKANNT;
+    } else { efxAnnahme := 1; }
   }
   // stdout-Ausnahme (Konzept 6.1b): sie gilt nur, solange kein erreichbarer
   // Aufruf einen anderen Deskriptor auf 1/2 legen kann.
@@ -617,6 +702,7 @@ pub fn EffektBericht() {
     else if (g == 3) { PrintStr("virtueller oder Interface-Aufruf"c); }
     else if (g == 4) { PrintStr("Aufruf ueber berechneten Zeiger"c); }
     else if (g == 5) { PrintStr("Inline-Assembler"c); }
+    else if (g == 8) { PrintStr("Schreibziel unbekannt, der Deskriptor kann ein Socket sein"c); }
     else if (g == 7) { PrintStr("Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...)"c); }
     else { PrintStr("unbekanntes Ziel"c); }
     if (peek64(q + 32) > 0) { PrintStr(" '"c); _efxStr(peek64(q + 24), peek64(q + 32)); PrintStr("'"c); }
@@ -628,6 +714,7 @@ pub fn EffektBericht() {
     PrintStrLn(""c);
     j := j + 1;
   }
+  if (efxAnnahme != 0) { PrintStrLn("  ASSUMED geerbte Deskriptoren sind keine Sockets"c); }
   if (erUnsicher != 0) { PrintStrLn("  UNPROVEN Baum zu tief verschachtelt, Analyse unvollstaendig"c); }
   // Dieses Urteil steht fest (der Codegen kann nur noch Speicher ergaenzen).
   if ((efxE & EFF_UNBEKANNT) != 0) { PrintStrLn("Effektergebnis: UNPROVEN"c); }
