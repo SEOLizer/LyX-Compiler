@@ -343,7 +343,10 @@ con CG_H_USER:         int64 := 3376;  // CG_H_F64FMT + CG_H_F64FMT_LEN, auf 16 
 // Patch kinds
 con CG_PATCH_CALL:     int64 := 0;
 con CG_PATCH_STR:      int64 := 1;
-con CG_PATCH_ROH:      int64 := 9;   // #4021: Datenbezug OHNE Umlenkung auf base=
+// #4021: Block einer Region, der erst am Ende feststeht (lokale Variablen und Aggregate belegen
+// ihn nach `main`). namePtr = Regionsnummer. Ohne Variablen gibt es keinen Block.
+con CG_PATCH_REGION_LEA: int64 := 9;    // disp32 auf den Block, sonst auf den Datenanfang
+con CG_PATCH_REGION_LEN: int64 := 10;   // imm32 = namelen, sonst 0
 con CG_PATCH_VMT_ADDR: int64 := 2;  // absolute 8-byte VMT address in code buffer
 con CG_PATCH_EXTERN:   int64 := 3;  // FFI call: disp32 of `call *got(%rip)`, namePtr field = extern index
 con CG_PATCH_EXTERN_DATA: int64 := 4;  // WSP-07: disp32 von `lea rax,[rip+0]` auf externes Daten-Symbol; wird zu R_X86_64_PC32 in cg_writeELFObj
@@ -4525,6 +4528,11 @@ pub type Codegen = class {
   // sonst traefe der Schreibschutz die Nachbarn.
   fn cg_regionAnlegen(ri: int64) {
     if (SpBase(ri) >= 0) { return; }
+    // Dieselbe Grenze wie IR_REGION_MAX in ir_lower: der Block steht im Erzeugnis.
+    if (SpGroesse(ri) > 1048576) {
+      EPrintStrLn("error: region: hoechstens 1048576 Byte je Region mit Variablen (#3879)"c);
+      exit(1);
+    }
     while ((self.dataLen & 4095) != 0) { self.cg_edata(0); }
     var n: int64 := SpGroesse(ri);
     if (SpSchreibgeschuetzt(ri) != 0) { n := (n + 4095) / 4096 * 4096; }
@@ -4539,7 +4547,6 @@ pub type Codegen = class {
     var ri: int64 := 0;
     while (ri < spAnz) {
       if (SpAdresse(ri) >= 0) {
-        self.cg_regionAnlegen(ri);
         self.cg_e8(0x48); self.cg_e8(0xBF); self.cg_e64(SpAdresse(ri));             // mov rdi, base
         self.cg_e8(0xBE); self.cg_e32((SpGroesse(ri) + 4095) / 4096 * 4096);        // mov esi, len
         self.cg_e8(0xBA); self.cg_e32(3);                                           // mov edx, RW
@@ -4562,9 +4569,12 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);                       // lea rsi, [Daten]
         var pp: int64 := self.codeLen;
         self.cg_e32(0);
-        self.cg_addPatch(pp, SpBase(ri), 0, CG_PATCH_ROH);
+        self.cg_addPatch(pp, ri, 0, CG_PATCH_REGION_LEA);
         self.cg_e8(0x48); self.cg_e8(0xBF); self.cg_e64(SpAdresse(ri));             // mov rdi, base
-        self.cg_e8(0xB9); self.cg_e32(SpGroesse(ri));                               // mov ecx, n
+        self.cg_e8(0xB9);                                                           // mov ecx, n
+        var pn: int64 := self.codeLen;
+        self.cg_e32(0);
+        self.cg_addPatch(pn, ri, SpGroesse(ri), CG_PATCH_REGION_LEN);
         self.cg_e8(0xFC); self.cg_e8(0xF3); self.cg_e8(0xA4);                       // cld; rep movsb
       }
       ri += 1;
@@ -4596,9 +4606,20 @@ pub type Codegen = class {
     var ri: int64 := 0;
     while (ri < spAnz) {
       if (SpSchreibgeschuetzt(ri) != 0) {
-        self.cg_regionAnlegen(ri);
-        self.cg_emitLeaRdiData(SpBase(ri));
-        self.cg_e8(0xBE); self.cg_e32((SpGroesse(ri) + 4095) / 4096 * 4096);   // mov esi, laenge
+        var n: int64 := (SpGroesse(ri) + 4095) / 4096 * 4096;
+        if (spBasisLinux != 0 && SpAdresse(ri) >= 0) {
+          self.cg_e8(0x48); self.cg_e8(0xBF); self.cg_e64(SpAdresse(ri));       // mov rdi, base
+          self.cg_e8(0xBE); self.cg_e32(n);                                     // mov esi, laenge
+        } else {
+          self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x3D);                 // lea rdi, [Block]
+          var pl: int64 := self.codeLen;
+          self.cg_e32(0);
+          self.cg_addPatch(pl, ri, 0, CG_PATCH_REGION_LEA);
+          self.cg_e8(0xBE);                                                     // mov esi, laenge
+          var pe: int64 := self.codeLen;
+          self.cg_e32(0);
+          self.cg_addPatch(pe, ri, n, CG_PATCH_REGION_LEN);
+        }
         self.cg_e8(0xBA); self.cg_e32(1);                                      // mov edx, PROT_READ
         self.cg_e8(0xB8); self.cg_e32(10);                                     // mov eax, mprotect
         self.cg_e8(0x0F); self.cg_e8(0x05);                                    // syscall
@@ -7901,14 +7922,18 @@ pub type Codegen = class {
         // #2146 Stufe C: schon beim Emittieren geschrieben (cg_helferRel32).
         // Der Eintrag ist der Vermerk für den Binder, keine offene Auflösung.
         // Gewollter Durchfall, deshalb benannt statt stillschweigend.
-      } else if (kind == CG_PATCH_STR || kind == CG_PATCH_ROH) {
+      } else if (kind == CG_PATCH_REGION_LEA) {
+        var bl: int64 := SpBase(namePtr);
+        if (bl < 0) { bl := 0; }
+        poke32(self.code + codeOff, self.codeLen - codeOff - 4 + bl);
+      } else if (kind == CG_PATCH_REGION_LEN) {
+        if (SpBase(namePtr) >= 0) { poke32(self.code + codeOff, peek64(base + CG_PATCH_OFF_NAMELEN)); }
+      } else if (kind == CG_PATCH_STR) {
         // namePtr encodes data offset
         var dataOff: int64 := namePtr;
         var disp32: int64 := self.codeLen - codeOff - 4 + dataOff;
-        if (kind == CG_PATCH_STR) {
-          var fest: int64 := self.cg_basisZiel(dataOff);
-          if (fest >= 0) { disp32 := fest - (CG_ELF_BASE + CG_CODE_OFF + codeOff + 4); }
-        }
+        var fest: int64 := self.cg_basisZiel(dataOff);
+        if (fest >= 0) { disp32 := fest - (CG_ELF_BASE + CG_CODE_OFF + codeOff + 4); }
         poke32(self.code + codeOff, disp32);
       } else {
         // Bis 1.2.38A behandelte dieser Zweig JEDE unbekannte Art als
@@ -50762,6 +50787,28 @@ pub type Codegen = class {
     return -1;
   }
 
+  // #4021: die letzten nReg Symbole nach Platz 2 ziehen, die uebrigen ab 2 ruecken nach.
+  fn cg_objSymDrehen(tab: int64, symCount: int64, nReg: int64) {
+    var lok: int64 := alloc(nReg * 24);
+    memcpy(lok, tab + (symCount - nReg) * 24, nReg * 24);
+    var i: int64 := symCount - nReg - 1;
+    while (i >= 2) { memcpy(tab + (i + nReg) * 24, tab + i * 24, 24); i -= 1; }
+    memcpy(tab + 2 * 24, lok, nReg * 24);
+    free(lok, nReg * 24);
+  }
+
+  // Die Symbolnummern (obere Haelfte von r_info) zu cg_objSymDrehen nachziehen.
+  fn cg_objRelaDrehen(rela: int64, anz: int64, symCount: int64, nReg: int64) {
+    var i: int64 := 0;
+    while (i < anz) {
+      var at: int64 := rela + i * 24 + 12;
+      var s: int64 := peek32(at);
+      if (s >= symCount - nReg) { poke32(at, s - (symCount - nReg) + 2); }
+      else if (s >= 2) { poke32(at, s + nReg); }
+      i += 1;
+    }
+  }
+
   // #2146 Stufe B: das Objektabbild in einen PUFFER bauen statt in eine Datei.
   // Rueckgabe: Puffer, Laenge in lenBox. cg_writeELFObj schreibt denselben
   // Puffer -- eine zweite Fassung derselben Rechnung gibt es damit nicht.
@@ -51447,7 +51494,7 @@ pub type Codegen = class {
       memcpy(buf + wo, "_lyxr_"c as int64, 6);
       var su2: int64 := buf + symtabOff + (symCount - nReg + rk) * 24;
       poke32(su2, wo - strtabOff);
-      poke8(su2 + 4, (1 << 4) | 1);        // STB_GLOBAL<<4 | STT_OBJECT
+      poke8(su2 + 4, 1);                   // STB_LOCAL<<4 | STT_OBJECT (je Objekt eigene Region)
       poke16(su2 + 6, 6 + rk);
       poke64(su2 + 16, SpGroesse(ri));
       memcpy(buf + wo + 6, SpName(ri) as int64, nl);
@@ -51501,6 +51548,19 @@ pub type Codegen = class {
     poke64(sh4 + 24, relaOff); poke64(sh4 + 32, relaSize);
     poke32(sh4 + 40, 2); poke32(sh4 + 44, 1);          // link=.symtab, info=.ltext
     poke64(sh4 + 48, 8); poke64(sh4 + 56, 24);
+    // #4021: die Regionssymbole sind LOCAL und muessen vor den globalen stehen (ab Platz 2).
+    if (nReg > 0) {
+      self.cg_objSymDrehen(buf + symtabOff, symCount, nReg);
+      self.cg_objRelaDrehen(buf + relaOff, relaCount, symCount, nReg);
+      rk := 0;
+      while (rk < nReg) {
+        var anzL: int64 := peek64(regCnt + rk * 8);
+        self.cg_objRelaDrehen(buf + peek64(regWo + rk * 8) - anzL * 24, anzL, symCount, nReg);
+        rk += 1;
+      }
+      poke32(sh2 + 44, 2 + nReg);
+    }
+
     var sh5: int64 := buf + shTableOff + 320;   // .shstrtab
     poke32(sh5, 35); poke32(sh5 + 4, 3);               // SHT_STRTAB
     poke64(sh5 + 24, shstrOff); poke64(sh5 + 32, shstrtabSize);

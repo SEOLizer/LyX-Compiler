@@ -169,7 +169,9 @@ Alle anderen Ziele weisen `base=` ab.
 
 **Linker-Abschnitte (#4021).** `--emit=obj` (x86-64 und arm64) legt je Region mit Variablen den
 Abschnitt `.lyx.region.NAME` an. Ein Linkerskript oder `ld --section-start` setzt ihn an eine
-Adresse. Auf x86-64 heißt das Symbol der Region `_lyxr_NAME`.
+Adresse. Auf x86-64 heißt das Symbol der Region `_lyxr_NAME`. Es ist lokal,
+damit zwei Objekte mit derselben Region sich binden lassen. Auf x86-64 gilt wie auf den
+IR-Zielen: höchstens 1048576 Byte je Region mit Variablen.
 (`tests/speicherregionen_abschnitt_4021_test.sh`, ld und qemu.)
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den

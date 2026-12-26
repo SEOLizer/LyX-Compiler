@@ -167,6 +167,34 @@ for z in "linux env" "linux-arm64 ${QEMU_ARM64:-qemu-fehlt}" "linux-riscv64 ${QE
     else no "base.aggregat.$1$o" "$(grep -i error "$TMP/cc" | head -2)"; fi
   done
 done
+# Region ohne Variablen: wird trotzdem angelegt (peek/poke ueber die nackte Adresse), `ro`
+# auch dort geschuetzt, und ungenutzt kostet sie keinen Platz im Erzeugnis.
+printf 'region IO size=4096 base=0x20000000\nregion RO size=64 base=0x30000000 ro\nregion GROSS size=536870912 base=0x40000000\n' > "$TMP/e.txt"
+printf 'fn main(): int64 { poke64(0x20000ff8, 41); poke64(0x40000000, 1); return peek64(0x20000ff8) + peek64(0x40000000) + peek64(0x30000000); }\n' > "$TMP/leer.lyx"
+printf 'fn main(): int64 { poke64(0x30000000, 1); return 0; }\n' > "$TMP/leerro.lyx"
+for z in "linux env" "linux-arm64 ${QEMU_ARM64:-qemu-fehlt}" "linux-riscv64 ${QEMU_RISCV64:-qemu-fehlt}"; do
+  set -- $z
+  [ "$2" = qemu-fehlt ] && continue
+  for fall in "leer 42" "leerro 139"; do
+    read -r f soll <<<"$fall"
+    if (ulimit -v 4000000; "$LYXC" --std-path="$ROOT" --speicherprofil="$TMP/e.txt" --target="$1" "$TMP/$f.lyx" -o "$TMP/$f.bin") >"$TMP/cc" 2>&1; then
+      ( "$2" "$TMP/$f.bin" ) >/dev/null 2>&1; rc=$?
+      [ $rc = $soll ] && ok "base.$f.$1" || no "base.$f.$1" "rc=$rc soll $soll"
+      n=$(stat -c %s "$TMP/$f.bin"); [ "$n" -lt 2000000 ] && ok "base.$f.klein.$1" || no "base.$f.klein.$1" "$n Byte"
+    else no "base.$f.$1" "$(grep -i error "$TMP/cc" | head -2)"; fi
+  done
+done
+# Lokale Variable in einer base=-Region, Funktion NACH main: der Block steht erst spaeter fest.
+printf 'fn main(): int64 { return f(); }\nfn f(): int64 { var k: int64 region IO := 7; return peek64(0x20000000) + k; }\n' > "$TMP/sp.lyx"
+if "$LYXC" --std-path="$ROOT" --speicherprofil="$TMP/e.txt" "$TMP/sp.lyx" -o "$TMP/sp.bin" >"$TMP/cc" 2>&1; then
+  "$TMP/sp.bin"; rc=$?; [ $rc = 14 ] && ok base.lokal-nach-main || no base.lokal-nach-main "rc=$rc soll 14"
+else no base.lokal-nach-main "$(grep -i error "$TMP/cc" | head -2)"; fi
+# Mit Variablen gilt die Grenze der IR-Ziele (1 MiB).
+printf 'region GROSS size=2097152\n' > "$TMP/g.txt"
+printf 'var a: int64 region GROSS := 1;\nfn main(): int64 { return a; }\n' > "$TMP/gr.lyx"
+if "$LYXC" --std-path="$ROOT" --speicherprofil="$TMP/g.txt" "$TMP/gr.lyx" -o "$TMP/gr.bin" >"$TMP/cc" 2>&1; then no base.x86-deckel "uebersetzt"
+else grep -q "hoechstens 1048576" "$TMP/cc" && ok base.x86-deckel || no base.x86-deckel "$(grep -i error "$TMP/cc" | head -2)"; fi
+
 # x86-64: dynamisch gebundene Programme und @redundant werden abgewiesen.
 printf '@capabilities([system.unsafe.ffi])\nextern fn abs(x: int64): int64 link "libc.so.6";\nvar k: int64 region IO := 1;\nfn main(): int64 { return abs(k); }\n' > "$TMP/w.lyx"
 weg linux-extern linux "$(cat "$TMP/l.txt")" "statisch gebundenen"
