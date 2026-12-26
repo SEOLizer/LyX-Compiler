@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/num_attribute_3661_test.sh — #3661: @wcet, @stack_limit, @flight_crit,
 # @dal mit num. Je Attribut: zugelassen nur mit wirkender Pruefung
-# (sonst rot), Gegenbeispiel abgewiesen. @energy/@integrity/@redundant bleiben NUM005.
+# (sonst rot), Gegenbeispiel abgewiesen. @energy bleibt NUM005 (#4104: @integrity/@redundant sind zugelassen).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -105,8 +105,7 @@ for q in arg sc; do
 done
 
 # ── bleibt abgewiesen ────────────────────────────────────────────────────
-weist "integrity" "NUM005" "$A $P @integrity(mode: software_lockstep) $F"$'\n'"$M"
-weist "redundant an num-Variable" "NUM005" "$A $P fn d(raw: int8): f64 { @redundant var x: num := raw as num; return x as f64; }"$'\n'"$M"
+weist "redundant(register) an num-Variable" "NUM005" "$A $P fn d(raw: int8): f64 { @redundant(register) var x: num := raw as num; return x as f64; }"$'\n'"$M"
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

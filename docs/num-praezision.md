@@ -91,7 +91,10 @@ Das gilt auch für Units, die eine `num`-Unit importieren.
 | `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit; in importierten Units nicht für adaptive |
 | `@flight_crit` | nur x86-64; zulässig für precision und fixed, nicht für adaptive |
 | `@dal(Stufe)` | zulässig für precision und fixed, nicht für adaptive |
-| `@energy`, `@integrity`, `@redundant`, `@critical` | NUM005 |
+| `@integrity(mode: software_lockstep)` | nur x86-64; der Rumpf rechnet zweimal, Abweichung bricht mit 133 ab |
+| `@integrity(mode: scrubbed)` | nur x86-64; der Sweep prüft auch die Tabellen der adaptiven Stufen |
+| `@redundant var x: num` | jeder Wert der Variablen liegt dreifach, jedes Lesen stimmt ab |
+| `@redundant(register)`, `@energy`, `@critical` | NUM005 |
 
 ## Diagnosen
 

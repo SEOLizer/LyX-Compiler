@@ -2167,6 +2167,7 @@ pub type Codegen = class {
   scrubStride:      int64;   // Abstand der drei Kopien, Vielfaches von 4096
   integrityIntervalMs: int64;
   lockstepActive:   int64;
+  numTmr:           int64;   // #4104: Kopie-Offsets der laufenden num-Funktion
   lockstepSeen:     int64;   // irgendwo im Programm: Abbruchpfad wird gebraucht
   lockstepFailEmitted: int64;
   lockstepName:     pchar;   // Funktionsname fuer die Meldung
@@ -42384,8 +42385,12 @@ pub type Codegen = class {
     }
     self.cg_pushRax();
     self.cg_genExpr(expr);
-    // pop rcx; cmp rax, rcx; je weiter
-    self.cg_e8(0x59);
+    self.cg_e8(0x59);   // pop rcx
+    self.cg_lockstepVergleich();
+  }
+
+  // rcx = erster, rax = zweiter Lauf: bei Abweichung Abbruch. Auch fuer num (#4104).
+  fn cg_lockstepVergleich() {
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);
     self.cg_e8(0x74); self.cg_e8(0x05);
     // call __lyx_lockstep_fail  (kehrt nicht zurueck)
@@ -43242,6 +43247,23 @@ pub type Codegen = class {
     self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC0 + (reg << 3));
   }
 
+  // #4104: Operation i mit @redundant: Kopien B und C (numTmr, je 2 Offsets),
+  // gelesen ueber denselben Voter wie jede @redundant-Variable (cg_emitTmrRead).
+  fn cg_numTmrSchreib(f: int64, i: int64) {   // rax = Wert
+    if (peek8(f + NF_RED + i) == 0) { return; }
+    var e: int64 := self.numTmr + i * 16;
+    if (peek64(e) == 0) { poke64(e, self.cg_addLocal("$numb"c, 5)); poke64(e + 8, self.cg_addLocal("$numc"c, 5)); }
+    self.cg_storeRax(peek64(e));
+    self.cg_storeRax(peek64(e + 8));
+  }
+
+  // Stimmt ab und heilt die Stelle slot; die folgenden Ladebefehle lesen sie.
+  fn cg_numTmrLies(f: int64, slot: int64, i: int64) {
+    if (peek8(f + NF_RED + i) == 0) { return; }
+    var e: int64 := self.numTmr + i * 16;
+    self.cg_emitTmrRead(peek64(slot + i * 8), peek64(e), peek64(e + 8));
+  }
+
   // #3654: rax muss ein int32 sein. Haengt an keinem Schalter.
   fn cg_numInt32() {
     self.cg_e8(0x48); self.cg_e8(0x63); self.cg_e8(0xD0);   // movsxd rdx, eax
@@ -43268,6 +43290,10 @@ pub type Codegen = class {
       var art: int64 := peek64(o + NO_ART);
       var a: int64 := peek64(o + NO_A);
       var b: int64 := peek64(o + NO_B);
+      if (art != NOP_PARAM && art != NOP_KONST) {   // vor dem Laden: der Voter belegt rax/rcx/rdx
+        self.cg_numTmrLies(f, slot, a);
+        if (art != NOP_NEG) { self.cg_numTmrLies(f, slot, b); }
+      }
       if (art == NOP_PARAM) {
         var pn: int64 := peek64(f + NF_PARAMS + a * NP_SZ + NP_NODE);
         self.cg_loadLocalByName(self.cg_nsval(pn), self.cg_nslen(pn));
@@ -43329,16 +43355,17 @@ pub type Codegen = class {
       }
       if (art != NOP_KONST) { self.cg_numInt32(); }
       self.cg_storeRax(peek64(slot + i * 8));
+      self.cg_numTmrSchreib(f, i);
       i := i + 1;
     }
     // k / 2^F: int32 und Zweierpotenz, in binary64 exakt.
+    self.cg_numTmrLies(f, slot, peek64(f + NF_ERGEBNIS));
     self.cg_loadRax(peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
     self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);   // cvtsi2sd xmm0, rax
     self.cg_e8(0x48); self.cg_e8(0xB8); self.cg_e64((1023 + frac) << 52);                       // mov rax, 2^F
     self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x6E); self.cg_e8(0xC8);   // movq xmm1, rax
     self.cg_e8(0xF2); self.cg_e8(0x0F); self.cg_e8(0x5E); self.cg_e8(0xC1);                     // divsd xmm0, xmm1
     self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);   // movq rax, xmm0
-    self.cg_emitEpilogue();
   }
 
   fn cg_numAuf24() {   // xmm0 auf binary32 runden und zurueck
@@ -43375,6 +43402,10 @@ pub type Codegen = class {
       var art: int64 := peek64(o + NO_ART);
       var a: int64 := peek64(o + NO_A);
       var b: int64 := peek64(o + NO_B);
+      if (art != NOP_PARAM && art != NOP_KONST) {
+        self.cg_numTmrLies(f, slot, a);
+        if (art != NOP_NEG) { self.cg_numTmrLies(f, slot, b); }
+      }
       if (art == NOP_PARAM) {
         self.cg_loadRax(peek64(pRoh + a * 8));
         self.cg_e8(0xF2); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x2A); self.cg_e8(0xC0);   // cvtsi2sd xmm0, rax
@@ -43401,19 +43432,31 @@ pub type Codegen = class {
         self.cg_e8(0x66); self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0x7E); self.cg_e8(0xC0);
       }
       self.cg_storeRax(peek64(slot + i * 8));
+      self.cg_numTmrSchreib(f, i);
       i := i + 1;
     }
   }
 
+  // #4104: prueft der Scrub-Sweep den Code, liegt die Tabelle im Code (die Daten
+  // deckt er nicht ab).
   fn cg_numData64(v: int64) {
     var i: int64 := 0;
-    while (i < 8) { self.cg_edata((v >> (i * 8)) & 255); i := i + 1; }
+    while (i < 8) {
+      var b: int64 := (v >> (i * 8)) & 255;
+      if (self.scrubSeen != 0) { self.cg_e8(b); } else { self.cg_edata(b); }
+      i := i + 1;
+    }
   }
 
   // Tabelle fuer __lyx_num_pruef (lyxc.lyx, numLaufzeitQuelle): Kopf n, erg,
   // stufe, rest, abs, rel; je Operation art, a, b, klo, khi.
-  fn cg_numTabelle(f: int64, stufe: int64): int64 {
+  fn cg_numTabelle(f: int64, stufe: int64) {
     var off: int64 := self.dataLen;
+    var sprung: int64 := 0;
+    if (self.scrubSeen != 0) {
+      self.cg_e8(0xE9); sprung := self.codeLen; self.cg_e32(0);             // jmp ueber die Tabelle
+      off := self.codeLen;
+    }
     var n: int64 := peek64(f + NF_NOPS);
     var rest: int64 := 0;
     if (stufe == 1) { rest := peek64(f + NF_REST); }   // b*r ist nur bei 24-Bit-r exakt
@@ -43428,7 +43471,10 @@ pub type Codegen = class {
       self.cg_numData64(peek64(o + NO_KLO)); self.cg_numData64(peek64(o + NO_KHI));
       i := i + 1;
     }
-    return off;
+    if (self.scrubSeen == 0) { self.cg_emitLeaRdiData(off); return; }
+    poke32(self.code + sprung, self.codeLen - sprung - 4);
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x3D);                    // lea rdi, [rip+Tabelle]
+    self.cg_e32(off - (self.codeLen + 4));
   }
 
   // Ruft __lyx_num_pruef(tabelle, parameter, kandidat); Ergebnis in rax.
@@ -43444,7 +43490,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE6);   // mov rsi, rsp
     self.cg_loadRax(ergSlot);
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC2);   // mov rdx, rax
-    self.cg_emitLeaRdiData(self.cg_numTabelle(f, stufe));
+    self.cg_numTabelle(f, stufe);
     self.cg_e8(0xE8);
     var pp: int64 := self.codeLen;
     self.cg_e32(0);
@@ -43463,8 +43509,26 @@ pub type Codegen = class {
     if (paare > 0) { self.cg_e8(0x48); self.cg_e8(0x81); self.cg_e8(0xC4); self.cg_e32(paare * 8); }   // add rsp, ..
   }
 
+  // #4104: software_lockstep rechnet den ganzen num-Rumpf zweimal (eigene
+  // Stellen, dieselben Eingaben) und vergleicht die Ergebnisbits.
   fn cg_numRumpf(f: int64) {
+    self.cg_numEinmal(f);
+    if (self.lockstepActive != 0) {
+      var erst: int64 := self.cg_addLocal("$numls"c, 6);
+      self.cg_storeRax(erst);
+      self.cg_numEinmal(f);
+      self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x8D); self.cg_e32(erst);   // mov rcx, [erst]
+      self.cg_lockstepVergleich();
+    }
+    self.cg_emitEpilogue();
+  }
+
+  // Ergebnisbits in rax.
+  fn cg_numEinmal(f: int64) {
     var prof: int64 := peek64(f + NF_PROF);
+    self.numTmr := alloc(NUM_OPS_MAX * 16);
+    var z: int64 := 0;
+    while (z < NUM_OPS_MAX * 2) { poke64(self.numTmr + z * 8, 0); z := z + 1; }
     if ((prof & 255) == 3) { self.cg_numFest(f); return; }
     var adaptiv: bool := (prof & 255) == 2;
     var n: int64 := peek64(f + NF_NOPS);
@@ -43501,18 +43565,20 @@ pub type Codegen = class {
     } else {
       // #3657: Stufe 1 mit 24 Bit, bei Ablehnung der ganze Ausdruck mit 53 Bit.
       self.cg_numRechne(f, slot, pRoh, 24, 0);
+      self.cg_numTmrLies(f, slot, peek64(f + NF_ERGEBNIS));
       self.cg_numPruefAufruf(f, 1, erg, pRoh);
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax, rax
       self.cg_e8(0x0F); self.cg_e8(0x85);                                    // jnz fertig
       var j1: int64 := self.codeLen; self.cg_e32(0);
       self.cg_numRechne(f, slot, pRoh, 53, 1);
+      self.cg_numTmrLies(f, slot, peek64(f + NF_ERGEBNIS));
       self.cg_numPruefAufruf(f, 2, erg, pRoh);
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);
       self.cg_numPanicWennNicht(0x85, "panic: num: NUM_ACCURACY_UNPROVEN\n"c);
       poke32(self.code + j1, self.codeLen - j1 - 4);
     }
+    self.cg_numTmrLies(f, slot, peek64(f + NF_ERGEBNIS));
     self.cg_loadRax(erg);
-    self.cg_emitEpilogue();
   }
 
   fn cg_genFuncDecl(ni: int64) {

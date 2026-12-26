@@ -504,10 +504,14 @@ MustUseAttr         = "@must_use" ;
    Attribute an num-Funktionen: `@wcet` (statische Profile haben keine Schleife; adaptiv braucht N >=
    2 x (Operationen + 4 x Mul/Div)), `@stack_limit` (nur x86-64, die
    Laufzeithelfer zaehlen mit), `@flight_crit` und `@dal` (nicht mit adaptive,
-   auch nicht als Aufrufziel unter @flight_crit). `@energy`, `@integrity`,
-   `@redundant` und `@critical` bleiben NUM005: hinter `@energy` steht keine
-   Pruefung, die uebrigen ersetzen keinen Genauigkeitsnachweis, und Lockstep bzw.
-   TMR wirken auf den num-Rumpf nicht. Fehlendes Profil ist NUM001. Beide nur an einer freien Funktion der
+   auch nicht als Aufrufziel unter @flight_crit). #4104: `@integrity` (nur
+   x86-64): `software_lockstep` rechnet den ganzen num-Rumpf zweimal (Abbruch
+   133 bei Abweichung; @wcet adaptiv doppelt), `scrubbed` prueft auch die
+   Tabellen der adaptiven Stufen (sie liegen dann im Code). `@redundant var
+   x: num` haelt jeden Wert der Variablen dreifach, jedes Lesen stimmt ab (auch
+   auf den IR-Zielen); `@redundant(register)` ist NUM005. Lockstep und TMR
+   ersetzen keinen Genauigkeitsnachweis, er gilt unveraendert. `@energy` und
+   `@critical` bleiben NUM005: hinter ihnen steht keine Pruefung. Fehlendes Profil ist NUM001. Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
    Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
    (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
