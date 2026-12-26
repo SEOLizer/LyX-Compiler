@@ -71,6 +71,8 @@ lyxc sensor.lyx --numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction
 ```
 
 `--numeric-report` gibt je Funktion den Nachweis aus.
+Weist der Compiler eine Funktion ab, steht am Ende `Ergebnis: abgewiesen NUMxxx`.
+Ein abgewiesener Bericht nennt keine Schranke und keinen Messwert.
 
 ## Mehrere Units
 
