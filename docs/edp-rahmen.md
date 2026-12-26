@@ -122,6 +122,7 @@ Ein gemeinsamer Nummernraum zwänge alle zur Abstimmung.
 | Performance | `LYX-PERF-001` ff. | neu |
 | Numerik | `NUM001` ff. | vorhanden: `NUM001` bis `NUM006` |
 | Entscheidung | `DEC001` ff. | neu |
+| Failure-Driven Compilation | `LYX-FDC-002` ff. | neu |
 | Linter | `W…` | vorhanden |
 
 `src/error_collector.lyx` vergibt Kennungen der Form `LYX-S0001`, `LYX-P0001`, `LYX-W0001`.

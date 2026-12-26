@@ -49,7 +49,7 @@ for s in '"model_version": 3' '"owner": "team-fsw", "source": "REQ-12"' '"path":
          '(Belegt, Start) -> Belegt reject' 'capacity [0..100]'; do
   grep -qF -- "$s" r.json && ok || no "Bericht $s" "fehlt"
 done
-grep -q 'LYX-EVID' log && no "Grundbeschreibung still" "$(grep LYX log)" || ok
+grep -q 'LYX-FDC' log && no "Grundbeschreibung still" "$(grep LYX log)" || ok
 # Erzeugnis mit und ohne Beschreibung bytegleich
 cp c mit; "$LYXC" --std-path="$ROOT" c.lyx -o c > log 2>&1; cmp -s c mit && ok || no "bytegleich" "Beschreibung aendert das Programm"
 
@@ -71,8 +71,8 @@ offen() {
 fehler "unbekannter Name im Ausdruck" 's/required > capacity - used/required > kapazitaet - used/' "unbekannter Name: kapazitaet"
 fehler "unbekannter Parameter" 's/^input used:/input benutzt:/' "unbekannter Name, kein Parameter: benutzt"
 fehler "unbekanntes Symbol" 's/symbol c.fits/symbol c.passt/' "unbekannter Name: c.passt"
-fehler "falsche Zielart" 's/symbol c.fits/symbol c.Kasten/' "LYX-EVID-004: falsche Zielart"
-fehler "doppelte Eingabe" 's/^input used.*/&\n&/' "LYX-EVID-005: doppelte Eingabe: used"
+fehler "falsche Zielart" 's/symbol c.fits/symbol c.Kasten/' "LYX-FDC-004: falsche Zielart"
+fehler "doppelte Eingabe" 's/^input used.*/&\n&/' "LYX-FDC-005: doppelte Eingabe: used"
 fehler "widerspruechliche Reaktionen" 's/^reject Belegt Start/&\nsuccess Belegt Start -> Frei/' "zwei Reaktionen fuer dasselbe Paar"
 fehler "Einheitenfehler" 's/\(input used: .*\) unit bytes/\1 unit words/' "Einheitenfehler"
 fehler "Typ passt nicht" 's/input used: u64/input used: u32/' "Typ passt nicht zur Signatur"

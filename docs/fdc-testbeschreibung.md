@@ -64,15 +64,15 @@ Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 
 | Code | Fall |
 | --- | --- |
-| `LYX-EVID-002` | Kennung schon vergeben |
-| `LYX-EVID-003` | unbekannter Name, unbekannte Anweisung, Syntax |
-| `LYX-EVID-004` | falsche Zielart, `result`/`old` am falschen Ort |
-| `LYX-EVID-005` | doppelte Angabe, zwei Reaktionen für ein Paar |
-| `LYX-EVID-006` | Typ- oder Einheitenfehler |
+| `LYX-FDC-002` | Kennung schon vergeben |
+| `LYX-FDC-003` | unbekannter Name, unbekannte Anweisung, Syntax |
+| `LYX-FDC-004` | falsche Zielart, `result`/`old` am falschen Ort |
+| `LYX-FDC-005` | doppelte Angabe, zwei Reaktionen für ein Paar |
+| `LYX-FDC-006` | Typ- oder Einheitenfehler |
 
 ## Verpflichtungen
 
-`LYX-EVID-007` warnt bei jedem Status ungleich `PASS`. Die Übersetzung läuft weiter.
+`LYX-FDC-007` warnt bei jedem Status ungleich `PASS`. Die Übersetzung läuft weiter.
 
 | Art | `PASS`, wenn |
 | --- | --- |
