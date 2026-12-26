@@ -78,6 +78,7 @@ weist "flight_crit ruft adaptive in importierter Unit" "adaptive num-Funktionen"
 # @energy hat keinen eigenen Code: nachgewiesen ist es durch den Vertragsbeweis.
 weist "energy laesst keine vertragsbrechende Umsetzung zu" "NUM003" "$A @energy(1) @numeric(mode: precision, bits: 24) fn d(raw: int64): f64 { var x: num := 999 as num; var t: num := 10; return (x / t) as f64; }"$'\n''fn main(): int64 { return 0; }'
 cd "$ROOT"
+weist "NUM001 nennt die Funktion" "Funktion: ohneprofil" "$A fn ohneprofil(a: int8): f64 { var x: num := a as num; return x as f64; }"$'\n''fn main(): int64 { return 0; }'
 
 # ── @dal ─────────────────────────────────────────────────────────────────
 N='@dal(B) @accuracy(abs: 0.000001) @numeric(mode: precision, bits: 53)'
