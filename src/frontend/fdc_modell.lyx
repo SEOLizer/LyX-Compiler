@@ -1,0 +1,920 @@
+// #3769 (FDC-03): typisierte Testbeschreibung (`--fdc-model <datei>`).
+// Sprache und Regeln: docs/fdc-testbeschreibung.md. Keine Lyx-Grammatik.
+//
+// Geprueft wird die GUELTIGKEIT des Modells: Bindung an die Signatur, Typen
+// und Einheiten, nichtleere Domaene, erreichbare Ausloeser, vollstaendige
+// Reaktionen. Die Nachbedingungen selbst bleiben UNPROVEN (#3770).
+//
+// Die Ausdruckssprache ist eine Positivliste: was _fdPrimaer nicht kennt, ist
+// ein Fehler. Es laeuft kein Aufruf und keine Allokation des Prueflings.
+
+unit src.frontend.fdc_modell;
+
+import src.std.alloc;
+import src.frontend.pflichten;
+import src.frontend.evidence;
+import src.frontend.vertraege_pruefen;
+
+con FD_MAX_EIN:   int64 := 16;
+con FD_MAX_NAMEN: int64 := 64;          // Zustaende bzw. Ereignisse
+con FD_MAX_AUSDR: int64 := 64;          // assume/trigger/ensures je Art
+con FD_VOLL:      int64 := 4096;        // bis zu dieser Spanne alle Werte
+con FD_BUDGET:    int64 := 2000000;     // Belegungen
+con FD_MIN:       int64 := 0 - 9223372036854775807 - 1;
+con FD_MAX:       int64 := 9223372036854775807;
+
+// Ausdrucksknoten {op, a, b, wert} = 32 B
+con FD_LIT: int64 := 1;   con FD_IN:  int64 := 2;   con FD_RES: int64 := 3;
+con FD_OR:  int64 := 4;   con FD_AND: int64 := 5;   con FD_NOT: int64 := 6;
+con FD_EQ:  int64 := 7;   con FD_NE:  int64 := 8;   con FD_LT:  int64 := 9;
+con FD_LE:  int64 := 10;  con FD_GT:  int64 := 11;  con FD_GE:  int64 := 12;
+con FD_ADD: int64 := 13;  con FD_SUB: int64 := 14;  con FD_MUL: int64 := 15;
+con FD_NEG: int64 := 16;
+
+con FD_T_BOOL: int64 := 1;
+con FD_T_INT:  int64 := 2;
+
+var fdDatei:  pchar := 0 as pchar;
+var fdZeile:  int64 := 0;
+var fdPos:    int64 := 0;       // Lesezeiger in der Zeile (NUL-terminiert)
+var fdFehler: int64 := 0;
+var fdTok:    pchar := 0 as pchar;
+var fdTokArt: int64 := 0;       // 0 Ende, 1 Name, 2 Zahl, 3 Zeichenkette, 4 Zeichen
+
+// Eingaben
+var fdEinName: int64 := 0; var fdEinTyp: int64 := 0; var fdEinEinh: int64 := 0;
+var fdEinLo:   int64 := 0; var fdEinHi:  int64 := 0; var fdEinVoll: int64 := 0;
+var fdEinN:    int64 := 0;
+var fdWert:    int64 := 0;      // aktuelle Belegung
+// Ausdruecke
+var fdAnn:  int64 := 0; var fdAnnN:  int64 := 0;
+var fdTrg:  int64 := 0; var fdTrgN:  int64 := 0; var fdTrgT: int64 := 0;
+var fdEns:  int64 := 0; var fdEnsN:  int64 := 0; var fdEnsT: int64 := 0;
+var fdAnnT: int64 := 0; var fdAnnO:  int64 := 0; var fdAnnQ: int64 := 0;
+var fdKonst: int64 := 0; var fdKonstN: int64 := 0;
+var fdInEnsures: int64 := 0;
+var fdResTyp:    int64 := 0;    // FD_T_*, 0: Funktion ohne pruefbaren Rueckgabetyp
+var fdUeberlauf: int64 := 0;
+// Automat
+var fdSt:  int64 := 0; var fdStN: int64 := 0;
+var fdEv:  int64 := 0; var fdEvN: int64 := 0;
+var fdInit: int64 := 0 - 1;
+var fdTab: int64 := 0;          // [st][ev]: 0 offen, sonst Folgezustand+1
+var fdText: int64 := 0;         // [st][ev]: Beschreibung der Reaktion
+// Kopf
+var fdName:    pchar := 0 as pchar;
+var fdVersion: int64 := 0;
+var fdSymbol:  pchar := 0 as pchar;
+
+fn _fdMeld(art: pchar, code: pchar, text: pchar) {
+  EPrintStr(art); EPrintStr(": "c); EPrintStr(fdDatei);
+  if (fdZeile > 0) { EPrintStr(":"c); EPrintStr(IntToStr(fdZeile)); }
+  EPrintStr(": "c); EPrintStr(code);
+  EPrintStr(": "c); EPrintStrLn(text);
+}
+
+// Nur der erste Fehler je Zeile zaehlt; der Rest waere Folgefehler.
+var fdZeileFehler: int64 := 0;
+fn _fdErr(code: pchar, text: pchar) {
+  if (fdZeileFehler != 0) { return; }
+  fdZeileFehler := 1;
+  _fdMeld("error"c, code, text);
+  fdFehler := fdFehler + 1;
+}
+
+fn _fdCat(a: pchar, b: pchar): pchar { return StrConcat(a, b); }
+
+// ── Lexer ─────────────────────────────────────────────────────────────────
+fn _fdIstName(c: int64): bool {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95 || c == 46 || (c >= 48 && c <= 57);
+}
+
+fn _fdWeiter() {
+  var c: int64 := peek8(fdPos);
+  while (c == 32 || c == 9 || c == 13) { fdPos := fdPos + 1; c := peek8(fdPos); }
+  if (c == 0 || (c == 47 && peek8(fdPos + 1) == 47)) { fdTokArt := 0; fdTok := ""c; return; }
+  var a: int64 := fdPos;
+  if (c == 34) {
+    fdPos := fdPos + 1;
+    while (peek8(fdPos) != 0 && peek8(fdPos) != 34) { fdPos := fdPos + 1; }
+    if (peek8(fdPos) == 0) { _fdErr("LYX-EVID-003"c, "Zeichenkette nicht geschlossen"c); }
+    fdTok := PfStrKopie((a + 1) as pchar, fdPos - a - 1);
+    if (peek8(fdPos) == 34) { fdPos := fdPos + 1; }
+    fdTokArt := 3;
+    return;
+  }
+  if (c >= 48 && c <= 57) {
+    while (_fdIstName(peek8(fdPos)) && peek8(fdPos) != 46) { fdPos := fdPos + 1; }
+    fdTokArt := 2;
+  } else if (_fdIstName(c) && c != 46) {
+    while (_fdIstName(peek8(fdPos))) {
+      if (peek8(fdPos) == 46 && peek8(fdPos + 1) == 46) { break; }
+      fdPos := fdPos + 1;
+    }
+    fdTokArt := 1;
+  } else {
+    var d: int64 := peek8(fdPos + 1);
+    fdPos := fdPos + 1;
+    // == != <= >= && || -> ..
+    if (((c == 61 || c == 33 || c == 60 || c == 62) && d == 61) || (c == 38 && d == 38)
+        || (c == 124 && d == 124) || (c == 45 && d == 62) || (c == 46 && d == 46)) { fdPos := fdPos + 1; }
+    fdTokArt := 4;
+  }
+  fdTok := PfStrKopie(a as pchar, fdPos - a);
+}
+
+fn _fdIst(s: pchar): bool { return fdTokArt != 3 && StrEquals(fdTok, s); }
+
+fn _fdErwarte(s: pchar) {
+  if (!_fdIst(s)) { _fdErr("LYX-EVID-003"c, _fdCat(_fdCat("erwartet '"c, s), _fdCat("', gefunden '"c, _fdCat(fdTok, "'"c)))); return; }
+  _fdWeiter();
+}
+
+fn _fdName(was: pchar): pchar {
+  if (fdTokArt != 1) { _fdErr("LYX-EVID-003"c, _fdCat(was, " erwartet"c)); return ""c; }
+  var r: pchar := fdTok;
+  _fdWeiter();
+  return r;
+}
+
+fn _fdString(was: pchar): pchar {
+  if (fdTokArt != 3 || StrLen(fdTok) == 0) { _fdErr("LYX-EVID-003"c, _fdCat(was, " braucht eine nichtleere Zeichenkette"c)); return ""c; }
+  var r: pchar := fdTok;
+  _fdWeiter();
+  return r;
+}
+
+// Ganzzahl mit optionalem Minus; ueber int64 wird abgewiesen, nie gekappt.
+fn _fdZahl(): int64 {
+  var neg: bool := false;
+  if (_fdIst("-"c)) { neg := true; _fdWeiter(); }
+  if (fdTokArt != 2) { _fdErr("LYX-EVID-003"c, "Zahl erwartet"c); return 0; }
+  var v: int64 := 0;
+  var p: int64 := fdTok as int64;
+  while (peek8(p) != 0) {
+    var z: int64 := peek8(p) - 48;
+    if (z < 0 || z > 9) { _fdErr("LYX-EVID-003"c, _fdCat("keine Dezimalzahl: "c, fdTok)); return 0; }
+    if (v > (FD_MAX - z) / 10) { _fdErr("LYX-EVID-003"c, _fdCat("Zahl ueber int64: "c, fdTok)); return 0; }
+    v := v * 10 + z;
+    p := p + 1;
+  }
+  _fdWeiter();
+  if (neg) { return 0 - v; }
+  return v;
+}
+
+// ── Ausdruecke ────────────────────────────────────────────────────────────
+// fdTypE/fdEinhE/fdKonstE: Typ, Einheit ("" = keine) und "enthaelt keine
+// Variable" des zuletzt gelesenen Ausdrucks.
+var fdTypE:   int64 := 0;
+var fdEinhE:  pchar := 0 as pchar;
+var fdKonstE: int64 := 0;
+
+fn _fdKnoten(op: int64, a: int64, b: int64, w: int64): int64 {
+  var k: int64 := alloc(32);
+  poke64(k, op); poke64(k + 8, a); poke64(k + 16, b); poke64(k + 24, w);
+  return k;
+}
+
+fn _fdBrauch(typ: int64, ist: int64) {
+  if (ist != typ) {
+    if (typ == FD_T_BOOL) { _fdErr("LYX-EVID-006"c, "boolescher Ausdruck erwartet"c); }
+    else { _fdErr("LYX-EVID-006"c, "Ganzzahlausdruck erwartet"c); }
+  }
+}
+
+fn _fdEinheit(a: pchar, b: pchar): pchar {
+  if (StrLen(a) == 0) { return b; }
+  if (StrLen(b) != 0 && !StrEquals(a, b)) {
+    _fdErr("LYX-EVID-006"c, _fdCat(_fdCat("Einheitenfehler: "c, a), _fdCat(" gegen "c, b)));
+  }
+  return a;
+}
+
+fn _fdEingabe(nm: pchar): int64 {
+  var i: int64 := 0;
+  while (i < fdEinN) {
+    if (StrEquals(peek64(fdEinName + i * 8) as pchar, nm)) { return i; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+fn _fdBezug(): int64 {
+  var nm: pchar := fdTok;
+  var i: int64 := _fdEingabe(nm);
+  if (i < 0) { _fdErr("LYX-EVID-003"c, _fdCat("unbekannter Name: "c, nm)); _fdWeiter(); return _fdKnoten(FD_LIT, 0, 0, 0); }
+  _fdWeiter();
+  fdTypE := peek64(fdEinTyp + i * 8);
+  fdEinhE := peek64(fdEinEinh + i * 8) as pchar;
+  fdKonstE := 0;
+  return _fdKnoten(FD_IN, 0, 0, i);
+}
+
+fn _fdPrimaer(): int64 {
+  if (fdTokArt == 2) {
+    var v: int64 := _fdZahl();
+    fdTypE := FD_T_INT; fdEinhE := ""c; fdKonstE := 1;
+    if (fdKonstN < FD_MAX_AUSDR) { poke64(fdKonst + fdKonstN * 8, v); fdKonstN := fdKonstN + 1; }
+    return _fdKnoten(FD_LIT, 0, 0, v);
+  }
+  if (_fdIst("("c)) {
+    _fdWeiter();
+    var e: int64 := _fdOder();
+    _fdErwarte(")"c);
+    return e;
+  }
+  if (_fdIst("true"c) || _fdIst("false"c)) {
+    var w: int64 := 0;
+    if (_fdIst("true"c)) { w := 1; }
+    _fdWeiter();
+    fdTypE := FD_T_BOOL; fdEinhE := ""c; fdKonstE := 1;
+    return _fdKnoten(FD_LIT, 0, 0, w);
+  }
+  if (_fdIst("result"c)) {
+    _fdWeiter();
+    if (fdInEnsures == 0) { _fdErr("LYX-EVID-004"c, "result ist nur in ensures erlaubt"c); }
+    if (fdResTyp == 0) { _fdErr("LYX-EVID-006"c, "die Funktion hat keinen Ganzzahl- oder bool-Rueckgabewert"c); }
+    fdTypE := fdResTyp; fdEinhE := ""c; fdKonstE := 0;
+    return _fdKnoten(FD_RES, 0, 0, 0);
+  }
+  if (_fdIst("math"c) || _fdIst("old"c)) {
+    var alt: bool := _fdIst("old"c);
+    _fdWeiter();
+    if (alt && fdInEnsures == 0) { _fdErr("LYX-EVID-004"c, "old ist nur in ensures erlaubt"c); }
+    _fdErwarte("("c);
+    var m: int64 := 0;
+    if (alt) {
+      m := _fdBezug();
+    } else {
+      m := _fdOder();
+    }
+    _fdErwarte(")"c);
+    return m;
+  }
+  if (fdTokArt == 1) {
+    var b: int64 := _fdBezug();
+    if (_fdIst("("c)) { _fdErr("LYX-EVID-003"c, "Aufrufe sind in Vertraegen nicht erlaubt"c); }
+    return b;
+  }
+  _fdErr("LYX-EVID-003"c, _fdCat(_fdCat("Ausdruck erwartet, gefunden '"c, fdTok), "'"c));
+  _fdWeiter();
+  fdTypE := FD_T_INT; fdEinhE := ""c; fdKonstE := 1;
+  return _fdKnoten(FD_LIT, 0, 0, 0);
+}
+
+fn _fdUnaer(): int64 {
+  if (_fdIst("-"c)) {
+    _fdWeiter();
+    var a: int64 := _fdUnaer();
+    _fdBrauch(FD_T_INT, fdTypE);
+    return _fdKnoten(FD_NEG, a, 0, 0);
+  }
+  if (_fdIst("!"c) || _fdIst("not"c)) {
+    _fdWeiter();
+    var b: int64 := _fdUnaer();
+    _fdBrauch(FD_T_BOOL, fdTypE);
+    return _fdKnoten(FD_NOT, b, 0, 0);
+  }
+  return _fdPrimaer();
+}
+
+fn _fdMal(): int64 {
+  var a: int64 := _fdUnaer();
+  while (_fdIst("*"c)) {
+    _fdWeiter();
+    var ta: int64 := fdTypE; var ea: pchar := fdEinhE; var ka: int64 := fdKonstE;
+    var b: int64 := _fdUnaer();
+    _fdBrauch(FD_T_INT, ta); _fdBrauch(FD_T_INT, fdTypE);
+    if (ka == 0 && fdKonstE == 0) { _fdErr("LYX-EVID-006"c, "Multiplikation nur mit Konstanten"c); }
+    if (StrLen(ea) != 0 && StrLen(fdEinhE) != 0) { _fdErr("LYX-EVID-006"c, "Einheitenfehler: Produkt zweier Groessen mit Einheit"c); }
+    if (StrLen(ea) != 0) { fdEinhE := ea; }
+    if (ka == 0) { fdKonstE := 0; }
+    a := _fdKnoten(FD_MUL, a, b, 0);
+  }
+  return a;
+}
+
+fn _fdSumme(): int64 {
+  var a: int64 := _fdMal();
+  while (_fdIst("+"c) || _fdIst("-"c)) {
+    var op: int64 := FD_ADD;
+    if (_fdIst("-"c)) { op := FD_SUB; }
+    _fdWeiter();
+    var ta: int64 := fdTypE; var ea: pchar := fdEinhE; var ka: int64 := fdKonstE;
+    var b: int64 := _fdMal();
+    _fdBrauch(FD_T_INT, ta); _fdBrauch(FD_T_INT, fdTypE);
+    fdEinhE := _fdEinheit(ea, fdEinhE);
+    if (ka == 0) { fdKonstE := 0; }
+    a := _fdKnoten(op, a, b, 0);
+  }
+  return a;
+}
+
+fn _fdVergleich(): int64 {
+  var a: int64 := _fdSumme();
+  var op: int64 := 0;
+  if (_fdIst("=="c)) { op := FD_EQ; } else if (_fdIst("!="c)) { op := FD_NE; }
+  else if (_fdIst("<"c)) { op := FD_LT; } else if (_fdIst("<="c)) { op := FD_LE; }
+  else if (_fdIst(">"c)) { op := FD_GT; } else if (_fdIst(">="c)) { op := FD_GE; }
+  if (op == 0) { return a; }
+  _fdWeiter();
+  var ta: int64 := fdTypE; var ea: pchar := fdEinhE; var ka: int64 := fdKonstE;
+  var b: int64 := _fdSumme();
+  if (ta != fdTypE) { _fdErr("LYX-EVID-006"c, "Vergleich von bool mit Ganzzahl"c); }
+  if (op != FD_EQ && op != FD_NE) { _fdBrauch(FD_T_INT, ta); }
+  _fdEinheit(ea, fdEinhE);
+  if (ka == 0) { fdKonstE := 0; }
+  fdTypE := FD_T_BOOL; fdEinhE := ""c;
+  return _fdKnoten(op, a, b, 0);
+}
+
+fn _fdUnd(): int64 {
+  var a: int64 := _fdVergleich();
+  while (_fdIst("&&"c) || _fdIst("and"c)) {
+    _fdWeiter();
+    var ta: int64 := fdTypE; var ka: int64 := fdKonstE;
+    var b: int64 := _fdVergleich();
+    _fdBrauch(FD_T_BOOL, ta); _fdBrauch(FD_T_BOOL, fdTypE);
+    if (ka == 0) { fdKonstE := 0; }
+    a := _fdKnoten(FD_AND, a, b, 0);
+  }
+  return a;
+}
+
+fn _fdOder(): int64 {
+  var a: int64 := _fdUnd();
+  while (_fdIst("||"c) || _fdIst("or"c)) {
+    _fdWeiter();
+    var ta: int64 := fdTypE; var ka: int64 := fdKonstE;
+    var b: int64 := _fdUnd();
+    _fdBrauch(FD_T_BOOL, ta); _fdBrauch(FD_T_BOOL, fdTypE);
+    if (ka == 0) { fdKonstE := 0; }
+    a := _fdKnoten(FD_OR, a, b, 0);
+  }
+  return a;
+}
+
+// ── Auswertung ueber den ganzen Zahlen (math) ─────────────────────────────
+// Ein int64-Ueberlauf im Pruefer setzt fdUeberlauf; die Belegung zaehlt nicht.
+fn _fdWertVon(k: int64): int64 {
+  var op: int64 := peek64(k);
+  if (op == FD_LIT) { return peek64(k + 24); }
+  if (op == FD_IN) { return peek64(fdWert + peek64(k + 24) * 8); }
+  var a: int64 := _fdWertVon(peek64(k + 8));
+  if (op == FD_NOT) { if (a == 0) { return 1; } return 0; }
+  if (op == FD_NEG) { if (a == FD_MIN) { fdUeberlauf := 1; } return 0 - a; }
+  if (op == FD_AND) { if (a == 0) { return 0; } return _fdWertVon(peek64(k + 16)); }
+  if (op == FD_OR) { if (a != 0) { return 1; } return _fdWertVon(peek64(k + 16)); }
+  var b: int64 := _fdWertVon(peek64(k + 16));
+  var w: bool := false;
+  if (op == FD_ADD) {
+    var s: int64 := a + b;
+    if ((a < 0) == (b < 0) && (s < 0) != (a < 0)) { fdUeberlauf := 1; }
+    return s;
+  }
+  if (op == FD_SUB) {
+    var d: int64 := a - b;
+    if ((a < 0) != (b < 0) && (d < 0) != (a < 0)) { fdUeberlauf := 1; }
+    return d;
+  }
+  if (op == FD_MUL) {
+    var p: int64 := a * b;
+    if ((a == 0 - 1 && b == FD_MIN) || (b == 0 - 1 && a == FD_MIN)) { fdUeberlauf := 1; }
+    else if (a != 0 && a != 0 - 1 && p / a != b) { fdUeberlauf := 1; }
+    return p;
+  }
+  if (op == FD_EQ) { w := a == b; } else if (op == FD_NE) { w := a != b; }
+  else if (op == FD_LT) { w := a < b; } else if (op == FD_LE) { w := a <= b; }
+  else if (op == FD_GT) { w := a > b; } else { w := a >= b; }
+  if (w) { return 1; }
+  return 0;
+}
+
+fn _fdWahr(k: int64): bool {
+  var vor: int64 := fdUeberlauf;
+  fdUeberlauf := 0;
+  var w: int64 := _fdWertVon(k);
+  var ueber: int64 := fdUeberlauf;
+  fdUeberlauf := vor | ueber;
+  return ueber == 0 && w != 0;
+}
+
+// ── Kopf und Zeilen ───────────────────────────────────────────────────────
+fn _fdTypArt(t: pchar, lo: int64, hi: int64): int64 {
+  var u: pchar := t;
+  var v: int64 := 0; var w: int64 := FD_MAX; var art: int64 := FD_T_INT;
+  if (StrEquals(u, "bool"c)) { art := FD_T_BOOL; w := 1; }
+  else if (StrEquals(u, "u8"c) || StrEquals(u, "uint8"c)) { w := 255; }
+  else if (StrEquals(u, "u16"c) || StrEquals(u, "uint16"c)) { w := 65535; }
+  else if (StrEquals(u, "u32"c) || StrEquals(u, "uint32"c)) { w := 4294967295; }
+  else if (StrEquals(u, "u64"c) || StrEquals(u, "uint64"c)) { w := FD_MAX; }
+  else if (StrEquals(u, "i8"c) || StrEquals(u, "int8"c)) { v := 0 - 128; w := 127; }
+  else if (StrEquals(u, "i16"c) || StrEquals(u, "int16"c)) { v := 0 - 32768; w := 32767; }
+  else if (StrEquals(u, "i32"c) || StrEquals(u, "int32"c)) { v := 0 - 2147483647 - 1; w := 2147483647; }
+  else if (StrEquals(u, "i64"c) || StrEquals(u, "int64"c)) { v := FD_MIN; w := FD_MAX; }
+  else { return 0; }
+  poke64(lo, v); poke64(hi, w);
+  return art;
+}
+
+fn _fdEingabeZeile() {
+  if (fdSymbol == 0 as pchar) { _fdErr("LYX-EVID-003"c, "input vor symbol"c); return; }
+  var nm: pchar := _fdName("Parametername"c);
+  _fdErwarte(":"c);
+  var typ: pchar := _fdName("Typ"c);
+  if (fdZeileFehler != 0) { return; }
+  if (_fdEingabe(nm) >= 0) { _fdErr("LYX-EVID-005"c, _fdCat("doppelte Eingabe: "c, nm)); return; }
+  var p: int64 := 0;
+  while (p < VpParamAnz() && !StrEquals(VpParamName(p), nm)) { p := p + 1; }
+  if (p >= VpParamAnz()) { _fdErr("LYX-EVID-003"c, _fdCat("unbekannter Name, kein Parameter: "c, nm)); return; }
+  if (!StrEquals(VpParamTyp(p), typ)) {
+    _fdErr("LYX-EVID-006"c, _fdCat(_fdCat("Typ passt nicht zur Signatur: "c, nm), _fdCat(" ist "c, VpParamTyp(p))));
+    return;
+  }
+  var lo: int64 := alloc(8); var hi: int64 := alloc(8);
+  var art: int64 := _fdTypArt(typ, lo, hi);
+  if (art == 0) { _fdErr("LYX-EVID-006"c, _fdCat("Typ nicht unterstuetzt: "c, typ)); return; }
+  var a: int64 := peek64(lo); var b: int64 := peek64(hi);
+  // u64 reicht ueber int64 hinaus: nie vollstaendig aufzaehlbar.
+  var abgeschnitten: bool := StrEquals(typ, "u64"c) || StrEquals(typ, "uint64"c);
+  if (_fdIst("["c)) {
+    _fdWeiter();
+    var x: int64 := _fdZahl();
+    _fdErwarte(".."c);
+    var y: int64 := _fdZahl();
+    _fdErwarte("]"c);
+    if (x < a || y > b) { _fdErr("LYX-EVID-006"c, _fdCat("Bereich ausserhalb des Typs: "c, nm)); return; }
+    a := x; b := y;
+    abgeschnitten := false;
+  }
+  var einh: pchar := ""c;
+  if (_fdIst("unit"c)) { _fdWeiter(); einh := _fdName("Einheit"c); }
+  poke64(fdEinName + fdEinN * 8, nm as int64);
+  poke64(fdEinTyp + fdEinN * 8, art);
+  poke64(fdEinEinh + fdEinN * 8, einh as int64);
+  poke64(fdEinLo + fdEinN * 8, a);
+  poke64(fdEinHi + fdEinN * 8, b);
+  var voll: int64 := 0;
+  if (!abgeschnitten && (b < a || (b - a >= 0 && b - a < FD_VOLL))) { voll := 1; }
+  poke64(fdEinVoll + fdEinN * 8, voll);
+  fdEinN := fdEinN + 1;
+}
+
+// Ausdruck als Text (Zeile ab `ab`, ohne Kommentar) fuer den Bericht.
+fn _fdTextAb(ab: int64): pchar {
+  var e: int64 := fdPos - StrLen(fdTok);
+  if (fdTokArt == 3) { e := e - 2; }
+  if (fdTokArt == 0) { e := fdPos; }
+  while (e > ab && (peek8(e - 1) == 32 || peek8(e - 1) == 9)) { e := e - 1; }
+  return PfStrKopie(ab as pchar, e - ab);
+}
+
+fn _fdAusdruckZeile(tab: int64, texte: int64, n: int64, ensures: int64): int64 {
+  if (n >= FD_MAX_AUSDR) { _fdErr("LYX-EVID-003"c, "zu viele Ausdruecke (hoechstens 64 je Art)"c); return n; }
+  var ab: int64 := fdPos - StrLen(fdTok);
+  fdInEnsures := ensures;
+  var e: int64 := _fdOder();
+  fdInEnsures := 0;
+  _fdBrauch(FD_T_BOOL, fdTypE);
+  poke64(tab + n * 8, e);
+  poke64(texte + n * 8, _fdTextAb(ab) as int64);
+  return n + 1;
+}
+
+fn _fdSuche(tab: int64, n: int64, nm: pchar): int64 {
+  var i: int64 := 0;
+  while (i < n) {
+    if (StrEquals(peek64(tab + i * 8) as pchar, nm)) { return i; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+fn _fdNamenListe(tab: int64, n: int64, was: pchar): int64 {
+  while (true) {
+    var nm: pchar := _fdName(was);
+    if (fdZeileFehler != 0) { return n; }
+    if (_fdSuche(tab, n, nm) >= 0) { _fdErr("LYX-EVID-005"c, _fdCat(_fdCat("doppelter "c, was), _fdCat(": "c, nm))); return n; }
+    if (n >= FD_MAX_NAMEN) { _fdErr("LYX-EVID-003"c, "hoechstens 64 Zustaende bzw. Ereignisse"c); return n; }
+    poke64(tab + n * 8, nm as int64);
+    n := n + 1;
+    if (!_fdIst(","c)) { return n; }
+    _fdWeiter();
+  }
+  return n;
+}
+
+fn _fdZustand(): int64 {
+  var nm: pchar := _fdName("Zustand"c);
+  var i: int64 := _fdSuche(fdSt, fdStN, nm);
+  if (i < 0 && fdZeileFehler == 0) { _fdErr("LYX-EVID-003"c, _fdCat("unbekannter Zustand: "c, nm)); }
+  return i;
+}
+
+// success A E -> B | reject A E | ignore A E "warum" |
+// degrade A E -> D outputs ".." deadline N einheit return ".." responsible ".."
+fn _fdReaktion(art: pchar) {
+  var s: int64 := _fdZustand();
+  var en: pchar := _fdName("Ereignis"c);
+  var e: int64 := _fdSuche(fdEv, fdEvN, en);
+  if (e < 0 && fdZeileFehler == 0) { _fdErr("LYX-EVID-003"c, _fdCat("unbekanntes Ereignis: "c, en)); }
+  var z: int64 := s;
+  var text: pchar := art;
+  if (StrEquals(art, "success"c)) {
+    _fdErwarte("->"c);
+    z := _fdZustand();
+  } else if (StrEquals(art, "ignore"c)) {
+    text := _fdCat("ignore: "c, _fdString("ignore (Begruendung)"c));
+  } else if (StrEquals(art, "degrade"c)) {
+    _fdErwarte("->"c);
+    z := _fdZustand();
+    _fdErwarte("outputs"c);
+    var aus: pchar := _fdString("outputs"c);
+    _fdErwarte("deadline"c);
+    var frist: int64 := _fdZahl();
+    var fe: pchar := _fdName("Einheit der Frist"c);
+    _fdErwarte("return"c);
+    var rueck: pchar := _fdString("return (Rueckkehrbedingung)"c);
+    _fdErwarte("responsible"c);
+    var wer: pchar := _fdString("responsible"c);
+    if (frist < 0) { _fdErr("LYX-EVID-006"c, "negative Frist"c); }
+    text := _fdCat(_fdCat("degrade: outputs "c, aus), _fdCat(_fdCat(", deadline "c, IntToStr(frist)), _fdCat(" "c, fe)));
+    text := _fdCat(text, _fdCat(_fdCat(", return "c, rueck), _fdCat(", responsible "c, wer)));
+  }
+  if (fdZeileFehler != 0 || s < 0 || e < 0 || z < 0) { return; }
+  var k: int64 := (s * FD_MAX_NAMEN + e) * 8;
+  if (peek64(fdTab + k) != 0) {
+    _fdErr("LYX-EVID-005"c, _fdCat(_fdCat("zwei Reaktionen fuer dasselbe Paar: "c, peek64(fdSt + s * 8) as pchar), _fdCat(", "c, en)));
+    return;
+  }
+  poke64(fdTab + k, z + 1);
+  poke64(fdText + k, text as int64);
+}
+
+fn _fdZeileLesen() {
+  fdZeileFehler := 0;
+  _fdWeiter();
+  if (fdTokArt == 0) { return; }
+  var w: pchar := _fdName("Anweisung"c);
+  if (fdZeileFehler != 0) { return; }
+  if (StrEquals(w, "model"c)) {
+    if (fdName != 0 as pchar) { _fdErr("LYX-EVID-005"c, "doppeltes model"c); return; }
+    fdName := _fdName("Modellname"c);
+    _fdErwarte("version"c);
+    fdVersion := _fdZahl();
+    if (fdVersion < 1) { _fdErr("LYX-EVID-003"c, "version muss mindestens 1 sein"c); }
+  } else if (StrEquals(w, "symbol"c)) {
+    if (fdSymbol != 0 as pchar) { _fdErr("LYX-EVID-005"c, "doppeltes symbol"c); return; }
+    var sy: pchar := _fdName("Symbol <unit>.<funktion>"c);
+    if (fdZeileFehler != 0) { return; }
+    var r: int64 := VpFunktion(sy);
+    if (r == 0) { _fdErr("LYX-EVID-003"c, _fdCat("unbekannter Name: "c, sy)); return; }
+    if (r == 2) { _fdErr("LYX-EVID-004"c, _fdCat("falsche Zielart, keine freie Funktion: "c, sy)); return; }
+    fdSymbol := sy;
+    var lo: int64 := alloc(8); var hi: int64 := alloc(8);
+    fdResTyp := _fdTypArt(VpRueckTyp(), lo, hi);
+  } else if (StrEquals(w, "input"c)) {
+    _fdEingabeZeile();
+  } else if (StrEquals(w, "assume"c)) {
+    var n: int64 := fdAnnN;
+    fdAnnN := _fdAusdruckZeile(fdAnn, fdAnnT, fdAnnN, 0);
+    _fdErwarte("owner"c);
+    var o: pchar := _fdString("owner"c);
+    _fdErwarte("source"c);
+    var q: pchar := _fdString("source"c);
+    if (fdAnnN > n) { poke64(fdAnnO + n * 8, o as int64); poke64(fdAnnQ + n * 8, q as int64); }
+  } else if (StrEquals(w, "trigger"c)) {
+    fdTrgN := _fdAusdruckZeile(fdTrg, fdTrgT, fdTrgN, 0);
+  } else if (StrEquals(w, "ensures"c)) {
+    fdEnsN := _fdAusdruckZeile(fdEns, fdEnsT, fdEnsN, 1);
+  } else if (StrEquals(w, "state"c)) {
+    fdStN := _fdNamenListe(fdSt, fdStN, "Zustand"c);
+  } else if (StrEquals(w, "event"c)) {
+    fdEvN := _fdNamenListe(fdEv, fdEvN, "Ereignis"c);
+  } else if (StrEquals(w, "initial"c)) {
+    if (fdInit >= 0) { _fdErr("LYX-EVID-005"c, "doppeltes initial"c); return; }
+    fdInit := _fdZustand();
+  } else if (StrEquals(w, "success"c) || StrEquals(w, "reject"c) || StrEquals(w, "ignore"c) || StrEquals(w, "degrade"c)) {
+    _fdReaktion(w);
+  } else {
+    // Ein unbekannter Vertrag darf nicht verschwinden.
+    _fdErr("LYX-EVID-003"c, _fdCat("unbekannte Anweisung: "c, w));
+  }
+  if (fdZeileFehler == 0 && fdTokArt != 0) { _fdErr("LYX-EVID-003"c, _fdCat("ueberzaehlig: "c, fdTok)); }
+}
+
+// ── Zeugensuche ───────────────────────────────────────────────────────────
+fn _fdKand(tab: int64, n: int64, lo: int64, hi: int64, v: int64): int64 {
+  if (v < lo || v > hi) { return n; }
+  var i: int64 := 0;
+  while (i < n) { if (peek64(tab + i * 8) == v) { return n; } i := i + 1; }
+  poke64(tab + n * 8, v);
+  return n + 1;
+}
+
+// Ergebnis: fdDomOk, je Trigger fdTrgOk, fdVollstaendig.
+var fdDomOk: int64 := 0;
+var fdTrgOk: int64 := 0;
+var fdVollst: int64 := 0;
+
+fn _fdSuchen() {
+  var werte: int64 := alloc(FD_MAX_EIN * 8);    // je Eingabe: Zeiger auf Kandidaten
+  var anz:   int64 := alloc(FD_MAX_EIN * 8);
+  var pos:   int64 := alloc(FD_MAX_EIN * 8);
+  fdTrgOk := alloc(FD_MAX_AUSDR * 8);
+  fdDomOk := 0;
+  fdVollst := 1;
+  var i: int64 := 0;
+  while (i < fdEinN) {
+    var lo: int64 := peek64(fdEinLo + i * 8);
+    var hi: int64 := peek64(fdEinHi + i * 8);
+    var t: int64 := 0; var n: int64 := 0;
+    if (peek64(fdEinVoll + i * 8) != 0) {
+      t := alloc(FD_VOLL * 8 + 8);
+      if (hi >= lo) {
+        var v: int64 := lo;
+        while (true) {
+          poke64(t + n * 8, v); n := n + 1;
+          if (v == hi) { break; }
+          v := v + 1;
+        }
+      }
+    } else {
+      fdVollst := 0;
+      t := alloc((8 + FD_MAX_AUSDR * 3) * 8);
+      n := _fdKand(t, n, lo, hi, lo);
+      n := _fdKand(t, n, lo, hi, hi);
+      n := _fdKand(t, n, lo, hi, 0);
+      n := _fdKand(t, n, lo, hi, 1);
+      if (lo < hi) { n := _fdKand(t, n, lo, hi, lo + 1); n := _fdKand(t, n, lo, hi, hi - 1); }
+      var c: int64 := 0;
+      while (c < fdKonstN) {
+        var k: int64 := peek64(fdKonst + c * 8);
+        n := _fdKand(t, n, lo, hi, k);
+        if (k > FD_MIN) { n := _fdKand(t, n, lo, hi, k - 1); }
+        if (k < FD_MAX) { n := _fdKand(t, n, lo, hi, k + 1); }
+        c := c + 1;
+      }
+    }
+    poke64(werte + i * 8, t);
+    poke64(anz + i * 8, n);
+    poke64(pos + i * 8, 0);
+    if (n == 0) { return; }
+    i := i + 1;
+  }
+  var schritt: int64 := 0;
+  var offen: int64 := fdTrgN;
+  while (schritt < FD_BUDGET) {
+    i := 0;
+    while (i < fdEinN) {
+      poke64(fdWert + i * 8, peek64(peek64(werte + i * 8) + peek64(pos + i * 8) * 8));
+      i := i + 1;
+    }
+    var gilt: bool := true;
+    var a: int64 := 0;
+    while (gilt && a < fdAnnN) { gilt := _fdWahr(peek64(fdAnn + a * 8)); a := a + 1; }
+    if (gilt) {
+      fdDomOk := 1;
+      a := 0;
+      while (a < fdTrgN) {
+        if (peek64(fdTrgOk + a * 8) == 0 && _fdWahr(peek64(fdTrg + a * 8))) {
+          poke64(fdTrgOk + a * 8, 1);
+          offen := offen - 1;
+        }
+        a := a + 1;
+      }
+      if (offen == 0) { return; }
+    }
+    // Kilometerzaehler
+    i := 0;
+    while (i < fdEinN) {
+      var p: int64 := peek64(pos + i * 8) + 1;
+      if (p < peek64(anz + i * 8)) { poke64(pos + i * 8, p); break; }
+      poke64(pos + i * 8, 0);
+      i := i + 1;
+    }
+    if (i >= fdEinN) { return; }
+    schritt := schritt + 1;
+  }
+  fdVollst := 0;
+}
+
+// ── Verpflichtungen ───────────────────────────────────────────────────────
+fn _fdPflicht(art: pchar): int64 {
+  var punkt: int64 := StrLen(VpFunktionUnit());
+  var i: int64 := PfNeu(VpFunktionUnit(), StrSub(fdSymbol, punkt + 1, StrLen(fdSymbol) - punkt - 1), art);
+  if (i < 0) {
+    _fdMeld("error"c, "LYX-EVID-002"c, _fdCat("Kennung schon vergeben: "c, _fdCat(fdSymbol, _fdCat("/"c, art))));
+    fdFehler := fdFehler + 1;
+    return 0 - 1;
+  }
+  PfZahl(i, PF_MODELL, fdVersion);
+  PfZahl(i, PF_DURCHSETZUNG, PF_CI_SPERRE);
+  PfText(i, PF_URSPRUNG, _fdCat(_fdCat(fdDatei, ": model "c), fdName));
+  PfText(i, PF_ZIELPROFIL, VpZielProfil());
+  var d: pchar := ""c;
+  var k: int64 := 0;
+  while (k < fdEinN) {
+    if (k > 0) { d := _fdCat(d, "; "c); }
+    d := _fdCat(d, _fdCat(peek64(fdEinName + k * 8) as pchar, _fdCat(" ["c, IntToStr(peek64(fdEinLo + k * 8)))));
+    d := _fdCat(d, _fdCat(".."c, _fdCat(IntToStr(peek64(fdEinHi + k * 8)), "]"c)));
+    k := k + 1;
+  }
+  PfText(i, PF_DOMAENE, d);
+  k := 0;
+  while (k < fdAnnN) {
+    PfAnnahme(i, peek64(fdAnnT + k * 8) as pchar, peek64(fdAnnO + k * 8) as pchar, peek64(fdAnnQ + k * 8) as pchar);
+    k := k + 1;
+  }
+  return i;
+}
+
+fn _fdErgebnis(i: int64, status: int64, art: int64, warum: pchar) {
+  if (i < 0) { return; }
+  PfErgebnis(i, status, art, "src/frontend/fdc_modell.lyx"c);
+  if (status != PF_PASS) {
+    PfText(i, PF_OFFEN, warum);
+    fdZeile := 0;
+    _fdMeld("warnung"c, "LYX-EVID-007"c, _fdCat(PfTextVon(i, PF_ID), _fdCat(": "c, warum)));
+  }
+}
+
+// Alle Verpflichtungen des Modells; ein ungueltiges Modell sperrt PASS fuer
+// jede Verpflichtung dieses Symbols (auch die spaeterer Pakete).
+fn _fdBewerten() {
+  _fdSuchen();
+  var leer: pchar := ""c;
+  var i: int64 := 0;
+  while (i < fdEinN) {
+    if (peek64(fdEinHi + i * 8) < peek64(fdEinLo + i * 8)) {
+      leer := _fdCat("leere Domaene: "c, peek64(fdEinName + i * 8) as pchar);
+    }
+    i := i + 1;
+  }
+  var sperre: pchar := ""c;
+  var budget: pchar := "kein Zeuge im Budget"c;
+  if (fdUeberlauf != 0) { budget := "kein Zeuge im Budget (int64-Ueberlauf im Pruefer)"c; }
+  var p: int64 := _fdPflicht("fdc_domain"c);
+  if (StrLen(leer) > 0) {
+    _fdErgebnis(p, PF_FAIL, PF_EXHAUSTIVE, leer);
+    sperre := leer;
+  } else if (fdDomOk != 0) {
+    _fdErgebnis(p, PF_PASS, PF_STATIC_PROOF, ""c);
+  } else if (fdVollst != 0 && fdUeberlauf == 0) {
+    sperre := "widerspruechliche Annahmen"c;
+    _fdErgebnis(p, PF_FAIL, PF_EXHAUSTIVE, sperre);
+  } else {
+    sperre := _fdCat(budget, ": Annahmen nicht als erfuellbar belegt"c);
+    _fdErgebnis(p, PF_UNPROVEN, PF_KEINE_ART, sperre);
+  }
+  i := 0;
+  while (i < fdTrgN) {
+    var t: int64 := _fdPflicht(_fdCat("fdc_trigger_"c, IntToStr(i + 1)));
+    if (t >= 0) { PfText(t, PF_EREIGNISSE, peek64(fdTrgT + i * 8) as pchar); }
+    if (peek64(fdTrgOk + i * 8) != 0) { _fdErgebnis(t, PF_PASS, PF_STATIC_PROOF, ""c); }
+    else if (fdVollst != 0 && fdUeberlauf == 0) {
+      _fdErgebnis(t, PF_FAIL, PF_EXHAUSTIVE, _fdCat("unerreichbarer Ausloeser: "c, peek64(fdTrgT + i * 8) as pchar));
+      sperre := "unerreichbarer Ausloeser"c;
+    } else {
+      _fdErgebnis(t, PF_UNPROVEN, PF_KEINE_ART, _fdCat(budget, ": Ausloeser nicht als erreichbar belegt"c));
+      sperre := budget;
+    }
+    i := i + 1;
+  }
+  if (fdStN > 0 || fdEvN > 0) {
+    var r: int64 := _fdPflicht("fdc_reactions"c);
+    var luecke: pchar := ""c;
+    var verhalten: pchar := ""c;
+    if (fdInit < 0 || fdEvN == 0) {
+      luecke := "Automat ohne initial oder ohne event"c;
+    } else {
+      var da: int64 := alloc(FD_MAX_NAMEN * 8);
+      memset(da, 0, FD_MAX_NAMEN * 8);
+      poke64(da + fdInit * 8, 1);
+      var neu: bool := true;
+      while (neu) {
+        neu := false;
+        var s: int64 := 0;
+        while (s < fdStN) {
+          var e: int64 := 0;
+          while (e < fdEvN) {
+            var z: int64 := peek64(fdTab + (s * FD_MAX_NAMEN + e) * 8);
+            if (peek64(da + s * 8) != 0 && z != 0 && peek64(da + (z - 1) * 8) == 0) {
+              poke64(da + (z - 1) * 8, 1);
+              neu := true;
+            }
+            e := e + 1;
+          }
+          s := s + 1;
+        }
+      }
+      var st: int64 := 0;
+      while (st < fdStN) {
+        var ev: int64 := 0;
+        while (ev < fdEvN) {
+          var kk: int64 := (st * FD_MAX_NAMEN + ev) * 8;
+          var zz: int64 := peek64(fdTab + kk);
+          var paar: pchar := _fdCat(_fdCat("("c, peek64(fdSt + st * 8) as pchar), _fdCat(", "c, _fdCat(peek64(fdEv + ev * 8) as pchar, ")"c)));
+          if (zz != 0) {
+            verhalten := _fdCat(verhalten, _fdCat(paar, _fdCat(" -> "c, peek64(fdSt + (zz - 1) * 8) as pchar)));
+            verhalten := _fdCat(verhalten, _fdCat(" "c, _fdCat(peek64(fdText + kk) as pchar, "; "c)));
+          } else if (peek64(da + st * 8) != 0) {
+            if (StrLen(luecke) == 0) { luecke := "keine Reaktion fuer"c; }
+            luecke := _fdCat(luecke, _fdCat(" "c, paar));
+          }
+          ev := ev + 1;
+        }
+        st := st + 1;
+      }
+    }
+    if (r >= 0) { PfText(r, PF_VERHALTEN, verhalten); }
+    if (StrLen(luecke) == 0) { _fdErgebnis(r, PF_PASS, PF_EXHAUSTIVE, ""c); }
+    else { _fdErgebnis(r, PF_UNPROVEN, PF_KEINE_ART, luecke); sperre := luecke; }
+  }
+  i := 0;
+  while (i < fdEnsN) {
+    var n: int64 := _fdPflicht(_fdCat("fdc_ensures_"c, IntToStr(i + 1)));
+    if (n >= 0) {
+      PfText(n, PF_VERHALTEN, peek64(fdEnsT + i * 8) as pchar);
+      PfText(n, PF_NACHWEIS_SOLL, "STATIC_PROOF"c);
+      PfText(n, PF_OFFEN, "Nachbedingung wird noch nicht geprueft (#3770)"c);
+    }
+    i := i + 1;
+  }
+  if (StrLen(sperre) > 0) {
+    i := 0;
+    while (i < PfAnz()) {
+      if (StrEquals(_fdCat(PfTextVon(i, PF_UNIT), _fdCat("."c, PfTextVon(i, PF_SYMBOL))), fdSymbol)) {
+        PfSperre(i, sperre);
+      }
+      i := i + 1;
+    }
+  }
+}
+
+// Datei lesen und bewerten. Rueckgabe: Zahl der Fehler (0 = weiter).
+pub fn FdcPruefen(datei: pchar): int64 {
+  fdDatei := datei;
+  fdFehler := 0;
+  fdZeile := 0;
+  var fd: int64 := open(datei, 0, 0);
+  var n: int64 := 0 - 1;
+  if (fd >= 0) { n := lseek(fd, 0, 2); lseek(fd, 0, 0); }
+  if (n < 0 || n > 1048576) {
+    _fdMeld("error"c, "LYX-EVID-003"c, "Testbeschreibung nicht lesbar oder ueber 1 MiB"c);
+    return 1;
+  }
+  var b: int64 := alloc(n + 1);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { break; }
+    da := da + r;
+  }
+  close(fd);
+  poke8(b + da, 0);
+  if (da != n || StrLen(b as pchar) != n) {
+    _fdMeld("error"c, "LYX-EVID-003"c, "Testbeschreibung nicht vollstaendig gelesen oder mit Nullbyte"c);
+    return 1;
+  }
+  EvDep("fdc-model"c, b, n);
+
+  fdEinName := alloc(FD_MAX_EIN * 8); fdEinTyp := alloc(FD_MAX_EIN * 8); fdEinEinh := alloc(FD_MAX_EIN * 8);
+  fdEinLo := alloc(FD_MAX_EIN * 8); fdEinHi := alloc(FD_MAX_EIN * 8); fdEinVoll := alloc(FD_MAX_EIN * 8);
+  fdWert := alloc(FD_MAX_EIN * 8);
+  fdAnn := alloc(FD_MAX_AUSDR * 8); fdAnnT := alloc(FD_MAX_AUSDR * 8);
+  fdAnnO := alloc(FD_MAX_AUSDR * 8); fdAnnQ := alloc(FD_MAX_AUSDR * 8);
+  fdTrg := alloc(FD_MAX_AUSDR * 8); fdTrgT := alloc(FD_MAX_AUSDR * 8);
+  fdEns := alloc(FD_MAX_AUSDR * 8); fdEnsT := alloc(FD_MAX_AUSDR * 8);
+  fdKonst := alloc(FD_MAX_AUSDR * 8);
+  fdSt := alloc(FD_MAX_NAMEN * 8); fdEv := alloc(FD_MAX_NAMEN * 8);
+  fdTab := alloc(FD_MAX_NAMEN * FD_MAX_NAMEN * 8);
+  fdText := alloc(FD_MAX_NAMEN * FD_MAX_NAMEN * 8);
+  memset(fdTab, 0, FD_MAX_NAMEN * FD_MAX_NAMEN * 8);
+  fdEinN := 0; fdAnnN := 0; fdTrgN := 0; fdEnsN := 0; fdKonstN := 0;
+  fdStN := 0; fdEvN := 0; fdInit := 0 - 1;
+  fdName := 0 as pchar; fdSymbol := 0 as pchar; fdVersion := 0;
+
+  var z: int64 := b;
+  while (z < b + n) {
+    var e: int64 := z;
+    while (peek8(e) != 0 && peek8(e) != 10) { e := e + 1; }
+    poke8(e, 0);
+    fdZeile := fdZeile + 1;
+    fdPos := z;
+    _fdZeileLesen();
+    z := e + 1;
+  }
+  fdZeile := 0;
+  fdZeileFehler := 0;
+  if (fdName == 0 as pchar) { _fdErr("LYX-EVID-003"c, "model fehlt"c); }
+  fdZeileFehler := 0;
+  if (fdSymbol == 0 as pchar) { _fdErr("LYX-EVID-003"c, "symbol fehlt"c); }
+  if (fdSymbol != 0 as pchar && fdEinN != VpParamAnz()) {
+    fdZeileFehler := 0;
+    _fdErr("LYX-EVID-003"c, "jeder Parameter braucht genau eine input-Zeile"c);
+  }
+  if (fdFehler == 0) { _fdBewerten(); }
+  return fdFehler;
+}
