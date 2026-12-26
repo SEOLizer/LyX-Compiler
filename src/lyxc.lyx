@@ -18,7 +18,8 @@ import src.parser;
 import src.parse_cache;
 import src.cg_erreichbar;   // #2551
 import src.cg_effekte;      // #3671
-import src.frontend.vertraege_pruefen;   // #3753/#3730
+import src.frontend.vertraege_pruefen;
+import src.frontend.evidence;   // #3754   // #3753/#3730
 import src.frontend.pflichten;           // #3769
 import src.sema;
 import src.num_pruefung;   // #3646
@@ -157,6 +158,7 @@ pub type CLIOptions = struct {
   // Input/Output (using int64 for pointer storage)
   inputFile: int64;
   outputFile: int64;
+  evidenceOut: int64;   // #3754: Ziel des Belegberichts, 0 = keiner
   
   // Target
   target: int64;
@@ -479,6 +481,7 @@ pub type CompilerConfig = class {
   // Individual options (avoiding struct offset issues)
   inputFile: int64;
   outputFile: int64;
+  evidenceOut: int64;   // #3754: Ziel des Belegberichts, 0 = keiner
   target: int64;
   format: int64;
   zielOsGenannt: int64;   // #2948, siehe oben
@@ -848,6 +851,7 @@ pub type CompilerConfig = class {
     self.effektBericht := 0;         // #3671
     self.arch := 0;
     self.cHeaderFile := 0;
+    self.evidenceOut := 0;
     self.profileEnabled := false;
     self.tracePasses    := false;
     self.timeTrace      := 0 as pchar;   // #2174
@@ -1932,6 +1936,8 @@ pub type CompilerConfig = class {
         } else if self.checkBinary == 1 {
           // #3428: Argument following --check-binary (space-separated form)
           self.checkBinary := arg as int64;
+        } else if self.evidenceOut == 1 {
+          self.evidenceOut := arg as int64;   // #3754
         } else if self.cHeaderFile == 1 {
           // Argument following --include is the header path
           self.cHeaderFile := arg as int64;
@@ -3019,6 +3025,16 @@ pub type CompilerConfig = class {
       return;
     }
 
+    // #3754: --evidence-report <datei>
+    if StrCmp(arg, "--evidence-report"c) == 0 {
+      self.evidenceOut := 1;   // naechstes Argument ist der Pfad
+      return;
+    }
+    if StrStartsWith(arg, "--evidence-report="c) {
+      self.evidenceOut := (arg + 18) as int64;
+      return;
+    }
+
     // CLI P3: --map-file
     if StrCmp(arg, "--map-file"c) == 0 {
       self.mapFile := true;      // #1370: umgesetzt
@@ -3773,6 +3789,7 @@ pub type CompilerConfig = class {
     PrintStrLn("  --mcdc-report          MC/DC-Coverage-Bericht nach Kompilierung");
     PrintStrLn("  --static-analysis      Statische Analyse (Data-Flow, Live-Vars, Stack, ...)");
     PrintStrLn("  --call-graph           Statischer Aufrufgraph (WCET, Rekursions-Erkennung)");
+    PrintStrLn("  --evidence-report <f>  Belegbericht lyx.evidence/1.0 zum Erzeugnis (#3754)"c);
     PrintStrLn("  --effects              Effektmenge E mit Aufrufpfaden, PASS/UNPROVEN (nur linux-x86_64, #3671)"c);
     PrintStrLn("  --gc-functions         Unerreichbare Funktionen importierter Units weglassen (#2551)");
     PrintStrLn("  --gc-functions-bericht dasselbe, nennt jede weggelassene Funktion");
@@ -5009,6 +5026,7 @@ pub type CompilerConfig = class {
     var vpZ: int64 := 0;
     if self.target == 0 || self.target == LYX_TC_X86_64 { vpZ := 1; }
     VpZielSetzen(vpZ, vpL);
+    if self.evidenceOut != 0 { self._evEingaben(source); }
     var vpFehl: int64 := VertraegeSammeln(parser, astRoot, self.inputFile as pchar, self._evUnitName(parser, source));
     if VpBrauchtBilanz() {
       // #3731: derselbe Graph wie fuer --effects/--gc-functions, ohne erAktiv.
@@ -10300,6 +10318,21 @@ pub type CompilerConfig = class {
     return j;
   }
 
+  // #3754: was in das Erzeugnis eingeht -- Wurzeldatei und jede geparste Unit
+  // (.lyu meldet sema selbst).
+  fn _evEingaben(source: pchar) {
+    var pfad: pchar := self.inputFile as pchar;
+    var k: int64 := StrLen(pfad);
+    while k > 0 && StrCharAt(pfad, k - 1) != 47 { k -= 1; }
+    EvDep(StrSub(pfad, k, StrLen(pfad) - k), source as int64, StrLen(source));
+    var u: int64 := 0;
+    while u < pcAnz {
+      var qs: pchar := pcSrc(u);
+      EvDep(StrConcat("unit:"c, StrSub(pcName(u) as pchar, 0, pcNameLen(u))), qs as int64, StrLen(qs));
+      u += 1;
+    }
+  }
+
   fn _cpZielName(): pchar {
     if self.target == LYX_TC_X86_64 { return "linux-x86_64"c; }
     if self.target == LYX_TC_ARM64 { return "linux-arm64"c; }
@@ -11525,7 +11558,25 @@ pub fn main(argc: int64, argv: pchar): int64 {
   // #3353: Eine inkrementelle Uebersetzung gibt es nicht -- die Neubau-Abfrage
   // war eine Debug-Attrappe (`return true`) und der Zweig "Skipping ... up to
   // date" tot. Jeder Aufruf uebersetzt.
+  if cfg.evidenceOut == 1 || (cfg.evidenceOut != 0 && cfg.lintOnly) {
+    EPrintStrLn("error: --evidence-report braucht einen Pfad und ein Erzeugnis (nicht mit --lint-only)"c);
+    return 1;
+  }
   cfg.Compile(inputFile, outputFile);
+  if cfg.evidenceOut != 0 && cfg.exitCode == 0 {
+    // Erst jetzt: das Erzeugnis ist fertig geschrieben und wird zurueckgelesen.
+    EvOption(StrConcat("target="c, cfg._cpZielName()));
+    var ai: int64 := 1;
+    while ai < argc {
+      var a: pchar := peek64(argv as int64 + ai * 8) as pchar;
+      // shortcut: Schalter mit Pfad im Wert bleiben weg (Ausgabe soll nicht vom
+      // Verzeichnis abhaengen); aufnehmen, falls ein Pruefer sie braucht.
+      if StrCharAt(a, 0) == 45 && StrFindChar(a, 47, 0) < 0
+         && not StrStartsWith(a, "--evidence-report"c) && StrCmp(a, "-o"c) != 0 { EvOption(a); }
+      ai += 1;
+    }
+    if EvSchreiben(cfg.evidenceOut as pchar, outputFile, cfg.compilerStand(), cfg._cpZielName()) == 0 { cfg.exitCode := 1; }
+  }
   cfg._zlSchreiben();   // #2174
   cfg._cpSchreiben(inputFile, outputFile);   // #2343
 

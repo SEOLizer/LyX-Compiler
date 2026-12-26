@@ -167,6 +167,38 @@ Entscheidung (Entwurf): Es gibt ein Schema, `lyx.evidence/1.0` (#3754).
 IFC ergänzt darin seine Befunde.
 Grund: `docs/edp-bestand.md` zählt vier geplante Berichtsformate.
 
+### Stand der Umsetzung (#3754)
+
+`lyxc ... -o <erzeugnis> --evidence-report <datei>` schreibt den Bericht nach einer
+gelungenen Übersetzung. Mit `--lint-only` weist `lyxc` den Schalter ab.
+`tools/evidence_check.py <datei> <erzeugnis>` prüft Schema und Artefakthash:
+erste Zeile `OK` (rc 0), `STALE` (rc 1) oder `ERROR` (rc 2).
+
+| Kopffeld | Inhalt |
+| --- | --- |
+| `schema` | `lyx.evidence/1.0` |
+| `compiler`, `checker` | Name und Version |
+| `target_profile` | Zielname |
+| `options` | Ziel und die Schalter ohne Pfadanteil |
+| `subject` | Dateiname und SHA-256 des Erzeugnisses |
+| `sources` | SHA-256 je Wurzeldatei (Dateiname), `unit:<name>` (Quelle) und `lyu:<name>` |
+| `obligations` | je Vertrag eine Verpflichtung, siehe unten |
+| `open_obligations` | Kennungen mit Status ungleich `PASS` |
+
+Felder je Verpflichtung: `id`, `kind`, `unit`, `symbol`, `origin`, `model_version`,
+`domain`, `events`, `behaviour`, `deadline`, `required_evidence`, `enforcement`,
+`target_profile`, `limit`, `limit_unit`, `value`, `status`, `evidence_kind`,
+`evidence_ref`, `open`, `call_closure`, `assumptions[{text, owner, source}]`.
+Ein fehlender Wert ist `null`. Der Bericht trägt keine Zeitstempel.
+
+- `call_closure` ist `bekannt` oder die erste offene Aufrufkante (#3731).
+- `@stack_limit` ergibt `kind: stack_limit` mit Status `UNPROVEN`:
+  die Prüfung rechnet eine untere Schranke (#3820), also nie `STATIC_BOUND`.
+- `--numeric-report` (#3652) bleibt ein Textbericht. Im Schema stehen die
+  `accuracy`-Verträge der Wurzeldatei als Verpflichtungen.
+
+Nicht enthalten: Signaturen, Freigabeentscheidung, Werte `value` aus Messungen.
+
 ## 9. Abnahme von #3752
 
 | Abnahmepunkt | Erfüllt durch |
