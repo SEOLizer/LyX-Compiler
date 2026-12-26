@@ -57,6 +57,8 @@ Operatoren: `|| && ! == != < <= > >= + - *`, dazu `or`, `and`, `not`, Klammern.
 `math(x)` steht für die Rechnung über den ganzen Zahlen; so rechnet jeder Ausdruck.
 `result` und `old(<param>)` gibt es nur in `ensures`.
 Multipliziert wird nur mit Konstanten. Aufrufe sind nicht erlaubt.
+Einheiten müssen gleich sein. Frei sind nur Konstanten und `result`.
+Eine Eingabe ohne Einheit passt nicht zu einer mit Einheit.
 
 ## Fehler (die Übersetzung bricht ab)
 
@@ -76,7 +78,7 @@ Multipliziert wird nur mit Konstanten. Aufrufe sind nicht erlaubt.
 | --- | --- |
 | `fdc_domain` | eine Belegung alle Annahmen erfüllt |
 | `fdc_trigger_<n>` | eine zulässige Belegung den Auslöser erfüllt |
-| `fdc_reactions` | jedes erreichbare Paar aus Zustand und Ereignis eine Reaktion hat |
+| `fdc_reactions` | jedes erreichbare Paar aus Zustand und Ereignis eine Reaktion hat; ohne `state`/`event` bleibt sie offen |
 | `fdc_ensures_<n>` | nie (#3770) |
 
 `lyxc` sucht Belegungen an den Grenzen und an den Konstanten ±1.

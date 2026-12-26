@@ -101,6 +101,14 @@ sed 's/^reject Belegt Start/degrade Belegt Start -> Frei outputs "Warnton" deadl
 lauf f.fdc && [ "$(stat_von fdc_reactions)" = PASS ] && grep -q 'degrade: outputs Warnton' r.json && ok || no "degrade" "$(grep -m3 LYX log)"
 # int64-Ueberlauf im Pruefer ist kein PASS
 offen "Ueberlauf im Pruefer" 's/^trigger .*/trigger required + 9223372036854775807 + 9223372036854775807 > used/' fdc_trigger_1 UNPROVEN "Ueberlauf im Pruefer"
+fehler "ohne Einheit gegen Einheit" 's/\(input used: .*\) unit bytes/\1/' "gegen ohne Einheit"
+offen "ohne state und event" '/^state/,$d' fdc_reactions UNPROVEN "weder state noch event"
+[ "$(stat_von fdc_domain)" = PASS ] && ok || no "ohne Automat bleibt die Domaene PASS" "$(stat_von fdc_domain)"
+# 17 Parameter: abgewiesen, nicht ueber die Tabellen geschrieben
+{ printf 'fn viele('; for i in $(seq 1 16); do printf 'p%s: u8, ' $i; done; printf 'p17: u8): bool { return true; }\nfn main(): int64 { return 0; }\n'; } > v.lyx
+{ printf 'model m version 1\nsymbol v.viele\n'; for i in $(seq 1 17); do printf 'input p%s: u8\n' $i; done; } > v.fdc
+( ulimit -v 8000000; "$LYXC" --std-path="$ROOT" v.lyx -o v --fdc-model v.fdc > log 2>&1 ); rc=$?
+[ $rc -eq 1 ] && grep -q "hoechstens 16 Parameter" log && ok || no "17 Parameter" "rc=$rc $(grep -m2 LYX log)"
 # Schalter ohne Pfad / doppelt
 "$LYXC" --std-path="$ROOT" c.lyx -o c --fdc-model > log 2>&1; [ $? -ne 0 ] && grep -q "braucht einen Pfad" log && ok || no "ohne Pfad" "$(tail -2 log)"
 "$LYXC" --std-path="$ROOT" c.lyx -o c --fdc-model gut.fdc --fdc-model gut.fdc > log 2>&1; [ $? -ne 0 ] && grep -q "steht doppelt" log && ok || no "Schalter doppelt" "$(tail -2 log)"
