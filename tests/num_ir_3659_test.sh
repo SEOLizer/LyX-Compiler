@@ -74,6 +74,35 @@ printf '%s\n' '@accuracy(abs: 1.0)' '@numeric(mode: adaptive, bits: 24, max_bits
 bau "$TMP/s.lyx" "$TMP/b" --target=arm64; grep -qF NUM005 "$TMP/log" && ok "sieben Parameter arm64: NUM005" || no "sieben Parameter" "$(fehlt)"
 bau "$TMP/s.lyx" "$TMP/b" && ok "sieben Parameter x86" || no "sieben Parameter x86" "$(fehlt)"
 
+# Bereichstyp-Parameter: der Nachweis gilt nur im Bereich, also Abbruch auch auf
+# dem IR-Weg. Und adaptiv mit Eingabe > 2^24: die erste Stufe rundet sie.
+printf '%s\n' 'type R = int64 range -2..2;' '@accuracy(abs: 1.0)' '@numeric(mode: precision, bits: 53)' \
+  'fn f(a: R): f64 { var x: num := a as num; return x as f64; }' \
+  'fn main(argc: int64, argv: pchar): int64 { var y: f64 := f(argc + 6); return 3; }' > "$TMP/rg.lyx"
+printf '%s\n' 'import std.io;' 'type R = int64 range 16777217..16777217;' '@accuracy(rel: 0.001)' '@numeric(mode: adaptive, bits: 24, max_bits: 53)' \
+  'fn f(a: R): f64 { var x: num := a as num; var e: num := 1; return (x + e) as f64; }' \
+  'fn main(): int64 { PrintInt(f(16777217) as int64); PrintStrLn(""c); return 0; }' > "$TMP/h.lyx"
+printf '%s\n' 'type K = int64 range -9..9;' '@accuracy(rel: 0.000000000001)' '@numeric(mode: adaptive, bits: 24, max_bits: 53)' \
+  'fn f(a: K): f64 { var x: num := a as num; var d: num := 10; return (x / d) as f64; }' \
+  'fn main(): int64 { var i: int64 := 0; var s: f64 := 0.0; while (i < 50000) { s := s + f(1); i := i + 1; } return 0; }' > "$TMP/mem.lyx"
+for z in "linux env" "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+  set -- $z
+  if bau "$TMP/rg.lyx" "$TMP/b" --target=$1; then $2 "$TMP/b" > "$TMP/o" 2>&1; rc=$?
+    [ $rc -ne 3 ] && grep -q Bereichstyp "$TMP/o" && ok "$1 Bereichspruefung" || no "$1 Bereich" "rc=$rc"
+  else no "$1 Bau Bereich" "$(fehlt)"; fi
+  if bau "$TMP/h.lyx" "$TMP/b" --target=$1; then out="$($2 "$TMP/b")"; [ "$out" = 16777216 ] && ok "$1 24-Bit-Eingabe" || no "$1 24-Bit-Eingabe" "$out"
+  else no "$1 Bau h" "$(fehlt)"; fi
+  # Kein Speicherwachstum: 50000 zweite Versuche (leer < 10 MB, mit Leck > 12 MB).
+  if bau "$TMP/mem.lyx" "$TMP/b" --target=$1; then kb=$( { /usr/bin/time -f %M $2 "$TMP/b" >/dev/null; } 2>&1 | tail -1)
+    [ "$kb" -lt 12000 ] && ok "$1 kein Leck" || no "$1 Leck" "${kb} kB"
+  else no "$1 Bau mem" "$(fehlt)"; fi
+done
+
+# Die Laufzeit wird auch mit Leerraum und Kommentaren erkannt.
+printf '%s\n' '@accuracy (abs: 1.0)' '@numeric' '/* x) */ // y)' ' (mode: adaptive, bits: 24, max_bits: 53)' \
+  'fn f(a: int8): f64 { var x: num := a as num; return x as f64; }' 'fn main(): int64 { if (f(3) == 3.0) { return 42; } return 1; }' > "$TMP/v.lyx"
+if bau "$TMP/v.lyx" "$TMP/v"; then "$TMP/v"; [ $? -eq 42 ] && ok "Schreibweise mit Kommentaren" || no "Schreibweise" rc; else no "Schreibweise" "$(fehlt)"; fi
+
 # Andere Ziele lehnen weiter ab.
 bau "$TMP/p53.lyx" "$TMP/b" --target=wasm32; grep -qF NUM005 "$TMP/log" && ok "wasm32 NUM005" || no "wasm32" "$(fehlt)"
 
