@@ -26,7 +26,9 @@ done < "$TMP/liste"
 # Kommandozeilenbeispiele: alle drei Profile werden angenommen.
 sed '/^@numeric/d' "$TMP/sensor.lyx" > "$TMP/cli.lyx"
 while read -r zeile; do
-  "$LYXC" "$TMP/cli.lyx" --std-path="$ROOT" -o "$TMP/c" ${zeile#lyxc sensor.lyx } > "$TMP/log" 2>&1 && "$TMP/c" >/dev/null && ok "$zeile" || no "$zeile" "$(grep -i error "$TMP/log")"
+  zeile="${zeile% --std-path=*}"
+  "$LYXC" "$TMP/cli.lyx" --std-path="$ROOT" -o "$TMP/c" ${zeile#lyxc sensor.lyx } > "$TMP/log" 2>&1 && out=$("$TMP/c") && soll=99.900000 || { no "$zeile" "$(grep -i error "$TMP/log")"; continue; }
+  [ "$out" = "$soll" ] && ok "$zeile: $out" || no "$zeile" "'$out' statt '$soll'"
 done < <(grep '^lyxc sensor.lyx --numeric' "$DOC")
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

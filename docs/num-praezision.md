@@ -61,10 +61,13 @@ Kann die Laufzeit es nicht nachweisen, endet das Programm mit `panic`.
 Ein Profil gilt für eine Funktion oder, mit Semikolon am Dateikopf, für die Unit.
 Die Rangfolge ist: Funktion vor Unit vor Kommandozeile.
 
+Für die Kommandozeile entfernen Sie zuerst die Zeile `@numeric` an der Funktion.
+Sonst gilt das Profil der Funktion.
+
 ```
-lyxc sensor.lyx --numeric-mode=precision --numeric-precision=53
-lyxc sensor.lyx --numeric-mode=adaptive --numeric-precision=24 --numeric-max-precision=53
-lyxc sensor.lyx --numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction-bits=19
+lyxc sensor.lyx --numeric-mode=precision --numeric-precision=53 --std-path=<Pfad zum Repository>
+lyxc sensor.lyx --numeric-mode=adaptive --numeric-precision=24 --numeric-max-precision=53 --std-path=<Pfad zum Repository>
+lyxc sensor.lyx --numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction-bits=19 --std-path=<Pfad zum Repository>
 ```
 
 `--numeric-report` gibt je Funktion den Nachweis aus.
@@ -84,8 +87,8 @@ Das gilt auch für Units, die eine `num`-Unit importieren.
 | --- | --- |
 | `@energy(N)` | zulässig; jede Stufe rechnet bitgleich |
 | `@wcet(N)` | zulässig; adaptive braucht `N >= 2 * (Operationen + 4 * Mul/Div)` |
-| `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit |
-| `@flight_crit` | zulässig für precision und fixed, nicht für adaptive |
+| `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit; in importierten Units nicht für adaptive |
+| `@flight_crit` | nur x86-64; zulässig für precision und fixed, nicht für adaptive |
 | `@dal(Stufe)` | zulässig für precision und fixed, nicht für adaptive |
 | `@integrity`, `@redundant`, `@critical` | NUM005 |
 
@@ -137,7 +140,7 @@ Die Läufe wechseln zwischen den Profilen ab und laufen mit `taskset` auf CPU 3.
 | Laufzeit je Aufruf, Median (ns) | 68 | 118 | 116 | 4724 |
 | Quartile (ns) | 51 bis 93 | 74 bis 269 | 98 bis 155 | 3760 bis 6647 |
 | Kleinster und größter Lauf (ns) | 29 bis 300 | 43 bis 593 | 70 bis 434 | 2641 bis 8682 |
-| Ungünstigste Eingabe (ns, Median aus 3) | 24 | 55 | 48 | 11707 |
+| Langsamste Eingabe, Bestzeit (ns, Median aus 3) | 24 | 55 | 48 | 11707 |
 | Befehle je Aufruf | 62 | 77 | 77 | 4622 |
 | Programmgröße (Byte) | 126488 | 126520 | 126520 | 155568 |
 | Stack der Aufrufkette (Byte) | 88 | 72 | 72 | 5848 |
@@ -145,5 +148,7 @@ Die Läufe wechseln zwischen den Profilen ab und laufen mit `taskset` auf CPU 3.
 | Wiederholungen (2. Stufe) | entfällt | entfällt | entfällt | 832 von 2001 (41,6 %) |
 
 Die Befehlszahl hängt nicht von der Last ab. Sie enthält die Messschleife.
-Die ungünstigste Eingabe ist je Eingabe die kleinste Zeit aus 5 Paketen.
-Unter Last wechselt die ungünstigste Eingabe von Lauf zu Lauf.
+Langsamste Eingabe: je Eingabe zählt die kleinste Zeit aus 5 Paketen.
+Die Zeile zeigt davon den größten Wert.
+Bestzeiten liegen unter dem Median der Laufzeit. Vergleichen Sie beide Zeilen nicht.
+Unter Last wechselt die langsamste Eingabe von Lauf zu Lauf.
