@@ -34,6 +34,25 @@ pub con NK_IF:        int64 := 21;
 // (ir_mcdc, cg_genIf, ir_lower._mcIf) zaehlt sie nicht. Der Wert steht dort
 // ebenfalls als Literal -- die drei Stellen muessen uebereinstimmen.
 pub con IF_SYNTH:     int64 := 3842;
+// #3690: `@decision(exact) if`. Die Bedingung des NK_IF ist ein NK_DECISION
+// (c0 = der Vergleich, iVal = Stellennummer in decTab). src/dec_pruefung ersetzt
+// ihn vor der Codeerzeugung durch den geprueften Ganzzahlvergleich; bleibt er
+// stehen, brechen cg_genExpr und ir_lower mit DEC007 ab.
+pub con NK_DECISION:  int64 := 200;
+// Stellensatz (Byte-Offsets)
+pub con DS_IF:        int64 := 0;    // NK_IF
+pub con DS_NODE:      int64 := 8;    // NK_DECISION
+pub con DS_LIT:       int64 := 16;   // Token des Schwellenliterals (Originalziffern)
+pub con DS_NEG:       int64 := 24;
+pub con DS_OP:        int64 := 32;   // TK_GE, TK_GT, TK_LE, TK_LT, TK_EQ2, TK_NEQ
+pub con DS_ARG:       int64 := 40;   // Token des Arguments
+pub con DS_RUF:       int64 := 48;   // Token des Funktionsnamens
+pub con DS_GESEHEN:   int64 := 56;   // ab hier von sema gesetzt
+pub con DS_FNDECL:    int64 := 64;   // aufgeloeste Funktion (-1 = keine)
+pub con DS_ARGDECL:   int64 := 72;   // Deklaration des Arguments (-1 = keine)
+pub con DS_ARGART:    int64 := 80;   // 1 = lokale Variable oder Parameter
+pub con DS_UMGEBUNG:  int64 := 88;   // umgebende Funktion (-1 = keine)
+pub con DS_SZ:        int64 := 96;
 pub con NK_WHILE:     int64 := 22;
 pub con NK_RETURN:    int64 := 23;
 pub con NK_EXPR_STMT: int64 := 24;
@@ -894,6 +913,10 @@ pub type Parser = class {
   // eingebetteten Zielen nichts tut, und niemand erfuhr es. Fuer @integrity ist
   // genau das mit #1917 behoben worden; die Aufzaehlung wurde nicht nachgezogen.
   redundantSeen:  int64;
+  pub decFreigabe: int64;   // #3690: nur lyxc setzt 1, und nur fuer den freigegebenen Zielpfad
+  pub decTab:   int64;      // #3690: DS_SZ je Stelle
+  pub decAnzahl: int64;
+  decCap:       int64;
   fpVorgemerkt:   int64;   // #2894: Bits aus _merkeFp fuer die naechste ParseFuncDecl
   redRegSeen:     int64;   // #2924: @redundant(register) gesehen
   regionSeen:     int64;   // #2908: `region NAME` an einer Variablen oder `move x to g;` gesehen
@@ -2380,6 +2403,10 @@ pub type Parser = class {
   fn _checkAnno(tokIdx: int64) {
     if (self.TokKind(tokIdx) != TK_IDENT) { return; }
     var form: int64 := self._annoArgForm(tokIdx);
+    if (form == 0 && self._tokTextEq(tokIdx, "decision"c) != 0 && self._tokLen(tokIdx) == 8) {   // #3690
+      self._decMeld(self.TokLine(tokIdx), "DEC001"c, "nur unmittelbar vor einem `if` in einem Anweisungsblock"c);
+      return;
+    }
     if (form == 0 && self._istNumAttr(tokIdx) != 0) {   // #3648
       self._err("@accuracy/@numeric: nur an einer freien Funktion der obersten Ebene zulaessig"c);
       return;
@@ -2805,6 +2832,7 @@ pub type Parser = class {
     self.muTab   := alloc(self.muCap * 8);
     self.muCount := 0;
     self.numTab := 0; self.numCount := 0; self.numCap := 0;   // #3648
+    self.decTab := 0; self.decAnzahl := 0; self.decCap := 0; self.decFreigabe := 0;   // #3690
     self.numIfTiefe := 0;
     self.numProf := 0; self.numProfLine := 0; self.numAccLine := 0;
     self.numUnitProf := 0; self.numUnitLine := 0; self.numFnCount := 0;
@@ -5473,6 +5501,8 @@ pub type Parser = class {
       self.Match(TK_SEMI);
       return n;
     }
+    // #3690: `@decision(exact) if`, vor den uebrigen @-Formen
+    if (k == TK_AT && self._istDecision() != 0) { return self._parseDecision(); }
     // WP-CS-03: @if at statement level
     if (k == TK_AT && self.Peek2() == TK_IF) {
       self.Advance();  // consume @
@@ -5881,6 +5911,10 @@ pub type Parser = class {
         self._skipIfKette();
         return n;
       }
+      if (self.Check(TK_AT) != 0 && self._istDecision() != 0) {
+        self._decMeld(self.TokLine(self.cur), "DEC001"c, "Markierung nach `else` nicht zulaessig"c);
+        return n;
+      }
       if (self.Check(TK_IF) != 0) {
         self.elseIfDepth += 1;
         self._sc2(n, self._parseIf());
@@ -5895,6 +5929,118 @@ pub type Parser = class {
         self._sc2(n, self.ParseBlock());
       }
     }
+    return n;
+  }
+
+  // #3690: `@decision` am Anweisungsanfang. Ein alter Adressausdruck
+  // `@decision(x);` bleibt: beansprucht wird nur die Form vor einem `if` oder
+  // `@decision(exact)` ohne Ende der Anweisung dahinter.
+  fn _istDecision(): int64 {
+    if (self.TokKind(self.cur + 1) != TK_IDENT || self._tokTextEq(self.cur + 1, "decision"c) == 0) { return 0; }
+    var n: int64 := self.TokKind(self.cur + 2);
+    if (n == TK_IF) { return 1; }
+    if (n != TK_LPAREN) { return 0; }
+    if (self.TokKind(self.cur + 3) == TK_RPAREN) { return 1; }
+    if (self.TokKind(self.cur + 4) != TK_RPAREN) { return 0; }
+    var d: int64 := self.TokKind(self.cur + 5);
+    if (d == TK_IF) { return 1; }
+    if (self._tokTextEq(self.cur + 3, "exact"c) == 0 || self._tokLen(self.cur + 3) != 5) { return 0; }
+    if (d == TK_SEMI || d == TK_RBRACE) { return 0; }
+    return 1;
+  }
+
+  fn _decMeld(zeile: int64, code: pchar, msg: pchar) {
+    if (self.hadError != 0) { return; }
+    self.hadError := 1;
+    EPrintStr("error(line "c); EPrintInt(zeile); EPrintStr("): "c);
+    EPrintStr(code); EPrintStr(": @decision: "c); EPrintStr(msg); EPrintStr("\n"c);
+  }
+
+  fn _istRelop(k: int64): int64 {
+    if (k == TK_GE || k == TK_GT || k == TK_LE || k == TK_LT || k == TK_EQ2 || k == TK_NEQ) { return 1; }
+    return 0;
+  }
+
+  // Dezimalliteral ohne Exponent, Suffix, Basis und Trennzeichen.
+  fn _decLiteral(t: int64): int64 {
+    if (self.TokKind(t) != TK_INT && self.TokKind(t) != TK_FLOAT) { return 0; }
+    var off: int64 := self._tokOff(t);
+    var i: int64 := 0;
+    var punkte: int64 := 0;
+    while (i < self._tokLen(t)) {
+      var c: int64 := peek8(self.src + off + i);
+      if (c == 46) { punkte := punkte + 1; }
+      else if (c < 48 || c > 57) { return 0; }
+      i := i + 1;
+    }
+    if (punkte > 1) { return 0; }
+    return 1;
+  }
+
+  // decision_if = "@decision" "(" "exact" ")" "if" "(" ident "(" ident ")" relop
+  //               [ "-" ] zahl ")" block [ "else" block ]   -- tokenweise geprueft.
+  fn _parseDecision(): int64 {
+    var zeile: int64 := self.TokLine(self.cur);
+    if (self.TokKind(self.cur + 2) != TK_LPAREN || self.TokKind(self.cur + 4) != TK_RPAREN
+        || self._tokTextEq(self.cur + 3, "exact"c) == 0 || self._tokLen(self.cur + 3) != 5) {
+      self._decMeld(zeile, "DEC001"c, "unzulaessiger Modus; es gibt nur @decision(exact)"c);
+      return -1;
+    }
+    var i: int64 := self.cur + 5;
+    if (self.TokKind(i) != TK_IF) {
+      self._decMeld(zeile, "DEC001"c, "nur unmittelbar vor genau einem `if` (keine doppelte Markierung, keine andere Anweisung)"c);
+      return -1;
+    }
+    var wo: int64 := i + 1;
+    if (self.TokKind(wo) != TK_LPAREN) { self._decMeld(zeile, "DEC003"c, "Form `if (f(x) OP zahl)` erwartet"c); return -1; }
+    var ruf: int64 := i + 2;
+    if (self.TokKind(ruf) == TK_IDENT && self._istRelop(self.TokKind(ruf + 1)) != 0) {
+      self._decMeld(zeile, "DEC002"c, "links steht ein gespeicherter Wert; die mathematische Herkunft fehlt -- die num-Funktion direkt aufrufen"c);
+      return -1;
+    }
+    var j: int64 := ruf + 4;   // relop
+    if (self.TokKind(ruf) != TK_IDENT || self.TokKind(ruf + 1) != TK_LPAREN || self.TokKind(ruf + 2) != TK_IDENT
+        || self.TokKind(ruf + 3) != TK_RPAREN || self._istRelop(self.TokKind(j)) == 0) {
+      self._decMeld(zeile, "DEC003"c, "links ist nur der Aufruf `f(x)` mit einem lokalen Wert oder Parameter, dann ein Vergleich, erlaubt"c);
+      return -1;
+    }
+    var lit: int64 := j + 1;
+    var neg: int64 := 0;
+    if (self.TokKind(lit) == TK_MINUS) { neg := 1; lit := lit + 1; }
+    if (self._decLiteral(lit) == 0 || self.TokKind(lit + 1) != TK_RPAREN || self.TokKind(lit + 2) != TK_LBRACE) {
+      self._decMeld(zeile, "DEC003"c, "rechts steht nur ein Dezimalliteral ohne Exponent, Suffix, Basis oder `_`; keine Verknuepfungen"c);
+      return -1;
+    }
+    self.cur := i;   // `@decision(exact)` verbraucht
+    var op: int64 := self.TokKind(j);
+    var n: int64 := self._parseIf();
+    if (self.hadError != 0) { return n; }
+    if (self.NChild2(n) >= 0 && self.NKind(self.NChild2(n)) == NK_IF) {
+      self._decMeld(zeile, "DEC003"c, "nach der markierten Bedingung ist nur `else { ... }` erlaubt, kein `else if`"c);
+      return n;
+    }
+    // Erst die Form, dann das Ziel: Syntaxfehler sehen auf jedem Ziel gleich aus.
+    if (self.decFreigabe == 0) {
+      self._decMeld(zeile, "DEC007"c, "dieser Zielpfad ist nicht freigegeben (nur ein ausfuehrbares Programm fuer linux-x86_64, nicht in importierten Units)"c);
+      return n;
+    }
+    var w: int64 := self._alloc(NK_DECISION, ruf);
+    self._sc0(w, self.NChild0(n));
+    self._sc0(n, w);
+    if (self.decAnzahl >= self.decCap) {
+      var nc: int64 := self.decCap * 2 + 8;
+      var nb: int64 := alloc(nc * DS_SZ);
+      if (self.decAnzahl > 0) { memcpy(nb, self.decTab, self.decAnzahl * DS_SZ); }
+      self.decTab := nb;
+      self.decCap := nc;
+    }
+    var s: int64 := self.decTab + self.decAnzahl * DS_SZ;
+    poke64(s + DS_IF, n); poke64(s + DS_NODE, w); poke64(s + DS_LIT, lit); poke64(s + DS_NEG, neg);
+    poke64(s + DS_OP, op); poke64(s + DS_ARG, ruf + 2); poke64(s + DS_RUF, ruf);
+    poke64(s + DS_GESEHEN, 0); poke64(s + DS_FNDECL, -1); poke64(s + DS_ARGDECL, -1);
+    poke64(s + DS_ARGART, 0); poke64(s + DS_UMGEBUNG, -1);
+    self._siv(w, self.decAnzahl);
+    self.decAnzahl := self.decAnzahl + 1;
     return n;
   }
 
@@ -13095,6 +13241,7 @@ pub type Parser = class {
     if (k == NK_TYPE_DECL)   { return "TYPE_DECL"; }
     if (k == NK_BLOCK)       { return "BLOCK"; }
     if (k == NK_IF)          { return "IF"; }
+    if (k == NK_DECISION)    { return "DECISION"; }
     if (k == NK_WHILE)        { return "WHILE"; }
     if (k == NK_REPEAT_UNTIL)   { return "REPEAT_UNTIL"; }
     if (k == NK_TUPLE_VAR_DECL) { return "TUPLE_VAR_DECL"; }

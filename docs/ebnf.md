@@ -1513,6 +1513,7 @@ Statement           = Block
                     | IncDecStmt
                     | CompoundAssignStmt
                     | IfStmt
+                    | DecisionIfStmt
                     | WhileStmt
                     | ForStmt
                     | ParallelForStmt
@@ -1606,6 +1607,28 @@ IfStmt              = "if"
                       [ "else" ElseBranch ] ;
 
 ElseBranch          = IfStmt | Block ;
+
+(* #3690, Epic #3688: exakte Entscheidung an einer numerischen Schwelle.
+   Die Markierung ist KEIN Attribut im Sinn von "aendert nie die Semantik":
+   sie waehlt, WAS verglichen wird (die mathematische Referenz der
+   num-Funktion statt ihres gerundeten f64-Ergebnisses). Wer sie entfernt,
+   aendert das Verhalten. *)
+DecisionIfStmt      = "@decision" "(" "exact" ")" "if"
+                      "(" Ident "(" Ident ")" DecisionRelop [ "-" ] DecisionNumber ")"
+                      Block [ "else" Block ] ;
+DecisionRelop       = ">=" | ">" | "<=" | "<" | "==" | "!=" ;
+(* Dezimalziffern mit hoechstens einem Punkt: kein Exponent, kein Suffix,
+   keine Basis (0x/0b), kein Trennzeichen "_". *)
+DecisionNumber      = Digit { Digit } [ "." Digit { Digit } ] ;
+
+(* Diagnosen: DEC001 Modus, Position, doppelte Markierung. DEC002 die
+   mathematische Herkunft fehlt (gespeicherter Wert, fremde Funktion).
+   DEC003 Form oder Ausdruck ausserhalb des Umfangs. DEC004 Seiteneffekt,
+   moeglicher Abbruch oder Bereich nicht an der Stelle bewiesen. DEC005
+   Referenz undefiniert. DEC006 Nachweis oder Ressourcen reichen nicht.
+   DEC007 Ziel, Attributkombination oder Profil nicht freigegeben. DEC008
+   die Gegenpruefung widerspricht dem Plan (Compilerfehler).
+   Jeder nicht freigegebene Ausgabepfad meldet DEC007 und erzeugt nichts. *)
 
 WhileStmt           = "while"
                       "(" Expr ")"
