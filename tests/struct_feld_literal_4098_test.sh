@@ -51,4 +51,30 @@ for z in x86 arm64 riscv64; do
   eval "o=\$OUT_$z; rc=\$RC_$z"; o="$(echo $o)"
   [ "$o" = "$W" ] && [ "$rc" = 0 ] && pass "$z: Literale an [N]S" || fail "$z: rc=$rc [$o] $(grep -i error "$TMP/log_$z" | head -2)"
 done
+# Generische Funktion (alle Ziele); Lambda und fn-Wert (IR -- x86 indiziert einen [N]-Lambdaparameter nicht).
+cat > "$TMP/g.lyx" <<'EOF2'
+type S = struct { a: int64; b: int64; };
+fn gg<T>(t: T, x: [2]S): int64 { return x[1].b; }
+fn main(): int64 { var p: S; var q: S; p.b := 2; q.b := 4; PrintLn(gg<int64>(1, [p, q])); return 0; }
+EOF2
+cat > "$TMP/l.lyx" <<'EOF2'
+type S = struct { a: int64; b: int64; };
+fn main(): int64 {
+  var p: S; var q: S; p.b := 2; q.b := 4;
+  var l := fn(x: [2]S): int64 { return x[1].b; }; PrintLn(l([p, q]));
+  var m: fn([2]S): int64 := l; PrintLn(m([q, p]));
+  var c: closure([2]S): int64 := fn(x: [2]S): int64 { return x[0].b; }; PrintLn(c([p, q]));
+  return 0;
+}
+EOF2
+ziele_lauf "$TMP/g.lyx" --std-path="$ROOT"
+for z in x86 arm64 riscv64; do
+  eval "o=\$OUT_$z; rc=\$RC_$z"
+  [ "$o" = 4 ] && [ "$rc" = 0 ] && pass "$z: generisch" || fail "$z: generisch rc=$rc [$o]"
+done
+ziele_lauf "$TMP/l.lyx" --std-path="$ROOT"
+for z in arm64 riscv64; do
+  eval "o=\$OUT_$z; rc=\$RC_$z"; o="$(echo $o)"
+  [ "$o" = "4 2 2" ] && [ "$rc" = 0 ] && pass "$z: Lambda" || fail "$z: Lambda rc=$rc [$o]"
+done
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAIL"; exit 1; fi
