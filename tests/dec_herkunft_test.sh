@@ -81,6 +81,8 @@ abgewiesen "int8 gegen engeren Parameter" DEC004 "$P53" "$ZEHNTEL" \
 @numeric(mode: precision, bits: 53)
 fn k(x: Klein): f64 { return (x as num) as f64; }
 fn main(): int64 { var raw: int8 := 3; @decision(exact) if (k(raw) >= 1) { } return 0; }"
+abgewiesen "Schwelle mit 401 Ziffern" DEC006 "$P53" "$ZEHNTEL" \
+  "fn main(): int64 { var raw: Raw := 203; @decision(exact) if (degrees(raw) >= 1.$(printf '0%.0s' $(seq 400))) { } return 0; }"
 
 # Positivfaelle: alle Pruefungen bestanden (Laufzeitverhalten in dec_lauf_test.sh).
 angenommen() { # <name> <programm>
