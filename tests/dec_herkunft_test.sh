@@ -71,9 +71,16 @@ abgewiesen "asm im Bereich"           DEC004 "$P53" "$ZEHNTEL" \
   "fn main(): int64 { var raw: Raw := 203; asm { \"nop\" } $STELLE return 0; }"
 abgewiesen "Lambda-Parameter"         DEC00 "$P53" "$ZEHNTEL" \
   "fn main(): int64 { var k: fn(Raw): int64 := fn(raw: Raw): int64 { $STELLE return 0; }; return k(1); }"
-abgewiesen "@flight_crit"             'DEC007\|NUM' "$P53" "$ZEHNTEL" \
+abgewiesen "@flight_crit"             'DEC007: @decision: Attribut' "$P53" "$ZEHNTEL" \
   "@flight_crit fn f(raw: Raw) { $STELLE }
 fn main(): int64 { f(203); return 0; }"
+for at in '@dal(A)' '@integrity(mode: software_lockstep)'; do
+  abgewiesen "$at" 'DEC007: @decision: Attribut' "$P53" "$ZEHNTEL" \
+    "$at fn f(raw: Raw) { $STELLE }
+fn main(): int64 { f(203); return 0; }"
+done
+abgewiesen "@redundant Argument" 'DEC007: @decision: @redundant Argument' "$P53" "$ZEHNTEL" \
+  "fn main(): int64 { @redundant var raw: Raw := 203; $STELLE return 0; }"
 abgewiesen "int8 gegen engeren Parameter" DEC004 "$P53" "$ZEHNTEL" \
   "type Klein = int64 range -10..10;
 @accuracy(abs: 0.000001, rel: 0.0)

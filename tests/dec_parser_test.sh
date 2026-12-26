@@ -22,6 +22,10 @@ fehlerform() { # <name> <code> <anweisung>
   if grep -q "$2" <<<"$out" && [ ! -e "$TMP/aus" ]; then ok "$1 -> $2"; else no "$1" "$(tail -3 <<<"$out")"; fi
 }
 fehlerform "unbekannter Modus"   DEC001 '@decision(fast) if (g(r) >= 1) { }'
+fehlerform "zwei Argumente"      DEC001 '@decision(exact, x) if (g(r) >= 1) { }'
+fehlerform "benannter Modus"     DEC001 '@decision(mode: exact) if (g(r) >= 1) { }'
+fehlerform "fast vor while"      DEC001 '@decision(fast) while (g(r) >= 1) { }'
+fehlerform "Aufrufform"          DEC001 '@decision(r);'
 fehlerform "leerer Modus"        DEC001 '@decision() if (g(r) >= 1) { }'
 fehlerform "ohne Klammer"        DEC001 '@decision if (g(r) >= 1) { }'
 fehlerform "doppelt"             DEC001 '@decision(exact) @decision(exact) if (g(r) >= 1) { }'
