@@ -22,8 +22,12 @@ EOF
   if ! (ulimit -v 8000000; timeout 60 "$LYXC" --std-path="$ROOT" --compile-unit "$d/k3.lyx" -o "$d/k3.lyu") >"$d/log" 2>&1; then
     no "$1: compile-unit $(tail -2 "$d/log")"; return; fi
   [ -s "$d/k3.lyu" ] || { no "$1: keine .lyu"; return; }
-  # Ausfuehren ueber die Quelle: eine Unit mit virtuellen Klassen traegt auf x86
-  # keinen Objektcode (bestehende, eigene Grenze).
+  # #4101: auch nur ueber die .lyu (mit Objektabbild), ohne die Quelle.
+  mkdir -p "$d/nur"; cp "$d/m.lyx" "$d/nur/"
+  if (ulimit -v 8000000; timeout 60 "$LYXC" --with-objcode --std-path="$ROOT" --compile-unit "$d/k3.lyx" -o "$d/nur/k3.lyu") >"$d/log" 2>&1 \
+     && (cd "$d/nur" && ulimit -v 8000000 && timeout 60 "$LYXC" --std-path="$ROOT" -I. m.lyx -o m) >"$d/log" 2>&1; then
+    "$d/nur/m"; rc=$?; [ $rc -eq "$5" ] && echo "PASS $1 (.lyu)" || no "$1 (.lyu): rc=$rc statt $5"
+  else no "$1 (.lyu): $(grep -i error "$d/log" | head -2)"; fi
   rm "$d/k3.lyu"
   timeout 60 "$LYXC" "$d/m.lyx" --std-path="$ROOT" -I "$d" -o "$d/m" >"$d/log" 2>&1 || { no "$1: Quelle $(grep -i error "$d/log" | head -2)"; return; }
   "$d/m"; rc=$?
