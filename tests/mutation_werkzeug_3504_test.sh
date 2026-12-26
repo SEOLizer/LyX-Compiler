@@ -41,7 +41,8 @@ cat > "$T/faltung.sh" <<EOT
 "\$LYXC" --std-path="$ROOT" "$T/k.lyx" -o "$T/k.bin.\$\$" >/dev/null 2>&1 && [ "\$("$T/k.bin.\$\$")" = 42 ]
 EOT
 
-aus="$(HOST="$LYXC" bash "$ROOT/tools/lint_mutation.sh" -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConstRoh -m "$T/hand.tsv" \
+# Die Grundlinie ist ein Selbstbau: mehr als die 60 s/4 GB des Guards (#1294).
+aus="$(HOST="$LYXC" LYXC_TIMEOUT=300 LYXC_VM_KB=8000000 bash "$ROOT/tools/lint_mutation.sh" -l "$ROOT/src/codegen_x86.lyx" -f cg_foldConstRoh -m "$T/hand.tsv" \
        -t "$T/faltung.sh" -c "$T/korpus" -S -j 2 -o "$T/l" 2>&1)" || no lauf "$aus"
 urteil() { awk -F'\t' -v n="$1" '$1 == n { print $5 }' "$T/l/ergebnis.tsv"; }
 for f in "1 GETOETET mul_getoetet" "2 UEBERLEBT shl_ueberlebt" "3 OHNE_WIRKUNG gleichwertig_ohne_wirkung"; do

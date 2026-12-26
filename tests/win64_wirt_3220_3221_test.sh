@@ -27,7 +27,8 @@ fi
 
 # lyxc.exe bauen (die rohen Linux-Syscalls, die lyxc selbst noch traegt, sind
 # #2606 -- dieser Test fragt nicht nach ihnen).
-if ! ( cd "$ROOT" && timeout 900 "$LYXC" --std-path="$ROOT" --target=win64 --format=pe --win64-syscalls=warnen \
+# Selbstbau: ueber die 60 s des Guards (#1294) -- auf belasteter Maschine 70..100 s Wandzeit.
+if ! ( cd "$ROOT" && LYXC_TIMEOUT=900 timeout 900 "$LYXC" --std-path="$ROOT" --target=win64 --format=pe --win64-syscalls=warnen \
          src/lyxc.lyx -o "$TMP/lyxc.exe" ) >"$TMP/bau.log" 2>&1; then
   no "lyxc.exe uebersetzen" "$(grep -m1 -i error "$TMP/bau.log")"; echo "$PASS PASS, $FAIL FAIL"; exit 1
 fi

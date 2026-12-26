@@ -17,8 +17,9 @@ MAIN='fn main(): int64 { return 0; }'
 weist() {
   local name="$1" text="$2"; printf '%s\n' "$3" > "$TMP/f.lyx"; shift 3
   rm -f "$TMP/f.out"
-  "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/f.out" "$@" > "$TMP/log" 2>&1; local rc=$?
-  if [ $rc -eq 0 ] || [ $rc -ge 128 ]; then no "$name" "rc=$rc"; return; fi
+  timeout 60 "$LYXC" "$TMP/f.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/f.out" "$@" > "$TMP/log" 2>&1; local rc=$?
+  # #4066: 124 (Zeitueberschreitung) ist keine Abweisung.
+  if [ $rc -eq 0 ] || [ $rc -ge 124 ]; then no "$name" "rc=$rc"; return; fi
   if [ -e "$TMP/f.out" ]; then no "$name" "Erzeugnis geschrieben"; return; fi
   grep -qF -- "$text" "$TMP/log" && ok "$name" || no "$name" "Meldung fehlt: $(grep -i error "$TMP/log" | head -3)"
 }
@@ -31,19 +32,20 @@ geht() {
 }
 
 ACC='@accuracy(abs: 0.000001, rel: 0.0)'
-F='fn d(raw: int64): f64 { var x: num := raw as num; return (x / 10) as f64; }'
+F='fn d(raw: int8): f64 { var x: num := raw as num; return (x / 10) as f64; }'
 P='@numeric(mode: precision, bits: 53)'
 
 # Ohne Profil NUM001, mit Profil NUM005 — nie angenommen.
 weist "num ohne Profil"           "NUM001" "$F"$'\n'"$MAIN"
 weist "@accuracy ohne Profil"     "NUM001" "$ACC"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
-weist "precision"                 "Profil: precision bits=53 (Funktion, Zeile 2)" "$ACC"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
-weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53)"$'\n'"$F"$'\n'"$MAIN"
-weist "fixed, nach pub"           "Profil: fixed width=32 frac=19" "pub @numeric(mode: fixed, width: 32, frac: 19) $F"$'\n'"$MAIN"
-weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$F"$'\n'"$MAIN"
-weist "Funktion vor Unit"         "Profil: precision bits=53 (Funktion" "@numeric(mode: precision, bits: 24);"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
-weist "Direktive allein"          "NUM005" "@numeric(mode: precision, bits: 24);"$'\n'"$MAIN"
-weist "@numeric ohne num"         "NUM005" "$P"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
+weist "precision"                 "Profil: precision bits=24 (Funktion, Zeile 2)" "$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN" --lint-only
+weist "adaptive"                  "Profil: adaptive bits=24 max_bits=53" "@numeric(mode: adaptive, bits: 24, max_bits: 53) $ACC"$'\n'"$F"$'\n'"$MAIN" --lint-only
+weist "fixed, nach pub"           "fixed<32,31>" "$ACC pub @numeric(mode: fixed, width: 32, frac: 31) $F"$'\n'"$MAIN"
+weist "Unit-Direktive"            "Profil: precision bits=24 (Unit, Zeile 1)" "@numeric(mode: precision, bits: 24);"$'\n'"$ACC $F"$'\n'"$MAIN" --lint-only
+weist "Funktion vor Unit"         "Profil: precision bits=24 (Funktion" "@numeric(mode: precision, bits: 53);"$'\n'"$ACC"$'\n'"${P/53/24}"$'\n'"$F"$'\n'"$MAIN" --lint-only
+geht  "Direktive allein warnt nur"  0 "@numeric(mode: precision, bits: 24);"$'\n'"$MAIN"
+grep -qF "erreicht keine Funktion" "$TMP/log" && ok "Warnung Direktive allein" || no "Warnung Direktive allein" "$(head -3 "$TMP/log")"
+weist "@numeric ohne num"         "NUM006" "$P"$'\n'"fn d(): int64 { return 1; }"$'\n'"$MAIN"
 weist "Methode mit num"           "NUM001" "type K = class { fn m() { var x: num := 1; } };"$'\n'"$MAIN"
 weist "Cast as num"               "NUM001" "fn d(): int64 { var x: int64 := (1 as num) as int64; return x; }"$'\n'"$MAIN"
 
@@ -85,12 +87,11 @@ weist "zwei Unit-Direktiven"      "NUM001: zweite" "$P;"$'\n'"$P;"$'\n'"$MAIN"
 # Jeder Ausgang: Objekt, andere Ziele, Unit-Uebersetzung, Lint, Import.
 Q="$ACC"$'\n'"$P"$'\n'"$F"$'\n'"$MAIN"
 weist "--emit=obj"                "NUM005" "$Q" --emit=obj
-weist "--target=arm64"            "NUM005" "$Q" --target=arm64
-weist "--target=riscv"            "NUM005" "$Q" --target=riscv
+weist "--target=wasm32"           "NUM005" "$Q" --target=wasm32
 weist "--lint-only"               "NUM005" "$Q" --lint-only
 weist "--compile-unit"            "NUM005" "unit f;"$'\n'"pub $ACC $P $F" --compile-unit
 printf 'unit nu;\n%s\n%s\npub %s\n' "$ACC" "$P" "${F/fn d/fn d}" > "$TMP/nu.lyx"
-weist "importierte Unit"          "NUM005" "import nu;"$'\n'"$MAIN"
+geht "importierte Unit (#3660)"     0 "import nu;"$'\n'"$MAIN"
 
 # #3814: ein IMPORTIERTER Typ `num` meint diesen; ohne ihn bleibt NUM001 (auch in einer Unit).
 printf 'unit nty;\npub type num = struct { v: int64; };\n' > "$TMP/nty.lyx"
@@ -114,6 +115,15 @@ geht "eigener Typ num" 3 'type num = int64;
 fn f(a: num): num { return a; }
 var g: num := 2;
 fn main(): int64 { var x: num := 1; return f(x) + g; }'
+
+# #4066: weitere Anweisungsformen endeten ebenso nicht.
+weist "an return"                 "$POS" "fn main(): int64 { $P return 0; }"
+weist "vor Blockende"             "$POS" "fn main(): int64 { var x: int64 := 0; $P }"
+# #4067: nach der Unit-Direktive folgt ein Ebene-Konstrukt.
+U='@numeric(mode: precision, bits: 24);'
+weist "Unit-Direktive vor @if"    "Profil: precision bits=24 (Unit, Zeile 1)" "$U"$'\n''@if (TARGET_WINDOWS == 1) { }'$'\n'"$ACC $F"$'\n'"$MAIN" --lint-only
+geht "Unit-Direktive, @if wahr/falsch" 7 "$U"$'\n''@if (TARGET_WINDOWS == 1) { fn w(): int64 { return 1; } } @else { fn w(): int64 { return 7; } }'$'\n''fn main(): int64 { return w(); }'
+geht "Unit-Direktive, @io_check"  3 "$U"$'\n''@io_check(false);'$'\n''fn main(): int64 { return 3; }'
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

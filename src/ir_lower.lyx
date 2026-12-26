@@ -3,6 +3,7 @@
 // WP-20: AST→IR Lowering (OOP, Structs, Klassen, Generics)
 // ==================================================================
 
+import src.num_pruefung;   // #3659
 import src.ir;
 import src.ir_mcdc;   // #3529: McdcNamen
 import src.paket_pfade;   // Paketwurzeln aus *.lpf (#Projektdatei)
@@ -52,6 +53,7 @@ con GLOBAL_REC_SIZE:       int64 := 32;
 con GLOBAL_REC_OFF_NAMELEN: int64 := 8;
 con GLOBAL_REC_OFF_IDX:    int64 := 16;
 con GLOBAL_REC_OFF_INIT:   int64 := 24;
+con UT_SIG_SZ:             int64 := 160;   // #4042, siehe _utSigFind
 
 // #2125: genFuncBuf-Eintrag — eine generische Funktion samt dem Modul, in
 // dessen Knotentabelle sie steht. Ein Knotenindex gilt nur in SEINER Tabelle;
@@ -1519,6 +1521,20 @@ fn _irIstGanzzahlTyp(tp: pchar, tl: int64): int64 {
   return 0;
 }
 
+// #4082: f64-Bits auf die Gleitkommaart (_gleitArt) runden, zur
+// Uebersetzungszeit. Wie cg_gleitRunden (x86) -- die beiden muessen uebereinstimmen.
+fn _irGleitRundenKonst(bits: int64, art: int64): int64 {
+  if (art == 0) { return bits; }
+  var x: f64 := _irBitsAlsF64(bits);
+  if (art == 9) { return _irF64AlsBits(f16_to_f32(f32_to_f16(x))); }
+  if (art == 10) { return _irF64AlsBits(bf16_to_f32(f32_to_bf16(x))); }
+  var p: int64 := alloc(8);
+  poke32f(p, x);
+  var r: f64 := peek32f(p);
+  free(p, 8);
+  return _irF64AlsBits(r);
+}
+
 // #2139: schmale Ganzzahltypen. Dieselbe Zuordnung wie cg_narrowKindOf in
 // codegen_x86.lyx (#1151) — die beiden muessen uebereinstimmen:
 //   1 int8/i8, 2 uint8/u8, 3 int16/i16, 4 uint16/u16, 5 int32/i32,
@@ -1644,6 +1660,7 @@ fn _irVorgabeFehlt(l: IRLower, idx: int64, cnt: int64, np: pchar, nl: int64) {
 // {Code, self}; abgelegt als IR_METHODEN_TYP - Stelligkeit. Negativ, damit jede `tn < 0`-Frage "kein Typknoten" sieht; die
 // Erfassung eines Lambdas nimmt ihn mit.
 con IR_METHODEN_TYP: int64 := 0 - 2;
+con IR_C3_BLANK_METHODE: int64 := 0 - 4058000;   // sema: SEMA_C3_BLANK_METHODE - Stelligkeit
 
 // Stelligkeit der referenzierten Methode (ohne self), -1 = keine gefunden.
 // Die Basiskette wird Glied fuer Glied nachgeschlagen: sie darf zwischen dem
@@ -1692,6 +1709,7 @@ fn _irMethodenStelligkeit(l: IRLower, expr: int64): int64 {
 
 // Vermittler zu `obj.M` vormerken, liefert seine Funktions-Id.
 fn _irVermittler(l: IRLower, expr: int64): int64 {
+  l._utWertSperre(expr);   // #4042: Methodenwert rechnet nicht um
   var tn: int64 := l._baseTypeNode(l.nodeC0(expr));
   var b: int64 := alloc(48);
   poke64(b, l.nodeSVal(tn) as int64); poke64(b + 8, l.nodeSLen(tn));
@@ -1722,6 +1740,32 @@ fn _irVermittlerRumpf(l: IRLower, b: int64, pErst: int64) {
   var erg: int64 := l.allocTemp();
   _irMethodVerteilen(l, peek64(b) as pchar, peek64(b + 8), peek64(b + 16), 0, selbst,
                      peek64(b + 24) as pchar, peek64(b + 32), argBase, zahl + 1, erg);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, l.retValTemp, erg, -1, 0);
+}
+
+// #4058: Rumpf zu (satz, a1..an): satz.code(a1..an, satz.env). Wie _clRufSatz.
+fn _irBlankWeiterleiterRumpf(l: IRLower, zahl: int64, pErst: int64) {
+  var breite: int64 := zahl + 1;
+  if breite < 8 { breite := 8; }
+  var b: int64 := l.tempCount;
+  var z: int64 := 0;
+  while z < breite { l.allocTemp(); z := z + 1; }
+  var i: int64 := 0;
+  while i < zahl {
+    var t: int64 := l.allocTemp();
+    l.irAddInstrDirect(IRO_LOAD_LOCAL, t, pErst + 1 + i, -1, 0);
+    l.irAddInstrDirect(IRO_STORE_LOCAL, b + i, t, -1, 0);
+    i := i + 1;
+  }
+  var satz: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_LOCAL, satz, pErst, -1, 0);
+  var code: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, code, satz, 0, 0);
+  var env: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_LOAD_FIELD, env, satz, 8, 0);
+  l.irAddInstrDirect(IRO_STORE_LOCAL, b + zahl, env, -1, 0);
+  var erg: int64 := l.allocTemp();
+  l.irAddInstrDirect(IRO_CALL_INDIRECT, erg, code, b, zahl + 1);
   l.irAddInstrDirect(IRO_STORE_LOCAL, l.retValTemp, erg, -1, 0);
 }
 
@@ -1925,7 +1969,37 @@ fn _irMethodenRuf(l: IRLower, p: int64, arg0: int64, dest: int64): int64 {
   var b: int64 := l._irArgBlock(arg0, 1);
   l.irAddInstrDirect(IRO_STORE_LOCAL, b, data, -1, 0);
   var n: int64 := l._irArgsLegen(arg0, b, 1, 0 - 1, 0 - 1, "?"c, 1);
+  // #4058: self == 0 ist eine blanke Funktion {Code, 0} -- ohne self rufen, wie x86.
+  var lBlank: int64 := l.genLabel();
+  var lEnde: int64 := l.genLabel();
+  l.irAddInstrDirect(IRO_BR_FALSE, -1, data, -1, lBlank);
   l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, code, b, n);
+  l.irEmitJmp(lEnde);
+  l.irEmitLabel(lBlank);
+  l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, code, b + 1, n - 1);
+  l.irEmitLabel(lEnde);
+  return dest;
+}
+
+// #4073: duenner Aufruf; ein `method(...)`-Element haelt den Satz {Code, self}. Erst
+// die Argumente, dann die Adresse (Reihenfolge wie x86). Freie Funktion (VMT).
+fn _irRufZeiger(l: IRLower, expr: int64): int64 {
+  var basis: int64 := l.nodeC0(expr);
+  if basis >= 0 && l.nodeKind(basis) == NK_INDEX {
+    var b0: int64 := l.nodeC0(basis);
+    if b0 >= 0 && l.nodeKind(b0) == NK_IDENT && l._findLocalSlot(l.nodeSVal(b0), l.nodeSLen(b0)) < 0
+       && l._findFuncByName(l.nodeSVal(b0), l.nodeSLen(b0)) >= 0 {
+      EPrintStrLn("error: eckige Klammern indizieren eine Funktion nicht; generischer Aufruf wird spitz geschrieben: f<T>(a, b)"c);
+      exit(1);
+    }
+  }
+  var dest: int64 := l.allocTemp();
+  if basis >= 0 && l._typeNodeIsMethod(l._exprTypeNode(basis)) != 0 {
+    return _irMethodenRuf(l, l.lowerExpr(basis), l.nodeC1(expr), dest);
+  }
+  var b: int64 := l._irArgBlock(l.nodeC1(expr), 0);
+  var n: int64 := l._irArgsLegen(l.nodeC1(expr), b, 0, 0 - 1, 0 - 1, "?"c, 1);
+  l.irAddInstrDirect(IRO_CALL_INDIRECT, dest, l.lowerExpr(basis), b, n);
   return dest;
 }
 
@@ -2304,6 +2378,7 @@ pub type IRLower = class {
   globalNameCnt: int64;
   mrTab0: int64;   // #4038: Globale der Satz-Tabelle (blank / mit closure-Kopf), -1 = keine
   mrTab1: int64;
+  blankAktiv: int64;   // #4058: Knoten, dessen Blank-Marke gerade bedient wird
   globalNameCap: int64;
 
   // #2019: Modulkonstanten mit String-Anfangswert. Sie stehen NICHT in
@@ -2627,6 +2702,7 @@ pub type IRLower = class {
   irModHead:    int64;
   irAliasRuf:   int64;   // #3442/#3479: Importlisten-Eintrag+1, solange ein Namensraum-Aufruf die Vorgaben sucht
   irExGleitMask: int64;   // #3793: fn(...)-Parameter, deren C-Typ Gleitkomma/Struct nennt
+  irGenExpr:  int64;   // #4042: generischer Aufruf +1, liest _irArgsLegen
   irExFnMask:   int64;   // #3552: fn(...)-Parameter (Bit i) des gerade aufgebauten extern-Aufrufs; _irArgsLegen liest und leert sie
   irFkTab: int64; irFkN: int64;   // #3810
   irMapFeldNi: int64;   // #3839
@@ -2669,6 +2745,16 @@ pub type IRLower = class {
   utVerd:     int64;   // verdeckte utype-Namen, je 16 B {Knotentabelle (0 = ueberall), Index}
   utVerdN:    int64;
   utZ:        int64;   // Ergebnis von _utBruch
+  utDim:      int64;   // #4042: je utype Name/Laenge der Dimension
+  utSig:      int64;   // #4042: Funktionen/Methoden mit Einheit (UT_SIG_SZ je Eintrag)
+  utSigN:     int64;
+  utElem:     int64;   // #4042: je utype 1 = Element in der Hauptdatei, 2 = in einer importierten
+  utFremd:    int64;
+  utFnDekl:   int64;   // #4042: Deklarationen der fn-Variablen mit Einheit
+  utFnN:      int64;
+  utFnOk:     int64;   // gepruefte Nennungen (Byte je Knoten der Hauptdatei)
+  utFnOkN:    int64;
+  utFnNodes:  int64;
   utNe:       int64;
   ftyBuf:       int64;   // #3894: Typknoten fremder Namen (_neuerTypKnoten)
   ftyN:         int64;
@@ -2789,6 +2875,7 @@ pub type IRLower = class {
     self.globalNameBuf := alloc(32 * 32);
     self.globalNameCnt := 0;
     self.mrTab0 := 0 - 1; self.mrTab1 := 0 - 1;
+    self.blankAktiv := 0 - 1;
     self.conStrCap := 16;                 // #2019
     self.conStrBuf := alloc(16 * 24);
     self.conStrCnt := 0;
@@ -2830,7 +2917,7 @@ pub type IRLower = class {
     self.modSeenBuf := alloc(65536); self.modSeenPair := alloc(32768);
     self.modSeenN := 0; self.modSeenUsed := 0;
     self.impLstSrc := 0; self.impLstNodes := 0; self.impLstCnt := 0;
-    self.tsRt := 0 - 1; self.tsDecl := 0 - 1; self.utTab := 0; self.utN := 0; self.utScharf := 0; self.utVerd := 0; self.utVerdN := 0;
+    self.tsRt := 0 - 1; self.tsDecl := 0 - 1; self.utTab := 0; self.utN := 0; self.utScharf := 0; self.utVerd := 0; self.utVerdN := 0; self.utDim := 0; self.utSig := 0; self.utSigN := 0; self.utFnN := 0; self.utFnOk := 0;
     self.ftyBuf := 0; self.ftyN := 0; self.ftyCap := 0; self.impFehlt := 0;
     self.impLstHead := 0; self.impLstN := 0;
     self.impLstNurDekl := 0;   // #2014
@@ -3031,6 +3118,12 @@ self.irAliasRuf := 0;
   fn nodeC1(i: int64): int64 { return peek64(self.nodeOff(i) + NODE_OFF_C1); }
   fn nodeC2(i: int64): int64 { return peek64(self.nodeOff(i) + NODE_OFF_C2); }
   fn nodeC3(i: int64): int64 { return peek64(self.nodeOff(i) + NODE_OFF_C3); }
+  fn _istBlankMarke(i: int64): int64 {
+    var k: int64 := self.nodeKind(i);
+    if k != NK_IDENT && k != NK_CLOSURE && k != NK_FIELD && k != NK_INDEX && k != NK_CALL { return 0; }
+    if self.nodeC3(i) <= IR_C3_BLANK_METHODE { return 1; }
+    return 0;
+  }
   fn nodeIVal(i: int64): int64 { return peek64(self.nodeOff(i) + NODE_OFF_IVAL); }
   fn nodeSVal(i: int64): pchar { return self.src + peek64(self.nodeOff(i) + NODE_OFF_SVAL); }
   fn nodeSLen(i: int64): int64 { return peek64(self.nodeOff(i) + NODE_OFF_SLEN); }
@@ -3122,7 +3215,7 @@ self.irAliasRuf := 0;
 
   fn _redZaehlen() {
     var zn: pchar := "tmr_korrigiert_zaehler"c;
-    var gi: int64 := self._irGlobalIdx(zn, 22);
+    var gi: int64 := self._irGlobalIdx(zn as int64, 22);
     if (gi < 0) { return; }
     var z: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_GLOBAL, z, gi, -1, 0);
@@ -3312,6 +3405,12 @@ self.irAliasRuf := 0;
       i += 1;
     }
     var nbytes: int64 := 16 + 256 * 8 * ((2 * n + 64) / 64);   // n > 8: Anzahl, Ueberlauf, 256 Zeilen zu W Woertern
+    var nFeld: int64 := n;
+    // #4028: arm-cm hat 1520 Byte Arena -- 32 Zeilen (CM_MCDC_ZEILEN), die Zahl steht ab Bit 16.
+    if (n > 8 && self.target == LYX_TC_ARM_CM4) {
+      nbytes := 16 + 32 * 8 * ((2 * n + 64) / 64);
+      nFeld := n | (32 << 16);
+    }
     if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
     // #3529: hinter der Bitmap die n Bedingungsnamen, Blocklaenge auf 8 aufgerundet.
     var cond: int64 := self.nodeC0(stmt);
@@ -3326,7 +3425,7 @@ self.irAliasRuf := 0;
     while (x >= 0 && peek64(self.nodeOff(x) + NODE_OFF_SVAL) <= 0 && self.nodeC0(x) >= 0) { x := self.nodeC0(x); }
     poke32(bo, self._mcMapN);
     poke32(bo + 4, self._lineOf(x));
-    poke32(bo + 8, n);
+    poke32(bo + 8, nFeld);
     poke32(bo + 12, blen);
     var fl: int64 := self.nodeSLen(self.curFunc);
     if (fl > 47) { fl := 47; }
@@ -3340,6 +3439,21 @@ self.irAliasRuf := 0;
     self._mcLen := self._mcLen + blen;
     self._mcMapN := self._mcMapN + 1;
     return e;
+  }
+
+  // #4028: passt der Block (64 + Liste + Namen) noch in die 1520-Byte-Arena von arm-cm?
+  // Dieselbe Rechnung wie in _mcBlock; die Grenze prueft mcdcAbschluss.
+  fn _mcPasstCM(stmt: int64, n: int64): bool {
+    var i: int64 := 0;
+    while (i < self._mcMapN) {
+      if (peek64(self._mcMap + i * 32) == self.nodeOff(stmt)) { return peek64(self._mcMap + i * 32 + 16) != 0; }
+      i += 1;
+    }
+    var nameLen: int64 := McdcNamen(self.nodes, self.genSynBuf - GEN_SYN_BASIS * 88 - self.nodes, GEN_SYN_BASIS, self.src, self.nodeC0(stmt), n, 0);
+    var nbytes: int64 := 16 + 32 * 8 * ((2 * n + 64) / 64);
+    if (n <= 8) { nbytes := (1 << (2 * n + 1)) / 8; if (nbytes < 8) { nbytes := 8; } }
+    var blen: int64 := (64 + nbytes + nameLen + 7) / 8 * 8;
+    return self._mcLen + blen + 4 <= 1520;
   }
 
   // Nummer einer Entscheidung ohne Block (mehr als 255 Bedingungen), einmal je Anweisung.
@@ -3357,6 +3471,7 @@ self.irAliasRuf := 0;
     var e: int64 := self._mcMap + self._mcMapN * 32;
     poke64(e, key);
     poke64(e + 8, self._mcMapN);
+    poke64(e + 16, 0);   // kein Block (_mcPasstCM)
     self._mcMapN := self._mcMapN + 1;
     return self._mcMapN - 1;
   }
@@ -3367,18 +3482,26 @@ self.irAliasRuf := 0;
     if (self.nodeKind(node) == NK_BINOP && (self.nodeIVal(node) == 85 || self.nodeIVal(node) == 86)) {
       var lEnd: int64 := self.genLabel();
       var nxt: int64 := self._mcVal(self.nodeC0(node), acc, res, leaf, n);
+      var tm: int64 := self.tempCount;
+      var tp: int64 := self._slotTop();
       var t: int64 := self.allocTemp();
       self.irAddInstrDirect(IRO_LOAD_LOCAL, t, res, -1, 0);
       if (self.nodeIVal(node) == 85) { self.irEmitBrFalse(t, lEnd); }
       else { self.irAddInstrDirect(IRO_BR_TRUE, -1, t, -1, lEnd); }
+      self._slotsFrei(tm, tp);
       nxt := self._mcVal(self.nodeC1(node), acc, res, nxt, n);
       self.irEmitLabel(lEnd);
       return nxt;
     }
+    // #4028: die Temps eines Blatts sind nach dem Schreiben tot. Ohne Freigabe wuchs der
+    // Rahmen je Bedingung (arm-cm: 2 KB Stapel, ab 9 Bedingungen Lockup).
+    var vMarke: int64 := self.tempCount;
+    var pMarke: int64 := self._slotTop();
     var v: int64 := self._t1Rechnung(IRO_CMP_NEQ, self.lowerExpr(node), self._konst(0));
     self.irAddInstrDirect(IRO_STORE_LOCAL, res, v, -1, 0);
     self._mcOder(acc, leaf, self._konst(1));
     self._mcOder(acc, n + leaf, v);
+    self._slotsFrei(vMarke, pMarke);
     return leaf + 1;
   }
 
@@ -3424,10 +3547,11 @@ self.irAliasRuf := 0;
     var id: int64 := 0;
     var acc: int64 := 0 - 1;
     var res: int64 := self.allocTemp();
-    // arm-cm: der Speicher ist knapp -- nur Bitmaps (n <= 8).
+    // arm-cm: der Speicher ist knapp -- bis 31 Bedingungen (ein Wort je Zeile, 32 Plaetze),
+    // und nur solange der Block in die Arena passt.
     var mcMax: int64 := 255;
-    if (self.target == LYX_TC_ARM_CM4) { mcMax := 8; }
-    if (n <= mcMax) {   // CG_MCDC_MAX_BED
+    if (self.target == LYX_TC_ARM_CM4) { mcMax := 31; }
+    if (n <= mcMax && (self.target != LYX_TC_ARM_CM4 || self._mcPasstCM(stmt, n))) {   // CG_MCDC_MAX_BED
       e := self._mcBlock(stmt, n);
       id := peek64(e + 8);
       self._mcZaehl(id * 16);
@@ -3446,7 +3570,7 @@ self.irAliasRuf := 0;
       // Paarabdeckung (Zeilenbits 2n+1 <= 63). Die Nummer MUSS verbraucht werden, sonst
       // verschieben sich McdcAuswertungen/McdcWahr aller folgenden Entscheidungen gegen x86.
       id := self._mcNummerOhneBlock(stmt);
-      if (mcMax == 8) { EPrintStrLn("warning: --mcdc-laufzeit auf arm-cm: if-Entscheidung mit mehr als 8 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
+      if (mcMax == 31) { EPrintStrLn("warning: --mcdc-laufzeit auf arm-cm: if-Entscheidung mit mehr als 31 Bedingungen oder ohne Platz in der Arena: nur der Zaehler, keine Paarabdeckung"c); }
       else { EPrintStrLn("warning: --mcdc-laufzeit: if-Entscheidung mit mehr als 255 Bedingungen: nur der Zaehler, keine Paarabdeckung"c); }
       self._mcZaehl(id * 16);
       self.irAddInstrDirect(IRO_STORE_LOCAL, res, self.lowerExpr(cond), -1, 0);
@@ -4619,6 +4743,7 @@ self.irAliasRuf := 0;
     else if k == NK_CALL && self.nodeIVal(nd) == 1 && self.nodeC0(nd) >= 0 {
       var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
       if cd >= 0 { t := self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd)); }
+      else { t := self._importFeldTyp(self._exprTypeNode(self.nodeC0(nd)), self.nodeSVal(nd), self.nodeSLen(nd)); }   // #4074
     }
     if t >= 0 && self.nodeKind(t) == NK_TYPE_NAME {
       var d: int64 := self._findTypeDecl(self.nodeSVal(t), self.nodeSLen(t));
@@ -4642,6 +4767,26 @@ self.irAliasRuf := 0;
   }
 
   fn lowerExpr(expr: int64): int64 {
+    // #4058: blanke Funktion an einem `method(...)`-Ziel (Marke aus sema) -> Satz {Code, 0}.
+    if expr >= 0 && expr != self.blankAktiv && self._istBlankMarke(expr) != 0 {
+      var blAlt: int64 := self.blankAktiv;
+      self.blankAktiv := expr;
+      var blSatz: int64 := self._clSatzWert(expr);
+      if blSatz == 0 { blSatz := self._clSatzPlatz(expr); }
+      if blSatz != 0 { self.clSatzKontext := 1; }
+      var blFaengt: int64 := 0;
+      if self.nodeKind(expr) == NK_CLOSURE && self._clErfasst(expr) > 0 { blFaengt := 1; }
+      var blT: int64 := self.lowerExpr(expr);
+      self.blankAktiv := blAlt;
+      if blSatz == 0 && blFaengt == 0 { return self._clEinpacken(blT); }
+      // Satz {Code, Umgebung} nimmt die Umgebung HINTEN, ein Methodenzeiger self VORN:
+      // dazwischen ein Weiterleiter (node 0-3), Satz {Weiterleiter, closure-Satz}.
+      var blF: int64 := self._clNeueFunktion();
+      self._clVormerken(0 - 3, peek64(blF), peek64(blF + 8), 0, IR_C3_BLANK_METHODE - self.nodeC3(expr));
+      var blCode: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_FUNC_ADDR, blCode, peek64(blF + 16), -1, 0);
+      return _irSatzMerken(self, blCode, blT, 0 - 1);
+    }
     // Invalid node
     if (expr < 0) { 
       return self.allocTemp();  // Allocate temp anyway for safety
@@ -4697,6 +4842,8 @@ self.irAliasRuf := 0;
       var cpS: int64 := self.lowerExpr(self.nodeC0(expr));
       return self._clRufSatz(cpS, self.nodeC1(expr), self.allocTemp());
     }
+    // #4073: Aufruf ueber einen berechneten Zeiger (`tabelle[i](args)`), wie cg_genExpr/CGN_CALL_PTR.
+    if k == NK_CALL_PTR { return _irRufZeiger(self, expr); }
     if (k == NK_STRUCT_LIT) {   // #2826: wie cg_genStructLit (codegen_x86.lyx)
       var slS: int64 := self.nodeC0(expr);
       while (slS >= 0) { self.lowerStmt(slS); slS := self.nodeNext(slS); }
@@ -4827,6 +4974,7 @@ self.irAliasRuf := 0;
     // Locals declared via NK_VAR_DECL still unhandled — separate step.
     // Globals also unhandled — see work/android.md for the open list.
     if (k == NK_IDENT) {
+      self._utFnNennung(expr);
       var dest: int64 := self.allocTemp();
       if self.curFunc >= 0 {
         var idName: pchar := self.nodeSVal(expr);
@@ -4839,6 +4987,7 @@ self.irAliasRuf := 0;
         // gleichnamige Modulfunktion), und der Aufruf ueber f sprang ins Leere.
         var idNm: int64 := self._nmIdx(expr);
         if idNm >= 0 {
+          self._utWertSperre(expr);
           var idFn: int64 := self._findFuncByName(self._nmLbl(idNm) as pchar, self._nmLblLen(idNm));
           if idFn >= 0 { self.irAddInstrDirect(IRO_FUNC_ADDR, dest, idFn, -1, 0); return dest; }
         }
@@ -4969,6 +5118,7 @@ self.irAliasRuf := 0;
         var faP: int64 := self._irRufName(expr, faLc);
         var faFn: int64 := self._findFuncByName(faP as pchar, peek64(faLc));
         free(faLc, 8);
+        if faFn >= 0 { self._utWertSperre(expr); }
         if faFn >= 0 { self.irAddInstrDirect(IRO_FUNC_ADDR, dest, faFn, -1, 0); return dest; }
         // #2127: Keine Herkunft. Bis 1.2.14C kam hier still der
         // unbeschriebene Temp zurueck — derselbe stille Default wie auf x86
@@ -5192,7 +5342,7 @@ self.irAliasRuf := 0;
   // Rechenknoten gefragt -- quadratisch bei flachen Ketten. Gemerkt je
   // Anweisung (dieselbe Bauart wie Codegen.cg_memoFach und Sema._memoFach).
   fn _isF64Expr(expr: int64): int64 {
-    if (expr < 0 || (self.nodeKind(expr) != NK_BINOP && self.nodeKind(expr) != NK_UNOP)) { return self._isF64ExprRoh(expr); }
+    if (expr < 0 || expr >= GEN_SYN_BASIS || (self.nodeKind(expr) != NK_BINOP && self.nodeKind(expr) != NK_UNOP)) { return self._isF64ExprRoh(expr); }
     var e: int64 := self._memoPlatz(expr);
     var ep: int64 := self.memoEpoche + 1;   // +1: genullte Tabelle ist ungueltig
     if (peek64(e) == ep) { return peek64(e + 8); }
@@ -5205,6 +5355,7 @@ self.irAliasRuf := 0;
 
   // Platz {Epoche, Wert} eines Knotens; Rechen- (_isF64Expr) und Aufrufknoten
   // (_exprTypeNode, #3787) sind disjunkt und teilen sich die Tabelle.
+  // Erzeugte Knoten (ab GEN_SYN_BASIS, nodeOff) nie merken: ihr Index sprengt die Tabelle.
   fn _memoPlatz(expr: int64): int64 {
     if (self.nodes != self.memoN || self.curFunc != self.memoF || self.stmtNr != self.memoStmt) {
       self.memoN := self.nodes; self.memoF := self.curFunc; self.memoStmt := self.stmtNr;
@@ -5361,6 +5512,15 @@ self.irAliasRuf := 0;
 
   fn _utFindTn(tn: int64): int64 {
     if self.utN == 0 || tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME { return 0 - 1; }
+    // #4042: in einer Spezialisierung gilt der Typparameter als sein Argument.
+    var i: int64 := 0;
+    while i < self.genSubstN && self.nodeC0(tn) < 0 {
+      var r: int64 := self.genSubstBuf + i * 40;
+      if self.seq(peek64(r) as pchar, peek64(r + 8), self.nodeSVal(tn), self.nodeSLen(tn)) {
+        return self._utFind(peek64(r + 16) as pchar, peek64(r + 24));
+      }
+      i += 1;
+    }
     return self._utFind(self.nodeSVal(tn), self.nodeSLen(tn));
   }
 
@@ -5439,6 +5599,11 @@ self.irAliasRuf := 0;
     poke64(e, np as int64); poke64(e + 8, nl);
     poke64(e + 16, num); poke64(e + 24, den);
     poke64(e + 32, lo); poke64(e + 40, hi); poke64(e + 48, fl);
+    var dn: int64 := self.nodeC0(d);   // Dimension, fuer den Element-Vergleich
+    if self.utDim == 0 { self.utDim := alloc(1024 * 16); }
+    var dnp: int64 := 0; var dnl: int64 := 0;
+    if dn >= 0 { dnp := self.nodeSVal(dn) as int64; dnl := self.nodeSLen(dn); }
+    poke64(self.utDim + self.utN * 16, dnp); poke64(self.utDim + self.utN * 16 + 8, dnl);
     self.utN += 1;
     if num != den || fl != 0 {
       self.utScharf := 1;
@@ -5450,7 +5615,311 @@ self.irAliasRuf := 0;
   // Ein utype darf (bei utScharf) nur an Variable, Konstante, Feld und `as`
   // stehen. Parameter, Rueckgabe, Feld-Element, Tupel, fn-Typ und
   // Typargument rechnet auch x86 nicht um -- still falsch, darum laut.
-  fn _utStellenPruefen() {
+  // #4042: Einheiten an Parametern/Rueckgabe, ALLER Funktionen und Methoden
+  // (auch importiert). Umgerechnet wird nach dem NAMEN: Aufrufe ueber Klasse,
+  // Interface oder super kennen die Deklaration nicht sicher. Zwei Funktionen
+  // gleichen Namens mit verschiedenen Einheiten werden deshalb abgewiesen.
+  // Eintrag: Name, Laenge, Rueckgabe, Anzahl, 16 Parameter-Einheiten.
+  fn _utSigFind(p: pchar, l: int64): int64 {
+    var i: int64 := 0;
+    while i < self.utSigN {
+      var e: int64 := self.utSig + i * UT_SIG_SZ;
+      if self.seq(p, l, peek64(e) as pchar, peek64(e + 8)) { return e; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Einheiten der Deklaration d (aktuelle Tabelle) nach e; 1 = mindestens eine.
+  fn _utSigLies(d: int64, e: int64): int64 {
+    var hat: int64 := 0;
+    var r: int64 := 0 - 1;
+    var rt: int64 := self.nodeC1(d);
+    if rt >= 0 && self.nodeKind(rt) == NK_TYPE_NAME { r := self._utFindTn(rt); }
+    if r >= 0 { hat := 1; }
+    var i: int64 := 0;
+    while i < 16 { poke64(e + 32 + i * 8, 0 - 1); i += 1; }
+    var p: int64 := self.nodeC0(d);
+    i := 0;
+    while p >= 0 {
+      var u: int64 := self._utFindTn(self.nodeC0(p));
+      if u >= 0 {
+        if i >= 16 { self._utFehler("utype an mehr als 16 Parametern"c); }
+        poke64(e + 32 + i * 8, u);
+        hat := 1;
+      }
+      i += 1;
+      p := self.nodeNext(p);
+    }
+    poke64(e, self.nodeSVal(d) as int64); poke64(e + 8, self.nodeSLen(d));
+    poke64(e + 16, r); poke64(e + 24, i);
+    return hat;
+  }
+
+  // Ein Durchgang ueber die Funktionen/Methoden der aktuellen Unit:
+  // lauf 0 sammeln, lauf 1 vergleichen.
+  fn _utSigDurchgang(kopf: int64, lauf: int64) {
+    var probe: int64 := alloc(UT_SIG_SZ);
+    var d: int64 := kopf;
+    while d >= 0 {
+      var m: int64 := d;
+      var typ: int64 := 0;
+      if self.nodeKind(d) == NK_TYPE_DECL { m := self.nodeC1(d); typ := 1; }
+      while m >= 0 {
+        // Konstruktoren wandeln nach ihrer Deklaration, generische Vorlagen nie.
+        if self.nodeKind(m) == NK_FUNC_DECL && self.nodeC3(m) == -1 && !self.seq(self.nodeSVal(m), self.nodeSLen(m), "Create", 6) {
+          var hat: int64 := self._utSigLies(m, probe);
+          var alt: int64 := self._utSigFind(self.nodeSVal(m), self.nodeSLen(m));
+          if lauf == 0 && hat != 0 && alt == 0 {
+            if self.utSigN >= 512 { self._utFehler("mehr als 512 Funktionen mit utype"c); }
+            if self.utSig == 0 { self.utSig := alloc(512 * UT_SIG_SZ); }
+            memcpy(self.utSig + self.utSigN * UT_SIG_SZ, probe, UT_SIG_SZ);
+            self.utSigN += 1;
+          } else if lauf == 1 && alt != 0 {
+            // Abweichende Stellen nur merken (-2); laut wird erst, wer sie
+            // mangels Deklaration nach dem Namen liest.
+            var k: int64 := 16;
+            while k < UT_SIG_SZ {
+              if k != 24 && peek64(alt + k) != peek64(probe + k) { poke64(alt + k, 0 - 2); }
+              k += 8;
+            }
+          }
+        }
+        if typ == 0 { break; }
+        m := self.nodeNext(m);
+      }
+      d := self.nodeNext(d);
+    }
+    free(probe, UT_SIG_SZ);
+  }
+
+  // #4042: eine fn-Variable mit Einheit darf nur dorthin fliessen, wo die
+  // Flusspruefung sie freigab -- der Sichtbereich ist erst hier bekannt.
+  fn _utFnNennung(nd: int64) {
+    if self.utFnN == 0 || self.nodes != self.utFnNodes || self._utFnName(self.nodeSVal(nd), self.nodeSLen(nd)) == 0 { return; }
+    if self._utFnTypHat(self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd))) == 0 { return; }
+    if nd < self.utFnOkN && peek8(self.utFnOk + nd) != 0 { return; }
+    self._utFehler("fn-Variable mit Einheit als Wert an ungeprueftem Ziel"c);
+  }
+
+  // #4042: ein Funktionswert rechnet nicht um -- laut, ausser die Flusspruefung
+  // (_utFnPruefen) hat diese Nennung an ein Ziel mit denselben Einheiten freigegeben.
+  fn _utWertSperre(nd: int64) {
+    if self.utScharf == 0 || self._utSigFind(self.nodeSVal(nd), self.nodeSLen(nd)) == 0 { return; }
+    if self.utFnOk != 0 && self.nodes == self.utFnNodes && nd < self.utFnOkN && peek8(self.utFnOk + nd) != 0 { return; }
+    self._utFehler("Funktion oder Methode mit utype als Wert"c);
+  }
+
+  // Nennt der fn-Typknoten t eine Einheit?
+  fn _utFnTypHat(t: int64): int64 {
+    if t < 0 || self.nodeKind(t) != NK_FN_PTR { return 0; }
+    if self._utFindTn(self.nodeC1(t)) >= 0 { return 1; }
+    var p: int64 := self.nodeC0(t);
+    while p >= 0 {
+      if self._utFindTn(p) >= 0 { return 1; }
+      p := self.nodeNext(p);
+    }
+    return 0;
+  }
+
+  // Name einer Variablen/eines Parameters vom fn-Typ t mit Einheit in die
+  // Signaturtabelle: Aufrufe ueber sie wandeln wie ein Aufruf der Funktion.
+  fn _utFnMerke(vd: int64, t: int64, erlaubt: int64) {
+    var e: int64 := alloc(UT_SIG_SZ);
+    var i: int64 := 0;
+    while i < 16 { poke64(e + 32 + i * 8, 0 - 1); i += 1; }
+    var p: int64 := self.nodeC0(t);
+    i := 0;
+    while p >= 0 {
+      if i >= 16 { self._utFehler("utype an mehr als 16 Parametern"c); }
+      poke64(e + 32 + i * 8, self._utFindTn(p));
+      poke8(erlaubt + p, 1);
+      i += 1;
+      p := self.nodeNext(p);
+    }
+    poke64(e, self.nodeSVal(vd) as int64); poke64(e + 8, self.nodeSLen(vd));
+    var r: int64 := 0 - 1;
+    var rt: int64 := self.nodeC1(t);
+    if rt >= 0 { r := self._utFindTn(rt); poke8(erlaubt + rt, 1); }
+    poke64(e + 16, r); poke64(e + 24, i);
+    var alt: int64 := self._utSigFind(self.nodeSVal(vd), self.nodeSLen(vd));
+    if alt != 0 {
+      var k: int64 := 16;
+      while k < UT_SIG_SZ {
+        if peek64(alt + k) != peek64(e + k) { self._utFehler("Name mit verschiedenen Einheiten (fn-Typ, Funktion oder Methode)"c); }
+        k += 8;
+      }
+    } else {
+      if self.utSigN >= 512 { self._utFehler("mehr als 512 Funktionen mit utype"c); }
+      if self.utSig == 0 { self.utSig := alloc(512 * UT_SIG_SZ); }
+      memcpy(self.utSig + self.utSigN * UT_SIG_SZ, e, UT_SIG_SZ);
+      self.utSigN += 1;
+    }
+    free(e, UT_SIG_SZ);
+  }
+
+  // Wert `q` fliesst in die fn-Variable `n`: nur null, eine gleichartige
+  // fn-Variable oder eine Funktion dieser Datei mit genau denselben Einheiten.
+  fn _utFnQuelle(q: int64, np: pchar, nl: int64, kopf: int64) {
+    if q < 0 || self.nodeKind(q) == NK_LIT_NULL { return; }
+    var ziel: int64 := self._utSigFind(np, nl);
+    var quelle: int64 := 0;
+    var probe: int64 := alloc(UT_SIG_SZ);
+    if self.nodeKind(q) == NK_IDENT {
+      if self._utFnName(self.nodeSVal(q), self.nodeSLen(q)) != 0 {
+        quelle := self._utSigFind(self.nodeSVal(q), self.nodeSLen(q));
+      } else {
+        var d: int64 := kopf;
+        while d >= 0 {
+          if self.nodeKind(d) == NK_FUNC_DECL && self.nodeC3(d) == -1
+             && self.seq(self.nodeSVal(d), self.nodeSLen(d), self.nodeSVal(q), self.nodeSLen(q)) {
+            self._utSigLies(d, probe); quelle := probe;
+          }
+          d := self.nodeNext(d);
+        }
+      }
+    }
+    var gleich: int64 := 0;
+    if quelle != 0 && ziel != 0 {
+      gleich := 1;
+      var k: int64 := 16;
+      while k < UT_SIG_SZ {
+        if peek64(quelle + k) != peek64(ziel + k) { gleich := 0; }
+        k += 8;
+      }
+    }
+    free(probe, UT_SIG_SZ);
+    if gleich == 0 { self._utFehler("Funktionswert und fn-Typ haben nicht dieselben Einheiten"c); }
+    poke8(self.utFnOk + q, 1);
+  }
+
+  // Ist p der Name einer Variablen/eines Parameters vom fn-Typ mit Einheit?
+  fn _utFnName(p: pchar, l: int64): int64 {
+    var i: int64 := 0;
+    while i < self.utFnN {
+      var d: int64 := peek64(self.utFnDekl + i * 8);
+      if self.seq(p, l, self.nodeSVal(d), self.nodeSLen(d)) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // #4042: fn-Typ mit Einheit (lokale Variable, Parameter einer freien Funktion).
+  // Streng nach Namen: jede Deklaration dieses Namens traegt denselben fn-Typ,
+  // jede Nennung ist ein geprueftes Ziel oder eine gepruefte Quelle.
+  fn _utFnPruefen(kopf: int64, erlaubt: int64) {
+    self.utFnN := 0; self.utFnNodes := self.nodes; self.utFnOkN := self.nodeCount;
+    self.utFnOk := alloc(self.nodeCount + 8);
+    var k: int64 := 0;
+    while k < self.nodeCount { poke8(self.utFnOk + k, 0); k += 1; }
+    var oben: int64 := alloc(self.nodeCount + 8);
+    k := 0;
+    while k < self.nodeCount { poke8(oben + k, 0); k += 1; }
+    var frei: int64 := alloc(self.nodeCount + 8);
+    k := 0;
+    while k < self.nodeCount { poke8(frei + k, 0); k += 1; }
+    var d: int64 := kopf;
+    while d >= 0 {
+      poke8(oben + d, 1);
+      if self.nodeKind(d) == NK_FUNC_DECL && self.nodeC3(d) == -1 {
+        var p: int64 := self.nodeC0(d);
+        while p >= 0 { poke8(frei + p, 1); p := self.nodeNext(p); }
+      }
+      d := self.nodeNext(d);
+    }
+    self.utFnDekl := alloc(256 * 8);
+    k := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      var t: int64 := 0 - 1;
+      if (kk == NK_VAR_DECL && peek8(oben + k) == 0) || (kk == NK_PARAM && peek8(frei + k) != 0) { t := self.nodeC0(k); }
+      if self._utFnTypHat(t) != 0 {
+        if self.utFnN >= 256 { self._utFehler("mehr als 256 fn-Variablen mit utype"c); }
+        poke64(self.utFnDekl + self.utFnN * 8, k);
+        self.utFnN += 1;
+        self._utFnMerke(k, t, erlaubt);
+      }
+      k += 1;
+    }
+    if self.utFnN == 0 { return; }
+    // Aufrufe gelten dem Namen: ein anderer fn-Typ oder eine Funktion gleichen
+    // Namens wuerde mit den falschen Einheiten gewandelt.
+    k := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      var t: int64 := 0 - 1;
+      if kk == NK_VAR_DECL || kk == NK_PARAM { t := self.nodeC0(k); }
+      if (kk == NK_FUNC_DECL || (t >= 0 && self.nodeKind(t) == NK_FN_PTR && self._utFnTypHat(t) == 0))
+         && self._utFnName(self.nodeSVal(k), self.nodeSLen(k)) != 0 {
+        self._utFehler("Name einer fn-Variablen mit Einheit ist auch Funktion oder anderer fn-Typ"c);
+      }
+      k += 1;
+    }
+    // Quellen: Startwert, Zuweisung, Argument an fn-Parameter.
+    k := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      if kk == NK_VAR_DECL && self._utFnTypHat(self.nodeC0(k)) != 0 && peek8(oben + k) == 0 {
+        self._utFnQuelle(self.nodeC1(k), self.nodeSVal(k), self.nodeSLen(k), kopf);
+      }
+      if kk == NK_ASSIGN {
+        var z: int64 := self.nodeC0(k);
+        if z >= 0 && self.nodeKind(z) == NK_IDENT && self._utFnName(self.nodeSVal(z), self.nodeSLen(z)) != 0 {
+          poke8(self.utFnOk + z, 1);
+          self._utFnQuelle(self.nodeC1(k), self.nodeSVal(z), self.nodeSLen(z), kopf);
+        }
+      }
+      if kk == NK_CALL && self.nodeIVal(k) == 0 {
+        var d2: int64 := kopf;
+        while d2 >= 0 {
+          if self.nodeKind(d2) == NK_FUNC_DECL && self.seq(self.nodeSVal(d2), self.nodeSLen(d2), self.nodeSVal(k), self.nodeSLen(k)) {
+            var p: int64 := self.nodeC0(d2);
+            var a: int64 := self.nodeC0(k);
+            while p >= 0 && a >= 0 {
+              if self._utFnTypHat(self.nodeC0(p)) != 0 {
+                if self.nodeKind(a) == 108 { self._utFehler("benanntes Argument an fn-Parameter mit Einheit"c); }
+                self._utFnQuelle(a, self.nodeSVal(p), self.nodeSLen(p), kopf);
+              }
+              p := self.nodeNext(p);
+              a := self.nodeNext(a);
+            }
+          }
+          d2 := self.nodeNext(d2);
+        }
+      }
+      k += 1;
+    }
+    free(oben, self.nodeCount + 8);
+    free(frei, self.nodeCount + 8);
+  }
+
+  // Einheit des Parameters i einer Funktion namens p, sonst -1.
+  fn _utSigParam(p: pchar, l: int64, i: int64): int64 {
+    var e: int64 := self._utSigFind(p, l);
+    if e == 0 || i < 0 || i >= 16 { return 0 - 1; }
+    return self._utSigWert(e + 32 + i * 8);
+  }
+
+  fn _utSigWert(a: int64): int64 {
+    var u: int64 := peek64(a);
+    if u == 0 - 2 { self._utFehler("gleichnamige Funktionen/Methoden mit verschiedenen Einheiten"c); }
+    return u;
+  }
+
+  // Einheit des Parameters i nach der Deklaration selbst (Tabelle m).
+  fn _utDeklParam(decl: int64, m: int64, i: int64): int64 {
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    if m >= 0 { self._irTabelle(m); }
+    var p: int64 := self.nodeC0(decl);
+    var k: int64 := 0;
+    while k < i && p >= 0 { p := self.nodeNext(p); k += 1; }
+    var u: int64 := 0 - 1;
+    if self.utN != 0 && p >= 0 { u := self._utFindTn(self.nodeC0(p)); }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return u;
+  }
+
+  fn _utStellenPruefen(kopf: int64) {
     var erlaubt: int64 := alloc(self.nodeCount + 8);
     var k: int64 := 0;
     while k < self.nodeCount { poke8(erlaubt + k, 0); k += 1; }
@@ -5468,18 +5937,76 @@ self.irAliasRuf := 0;
     }
     k := 0;
     while k < self.nodeCount {
+      var sk: int64 := self.nodeKind(k);
+      if sk == NK_FUNC_DECL && self.nodeC3(k) == -1 {
+        var sp: int64 := self.nodeC0(k);
+        while sp >= 0 {
+          if self.nodeC0(sp) >= 0 { poke8(erlaubt + self.nodeC0(sp), 1); }
+          sp := self.nodeNext(sp);
+        }
+        var sr: int64 := self.nodeC1(k);
+        if sr >= 0 {
+          poke8(erlaubt + sr, 1);
+          if self.nodeKind(sr) == NK_TYPE_TUPLE {
+            var se: int64 := self.nodeC0(sr);
+            while se >= 0 { poke8(erlaubt + se, 1); se := self.nodeNext(se); }
+          }
+        }
+      }
+      // #4042: Typargument -- nur fuer eine generische Funktion dieser Datei (wie x86).
+      if kopf >= 0 && sk == NK_CALL && self.nodeIVal(k) == 2 {
+        var gd: int64 := self._callDeclNi(k);
+        if gd >= 0 && self._nmIdx(k) < 0 {
+          var ta: int64 := self.nodeC2(k);
+          while ta >= 0 { poke8(erlaubt + ta, 1); ta := self.nodeNext(ta); }
+        }
+      }
+      if sk == NK_TYPE_ARRAY || sk == NK_TYPE_ARRAY_FIXED {
+        var et: int64 := self.nodeC0(k);
+        var eu: int64 := self._utFindTn(et);
+        if eu >= 0 { self._utElemMisch(eu); poke8(erlaubt + et, 1); }
+      }
+      k += 1;
+    }
+    if kopf >= 0 { self._utFnPruefen(kopf, erlaubt); }
+    k := 0;
+    while k < self.nodeCount {
       if self.nodeKind(k) == NK_TYPE_NAME && peek8(erlaubt + k) == 0
          && self._utFind(self.nodeSVal(k), self.nodeSLen(k)) >= 0 {
-        self._utFehler("utype mit Faktor/Grenzen als Parameter, Rueckgabe, Element, Tupel oder Typargument"c);
+        self._utFehler("utype mit Faktor/Grenzen als fn-Typ, Typargument, Alias oder Closure-Parameter"c);
       }
       k += 1;
     }
   }
 
+  // Zwei Faktoren derselben Dimension als Array-Element nur in der Hauptdatei:
+  // ueber die Unit-Grenze laege die Einheit beim Lesen nicht mehr fest (wie x86).
+  fn _utElemMisch(u: int64) {
+    var x: int64 := self.utTab + u * 56;
+    var i: int64 := 0;
+    while i < self.utN {
+      var y: int64 := self.utTab + i * 56;
+      if i != u && peek8(self.utElem + i) != 0
+         && (peek64(x + 16) != peek64(y + 16) || peek64(x + 24) != peek64(y + 24))
+         && self.seq(peek64(self.utDim + u * 16) as pchar, peek64(self.utDim + u * 16 + 8),
+                     peek64(self.utDim + i * 16) as pchar, peek64(self.utDim + i * 16 + 8))
+         && (self.utFremd != 0 || peek8(self.utElem + i) == 2) {
+        self._utFehler("zwei Einheiten derselben Dimension als Array-Element ueber eine Unit-Grenze"c);
+      }
+      i += 1;
+    }
+    var art: int64 := 1;
+    if self.utFremd != 0 { art := 2; }
+    if (peek8(self.utElem + u) as int64) < art { poke8(self.utElem + u, art); }
+  }
+
   fn _utBaue(wlSrc: int64, wlNodes: int64, wlCnt: int64, wlHead: int64, n: int64) {
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
     var lauf: int64 := 0;
-    while lauf < 3 {
+    self.utElem := alloc(1024);
+    var z: int64 := 0;
+    while z < 1024 { poke8(self.utElem + z, 0); z += 1; }
+    while lauf < 5 {
       var m: int64 := 0;
       while m < n {
         self.src := peek64(wlSrc + m * 8) as pchar;
@@ -5493,8 +6020,16 @@ self.irAliasRuf := 0;
           }
         } else if lauf == 1 {
           self._utVerdecke();
+        } else if lauf < 4 {
+          if self.utScharf != 0 { self._utSigDurchgang(peek64(wlHead + m * 8), lauf - 2); }
         } else {
-          if self.utScharf != 0 { self._utStellenPruefen(); }
+          if self.utScharf != 0 {
+            self.utFremd := 0;
+            if m > 0 { self.utFremd := 1; }
+            var fk: int64 := 0 - 1;
+            if m == 0 { fk := peek64(wlHead); }
+            self._utStellenPruefen(fk);
+          }
           // Importierte Modulvariable/Konstante mit Einheit: der Nutzer kennt
           // ihren Typ nicht (Bitmuster als Ganzzahl; x86 liest dort 0).
           var d2: int64 := peek64(wlHead + m * 8);
@@ -5517,6 +6052,26 @@ self.irAliasRuf := 0;
   fn _utGleit(tn: int64): int64 {
     if self.irArchCode == 4 || self.irArchCode == 5 || self._utFindTn(tn) < 0 { return 0; }
     return 1;
+  }
+
+  // Rueckgabe-Einheit der Methode, die der Aufruf nd trifft; -2 = Deklaration unbekannt.
+  fn _utMethodenRueck(nd: int64): int64 {
+    if self._exprKlasse(self.nodeC0(nd)) == 0 { return 0 - 2; }
+    var cp: pchar := self._ekP; var cl: int64 := self._ekL;
+    var mp: pchar := self.nodeSVal(nd); var ml: int64 := self.nodeSLen(nd);
+    var sm: int64 := self.irArgM;
+    var d: int64 := 0 - 1;
+    var ld: int64 := self._findTypeDecl(cp, cl);
+    if ld >= 0 { d := _irMethodenKnoten(self, ld, mp, ml); }
+    d := self._irMethodenDekl(d, cp, cl, mp, ml);
+    var m: int64 := self.irArgM; self.irArgM := sm;
+    if d < 0 { return 0 - 2; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    if m >= 0 { self._irTabelle(m); }
+    var u: int64 := 0 - 1;
+    if self.nodeC1(d) >= 0 { u := self._utFindTn(self.nodeC1(d)); }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    return u;
   }
 
   // Einheit eines Ausdrucks, wie cg_utypeOfExprRoh. Zusaetzlich unaeres Minus
@@ -5564,7 +6119,37 @@ self.irAliasRuf := 0;
       if (self.seq(cp, cl, "fAbs", 4) || self.seq(cp, cl, "fFloor", 6) || self.seq(cp, cl, "fCeil", 5) || self.seq(cp, cl, "fRound", 6))
          && self._istBenutzerFunktion(cp, cl) == 0 { return self._utVon(self.nodeC0(nd)); }
     }
-    return 0 - 1;   // Aufrufe: utype-Rueckgaben weist _utStellenPruefen ab
+    if k == NK_CALL && self.nodeC0(nd) >= 0 && self.seq(self.nodeSVal(nd), self.nodeSLen(nd), "pop", 3) {   // #4042: Element
+      var pt: int64 := self._arrElemTyp(self._exprTypeNode(self.nodeC0(nd)));
+      if pt >= 0 { return self._utFindTn(pt); }
+    }
+    if k == NK_CALL && self.nodeIVal(nd) == 2 {   // #4042: generisch -- Rueckgabe mit den Typargumenten
+      var gd: int64 := self._callDeclNi(nd);
+      if gd >= 0 && self.nodeC1(gd) >= 0 { return self._utFindTn(self._genRetTyp(gd, nd)); }
+    }
+    if k == NK_CALL {   // #4042: Rueckgabe einer Funktion oder Methode
+      if self.nodeIVal(nd) == 0 {   // Ruf ueber eine Variable: ihr fn-Typ, nicht der Name
+        var vt: int64 := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
+        if vt >= 0 {
+          if self.nodeKind(vt) != NK_FN_PTR || self.nodeC1(vt) < 0 { return 0 - 1; }
+          return self._utFindTn(self.nodeC1(vt));
+        }
+      }
+      var e: int64 := self._utSigFind(self.nodeSVal(nd), self.nodeSLen(nd));
+      if e != 0 {
+        if self.nodeIVal(nd) == 1 {   // Methode: die Deklaration der Empfaengerklasse zaehlt
+          var u: int64 := self._utMethodenRueck(nd);
+          if u != 0 - 2 { return u; }
+        }
+        return self._utSigWert(e + 16);
+      }
+    }
+    if k == NK_INDEX {   // #4042: Element
+      var et: int64 := self._arrElemTyp(self._exprTypeNode(self.nodeC0(nd)));
+      while et >= 0 && (self.nodeKind(et) == NK_TYPE_ARRAY || self.nodeKind(et) == NK_TYPE_ARRAY_FIXED) { et := self.nodeC0(et); }
+      if et >= 0 { return self._utFindTn(et); }
+    }
+    return 0 - 1;
   }
 
   // 1 = der Ausdruck traegt NACHWEISLICH keine Einheit. Alles Unbekannte
@@ -5577,6 +6162,8 @@ self.irAliasRuf := 0;
     if k == NK_UNOP || k == NK_NOT_NULL { return self._utOhne(self.nodeC0(nd)); }
     if k == NK_BINOP { if self._utOhne(self.nodeC0(nd)) == 0 { return 0; } return self._utOhne(self.nodeC1(nd)); }
     if k == NK_CALL {
+      // #4042: das Ergebnis einer eigenen Funktion traegt die Einheit ihrer Rueckgabe.
+      if self._utSigFind(self.nodeSVal(nd), self.nodeSLen(nd)) != 0 { if self._utVon(nd) < 0 { return 1; } return 0; }
       var a: int64 := self.nodeC0(nd);
       while a >= 0 {
         if self._utOhne(a) == 0 { return 0; }
@@ -5706,6 +6293,14 @@ self.irAliasRuf := 0;
     return self._utBereich(self._utUmrechnen(t, dst, val), dst);
   }
 
+  // #4042: Wert in ein Element/Tupelelement vom Typ tn -- mit Einheit umgerechnet
+  // und geprueft, sonst nur nach Gleitkomma gewandelt.
+  fn _utElemAblage(t: int64, val: int64, tn: int64): int64 {
+    var u: int64 := self._utFindTn(tn);
+    if u < 0 { return self._nachGleit(t, val, self._tnGleit(tn)); }
+    return self._utAblage(t, val, 1, u);
+  }
+
   // #2160/#2161: Ist der Typname ein Gleitkommatyp? f64, f32 (auf dem
   // IR-Weg als double gehalten, wie x86 seit #1127) und jeder Alias darauf,
   // auch ueber mehrere Stufen und aus einer importierten Unit (ueber das
@@ -5742,11 +6337,13 @@ self.irAliasRuf := 0;
     return r;
   }
 
-  // #3786: f32 beim Namen oder ueber eine Alias-Kette -- dort rundet `as`.
-  // Dieselbe Frage wie cg_isF32TypeName auf x86.
-  fn _istF32TypName(p: pchar, l: int64, tiefe: int64): int64 {
+  // #3786/#4082: 8 f32, 9 f16, 10 bf16, 0 sonst -- beim Namen oder ueber eine
+  // Alias-Kette. Dieselbe Frage wie cg_gleitArtName auf x86.
+  fn _gleitArtName(p: pchar, l: int64, tiefe: int64): int64 {
     if p == 0 as pchar || l <= 0 { return 0; }
-    if self.seq(p, l, "f32", 3) { return 1; }
+    if self.seq(p, l, "f32", 3) { return 8; }
+    var f: int64 := self._f16Art(p, l);
+    if f != 0 { return 8 + f; }
     if tiefe >= 16 || self._artVonTypname(p, l) >= 0 { return 0; }
     var g: int64 := self._tregFind(p, l);
     if g < 0 { return 0; }
@@ -5758,7 +6355,7 @@ self.irAliasRuf := 0;
     var r: int64 := 0;
     if (self.nodeIVal(td) & 2) != 0 {
       var z: int64 := self.nodeC0(td);
-      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { r := self._istF32TypName(self.nodeSVal(z), self.nodeSLen(z), tiefe + 1); }
+      if z >= 0 && self.nodeKind(z) == NK_TYPE_NAME { r := self._gleitArtName(self.nodeSVal(z), self.nodeSLen(z), tiefe + 1); }
     }
     self.src := sS; self.nodes := sN; self.nodeCount := sC;
     return r;
@@ -5901,11 +6498,17 @@ self.irAliasRuf := 0;
       if ct >= 0 && self.nodeKind(ct) == NK_TYPE_NAME {
         if self._istGleitTypName(self.nodeSVal(ct), self.nodeSLen(ct)) != 0 { istF := 1; }
       }
-      if ct < 0 && self.nodeKind(self.nodeC1(cd)) == NK_LIT_FLOAT { istF := 1; }
+      // #4082: auch `con C := 0.1 as f32` (x86: cg_istF64Konstante).
+      if ct < 0 && (self.nodeKind(self.nodeC1(cd)) == NK_LIT_FLOAT
+          || (self.nodeKind(self.nodeC1(cd)) == NK_CAST && self._tnGleit(self.nodeC1(self.nodeC1(cd))) != 0)) { istF := 1; }
       if istF == 0 { return 0; }
       // #4019: eine f64-Konstante mit ganzzahligem Wert ist auch faltbar.
       if self._f64Faltbar(self.nodeC1(cd)) != 0 { return 1; }
       return self._constFaltbar(self.nodeC1(cd));
+    }
+    if k == NK_CAST {   // #4082
+      if self._tnGleit(self.nodeC1(nd)) == 0 { return 0; }
+      return self._f64Faltbar(self.nodeC0(nd));
     }
     if k == NK_UNOP {
       if self.nodeIVal(nd) != 71 { return 0; }
@@ -5923,11 +6526,14 @@ self.irAliasRuf := 0;
   // #2139: Der gefaltete Wert als IEEE-Bits. Nur nach _f64Faltbar(nd) == 1.
   fn _f64Wert(nd: int64): int64 {
     var k: int64 := self.nodeKind(nd);
+    if k == NK_CAST { return _irGleitRundenKonst(self._f64Wert(self.nodeC0(nd)), self._gleitArt(self.nodeC1(nd))); }
     if k == NK_LIT_FLOAT { return self._parseFloatBits(self.nodeSVal(nd), self.nodeSLen(nd)); }
     if k == NK_IDENT {
-      var ci: int64 := self.nodeC1(self._conIdentDecl(nd));
-      if self._f64Faltbar(ci) != 0 { return self._f64Wert(ci); }
-      return _irF64AlsBits(self._constWert(ci) as f64);
+      var cd: int64 := self._conIdentDecl(nd);
+      var ci: int64 := self.nodeC1(cd);
+      var cArt: int64 := self._gleitArt(self.nodeC0(cd));   // #4082: deklarierte Breite
+      if self._f64Faltbar(ci) != 0 { return _irGleitRundenKonst(self._f64Wert(ci), cArt); }
+      return _irGleitRundenKonst(_irF64AlsBits(self._constWert(ci) as f64), cArt);
     }
     // Vorzeichenbit kippen statt `0 - bits` (#1803/#2129).
     if k == NK_UNOP { return self._f64Wert(self.nodeC0(nd)) ^ (1 << 63); }
@@ -6040,11 +6646,41 @@ self.irAliasRuf := 0;
     return t;
   }
 
+  // #4082: 8 f32, 9 f16, 10 bf16, 0 kein schmales Gleitkomma -- wie
+  // cg_speicherArt auf x86, die beiden muessen uebereinstimmen.
+  fn _gleitArt(tn: int64): int64 {
+    if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME { return 0; }
+    return self._gleitArtName(self.nodeSVal(tn), self.nodeSLen(tn), 0);
+  }
+
+  // #4082: f64-Wert `t` auf die Breite des Typs `tn` runden (#3786/#2887);
+  // gebraucht von `as` und von jeder Speicherstelle. Die Ganzzahlwandlung muss
+  // DAVOR liegen.
+  fn _gleitRunden(t: int64, tn: int64): int64 {
+    var art: int64 := self._gleitArt(tn);
+    if art == 0 || t < 0 { return t; }
+    if art > 8 { return self._f16WertLesen(art - 8, self._f16WertSchreiben(art - 8, t)); }
+    // #3806: arm-cm (4) und xtensa (5) haben 32-Bit-Plaetze und kein
+    // Gleitkomma -- die Rundung liefe als Durchreichen still ins Leere.
+    if self.irArchCode == 4 || self.irArchCode == 5 {
+      EPrintStrLn("lyxc: f32 kann auf arm-cm und xtensa nicht gerundet werden (kein Gleitkommabackend, #3806)."c);
+      exit(1);
+    }
+    var bits: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_F64_ZU_F32, bits, t, -1, 0);
+    var rund: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_F32_ZU_F64, rund, bits, -1, 0);
+    return rund;
+  }
+
   fn _schmalKuerzen(t: int64, tn: int64): int64 {
     if t < 0 || tn < 0 { return t; }
     if self.nodeKind(tn) != NK_TYPE_NAME { return t; }
     var art: int64 := _irSchmalArt(self.nodeSVal(tn), self.nodeSLen(tn));
-    if art == 0 { return self._bereichPruefen(t, tn); }
+    if art == 0 {
+      if self._gleitArt(tn) != 0 { return self._gleitRunden(t, tn); }
+      return self._bereichPruefen(t, tn);
+    }
     var mT: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, mT, -1, -1, _irSchmalMaske(art));
     var r: int64 := self.allocTemp();
@@ -6105,9 +6741,17 @@ self.irAliasRuf := 0;
   fn _elemKuerzenT(t: int64, ekTn: int64, valNode: int64): int64 {
     if t < 0 { return t; }
     if ekTn < 0 || self.nodeKind(ekTn) != NK_TYPE_NAME { return t; }
-    if _irSchmalArt(self.nodeSVal(ekTn), self.nodeSLen(ekTn)) == 0 { return t; }
+    if _irSchmalArt(self.nodeSVal(ekTn), self.nodeSLen(ekTn)) == 0 { return self._aliasRunden(t, ekTn); }
     _irOvfSchmal(self, t, ekTn, valNode);   // #3359
     return self._schmalKuerzen(t, ekTn);
+  }
+
+  // #4082: Element eines Alias auf f32/f16/bf16 (auch importiert) -- der Slot ist
+  // 8 Byte, _elemSchreib wandelt nur die direkt genannten Typen. Wie cg_elemArtName 11..13.
+  fn _aliasRunden(t: int64, tn: int64): int64 {
+    if tn < 0 || self.nodeKind(tn) != NK_TYPE_NAME || self._gleitArt(tn) == 0 { return t; }
+    if self.seq(self.nodeSVal(tn), self.nodeSLen(tn), "f32", 3) || self._f16Art(self.nodeSVal(tn), self.nodeSLen(tn)) != 0 { return t; }
+    return self._gleitRunden(t, tn);
   }
 
   // WP-VOLATILE: ist Slot in der volatile-Liste der aktuellen Funktion?
@@ -7089,6 +7733,8 @@ self.irAliasRuf := 0;
     self.irExFnMask := 0;
     var gm: int64 := self.irExGleitMask;
     self.irExGleitMask := 0;
+    var gx: int64 := self.irGenExpr - 1;   // #4042: generischer Aufruf (Typargumente)
+    self.irGenExpr := 0;
     // #4042: Ruf ueber einen Funktionswert -- Ganzzahl an f64-Parameter wandeln.
     var pt: int64 := 0;   // Gleitkomma-Maske
     if decl < 0 && arg0 >= 0 && self.irRufArg0 == arg0 + 1 { pt := self.irRufTyp; }
@@ -7099,11 +7745,11 @@ self.irAliasRuf := 0;
     if decl >= 0 { pc := self._irParamZahl(decl, m); }
     var cap: int64 := pc + argc + 1;
     // je Platz: Argument, Vorgabeknoten, Parametername, Namenslaenge, Gleitkommaklasse
-    var tab: int64 := alloc(cap * 40);
+    var tab: int64 := alloc(cap * 48);
     var i: int64 := 0;
     while i < cap {
-      poke64(tab + i * 40, 0 - 1); poke64(tab + i * 40 + 8, 0 - 1);
-      poke64(tab + i * 40 + 16, 0); poke64(tab + i * 40 + 24, 0); poke64(tab + i * 40 + 32, 0);
+      poke64(tab + i * 48, 0 - 1); poke64(tab + i * 48 + 8, 0 - 1);
+      poke64(tab + i * 48 + 16, 0); poke64(tab + i * 48 + 24, 0); poke64(tab + i * 48 + 32, 0); poke64(tab + i * 48 + 40, 0 - 1);
       i := i + 1;
     }
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
@@ -7112,10 +7758,10 @@ self.irAliasRuf := 0;
       var p: int64 := self.nodeC0(decl);
       i := 0;
       while p >= 0 {
-        poke64(tab + i * 40 + 8, self.nodeC1(p));
-        poke64(tab + i * 40 + 16, self.nodeSVal(p) as int64);
-        poke64(tab + i * 40 + 24, self.nodeSLen(p));
-        if self.nodeC0(p) >= 0 { poke64(tab + i * 40 + 32, self._tnGleit(self.nodeC0(p))); }
+        poke64(tab + i * 48 + 8, self.nodeC1(p));
+        poke64(tab + i * 48 + 16, self.nodeSVal(p) as int64);
+        poke64(tab + i * 48 + 24, self.nodeSLen(p));
+        if self.nodeC0(p) >= 0 { poke64(tab + i * 48 + 32, self._tnGleit(self.nodeC0(p))); }
         p := self.nodeNext(p);
         i := i + 1;
       }
@@ -7130,26 +7776,43 @@ self.irAliasRuf := 0;
         slot := 0 - 1;
         i := 0;
         while i < pc {
-          if _irNameGleich(peek64(tab + i * 40 + 16) as pchar, peek64(tab + i * 40 + 24), self.nodeSVal(a), self.nodeSLen(a)) != 0 { slot := i; }
+          if _irNameGleich(peek64(tab + i * 48 + 16) as pchar, peek64(tab + i * 48 + 24), self.nodeSVal(a), self.nodeSLen(a)) != 0 { slot := i; }
           i := i + 1;
         }
       } else {
         pos := pos + 1;
       }
-      if slot < 0 || peek64(tab + slot * 40) >= 0 { self._irArgFehler("benanntes Argument nicht zuordenbar (unbekannter Name, doppelt oder Deklaration unbekannt)", np, nl); }
-      poke64(tab + slot * 40, a);
+      if slot < 0 || peek64(tab + slot * 48) >= 0 { self._irArgFehler("benanntes Argument nicht zuordenbar (unbekannter Name, doppelt oder Deklaration unbekannt)", np, nl); }
+      poke64(tab + slot * 48, a);
       if slot + 1 > n { n := slot + 1; }
       a := self.nodeNext(a);
     }
     i := 0;
     while i < pc {
-      if peek64(tab + i * 40) < 0 && peek64(tab + i * 40 + 8) >= 0 && i + 1 > n { n := i + 1; }
+      if peek64(tab + i * 48) < 0 && peek64(tab + i * 48 + 8) >= 0 && i + 1 > n { n := i + 1; }
       i := i + 1;
     }
     i := 0;
     while i < n {
-      a := peek64(tab + i * 40);
-      var gl: int64 := peek64(tab + i * 40 + 32);
+      a := peek64(tab + i * 48);
+      var gl: int64 := peek64(tab + i * 48 + 32);
+      // #4042: die Deklaration zaehlt; der Name nur, wenn sie unbekannt ist.
+      var ud: int64 := 0 - 1;
+      if decl >= 0 {
+        if i < pc { ud := self._utDeklParam(decl, m, i); }
+      } else if arg0 >= 0 && self.irRufArg0 == arg0 + 1 && self.nodeKind(self.irRufIn - 1) == NK_CALL && self.nodeIVal(self.irRufIn - 1) == 0 {
+        // Aufruf ueber eine fn-Variable: die Einheiten ihres Typs (nach Namen).
+        ud := self._utSigParam(self.nodeSVal(self.irRufIn - 1), self.nodeSLen(self.irRufIn - 1), i);
+      } else {
+        ud := self._utSigParam(np, nl, i);
+      }
+      if gx >= 0 && decl >= 0 && m < 0 && i < pc {
+        var gp: int64 := self.nodeC0(decl);
+        var gi: int64 := 0;
+        while gi < i && gp >= 0 { gp := self.nodeNext(gp); gi += 1; }
+        if gp >= 0 { ud := self._utFindTn(self._genTypFuer(decl, gx, self.nodeC0(gp))); }
+      }
+      if ud >= 0 { gl := 1; }
       var t: int64 := 0 - 1;
       if a >= 0 {
         if self.nodeKind(a) == 108 { a := self.nodeC0(a); }
@@ -7165,20 +7828,20 @@ self.irAliasRuf := 0;
             if m >= 0 { ld := 0 - 1; }
             // #2555: ein Array-Literal nimmt die Elementbreite des Parametertyps.
             t := self._lowerArg(ld, i, a);
-            t := self._nachGleit(t, a, gl);   // #2219
+            t := self._utAblage(t, a, gl, ud);   // #2219, Einheit #4042
           }
         }
       } else {
-        var dx: int64 := peek64(tab + i * 40 + 8);
+        var dx: int64 := peek64(tab + i * 48 + 8);
         if dx < 0 { self._irArgFehler("Parameter ohne Argument", np, nl); }
         if m < 0 {
           t := self.lowerExpr(dx);
-          t := self._nachGleit(t, dx, gl);
+          t := self._utAblage(t, dx, gl, ud);
         } else {
           t := self._irImportVorgabe(dx, m, gl, np, nl);
         }
       }
-      if i < 63 && ((pt >> i) & 1) != 0 && a >= 0 && self._istGanzzahlAusdruck(a) != 0 {
+      if i < 63 && ((pt >> i) & 1) != 0 && a >= 0 && ud < 0 && self._istGanzzahlAusdruck(a) != 0 {
         // #4038: Konstante wandeln, andere Ganzzahlausdruecke abweisen -- wie x86. Positiv geprueft:
         // _isF64Expr kennt das Ergebnis eines Aufrufs ueber importierte Aliase nicht.
         if self._constFaltbar(a) == 0 {
@@ -7192,7 +7855,7 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_STORE_LOCAL, base + start + i, t, -1, 0);
       i := i + 1;
     }
-    free(tab, cap * 40);
+    free(tab, cap * 48);
     return start + n;
   }
 
@@ -7586,6 +8249,7 @@ self.irAliasRuf := 0;
       free(fbImpBox, 8);
     }
     var fbArgBase: int64 := self._irArgBlock(arg0, fbVorN);
+    if self.utN != 0 && self.nodeIVal(expr) == 2 { self.irGenExpr := expr + 1; }
     var fbArgCnt: int64 := self._irArgsLegen(arg0, fbArgBase, 0, fbDecl, fbM, self.nodeSVal(expr), self.nodeSLen(expr));
     // src2 = argBase (Slot-Basis des Arg-Blocks) für emitCall
     // #1727: dieser Aufruf braucht die Funktion — Index vormerken. Die
@@ -9213,7 +9877,17 @@ self.irAliasRuf := 0;
     var exSigVorab: int64 := 0;
     var exSaetVorab: int64 := 0 - 1;   // #3551: Struct-Saetze der Import-Deklaration (in ihrer Unit gebildet)
     var exGleitVorab: int64 := 0;
+    // #4043: fremde extern-Deklarationen fangen keine Rufe einer Unit, die selbst
+    // eine Lyx-Funktion dieses Namens sieht (`free(p, n)` aus std.alloc).
+    var exVerdeckt: int64 := 0;
     if exNi < 0 && self.impLstN > 0 {
+      var exM0: int64 := 0;
+      while exM0 < self.impLstN && peek64(self.impLstNodes + exM0 * 8) != self.nodes { exM0 += 1; }
+      if exM0 < self.impLstN {
+        exVerdeckt := pcExternVerdeckt(self.nodes, self.src, peek64(self.impLstHead + exM0 * 8), fname, fnlen);
+      }
+    }
+    if exNi < 0 && self.impLstN > 0 && exVerdeckt == 0 {
       var exSaveS: pchar := self.src;
       var exSaveN: int64 := self.nodes;
       var exSaveC: int64 := self.nodeCount;
@@ -9260,10 +9934,6 @@ self.irAliasRuf := 0;
         var exM: int64 := peek64(self.exImpList + exE * 16);
         var exS2: int64 := peek64(self.exImpList + exE * 16 + 8);
         exE += 1;
-        // #4043: Eintrag 0 ist das Hauptmodul. Seine extern-Deklarationen gelten
-        // nicht in importierten Units -- sonst landete `free(p, n)` aus std.rt
-        // beim `extern fn free` des Programms ("free(): invalid size").
-        if exM == 0 && exSaveN != peek64(self.impLstNodes) { continue; }
         self.src       := peek64(self.impLstSrc + exM * 8) as pchar;
         self.nodes     := peek64(self.impLstNodes + exM * 8);
         self.nodeCount := peek64(self.impLstCnt + exM * 8);
@@ -13368,7 +14038,7 @@ self.irAliasRuf := 0;
     // #2876: FPCR/FPSR (796..799) -- nur arm64 hat sie; die anderen IR-Ziele
     // brechen im Emitter laut ab.
     if (self.seq(fname, fnlen, "fpcr_get", 8) || self.seq(fname, fnlen, "fpsr_get", 8)) {
-      var fgId: int64 := 796; if (self.seq(fname, fnlen, "fpsr_get", 8)) { fgId := 798; }
+      var fgId: int64 := 798; if (self.seq(fname, fnlen, "fpcr_get", 8)) { fgId := 796; }
       self.irAddInstrDirect(IRO_CALL_BUILTIN, dest, -1, -1, fgId); return dest;
     }
     if (self.seq(fname, fnlen, "fpcr_set", 8) || self.seq(fname, fnlen, "fpsr_set", 8)) {
@@ -13903,12 +14573,10 @@ self.irAliasRuf := 0;
       gvI += 1;
     }
 
-    // #2103: zurueckgestellter Aufruf einer importierten Funktion (s. oben).
-    if fbAufgeschoben >= 0 { return self._irRufNutzer(expr, fbAufgeschoben, arg0, dest); }
-
     // #3271/#2838: push/append/pop auf einem dynamischen Array in freier Form.
-    // Benutzerfunktionen gleichen Namens sind oben schon gefunden worden und
-    // gehen vor; diese Stelle ist die Aufloesung, die sonst "unbekannter Name" meldet.
+    // Eigene Funktionen gleichen Namens sind oben schon gerufen worden. Importierte
+    // verdecken den Builtin nicht (ebnf.md 15.4, wie x86; #4059) -- darum VOR
+    // fbAufgeschoben. lyxos stellt nichts zurueck, dort gewinnt die Import-Funktion.
     if ((self.seq(fname, fnlen, "push", 4) || self.seq(fname, fnlen, "append", 6))
         && arg0 >= 0 && self.nodeNext(arg0) >= 0) {
       return self.lowerDynArrayPush(self._pruefeUndOhneNN(arg0), self.nodeNext(arg0));
@@ -13916,6 +14584,9 @@ self.irAliasRuf := 0;
     if (self.seq(fname, fnlen, "pop", 3) && arg0 >= 0) {
       return self.lowerDynArrayPop(self._pruefeUndOhneNN(arg0));
     }
+
+    // #2103: zurueckgestellter Aufruf einer importierten Funktion (s. oben).
+    if fbAufgeschoben >= 0 { return self._irRufNutzer(expr, fbAufgeschoben, arg0, dest); }
 
     // fix/lyxos-builtin-misdispatch: KEIN stiller id=1=PrintStr-Default mehr.
     // Unbekannter Name (kein User-Fn, kein FFI-Extern, kein bekannter Builtin) =
@@ -14887,6 +15558,10 @@ self.irAliasRuf := 0;
   // #3879: Platz in Region ri, EIN Block je Region fuer das ganze Programm (auch ueber
   // Units), ab einer Seitengrenze, wie cg_regionPlatz auf x86. Liefert den Index der Zelle A.
   fn _regionPlatz(ri: int64, tmr: bool): int64 {
+    if tmr && spBasisLinux != 0 && SpAdresse(ri) >= 0 {
+      EPrintStrLn("error: region: @redundant in einer Region mit base= ist unter Linux nicht umgesetzt (#4021)"c);
+      exit(1);
+    }
     var bytes: int64 := SP_SLOT_BYTES;
     if tmr { bytes := SP_TMR_BYTES; }
     return self._regionBytes(ri, bytes);
@@ -14906,7 +15581,13 @@ self.irAliasRuf := 0;
       self._leerePlaetze(((4096 - (basis + self.globalNameCnt * 8) % 4096) % 4096) / 8);
       poke64(r, self.globalNameCnt + 1);
       SpSetBase(ri, self.globalNameCnt);   // #4021: fuer SpSlotAdresse im Backend
-      self._leerePlaetze((SpGroesse(ri) + 7) / 8);
+      var rn: int64 := SpGroesse(ri);
+      // #4021: eine ro-Region belegt ganze Seiten, sonst traefe mprotect die Nachbarn
+      // (dieselbe Rechnung wie cg_regionAnlegen).
+      if SpSchreibgeschuetzt(ri) != 0 && (self.target == LYX_TC_ARM64 || self.target == LYX_TC_RISCV64 || self.target == LYX_TC_LINUX_RISCV64) {
+        rn := (rn + 4095) / 4096 * 4096;
+      }
+      self._leerePlaetze((rn + 7) / 8);
     }
     bytes := (bytes + 7) / 8 * 8;
     var off: int64 := peek64(r + 8);
@@ -16013,7 +16694,7 @@ self.irAliasRuf := 0;
       }
       gi += 1;
     }
-    return self._importDeklTyp(idp, idl, 0);   // #4018: Modulvariable eines Imports
+    return self._importDeklTyp(idp, idl, 0, 0);   // #4018: Modulvariable eines Imports
   }
 
   // ARM64-OOP: NK_TYPE_DECL der Klasse eines base-IDENT (-1 falls unauflösbar).
@@ -17213,24 +17894,7 @@ self.irAliasRuf := 0;
       if utD >= 0 && self._utOhne(self.nodeC0(expr)) == 0 { return self._utUmrechnen(src, utD, self.nodeC0(expr)); }
       // #3786: `x as f32` rundet auf f32-Genauigkeit (intern weiter f64).
       var tnG: int64 := self._genSubst(tt);
-      // #2887: `x as f16` / `x as bf16` rundet auf 16 Bit (intern weiter f64) -- dieselbe
-      // Rechnung wie cg_emitF16Runden auf x86.
-      var tnF16: int64 := self._f16Art(self.nodeSVal(tnG), self.nodeSLen(tnG));
-      if tnF16 != 0 { return self._f16WertLesen(tnF16, self._f16WertSchreiben(tnF16, src)); }
-      if self._istF32TypName(self.nodeSVal(tnG), self.nodeSLen(tnG), 0) != 0 {
-        // #3806: arm-cm (4) und xtensa (5) haben 32-Bit-Plaetze und kein
-        // Gleitkomma -- die Rundung liefe als Durchreichen still ins Leere.
-        if self.irArchCode == 4 || self.irArchCode == 5 {
-          EPrintStrLn("lyxc: `as f32` kann auf arm-cm und xtensa nicht runden (kein Gleitkommabackend, #3806)."c);
-          exit(1);
-        }
-        var bits: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_F64_ZU_F32, bits, src, -1, 0);
-        var rund: int64 := self.allocTemp();
-        self.irAddInstrDirect(IRO_F32_ZU_F64, rund, bits, -1, 0);
-        return rund;
-      }
-      return src;   // f64 → f64
+      return self._gleitRunden(src, tnG);
     }
     // #2139: `x as int8` kuerzt auf die Breite — wie cg_emitNarrowRax im
     // x86-Cast (#1151). Bis 1.2.16A reichte der IR-Weg den Wert unveraendert
@@ -17781,8 +18445,11 @@ self.irAliasRuf := 0;
         // #2139: auf die deklarierte Breite kuerzen, bevor der Wert im
         // 64-Bit-Slot landet (x86: cg_emitNarrowRax, #1151).
         _irOvfSchmal(self, vdTemp, self._genSubst(self.nodeC0(stmt)), vdInit);   // #3359
-        vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));
-        vdTemp := self._utAblage(vdTemp, vdInit, self._tnGleit(self._genSubst(self.nodeC0(stmt))), self._utFindTn(self.nodeC0(stmt)));   // #2160/#3894
+        var vdUt: int64 := self._utFindTn(self.nodeC0(stmt));
+        var vdGl: int64 := self._tnGleit(self._genSubst(self.nodeC0(stmt)));
+        if vdUt >= 0 { vdGl := 1; }   // Typparameter mit Einheit als Argument
+        vdTemp := self._utAblage(vdTemp, vdInit, vdGl, vdUt);   // #2160/#3894
+        vdTemp := self._schmalKuerzen(vdTemp, self._genSubst(self.nodeC0(stmt)));   // #4082: nach der Wandlung
         // #2147: `var q: Pt := p` legt eine KOPIE an (x86: #1351). Nicht bei
         // einem Cast (`puffer as S` liest den Speicher als S) und nicht bei
         // `new` (frischer Speicher) — dieselben Ausnahmen wie auf x86.
@@ -18912,8 +19579,10 @@ self.irAliasRuf := 0;
     while el >= 0 {
       var elV: int64 := self.lowerExpr(el);
       var elT: int64 := self.nodeC2(expr);   // #3811: f32-Element aus einer Ganzzahl
-      if (elT >= 0 && self._tnFeldGleitArt(self._genSubst(elT)) != 0 || elT <= 0 - 140) { elV := self._f32Wert(elV, el); }
+      if elT >= 0 && self._utFindTn(self._genSubst(elT)) >= 0 { elV := self._utElemAblage(elV, el, self._genSubst(elT)); }   // #4042
+      else if (elT >= 0 && self._tnFeldGleitArt(self._genSubst(elT)) != 0 || elT <= 0 - 140) { elV := self._f32Wert(elV, el); }
       else if elT >= 0 { elV := self._nachGleit(elV, el, self._tnGleit(self._genSubst(elT))); }   // #4019
+      if elT >= 0 { elV := self._aliasRunden(elV, self._genSubst(elT)); }   // #4082
       if (tupTy >= 0) {
         var tyE: int64 := self.nodeC0(tupTy);
         var tyJ: int64 := 0;
@@ -18921,8 +19590,8 @@ self.irAliasRuf := 0;
         if (tyE >= 0) {
           tyE := self._genSubst(tyE);
           _irOvfSchmal(self, elV, tyE, el);   // #3359, wie beim Einzelwert
+          if self._utGleit(tyE) != 0 { elV := self._utElemAblage(elV, el, tyE); }   // #3894/#4042
           elV := self._schmalKuerzen(elV, tyE);
-          if self._utGleit(tyE) != 0 { elV := self._nachGleit(elV, el, 1); }   // #3894
         }
       }
       poke64(vals + i * 8, elV);
@@ -18954,8 +19623,14 @@ self.irAliasRuf := 0;
     // #3528: Wert-Structs liegen INLINE (wie _arrStructElemGroesse / x86
     // cg_litStructBytes); Tupel (iv 1) bleiben Zeiger.
     var lsz: int64 := 0;
-    if cnt > 0 && self.nodeIVal(expr) == 0 && self._exprKlasse(self.nodeC0(expr)) != 0 {
+    if cnt > 0 && (self.nodeIVal(expr) & 255) == 0 && self._exprKlasse(self.nodeC0(expr)) != 0 {
       lsz := self._inlineElemBytes(self._ekP, self._ekL);
+    }
+    // #4061: `[N][M]S` haelt wie ohne Startwert ZEIGER-Slots auf Kopien (iVal-Bit 256 von sema).
+    if lsz > 0 && (self.nodeIVal(expr) & 256) != 0 {
+      i := 0;
+      while i < cnt { poke64(vals + i * 8, self._structKopie(peek64(vals + i * 8), lsz)); i := i + 1; }
+      lsz := 0;
     }
     if lsz > 0 { litSt := lsz; if litSt < 8 { litSt := 8; } }
     var p: int64 := self._litBlock(16 + (cnt * litSt + 7) / 8 * 8);
@@ -19150,7 +19825,7 @@ self.irAliasRuf := 0;
   // #4018: Typknoten einer `pub` Deklaration aus einem Import -- Modulvariable
   // bzw. Konstante (art == 0: c0) oder Rueckgabetyp einer Funktion (art == 1: c1),
   // als Kopie in der laufenden Tabelle. -1 wenn keine oder mehrere so heissen.
-  fn _importDeklTyp(np: pchar, nl: int64, art: int64): int64 {
+  fn _importDeklTyp(np: pchar, nl: int64, art: int64, nurM: int64): int64 {
     // Die meisten Anfragen sind erfolglos (Funktions- und Builtin-Namen): je
     // Name einmal suchen. Satz: {Name, Laenge, art + 2 * impLstN}.
     if (self.impFehlt as int64) == 0 { self.impFehlt := alloc(4096 * 24); memset(self.impFehlt, 0, 4096 * 24); }
@@ -19158,11 +19833,14 @@ self.irAliasRuf := 0;
     var hi: int64 := 0;
     while hi < nl { h := (h * 31 + peek8((np as int64) + hi)) & 4095; hi := hi + 1; }
     var fe: int64 := self.impFehlt + h * 24;
-    if peek64(fe + 16) == art + 2 * self.impLstN && peek64(fe + 8) == nl && self.seq(peek64(fe) as pchar, nl, np, nl) { return 0 - 1; }
+    // #3768: nurM > 0 sucht nur in dieser Unit (alias.f); der Fehlschlag-Merker gilt fuer alle.
+    if nurM == 0 && peek64(fe + 16) == art + 2 * self.impLstN && peek64(fe + 8) == nl && self.seq(peek64(fe) as pchar, nl, np, nl) { return 0 - 1; }
     var svS: pchar := self.src; var svN: int64 := self.nodes; var svC: int64 := self.nodeCount;
     var treffer: int64 := 0; var tm: int64 := 0; var tn: int64 := 0 - 1;
     var m: int64 := 1;
-    while m < self.impLstN {
+    var mBis: int64 := self.impLstN;
+    if nurM > 0 { m := nurM; mBis := nurM + 1; }
+    while m < mBis {
       self.src       := peek64(self.impLstSrc + m * 8) as pchar;
       self.nodes     := peek64(self.impLstNodes + m * 8);
       self.nodeCount := peek64(self.impLstCnt + m * 8);
@@ -19182,7 +19860,10 @@ self.irAliasRuf := 0;
       m := m + 1;
     }
     self.src := svS; self.nodes := svN; self.nodeCount := svC;
-    if treffer != 1 { poke64(fe, np as int64); poke64(fe + 8, nl); poke64(fe + 16, art + 2 * self.impLstN); return 0 - 1; }
+    if treffer != 1 {
+      if nurM == 0 { poke64(fe, np as int64); poke64(fe + 8, nl); poke64(fe + 16, art + 2 * self.impLstN); }
+      return 0 - 1;
+    }
     return self._importTypKopie(peek64(self.impLstSrc + tm * 8), peek64(self.impLstNodes + tm * 8), peek64(self.impLstCnt + tm * 8), tn);
   }
 
@@ -19720,10 +20401,13 @@ self.irAliasRuf := 0;
         // bis 1.2.16C lieferte `fn(x: int64): int8 { return x; }` 300 statt 44.
         if self.curFunc >= 0 && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE) {
           _irOvfSchmal(self, retTemp, self._genSubst(self.nodeC1(self.curFunc)), retVal);   // #3359
-          retTemp := self._schmalKuerzen(retTemp, self._genSubst(self.nodeC1(self.curFunc)));
           // #2160: `return 2500;` in einer Funktion mit Gleitkomma-Rueckgabe —
           // wie cg_retToF64 auf x86 (#2004); die beiden muessen uebereinstimmen.
-          retTemp := self._nachGleit(retTemp, retVal, self._tnGleit(self._genSubst(self.nodeC1(self.curFunc))));
+          var rtn: int64 := self._genSubst(self.nodeC1(self.curFunc));
+          var rud: int64 := 0 - 1;
+          if self.utN != 0 && self.nodeKind(self.curFunc) == NK_FUNC_DECL && rtn >= 0 { rud := self._utFindTn(rtn); }   // #4042
+          retTemp := self._utAblage(retTemp, retVal, self._tnGleit(rtn), rud);
+          retTemp := self._schmalKuerzen(retTemp, rtn);   // #4082: nach der Wandlung
         }
         // #3544: Ein Wertstruct geht als Zeiger auf seinen Satz zurueck. Stehen
         // noch defers aus, veraendern sie den Satz nach dem return -- der Aufrufer
@@ -19847,8 +20531,8 @@ self.irAliasRuf := 0;
           // Erfassung oder Modulvariable; _localTypeNode kennt alle vier
           // (wie cg_narrowKindOfVar auf x86, #1151).
           _irOvfSchmal(self, valTemp, self._localTypeNode(idName, idLen), val);   // #3359
-          valTemp := self._schmalKuerzen(valTemp, self._localTypeNode(idName, idLen));
           valTemp := self._utAblage(valTemp, val, self._isF64Expr(target), self._utVon(target));   // #2160/#3894
+          valTemp := self._schmalKuerzen(valTemp, self._localTypeNode(idName, idLen));   // #4082: nach der Wandlung
           // #2147: `q := p` bei einem Wert-Struct kopiert den INHALT in den
           // Speicher, den q schon hat (x86: cg_emitStructKopieNach, #1351) —
           // statt q auf p umzubiegen. Ein Cast oder `new` rechts ist keine
@@ -20013,6 +20697,9 @@ self.irAliasRuf := 0;
             var afS: int64 := self.allocTemp();
             self.irAddInstrDirect(IRO_F64_ZU_F32, afS, valTemp, -1, 0);   // #2160
             valTemp := afS;
+          } else {
+            // #4082: ein Feld vom Alias-Typ (`type F = f32`) belegt acht Byte.
+            valTemp := self._gleitRunden(valTemp, self._genSubst(self._exprTypeNode(target)));
           }
           self.letzteFeldArt := afArt;
           // #2815: @big_endian-Feld SCHREIBEN -- Bytes vor dem Speichern
@@ -20063,7 +20750,7 @@ self.irAliasRuf := 0;
         var s2T: int64 := self._inlLeafTyp(self._exprTypeNode(self._feld2DFeld(target)));
         var s2S: int64 := self._wertStructBytes(s2T);
         if s2S == 0 {
-          valTemp := self._nachGleit(valTemp, val, self._tnGleit(s2T));
+          valTemp := self._utElemAblage(valTemp, val, s2T);
           valTemp := self._elemKuerzenT(valTemp, s2T, val);
         }
         var s2A: int64 := self._inlSchmalArt(s2T);
@@ -20143,7 +20830,7 @@ self.irAliasRuf := 0;
           }
           if self._istAnsichtTyp(aiTn) != 0 {   // #3169
             var aiAD: int64 := self._ansichtBasis(aiBase, aiIdx);
-            valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(aiTn)));
+            valTemp := self._utElemAblage(valTemp, val, self._arrElemTyp(aiTn));
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);
             self._elemSchreib(valTemp, aiAD, aiIdx, self._arrElemTyp(aiTn));
           } else if aiDynSg > 0 && aiInl == 0 {
@@ -20169,13 +20856,13 @@ self.irAliasRuf := 0;
             // #3421: `v.f[0] := 2` an ein Gleitkommaelement -- die Ganzzahl muss
             // zuerst nach f64 (wie x86, cg_istSicherGanz); sonst landet ihr
             // Bitmuster als denormale Zahl im Feld.
-            valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));
+            valTemp := self._utElemAblage(valTemp, val, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
             self._elemSchreib(valTemp, aiBase, aiIdx, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));   // #3588/#3811
           } else {
             // #2262: hinter den {cap,len}-Kopf, wie beim Lesen (lowerIndex).
             aiBase := self._elemBasis(self.nodeC0(target), aiBase);
-            valTemp := self._nachGleit(valTemp, val, self._tnGleit(self._arrElemTyp(self._exprTypeNode(self.nodeC0(target)))));   // #3421
+            valTemp := self._utElemAblage(valTemp, val, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));   // #3421
             valTemp := self._elemKuerzen(valTemp, self.nodeC0(target), val);   // #3234
             self._elemSchreib(valTemp, aiBase, aiIdx, self._arrElemTyp(self._exprTypeNode(self.nodeC0(target))));
           }
@@ -20280,10 +20967,8 @@ self.irAliasRuf := 0;
   //            Vererbungskette mit, auch ueber die Modulgrenze (#1976) —
   //            dieselbe Aufloesung wie beim gewoehnlichen Methodenaufruf in
   //            lowerCall.
-  //   BINDUNG: statisch, wie x86. Ein virtuell deklarierter Destruktor wird
-  //            ueber eine Basisreferenz also in der Basisfassung gerufen —
-  //            auf allen Zielen gleich. Ob das so bleiben soll, ist eine
-  //            Sprachfrage und wird hier nicht mitentschieden.
+  //   BINDUNG: wie beim Methodenaufruf (#4069) -- virtuell deklariert heisst
+  //            Verteilung nach der Laufzeitklasse, sonst statisch.
   // #3419: Block-Groesse der Klasse des Ausdrucks (auf 16 gerundet), -1 = keine Klasse
   // oder Wert-Struct. Dieselbe Rechnung wie in lowerDispose.
   fn _klasseGroesse(nd: int64): int64 {
@@ -20434,6 +21119,7 @@ self.irAliasRuf := 0;
       if dVerm == 1 || dVerm == 2 {
         var dName: pchar := "Destroy"c;
         var dIdx: int64 := 0 - 1;
+        var dVirt: int64 := 0;   // #4069
         // #2059: die Klasse ueber _exprKlasse (#2060) statt _baseTypeNode —
         // es benennt auch den Rueckgabetyp eines Aufrufs aus einem anderen
         // Modul (`dispose mach()`), den ein Knotenindex nicht fassen kann.
@@ -20441,12 +21127,12 @@ self.irAliasRuf := 0;
           var dCN: pchar := self._ekP;
           var dCL: int64 := self._ekL;
           var dLocal: int64 := self._findTypeDecl(dCN, dCL);
-          if dLocal >= 0 { dIdx := self._resolveMethodIdx(dLocal, dName, 7); }
+          if dLocal >= 0 { dIdx := self._resolveMethodIdx(dLocal, dName, 7); dVirt := self._methodVirtual(dLocal, dName, 7); }
           else {
             // Klasse aus einem anderen Modul — erreichbar seit #2056, wenn
             // sema "nicht entscheidbar" (2) vermerkt.
             var dG: int64 := self._tregFind(dCN, dCL);
-            if dG >= 0 { dIdx := self._tregResolveMethodIdxG(dG, dName, 7); }
+            if dG >= 0 { dIdx := self._tregResolveMethodIdxG(dG, dName, 7); dVirt := self._tregMethodVirtualG(dG, dName, 7); }
           }
         }
         if dIdx < 0 && dVerm == 1 {
@@ -20469,7 +21155,22 @@ self.irAliasRuf := 0;
           var dRsv: int64 := 0; while dRsv < 8 { self.allocTemp(); dRsv := dRsv + 1; }
           self.irAddInstrDirect(IRO_STORE_LOCAL, dArgBase, ptrTemp, -1, 0);
           var dRes: int64 := self.allocTemp();
-          self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArgBase, 1);
+          // _ekP/_ekL: seit _exprKlasse oben nicht veraendert.
+          if dVirt != 0 {
+            var vCN: pchar := self._ekP;
+            var vCL: int64 := self._ekL;
+            // Null hat keine VMT: dort bleibt es beim direkten Aufruf wie bisher.
+            var lNull: int64 := self.genLabel();
+            var lEnde: int64 := self.genLabel();
+            self.irEmitBrFalse(ptrTemp, lNull);
+            _irMethodVerteilen(self, vCN, vCL, self._findTypeDecl(vCN, vCL), 0, ptrTemp, dName, 7, dArgBase, 1, dRes);
+            self.irEmitJmp(lEnde);
+            self.irEmitLabel(lNull);
+            self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArgBase, 1);
+            self.irEmitLabel(lEnde);
+          } else {
+            self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArgBase, 1);
+          }
         }
       }
       // #3387: ein Objekt einer Klasse (nicht Wert-Struct) kommt in die Freiliste
@@ -20905,6 +21606,254 @@ self.irAliasRuf := 0;
   // Function Lowering
   // ------------------------------------------------------------------
   
+  // ── num-Funktionen auf dem IR-Weg (#3659) ────────────────────────────────
+  // Dieselbe Beschreibung wie x86 (cg_numRumpf/cg_numFest in codegen_x86) --
+  // die beiden muessen uebereinstimmen. Keine zweite Analyse.
+  fn _numPanikWenn(bed: int64, msg: pchar) {
+    var lOk: int64 := self.genLabel();
+    self.irAddInstrDirect(IRO_BR_FALSE, -1, bed, -1, lOk);
+    var off: int64 := self.irAddString(msg, StrLen(msg));
+    var m: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, m, -1, -1, off);
+    self.irAddInstrDirect(IRO_PANIC, -1, m, -1, 0);
+    self.irEmitLabel(lOk);
+  }
+
+  fn _numUn(op: int64, a: int64): int64 {
+    var d: int64 := self.allocTemp();
+    self.irAddInstrDirect(op, d, a, -1, 0);
+    return d;
+  }
+
+  // |x| ganzzahlig: (x ^ (x >> 63)) - (x >> 63).
+  fn _numBetrag(x: int64): int64 {
+    var s: int64 := self._t1Rechnung(IRO_SAR, x, self._konst(63));
+    return self._t1Rechnung(IRO_SUB, self._t1Rechnung(IRO_XOR, x, s), s);
+  }
+
+  // Rundungsmodus: riscv rundet statisch (rm = RNE in jedem Befehl). arm64 liest
+  // FPCR (RMode, FZ), x86-64 (lyxos) MXCSR.
+  fn _numModusPruefen(adaptiv: bool) {
+    var t: int64 := self.target;
+    if (t == LYX_TC_ARM64) {
+      var f: int64 := self.allocTemp();
+      // LOWERING: fpcr_get
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, f, -1, -1, 796);
+      var maske: int64 := 29360128;                       // FZ | RMode (Bits 22..24)
+      if (adaptiv) { maske := maske | 40704; }            // dazu die Ausnahme-Freigaben
+      self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, f, self._konst(maske)), self._konst(0)),
+        "panic: num: FPCR-Rundungsmodus ist nicht 'zur naechsten' ohne FZ\n"c);
+    } else if (t == LYX_TC_LYXOS) {
+      var m: int64 := self.allocTemp();
+      // LOWERING: mxcsr_get
+      self.irAddInstrDirect(IRO_CALL_BUILTIN, m, -1, -1, 788);
+      var mm: int64 := 57408;  var soll: int64 := 0;       // FTZ|RC|DAZ
+      if (adaptiv) { mm := 65472; soll := 8064; }
+      self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, self._t1Rechnung(IRO_AND, m, self._konst(mm)), self._konst(soll)),
+        "panic: num: MXCSR-Rundungsmodus ist nicht 'zur naechsten' ohne FTZ/DAZ\n"c);
+    }
+  }
+
+  // Eine Stufe mit p Bit; nullPanik wie cg_numRechne. slot[i] = Temp der Operation i.
+  fn _numRechne(f: int64, slot: int64, pRoh: int64, p: int64, nullPanik: int64) {
+    var n: int64 := peek64(f + NF_NOPS);
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      var r: int64 := 0;
+      if (art == NOP_PARAM) {
+        r := self._numUn(IRO_ITOF, peek64(pRoh + a * 8));
+        if (p == 24) { r := self._numUn(IRO_F32_ZU_F64, self._numUn(IRO_F64_ZU_F32, r)); }
+      } else if (art == NOP_KONST) {
+        var k: int64 := b;
+        if (p == 24) { k := peek64(o + NO_K24); }
+        r := self._konst(k);
+      } else if (art == NOP_NEG) {
+        r := self._t1Rechnung(IRO_XOR, peek64(slot + a * 8), self._konst(0 - 9223372036854775807 - 1));
+      } else {
+        var x: int64 := peek64(slot + a * 8);
+        var y: int64 := peek64(slot + b * 8);
+        if (art == NOP_DIV && nullPanik != 0) {
+          self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, self._t1Rechnung(IRO_SHL, y, self._konst(1)), self._konst(0)),
+            "panic: num: Division durch null\n"c);
+        }
+        var op: int64 := IRO_FADD;
+        if (art == NOP_SUB) { op := IRO_FSUB; }
+        if (art == NOP_MUL) { op := IRO_FMUL; }
+        if (art == NOP_DIV) { op := IRO_FDIV; }
+        r := self._t1Rechnung(op, x, y);
+        // Kein f32-Befehl im IR: binary64-Operation + sofortiges Verengen ist
+        // fuer + - * / auf 24-Bit-Operanden genau einmal gerundet.
+        if (p == 24) { r := self._numUn(IRO_F32_ZU_F64, self._numUn(IRO_F64_ZU_F32, r)); }
+      }
+      poke64(slot + i * 8, r);
+      i := i + 1;
+    }
+  }
+
+  // Festkomma 32/F, Rundung wie cg_numFest.
+  fn _numFest(f: int64, slot: int64, pRoh: int64): int64 {
+    var frac: int64 := peek64(f + NF_PROF) >> 16;
+    var n: int64 := peek64(f + NF_NOPS);
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var art: int64 := peek64(o + NO_ART);
+      var a: int64 := peek64(o + NO_A);
+      var b: int64 := peek64(o + NO_B);
+      var r: int64 := 0;
+      if (art == NOP_PARAM) {
+        r := self._t1Rechnung(IRO_SHL, peek64(pRoh + a * 8), self._konst(frac));
+      } else if (art == NOP_KONST) {
+        r := self._konst(b);
+      } else if (art == NOP_NEG) {
+        r := self._t1Rechnung(IRO_SUB, self._konst(0), peek64(slot + a * 8));
+      } else {
+        var x: int64 := peek64(slot + a * 8);
+        var y: int64 := peek64(slot + b * 8);
+        if (art == NOP_ADD) { r := self._t1Rechnung(IRO_ADD, x, y); }
+        if (art == NOP_SUB) { r := self._t1Rechnung(IRO_SUB, x, y); }
+        if (art == NOP_MUL) {
+          r := self._t1Rechnung(IRO_MUL, x, y);
+          if (frac > 0) {
+            var rem: int64 := self._t1Rechnung(IRO_AND, r, self._konst((1 << frac) - 1));
+            var q: int64 := self._t1Rechnung(IRO_SAR, r, self._konst(frac));
+            var halb: int64 := self._konst(1 << (frac - 1));
+            var auf: int64 := self._t1Rechnung(IRO_OR, self._t1Rechnung(IRO_CMP_GT, rem, halb),
+              self._t1Rechnung(IRO_AND, self._t1Rechnung(IRO_CMP_EQ, rem, halb), self._t1Rechnung(IRO_AND, q, self._konst(1))));
+            r := self._t1Rechnung(IRO_ADD, q, auf);
+          }
+        }
+        if (art == NOP_DIV) {
+          self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, y, self._konst(0)), "panic: num: Division durch null\n"c);
+          var z: int64 := self._t1Rechnung(IRO_SHL, x, self._konst(frac));
+          var qd: int64 := self._t1Rechnung(IRO_DIV, z, y);
+          var re: int64 := self._t1Rechnung(IRO_SUB, z, self._t1Rechnung(IRO_MUL, qd, y));
+          var zwei: int64 := self._t1Rechnung(IRO_SHL, self._numBetrag(re), self._konst(1));
+          var by: int64 := self._numBetrag(y);
+          var weg: int64 := self._t1Rechnung(IRO_OR, self._t1Rechnung(IRO_CMP_GT, zwei, by),
+            self._t1Rechnung(IRO_AND, self._t1Rechnung(IRO_CMP_EQ, zwei, by), self._t1Rechnung(IRO_AND, qd, self._konst(1))));
+          // Richtung: Vorzeichen von Rest ^ Teiler -> -1, sonst +1.
+          var vz: int64 := self._t1Rechnung(IRO_SAR, self._t1Rechnung(IRO_XOR, re, y), self._konst(63));
+          var eins: int64 := self._t1Rechnung(IRO_OR, vz, self._konst(1));
+          r := self._t1Rechnung(IRO_ADD, qd, self._t1Rechnung(IRO_MUL, weg, eins));
+        }
+      }
+      if (art != NOP_KONST) {
+        var s: int64 := self._t1Rechnung(IRO_SAR, self._t1Rechnung(IRO_SHL, r, self._konst(32)), self._konst(32));
+        self._numPanikWenn(self._t1Rechnung(IRO_CMP_NEQ, s, r), "panic: num: Ueberlauf im Festkommaformat (int32)\n"c);
+      }
+      poke64(slot + i * 8, r);
+      i := i + 1;
+    }
+    var e: int64 := self._numUn(IRO_ITOF, peek64(slot + peek64(f + NF_ERGEBNIS) * 8));
+    return self._t1Rechnung(IRO_FDIV, e, self._konst((1023 + frac) << 52));
+  }
+
+  // Tabelle wie cg_numTabelle; Adresse in einem Temp.
+  fn _numTabelle(f: int64, stufe: int64): int64 {
+    var n: int64 := peek64(f + NF_NOPS);
+    var len: int64 := 48 + n * 40;
+    var buf: int64 := alloc(len + 8);
+    var rest: int64 := 0;
+    if (stufe == 1) { rest := peek64(f + NF_REST); }
+    poke64(buf, n); poke64(buf + 8, peek64(f + NF_ERGEBNIS)); poke64(buf + 16, stufe); poke64(buf + 24, rest);
+    poke64(buf + 32, peek64(f + NF_ABSB)); poke64(buf + 40, peek64(f + NF_RELB));
+    var i: int64 := 0;
+    while (i < n) {
+      var o: int64 := f + NF_OPS + i * NO_SZ;
+      var e: int64 := buf + 48 + i * 40;
+      poke64(e, peek64(o + NO_ART)); poke64(e + 8, peek64(o + NO_A)); poke64(e + 16, peek64(o + NO_B));
+      poke64(e + 24, peek64(o + NO_KLO)); poke64(e + 32, peek64(o + NO_KHI));
+      i := i + 1;
+    }
+    var off: int64 := self.irAddString(buf as pchar, len);
+    var t: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_CONST_STR, t, -1, -1, off);
+    return t;
+  }
+
+  // __lyx_num_pruefw(tabelle, kandidat, p0..p5); Ergebnis-Temp.
+  fn _numPruefAufruf(f: int64, stufe: int64, kand: int64, pRoh: int64): int64 {
+    // #3660: in einer Unit ist die Laufzeit privat (Unit-Marke), wie _irRufName.
+    var pn: int64 := "__lyx_num_pruefw"c as int64;
+    var pl: int64 := 16;
+    if self._irPrivHat(pn, pl) != 0 {
+      var plc: int64 := alloc(8);
+      pn := self._irPrivMangle(pn, pl, plc);
+      pl := peek64(plc);
+    }
+    var idx: int64 := self._findFuncByName(pn as pchar, pl);
+    if (idx < 0) { EPrintStrLn("lyxc: interner Fehler (#3659): __lyx_num_pruefw fehlt."c); exit(1); }
+    var werte: int64 := alloc(64);
+    poke64(werte, self._numTabelle(f, stufe));
+    poke64(werte + 8, kand);
+    var i: int64 := 0;
+    while (i < 6) {
+      if (i < peek64(f + NF_NPAR)) { poke64(werte + (i + 2) * 8, peek64(pRoh + i * 8)); }
+      else { poke64(werte + (i + 2) * 8, self._konst(0)); }
+      i := i + 1;
+    }
+    var base: int64 := self.tempCount;
+    var k: int64 := 0;
+    while (k < 8) { self.allocTemp(); k := k + 1; }
+    var res: int64 := self.allocTemp();
+    k := 0;
+    while (k < 8) { self.irAddInstrDirect(IRO_STORE_LOCAL, base + k, peek64(werte + k * 8), -1, 0); k := k + 1; }
+    self.irAddInstrDirect(IRO_CALL, res, idx, base, 8);
+    free(werte, 64);
+    return res;
+  }
+
+  fn _numRumpf(f: int64) {
+    var prof: int64 := peek64(f + NF_PROF);
+    var adaptiv: bool := (prof & 255) == 2;
+    var n: int64 := peek64(f + NF_NOPS);
+    var slot: int64 := alloc(n * 8);
+    var pRoh: int64 := alloc(NUM_PARAMS_MAX * 8);
+    var npar: int64 := peek64(f + NF_NPAR);
+    var i: int64 := 0;
+    while (i < npar) {   // Eingaben genau einmal
+      var t: int64 := self.allocTemp();
+      self.irAddInstrDirect(IRO_LOAD_LOCAL, t, IR_BARG_SLOTS + i, -1, 0);
+      poke64(pRoh + i * 8, t);
+      // Der Nachweis setzt den Eingabebereich voraus. x86 prueft Bereichstypen
+      // beim Eintritt, der IR-Weg sonst nirgends.
+      var ps: int64 := f + NF_PARAMS + i * NP_SZ;
+      if (peek64(ps + NP_BEREICH) != 0) {
+        var raus: int64 := self._t1Rechnung(IRO_OR,
+          self._t1Rechnung(IRO_CMP_LT, t, self._konst(peek64(ps + NP_LO))),
+          self._t1Rechnung(IRO_CMP_GT, t, self._konst(peek64(ps + NP_HI))));
+        self._numPanikWenn(raus, "panic: num: Bereichstyp: Wert ausserhalb des Bereichs (Parameter)\n"c);
+      }
+      i := i + 1;
+    }
+    var erg: int64 := peek64(f + NF_ERGEBNIS);
+    if ((prof & 255) == 3) {
+      self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, self._numFest(f, slot, pRoh), -1, 0);
+      return;
+    }
+    self._numModusPruefen(adaptiv);
+    if (!adaptiv) {
+      self._numRechne(f, slot, pRoh, (prof >> 8) & 255, 1);
+      self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+      return;
+    }
+    var lFertig: int64 := self.genLabel();
+    self._numRechne(f, slot, pRoh, 24, 0);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+    var ok1: int64 := self._numPruefAufruf(f, 1, peek64(slot + erg * 8), pRoh);
+    self.irAddInstrDirect(IRO_BR_TRUE, -1, ok1, -1, lFertig);
+    self._numRechne(f, slot, pRoh, 53, 1);
+    self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, peek64(slot + erg * 8), -1, 0);
+    var ok2: int64 := self._numPruefAufruf(f, 2, peek64(slot + erg * 8), pRoh);
+    self._numPanikWenn(self._t1Rechnung(IRO_CMP_EQ, ok2, self._konst(0)), "panic: num: NUM_ACCURACY_UNPROVEN\n"c);
+    self.irEmitLabel(lFertig);
+  }
+
   fn lowerFunc(funcNode: int64) {
     var savedOvfAn: int64 := _irOvfAn;   // #3389: eine Direktive im Rumpf endet mit der Funktion
     var savedLocal: int64 := self.localCount;
@@ -20963,7 +21912,7 @@ self.irAliasRuf := 0;
       if self.nodeKind(npP) == NK_PARAM {
         var npTy: int64 := self._genSubst(self.nodeC0(npP));
         if npTy >= 0 && self.nodeKind(npTy) == NK_TYPE_NAME
-           && _irSchmalArt(self.nodeSVal(npTy), self.nodeSLen(npTy)) != 0 {
+           && (_irSchmalArt(self.nodeSVal(npTy), self.nodeSLen(npTy)) != 0 || self._gleitArt(npTy) != 0) {
           var npSl: int64 := IR_BARG_SLOTS + npI + self.methodParamBase;
           var npT: int64 := self.allocTemp();
           self.irAddInstrDirect(IRO_LOAD_LOCAL, npT, npSl, -1, 0);
@@ -21021,6 +21970,8 @@ self.irAliasRuf := 0;
         var gaM: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_CONST_STR, gaM, -1, -1, gaOff);
         self.irAddInstrDirect(IRO_PANIC, -1, gaM, -1, 0);
+      } else if NumFnSatz(self.src as int64, funcNode) != 0 {
+        self._numRumpf(NumFnSatz(self.src as int64, funcNode));   // #3659
       } else {
         self.lowerBlock(body);
       }
@@ -21767,6 +22718,7 @@ self.irAliasRuf := 0;
               if self._f64Faltbar(ggInitNode) != 0 { ggInit := self._f64Wert(ggInitNode); }
               else { ggInit := _irF64AlsBits(ggInit as f64); }
             }
+            ggInit := _irGleitRundenKonst(ggInit, self._gleitArt(self.nodeC0(ggCur)));   // #4082
             // #2139: auf die deklarierte Breite kuerzen, wie cg_narrowConst
             // beim x86-Startwert (#1151). Nur bei `var` — eine `con` wird
             // beim Lesen gefaltet (_constWert), wie auf x86.
@@ -21785,6 +22737,7 @@ self.irAliasRuf := 0;
             // (#1801 Literal, #2139 Ausdruck).
             var ggIstF64: int64 := 0;
             if self.nodeKind(ggInitNode) == NK_LIT_FLOAT { ggIstF64 := 1; }
+            if self.nodeKind(ggInitNode) == NK_CAST && self._tnGleit(self.nodeC1(ggInitNode)) != 0 { ggIstF64 := 1; }   // #4082
             var ggTy: int64 := self.nodeC0(ggCur);
             if ggTy >= 0 {
               if self.nodeKind(ggTy) == NK_TYPE_NAME {
@@ -21804,7 +22757,7 @@ self.irAliasRuf := 0;
             // _irFaltF64). Was sich nicht falten laesst, bekommt seinen Wert
             // zur Laufzeit (_modVarLaufzeit, #2123) — auch bei `con`.
             if ggIstF64 != 0 {
-              if self._f64Faltbar(ggInitNode) != 0 { ggInit := self._f64Wert(ggInitNode); }
+              if self._f64Faltbar(ggInitNode) != 0 { ggInit := _irGleitRundenKonst(self._f64Wert(ggInitNode), self._gleitArt(ggTy)); }
             }
             // #2019: `con S: pchar := "…"` — eine Konstante mit ZEICHENKETTE
             // als Anfangswert. Der Falter rechnet ganzzahlig; eine
@@ -22534,12 +23487,6 @@ self.irAliasRuf := 0;
 
   // #4021: Adresse eines neuen Blocks von `bytes` Byte in der Region von d.
   fn _regionAdr(d: int64, bytes: int64): int64 {
-    // #4021: ohne base= hat eine Zelle auf arm-cm/xtensa 4 Byte, gerechnet ist mit 8 -- ein
-    // Block liefe still in die folgende Variable (gemessen).
-    if ((self.target == LYX_TC_ARM_CM4 || self.target == LYX_TC_XTENSA) && SpAdresse(self._regionNr(d)) < 0) {
-      EPrintStrLn("error: region: Arrays und Structs brauchen auf arm-cm und xtensa eine Region mit base= (#4021)"c);
-      exit(1);
-    }
     var z: int64 := self._regionBytes(self._regionNr(d), bytes);
     var a: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_LOAD_GLOBAL_ADDR, a, z, -1, 0);
@@ -22642,10 +23589,27 @@ self.irAliasRuf := 0;
       d := self.nodeNext(d);
     }
 
+    // #4060: ZWEI Durchgaenge. Im ersten entstehen alle Bloecke ohne Anfangswert (art 2) und die
+    // eigenen Bloecke der Strukturen, die kopiert werden -- so ist eine weiter unten deklarierte
+    // Quelle da, wie auf x86 (dort liegen die Bloecke im Datenbereich).
+    var durch: int64 := 0;
     d := decls;
-    while d >= 0 {
+    while durch < 2 {
+      if d < 0 { d := decls; durch := durch + 1; continue; }
       var art: int64 := self._modVarLaufzeit(d);
-      if art != 0 && self._istDatenFeld(d) == 0 {
+      var mW: int64 := 0;   // > 0: `var g2: P := g;` KOPIERT (Regel wie beim Local, #2147/#3591)
+      if art == 1 && (self.nodeC2(d) < 0 || self.nodeKind(d) != NK_VAR_DECL) && self._istDatenFeld(d) == 0 {
+        var ini: int64 := self.nodeC1(d);
+        mW := self._wertStructBytes(self.nodeC0(d));
+        if mW == 0 && self.nodeKind(ini) == NK_INDEX && self.nodeC0(ini) >= 0 && self.nodeKind(self.nodeC0(ini)) == NK_IDENT {
+          mW := self._arrStructElemGroesse(self._pushZielTyp(self.nodeC0(ini)));
+        }
+        if self.nodeKind(ini) == NK_CAST || self.nodeKind(ini) == NK_NEW { mW := 0; }
+        if durch == 0 && mW > 0 {
+          self.irAddInstrDirect(IRO_STORE_GLOBAL, self._irGlobalIdx(self.nodeSVal(d) as int64, self.nodeSLen(d)), self._arenaAlloc(mW), -1, 0);
+        }
+      }
+      if art != 0 && (art == 2) == (durch == 0) && self._istDatenFeld(d) == 0 {
         // curFunc muss ein Knoten sein: die Namensaufloesung liest seine
         // Parameterkette (c0). Die Deklaration selbst hat keine — ihr c0 ist
         // der Typknoten, kein NK_PARAM, also findet die Suche nichts.
@@ -22677,8 +23641,8 @@ self.irAliasRuf := 0;
           wert := self.lowerExpr(self.nodeC1(d));
           // #2139: auf die deklarierte Breite — `var e8: int8 := f() * 60`
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.
-          wert := self._schmalKuerzen(wert, self.nodeC0(d));
           wert := self._utAblage(wert, self.nodeC1(d), self._tnGleit(self.nodeC0(d)), self._utFindTn(self.nodeC0(d)));   // #2160/#3894
+          wert := self._schmalKuerzen(wert, self.nodeC0(d));   // #4082: nach der Wandlung
           if reg != 0 {
             // Das Literal entsteht wie ohne Region und wird in den Block kopiert.
             var lty: int64 := self.nodeC0(d);
@@ -22742,7 +23706,13 @@ self.irAliasRuf := 0;
             self.irAddInstrDirect(IRO_ALLOC, wert, grT2, -1, ausr);
           }
         }
-        self.irAddInstrDirect(IRO_STORE_GLOBAL, gIdx, wert, -1, 0);
+        if mW > 0 {
+          var zielG: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_GLOBAL, zielG, gIdx, -1, 0);
+          self._structKopieNach(zielG, wert, mW);
+        } else {
+          self.irAddInstrDirect(IRO_STORE_GLOBAL, gIdx, wert, -1, 0);
+        }
       }
       d := self.nodeNext(d);
     }
@@ -24175,7 +25145,8 @@ self.irAliasRuf := 0;
     if pvSg > 8 { pvSt := pvSg; }
     var pvEt: int64 := self._arrElemTyp(pvTn);
     if pvSg == 0 && pvEt >= 0 { pvSt := self._elemSchritt(pvEt); }   // #3811
-    if pvEt >= 0 && self._tnFeldGleitArt(pvEt) != 0 { pvVal := self._f32Wert(pvVal, valNode); }
+    if pvEt >= 0 && self._utFindTn(pvEt) >= 0 { pvVal := self._utElemAblage(pvVal, valNode, pvEt); }   // #4042
+    else if pvEt >= 0 && self._tnFeldGleitArt(pvEt) != 0 { pvVal := self._f32Wert(pvVal, valNode); }
     var pvCap0: int64 := 1024;
     if pvSt > 8 { pvCap0 := 8192 / pvSt; if pvCap0 < 1 { pvCap0 := 1; } }
     var pvAnl: int64 := (1024 + 2) * 8;
@@ -24310,7 +25281,7 @@ self.irAliasRuf := 0;
     } else {
     var pvPos: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvPos, pvLen, self._konst(2), 0);
-    self.irAddInstrDirect(IRO_STORE_IDX, pvPos, pvVal, pvP, 0);
+    self.irAddInstrDirect(IRO_STORE_IDX, pvPos, self._aliasRunden(pvVal, pvEt), pvP, 0);   // #4082
     }
     var pvNl: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_ADD, pvNl, pvLen, c1, 0);
@@ -24809,8 +25780,6 @@ self.irAliasRuf := 0;
     var ai: int64 := 0;
     ta := self.nodeC2(expr);
     while (ta >= 0) {
-      // #3894: die Spezialisierung wandelt ihre Werte nicht -- still falsch.
-      if self.utN != 0 && self._utFindTn(ta) >= 0 { self._utFehler("utype als Typargument"c); }
       // Nur ein schlichter Typname. `Array<int64>` oder ein Funktionstyp
       // haette denselben (leeren) Namen wie jeder andere — zwei verschiedene
       // Instanzen fielen still zusammen.
@@ -26496,6 +27465,11 @@ self.irAliasRuf := 0;
           }
         }
       }
+      // #4073: `PrintLn(a[0](4))` -- Rueckgabetyp am fn-/method-/closure-Typ des Elements.
+      else if (pnK == NK_CALL_PTR) {
+        var pnCp2: int64 := self._exprTypeNode(nd);
+        if pnCp2 >= 0 && self.nodeKind(pnCp2) == NK_TYPE_NAME { pnArt := self._printArtVonTypname(self.nodeSVal(pnCp2), self.nodeSLen(pnCp2)); }
+      }
       else if (pnK == NK_CALL) {
         // stdlib-Funktionen, die eine Zeichenkette liefern.
         var pnCn: pchar := self.nodeSVal(nd);
@@ -26509,6 +27483,15 @@ self.irAliasRuf := 0;
         } else {
           // Nutzerfunktion: Rueckgabetyp steht in c1 des NK_FUNC_DECL.
           var pnFd: int64 := 0;
+          // #4059: `a.pop()` auf einem Array ist die Methode, `pop(a)` neben einer nur
+          // IMPORTIERTEN `pop` der Builtin (ebnf.md 15.4) -- beides traegt den Elementtyp.
+          var pnArrPop: int64 := 0;
+          if self.seq(pnCn, pnCl, "pop", 3) && self.nodeC0(nd) >= 0
+              && self._arrElemTyp(self._exprTypeNode(self.nodeC0(nd))) >= 0
+              && (self.nodeIVal(nd) != 0 || (self._zielIstLyxos() == 0 && self._callDeclNi(nd) < 0)) {
+            pnArrPop := 1;
+            pnFd := self.nodeCount;
+          }
           while pnFd < self.nodeCount {
             if self.nodeKind(pnFd) == NK_FUNC_DECL {
               if self.nodeSLen(pnFd) == pnCl {
@@ -26540,7 +27523,7 @@ self.irAliasRuf := 0;
           // _rtFn/_rtMt, #2060), der als NAME antwortet und darum ueber die
           // Modulgrenze gilt. Dieselbe Auskunft fragt x86 ueber
           // cg_callRetTypeIs (Registry der Benutzerfunktionen).
-          if pnArt < 0 {
+          if pnArt < 0 && pnArrPop == 0 {
             if self._exprKlasse(nd) != 0 { pnArt := self._printArtVonTypname(self._ekP, self._ekL); }
           }
           // #3389: Aufruf ueber einen Funktionszeiger -- der Rueckgabetyp steht im
@@ -27578,6 +28561,7 @@ self.irAliasRuf := 0;
     self.src := sS; self.nodes := sN; self.nodeCount := sC;
     if zp == 0 as pchar { return 0 - 1; }
     if self.seq(zp, zl, "f64", 3) || self.seq(zp, zl, "f32", 3) { return 2; }
+    if self.seq(zp, zl, "bool", 4) { return 3; }   // #4074: Alias auf bool druckt true/false
     var r: int64 := self._artVonTypname(zp, zl);
     if r >= 0 { return r; }
     return self._printArtAlias(zp, zl, tiefe + 1);
@@ -28662,7 +29646,8 @@ self.irAliasRuf := 0;
   // #3787: je Aufrufknoten gemerkt -- a.M().M() stieg sonst an jedem Glied die
   // ganze Empfaengerkette ab (mit je einer Typsuche ueber alle Knoten).
   fn _exprTypeNode(nd: int64): int64 {
-    if nd < 0 || self.nodeKind(nd) != NK_CALL { return self._exprTypeNodeRoh(nd); }
+    // #3768: Feldknoten ebenso (a.b.b.b war quadratisch).
+    if nd < 0 || nd >= GEN_SYN_BASIS || (self.nodeKind(nd) != NK_CALL && self.nodeKind(nd) != NK_FIELD) { return self._exprTypeNodeRoh(nd); }
     var e: int64 := self._memoPlatz(nd);
     var ep: int64 := self.memoEpoche + 1;
     if peek64(e) == ep { return peek64(e + 8); }
@@ -28786,6 +29771,17 @@ self.irAliasRuf := 0;
         return self._methodRetTypeIn(spd3, self.nodeSVal(nd), self.nodeSLen(nd));
       }
       if self.nodeIVal(nd) == 1 {
+        // #3768: `alias.f()` hat den Rueckgabetyp von f aus GENAU dieser Unit -- dieselbe
+        // Weiche wie beim Ruf in lowerExpr (#3442). Ohne sie war `var b := y.f(); PrintLn(b)`
+        // auf arm64/riscv unbestimmbar.
+        if self.nodeC0(nd) >= 0 && self.nodeKind(self.nodeC0(nd)) == NK_IDENT {
+          var rtAl: int64 := self._irImportAlias(self.nodeSVal(self.nodeC0(nd)), self.nodeSLen(self.nodeC0(nd)));
+          if rtAl >= 0 {
+            var rtM: int64 := self._irImportEintrag(self.nodeSVal(rtAl) as int64, self.nodeSLen(rtAl));
+            if rtM <= 0 { return 0 - 1; }
+            return self._importDeklTyp(self.nodeSVal(nd), self.nodeSLen(nd), 1, rtM);
+          }
+        }
         var cd: int64 := self._typeNodeToDecl(self._exprTypeNode(self.nodeC0(nd)));
         // #3595: `P.neu()` -- der Empfaenger ist der Klassenname selbst (statischer
         // Aufruf), kein Local. Ohne diesen Zweig war `P.neu().hallo()` unbestimmt.
@@ -28822,7 +29818,7 @@ self.irAliasRuf := 0;
           return self._arrElemTyp(self._exprTypeNode(self.nodeC0(nd)));
         }
         if self.nodeIVal(nd) != 0 { return 0 - 1; }
-        return self._importDeklTyp(self.nodeSVal(nd), self.nodeSLen(nd), 1);   // #4018
+        return self._importDeklTyp(self.nodeSVal(nd), self.nodeSLen(nd), 1, 0);   // #4018
       }
       if self.nodeIVal(nd) == 2 { return self._genRetTyp(rtD, nd); }   // #2134
       return self.nodeC1(rtD);
@@ -29527,13 +30523,16 @@ self.irAliasRuf := 0;
     } else if node == 0 - 2 {
       // #4027: Vermittler (self, a1..an); capP = Beschreibung aus _irVermittler.
       while np <= peek64(capP + 40) { var pi1: int64 := self.allocParam(); if np == 0 { pErst := pi1; } np := np + 1; }
+    } else if node == 0 - 3 {
+      // #4058: Methodenzeiger auf closure-Satz (self = Satz, a1..an), capN = Stelligkeit.
+      while np <= capN { var pi2: int64 := self.allocParam(); if np == 0 { pErst := pi2; } np := np + 1; }
     } else {
       while np < capN { var pi0: int64 := self.allocParam(); if np == 0 { pErst := pi0; } np := np + 1; }
     }
     var env: int64 := 0 - 1;
     // #2132: Parameter ab dem neunten kommen ueber den Stapel (Prolog der
     // IR-Backends); die Grenze von acht aus #2108 entfaellt.
-    if node != 0 - 2 && (capN > 0 || node < 0) { env := self.allocParam(); }   // #3895: Weiterleiter immer mit Umgebung
+    if node != 0 - 2 && node != 0 - 3 && (capN > 0 || node < 0) { env := self.allocParam(); }   // #3895: Weiterleiter immer mit Umgebung
     self.retValTemp := self.allocTemp();
     self.funcExitLabel := self.genLabel();
     self.funcInstrStart := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
@@ -29548,10 +30547,27 @@ self.irAliasRuf := 0;
     self.clEnvSlot := env;
 
     if node >= 0 {
+      // #4082: Lambda-Parameter auf ihre Breite, wie im lowerFunc-Prolog (x86:
+      // cg_narrowLocalSlot). Parameter i liegt in Slot IR_BARG_SLOTS + i.
+      var lp: int64 := self.nodeC0(node);
+      var li: int64 := 0;
+      while lp >= 0 {
+        var lpTy: int64 := self._genSubst(self.nodeC0(lp));
+        if lpTy >= 0 && self.nodeKind(lpTy) == NK_TYPE_NAME
+           && (_irSchmalArt(self.nodeSVal(lpTy), self.nodeSLen(lpTy)) != 0 || self._gleitArt(lpTy) != 0) {
+          var lpT: int64 := self.allocTemp();
+          self.irAddInstrDirect(IRO_LOAD_LOCAL, lpT, IR_BARG_SLOTS + li, -1, 0);
+          self.irAddInstrDirect(IRO_STORE_LOCAL, IR_BARG_SLOTS + li, self._schmalKuerzen(lpT, lpTy), -1, 0);
+        }
+        li := li + 1;
+        lp := self.nodeNext(lp);
+      }
       var body: int64 := self.nodeC2(node);
       if body >= 0 { self.lowerBlock(body); }
     } else if node == 0 - 2 {
       _irVermittlerRumpf(self, capP, pErst);
+    } else if node == 0 - 3 {
+      _irBlankWeiterleiterRumpf(self, capN, pErst);
     } else {
       // Umgebung = {Code, self}; Aufruf code(self, a1..an).
       var zahl: int64 := capN + 1;
@@ -30230,7 +31246,15 @@ self.irAliasRuf := 0;
         self.irAddInstrDirect(IRO_LOAD_FIELD, mc, m, 0, 0);
         var mo: int64 := self.allocTemp();
         self.irAddInstrDirect(IRO_LOAD_FIELD, mo, m, 8, 0);
-        return _irSatzMerken(self, mc, mo, self._clWeiterleiter(mz));
+        // #4058: blanke Funktion {Code, 0} ist schon der closure-Satz.
+        var res: int64 := self.allocTemp();
+        var lBlank: int64 := self.genLabel();
+        var lEnde: int64 := self.genLabel();
+        self.irAddInstrDirect(IRO_STORE_LOCAL, res, m, -1, 0);
+        self.irAddInstrDirect(IRO_BR_FALSE, -1, mo, -1, lEnde);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, res, _irSatzMerken(self, mc, mo, self._clWeiterleiter(mz)), -1, 0);
+        self.irEmitLabel(lEnde);
+        return res;
       }
     }
     return self._clEinpacken(self.lowerExpr(expr));

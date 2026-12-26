@@ -97,7 +97,7 @@ printf '%s\nfn f(x: int64[4]): int64 { return x[0]; }\nfn main(): int64 { var h:
 nein elem 'Aufrufziel ist hier nicht geprueft'
 printf 'unit ib;\npub type H = struct { a: int64[4]; cb: fn(int64[4]): int64; t: fn(int64): int64; };\npub type K = class { fn s(x: int64[4]): int64 { x[0] := 5; return x[0]; } };\n' > ib.lyx
 printf 'import ib;\nfn main(): int64 { var k: K := new K(); var h: H; return k.s(h.a); }\n' > imeth.lyx
-nein imeth 'Aufrufziel ist hier nicht geprueft'
+nein imeth 'Felder in importierten Units'   # #4046: das Ziel ist jetzt geprueft, das importierte Struct nicht
 printf 'import ib;\nfn main(): int64 { var h: H; return h.cb(h.a); }\n' > ifeld.lyx
 nein ifeld 'Aufrufziel ist hier nicht geprueft'
 printf 'import ib;\nfn q(x: fn(int64): int64): int64 { return 1; }\nfn main(): int64 { var h: H; var p: fn(fn(int64): int64): int64 := q; PrintInt(p(h.t)); return 0; }\n' > ifn.lyx

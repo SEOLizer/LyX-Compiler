@@ -72,27 +72,50 @@ for art in iface virt; do
   printf "$K\nfn main(): int64 { var d: $N := new $N(); var i: $T := d; return i.s(d.a); }\n" > "$TMP/zw_$art.lyx"
   nein zw_$art 'auf anderem Weg'
 done
-# Eine importierte Klasse kann das Interface erfuellen; ihr Rumpf ist hier unsichtbar.
+# Eine importierte Klasse kann das Interface erfuellen: ihr Rumpf wird mitgeprueft, ihr
+# Schreiben kommt zurueck (#4046, vorher abgewiesen).
 printf 'unit iu;\npub type K = class { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\n' > "$TMP/iu.lyx"
-for art in direkt erbt; do
-  if [ $art = direkt ]; then N=K; E=''; else N=C; E='type C = class extends K implements I { fn z(): int64 { return 0; } };'; fi
-  printf 'import iu;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\n%s\nfn main(): int64 { var h: H; var i: I := new %s(); return i.s(h.a); }\n' "$H" "$E" $N > "$TMP/im_$art.lyx"
-  ( cd "$TMP" && nein im_$art 'alle in dieser'; exit $FAIL ) || FAIL=1
-done
-# Empfaenger vom IMPORTIERTEN Interface-Typ (Rumpf privat oder transitiv): vorher rc 139.
+printf 'import iu;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\ntype C = class extends K implements I { fn z(): int64 { return 0; } };\nfn main(): int64 { var h: H; var i: I := new C(); PrintInt(i.s(h.a)); PrintInt(h.a[0]); return 0; }\n' "$H" > "$TMP/im_erbt.lyx"
+( cd "$TMP" && pruef im_erbt 199; exit $FAIL ) || FAIL=1
+# Empfaenger vom IMPORTIERTEN Interface-Typ (Rumpf privat oder transitiv): vorher rc 139,
+# dann abgewiesen, jetzt Kopie mit Rueckschreiben. Variable und Aufrufergebnis.
 printf 'unit pv;\ntype P = class implements Q { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new P(); }\n' > "$TMP/pv.lyx"
 printf 'unit tv;\nimport iu;\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new K(); }\n' > "$TMP/tv.lyx"
 for u in pv tv; do
-  n=0
-  for ruf in 'var q: Q := mk(); return q.s(h.a);' 'return mk().s(h.a);'; do
-    n=$((n+1))
-    printf 'import %s;\n%s\nfn main(): int64 { var h: H; %s }\n' $u "$H" "$ruf" > "$TMP/${u}_q$n.lyx"
-    ( cd "$TMP" && nein ${u}_q$n 'nicht geprueft'; exit $FAIL ) || FAIL=1
-  done
-  # lokales Interface mit eigener, harmloser Klasse: die unsichtbare bleibt ein Grund
-  printf 'import %s;\n%s\ntype I = interface { fn s(x: int64[4]): int64; };\ntype L = class implements I { fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var h: H; var i: I := mk(); return i.s(h.a); }\n' $u "$H" > "$TMP/${u}_i.lyx"
-  ( cd "$TMP" && nein ${u}_i 'alle in dieser'; exit $FAIL ) || FAIL=1
+  printf 'import %s;\n%s\nfn main(): int64 { var h: H; var q: Q := mk(); PrintInt(q.s(h.a)); PrintInt(h.a[0]); h.a[0] := 0; PrintInt(mk().s(h.a)); PrintInt(h.a[0]); return 0; }\n' $u "$H" > "$TMP/${u}_q.lyx"
+  ( cd "$TMP" && pruef ${u}_q 199199; exit $FAIL ) || FAIL=1
 done
+# lokaler und importierter Rumpf an derselben Aufrufstelle
+printf 'import pv;\n%s\ntype L = class implements Q { fn s(x: int64[4]): int64 { x[1] := 7; return 2; } };\nfn ruf(q: Q): int64 { var h: H; PrintInt(q.s(h.a)); PrintInt(h.a[0]); PrintInt(h.a[1]); return 0; }\nfn main(): int64 { ruf(new L()); return ruf(mk()); }\n' "$H" > "$TMP/beide.lyx"
+( cd "$TMP" && pruef beide 2071990; exit $FAIL ) || FAIL=1
+# Methode einer importierten Klasse (gleicher Weg)
+printf 'import iu;\n%s\nfn main(): int64 { var h: H; var k: K := new K(); PrintInt(k.s(h.a)); PrintInt(h.a[0]); return 0; }\n' "$H" > "$TMP/kl.lyx"
+( cd "$TMP" && pruef kl 199; exit $FAIL ) || FAIL=1
+# Ein importierter Rumpf behaelt das Array: abgewiesen
+printf 'unit bh;\nvar g: int64[4];\ntype P = class implements Q { fn s(x: int64[4]): int64 { g := x; return 1; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new P(); }\n' > "$TMP/bh.lyx"
+printf 'import bh;\n%s\nfn main(): int64 { var h: H; return mk().s(h.a); }\n' "$H" > "$TMP/bhn.lyx"
+( cd "$TMP" && nein bhn 'nicht jeder Methodenrumpf'; exit $FAIL ) || FAIL=1
+# Rumpf in einem `@if`-Block der Unit: fehlte er im Urteil, ginge sein Schreiben verloren
+printf 'unit ai;\ntype A = class implements Q { fn s(x: int64[4]): int64 { return x[0]; } };\n@if (TARGET_OS == OS_LINUX) {\n  type B = class implements Q { fn s(x: int64[4]): int64 { x[0] := 99; return 1; } };\n}\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new B(); }\n' > "$TMP/ai.lyx"
+printf 'import ai;\n%s\nfn main(): int64 { var h: H; PrintInt(mk().s(h.a)); PrintInt(h.a[0]); return 0; }\n' "$H" > "$TMP/aim.lyx"
+if ( cd "$TMP" && "$LYXC" aim.lyx --std-path="$ROOT" -o aim.bin >c.log 2>&1 ); then
+  [ "$("$TMP/aim.bin")" = 199 ] && echo "PASS Rumpf im @if-Block" || { echo "FAIL Rumpf im @if-Block: $("$TMP/aim.bin")"; FAIL=1; }
+else echo "PASS Rumpf im @if-Block abgewiesen"; fi
+# Unit nur als .lyu: ihre privaten Ruempfe sind unsichtbar
+mkdir "$TMP/nl" "$TMP/nl/u"
+cp "$TMP/pv.lyx" "$TMP/nl/pv.lyx"
+( cd "$TMP/nl" && "$LYXC" --std-path="$ROOT" --compile-unit pv.lyx -o u/pv.lyu >c.log 2>&1 && mv pv.lyx pv.quelle ) || { echo "FAIL pv.lyu"; FAIL=1; }
+printf 'import pv;\n%s\nfn main(): int64 { var h: H; var q: Q := mk(); return q.s(h.a); }\n' "$H" > "$TMP/nl/m.lyx"
+if ( cd "$TMP/nl" && "$LYXC" m.lyx --std-path="$ROOT" -I u -o m.bin >c.log 2>&1 ); then echo "FAIL .lyu angenommen"; FAIL=1
+elif grep -q 'nur als .lyu' "$TMP/nl/c.log"; then echo "PASS .lyu abgewiesen"
+else echo "FAIL .lyu: $(grep -m1 error "$TMP/nl/c.log")"; FAIL=1; fi
+# eine Fassung schreibt p[i], eine andere das Feld direkt: das Rueckschreiben loeschte es
+printf 'unit zz;\ntype A = class implements Q { fn s(x: int64[4]): int64 { x[0] := 1; return 0; } };\ntype B = class implements Q { a: int64[4]; fn s(x: int64[4]): int64 { self.a[1] := 9; return 0; } };\npub type Q = interface { fn s(x: int64[4]): int64; };\npub fn mk(): Q { return new A(); }\n' > "$TMP/zz.lyx"
+printf 'import zz;\n%s\nfn main(): int64 { var h: H; return mk().s(h.a); }\n' "$H" > "$TMP/zzn.lyx"
+( cd "$TMP" && nein zzn 'auf anderem Weg'; exit $FAIL ) || FAIL=1
+# Empfaenger ist das Objekt selbst
+printf 'import pv;\ntype L = class implements Q { a: int64[4]; fn s(x: int64[4]): int64 { return x[0]; } };\nfn main(): int64 { var l: L := new L(); var q: Q := l; return q.s(l.a) + l.s(l.a); }\n' > "$TMP/se.lyx"
+( cd "$TMP" && nein se 'weiteren Argumenten'; exit $FAIL ) || FAIL=1
 # ^int64 auf ein Skalarfeld ueber ein Interface (keine Kopie noetig): lesen und schreiben.
 printf 'type H = struct { n: int64; m: int64; };\ntype I = interface { fn r(p: ^int64): int64; fn w(p: ^int64): int64; };\ntype C = class implements I { fn r(p: ^int64): int64 { return p^; } fn w(p: ^int64): int64 { p^ := 8; return 0; } };\nfn main(): int64 { var h: H; h.n := 3; h.m := 4; var i: I := new C(); PrintInt(i.r(@h.n)); i.w(@h.m); PrintInt(h.m); return 0; }\n' > "$TMP/zg.lyx"
 pruef zg 38

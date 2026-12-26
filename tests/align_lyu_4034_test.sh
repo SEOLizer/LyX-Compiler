@@ -56,7 +56,10 @@ abgewiesen "importierte Unit, genommener Zweig" NUM005 "$TMP/inu.lyx"
 printf '@if (1 == 0) {\n  @numeric(mode: precision, bits: 24);\n}\nfn main(): int64 { return 0; }\n' > "$TMP/ud.lyx"
 abgewiesen "Unit-Direktive im @if bleibt abgewiesen" "Kopf der Unit" "$TMP/ud.lyx"
 printf '@numeric(mode: precision, bits: 24);\nfn g(): int64 { return 1; }\n@if (1 == 0) {\n  @accuracy(abs: 0.001) fn f(x: f64): f64 { return x; }\n}\nfn main(): int64 { return 0; }\n' > "$TMP/tot.lyx"
-abgewiesen "Unit-Direktive mit nur toten Funktionen" NUM005 "$TMP/tot.lyx"
+# #3649: eine Direktive, die keine Funktion erreicht, ist eine Warnung -- das
+# Profil selbst ist seit #3655 freigegeben, abzuweisen ist nichts.
+"$LYXC" "$TMP/tot.lyx" --std-path="$ROOT" -o "$TMP/tot" > "$TMP/c.log" 2>&1 && "$TMP/tot" && grep -qF "erreicht keine Funktion" "$TMP/c.log" \
+  && pass "Unit-Direktive mit nur toten Funktionen: Warnung" || fail "Unit-Direktive mit nur toten Funktionen: $(grep -m2 -iE 'warning|error|NUM0' "$TMP/c.log")"
 # #3814: `num` aus einem Import bleibt auch im @if ein fremder Typ.
 printf 'unit nt;\npub type num = struct { a: int64; };\n' > "$TMP/nt.lyx"
 printf 'import nt;\n@if (1 == 1) {\n  fn f(): int64 { var x: num; x.a := 3; return x.a; }\n}\nfn main(): int64 { PrintLn(f()); return 0; }\n' > "$TMP/nm.lyx"

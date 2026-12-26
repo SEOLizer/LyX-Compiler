@@ -181,7 +181,7 @@ fault hard' "schliessen sich aus"
 profil_nein profil.handler-name 'handler=9x' "handler: ungueltiger Name"
 profil_nein profil.handler-doppelt 'handler=a
 handler=b' "handler: doppelt"
-profil_nein profil.base-nur-32bit 'region A size=8 base=4096' "nur auf arm-cm und xtensa"
+profil_nein profil.base-linux-zu-tief 'region A size=8 base=4096' "von 0x10000 bis"
 # Profil nicht vorhanden: laut.
 printf 'fn main(): int64 { return 0; }\n' > "$TMP/pn2.lyx"
 if "$LYXC" --std-path="$ROOT" --target=linux --speicherprofil="$TMP/gibt-es-nicht.txt" "$TMP/pn2.lyx" -o "$TMP/pn2" >"$TMP/pn2.err" 2>&1; then no profil.nicht-lesbar "ohne Fehler"

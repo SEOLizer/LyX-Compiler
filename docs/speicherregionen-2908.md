@@ -135,10 +135,12 @@ eigenen Abschnitt gelegt.
 **`ro` (#4021).** Eine `ro`-Region nimmt globale Skalare mit konstantem
 Anfangswert auf (Literal, `con`, Rechnung daraus). Der Wert steht im Abbild.
 Jede Zuweisung ist ein Compilerfehler, auch aus einer anderen Unit. Ein
-Linux-Programm für x86-64 schützt die Region beim Start zusätzlich mit
-`mprotect` (vor dem seccomp-Filter): Ein `poke64` über die Adresse bricht mit
-SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf den IR-Zielen ist `ro`
-nur die Prüfung des Compilers, kein MMU-Schutz.
+Linux-Programm für x86-64, arm64 oder riscv64 schützt die Region beim Start zusätzlich mit
+`mprotect` (auf x86-64 vor dem seccomp-Filter; arm64 und riscv64 erzeugen keinen): Ein `poke64` über die Adresse bricht mit
+SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf lyxos, wasm32, arm-cm und xtensa ist
+`ro` nur die Prüfung des Compilers, kein MMU-Schutz. `ro` mit `--emit=obj` oder `--shared`
+weist der Übersetzer ab. arm64 rechnet mit 4096-Byte-Seiten: Ein Kernel mit 16- oder
+64-KiB-Seiten lehnt `mprotect` ab, und das Programm endet beim Start.
 
 **Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
 Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
@@ -152,8 +154,25 @@ und ohne Rekursion bis `main` führen. Der Parser prüft das je Datei
 hat 8 Byte Abstand und wird als `int64` in zwei 32-Bit-Zugriffen gelesen und geschrieben
 (#4026), auch das obere Wort. `main` setzt
 beim Start die Anfangswerte, auch die Nullen. Auf arm-cm ist das SRAM des Compilers
-(0x20000000 bis 0x20001FFF) als Basis verboten. Alle anderen Ziele weisen `base=` ab.
+(0x20000000 bis 0x20001FFF) als Basis verboten.
+
+Ein Linux-Programm (x86-64, arm64, riscv64) nimmt `base=` als **virtuelle Adresse**, nicht als
+Zugriff auf Hardware: `main` legt die Region mit `mmap(MAP_FIXED_NOREPLACE)` an und kopiert die
+Anfangswerte hinein. Ist die Adresse belegt, endet das Programm. Die Adresse ist
+seitenausgerichtet und liegt zwischen 0x10000 und 0x70000000; `ro` gilt auch dort per
+`mprotect`. Nicht umgesetzt und abgewiesen: `--shared`, `--emit=obj`, Kernel, `@redundant`
+in der Region, auf x86-64 außerdem Programme mit `extern`. Ein zweiter Aufruf von `main`
+bricht ab, weil die Adresse dann belegt ist.
+
+Alle anderen Ziele weisen `base=` ab.
 (`tests/speicherregionen_base_4021_test.sh`, qemu.)
+
+**Linker-Abschnitte (#4021).** `--emit=obj` (x86-64 und arm64) legt je Region mit Variablen den
+Abschnitt `.lyx.region.NAME` an. Ein Linkerskript oder `ld --section-start` setzt ihn an eine
+Adresse. Auf x86-64 heißt das Symbol der Region `_lyxr_NAME`. Es ist lokal,
+damit zwei Objekte mit derselben Region sich binden lassen. Auf x86-64 gilt wie auf den
+IR-Zielen: höchstens 1048576 Byte je Region mit Variablen.
+(`tests/speicherregionen_abschnitt_4021_test.sh`, ld und qemu.)
 
 **IR-Ziele (#3879).** `ir_lower` legt je Region einen Block der Profilgröße in den
 Modulvariablen an, ab einer Seitengrenze; es gibt je Region genau einen Block, auch
@@ -235,21 +254,25 @@ und ohne Hook, Trap, die Ablage auf arm64, riscv64 (qemu), wasm32 (node) und lyx
 
 ## 9. Benannter Rest
 
-- **`base=` auf 64-Bit-Zielen und Linker-Abschnitte:** Auf Linux wäre eine feste Adresse
-  nur mit `MAP_FIXED` ehrlich. Eigene ELF-Abschnitte je Region erzeugt kein Backend.
+- **Linker-Abschnitte außerhalb von arm64 und x86-64:** Die übrigen Ziele erzeugen kein
+  Objekt. Im Objekt bleibt an der alten Stelle des Blocks eine ungenutzte Lücke (in `.data`
+  auf arm64, in `.ltext` auf x86-64). Die Unit-Abbilder in `.lyu` haben keine Regionsabschnitte.
 - **`move` und ein schreibender Signalbehandler:** `move` liest das Ziel nach dem Schreiben
   zurück. Schreibt ein Behandler dazwischen dasselbe Ziel, zählt das als Abweichung; mit
   `fault hard` endet das Programm (x86-64, mit und ohne `@redundant`, unter gdb gemessen).
-- **Structs auf arm-cm und xtensa ohne `base=`:** abgewiesen. Die Zelle hat dort 4 Byte, das
-  Layout rechnet mit 8. Lösungsweg: 8-Byte-Schritt auch ohne `base=`; dann belegt jede Region
-  ihre volle Größe im 8-KB-SRAM.
-- **Arrays auf arm-cm und xtensa:** Die Backends kennen keine Modul-Arrays, mit und ohne
-  Region (`Opcode 87`).
+  Das ist die Festlegung (#4044): Ein schreibender Behandler während `move` zählt wie jede
+  Abweichung. Nachweis: `tests/move_behandler_4044_test.sh`.
+- **Modul-Arrays und -Structs ohne Region auf arm-cm und xtensa:** Sie bräuchten `alloc`, und
+  das gibt es dort nicht; der Übersetzer weist sie ab. Lösungsweg: einen statischen Block in
+  den Modulvariablen anlegen, wie bei einer Region. Mit Region (mit und ohne `base=`) gehen
+  Arrays und Structs (`tests/speicherregionen_base_4021_test.sh`).
 - **Lokale Variablen in rekursiven Funktionen und Methoden, lokale Aggregate:** Sie
   brauchen je Region einen Stapel zur Laufzeit (je Thread einen) und eine zweite
   Adressform für jeden Zugriff. Das ist eine Sprachentscheidung: Was gilt bei
   Rekursion, Threads und `throw`?
-- **MMU-Schutz für `ro` auf den IR-Zielen:** Dort fehlt ein `mprotect` beim Start.
+- **MMU-Schutz für `ro` auf lyxos, wasm32, arm-cm und xtensa:** wasm32 hat keine
+  Schreibrechte je Seite, auf lyxos beginnt der Datenblock nicht auf einer Seite, und die
+  MPU von arm-cm und xtensa richtet der Übersetzer nicht ein.
 - **LNF-04, Unterbrechung (#4022):** Auf x86-64 überlebt der Schreibzugriff eines
   Signalbehandlers die Unterbrechung eines Schreibens, Lesens oder Sweeps derselben
   `@redundant`-Modulvariable. Ein Lesen schreibt nur die abweichende Zelle. Ein Sweep fasst

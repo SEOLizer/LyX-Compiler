@@ -36,6 +36,10 @@ assert name(0xE) == b'/usr/lib/dyld'
 assert name(0xC) == b'/usr/lib/libSystem.B.dylib'
 assert 0x32 in cmds and 2 in cmds and 0xB in cmds and 0x80000028 in cmds
 va, vs, fo, fs = seg['__LINKEDIT']
+# #4045: LC_UUID aus dem Inhalt ab der ersten Seite bis __LINKEDIT
+code_at = 0x1000 if struct.unpack_from('<I', b, 4)[0] == 0x01000007 else 0x4000
+u = bytearray(hashlib.sha256(b[code_at:fo]).digest()[:16]); u[6] = u[6] & 15 | 0x80; u[8] = u[8] & 63 | 0x80
+assert len(cmds.get(0x1B, [])) == 1 and b[cmds[0x1B][0]+8:cmds[0x1B][0]+24] == bytes(u), 'LC_UUID'
 seite = 0x1000 if struct.unpack_from('<I', b, 4)[0] == 0x01000007 else 0x4000
 assert fo % seite == 0 and fo + fs == len(b) and vs % seite == 0, 'LINKEDIT'
 for n, s in seg.items():
@@ -71,6 +75,8 @@ pruef() { # name quelltext
   else nok "$1: $(tail -1 "$TMP/py")"; fi
 }
 pruef "ohne Daten" 'fn main(): int64 { return 7; }\n'
+cp "$TMP/m" "$TMP/m1"; pruef "zweiter Bau" 'fn main(): int64 { return 7; }\n'
+cmp -s "$TMP/m" "$TMP/m1" && ok "LC_UUID: zwei Baeue byte-gleich" || nok "LC_UUID: Bau nicht reproduzierbar"
 pruef "mit __DATA" 'var g: int64 := 7;\nfn main(): int64 { g := g + 1; return g; }\n'
 
 pruef "x86-64 ohne Daten" 'fn main(): int64 { return 7; }\n' macos-x86_64

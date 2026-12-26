@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.14B-blue)
+![Version](https://img.shields.io/badge/version-v1.3.15A-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -703,6 +703,7 @@ a `grant` matching the module declaration.
 - [Compiler Manual](docs/COMPILER_MANUAL.md)
 - [Language Specification](docs/SPEC.md) and [Grammar](docs/ebnf.md)
 - [Data Types](docs/DATATYPES.md)
+- [Numerische Präzision mit `num`](docs/num-praezision.md) (German)
 - [Changelog](CHANGELOG.md)
 
 ## Contributing

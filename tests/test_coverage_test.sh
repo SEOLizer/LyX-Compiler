@@ -192,6 +192,7 @@ is_exempt() {
 # Der Runner muss (a) das Verzeichnis selbst nennen und (b) im Makefile
 # aufgerufen werden — beides wird unten geprueft.
 DIR_RUNNERS="lyx|tests/run_lyx_tests.sh
+fdc|tests/fdc_matrix_test.sh
 snapshot|tests/run_snapshot_tests.sh
 lyx-units-fuzz|tests/lyx_units_fuzz_test.sh
 fma_2403|tests/fma_2403_test.sh

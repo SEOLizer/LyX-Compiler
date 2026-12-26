@@ -164,8 +164,9 @@ nichts. Jede andere Unit bleibt rc 120.
 Der Rechenweg ist eigenständig: Gleitkommawerte sind 64-Bit-Muster, gerechnet wird auf
 Ganzzahlen (Rundung zur nächsten, bei Gleichstand zur geraden Mantisse; subnormal,
 unendlich, NaN, -0.0). Der Text kommt aus derselben Rechnung wie `FloatToStr`, Schritt für
-Schritt mit diesen Rechenwegen. Quelle für `f32`: ohne `as f32` rundet nichts, der Wert wird
-als `f64` geführt (`ebnf.md` §20, #1127); `as f32` rundet auf 24 Bit (#3786). Quelle für `f as T`:
+Schritt mit diesen Rechenwegen. Quelle für `f32`: `as f32` (#3786) und jedes
+Speichern in eine Stelle vom Typ `f32` (#4082) runden auf 24 Bit; Rechnungen laufen in `f64`
+(`ebnf.md` §20, #1127). `f16` und `bf16` kennt der Interpreter nicht. Quelle für `f as T`:
 Sättigung auf den Zieltyp, NaN gleich 0 (#3565). NaN-Bitmuster gibt der Interpreter nie
 preis (jedes Ziel liefert andere). Gemessen mit `tests/lyxref_f64_test.sh`: Zufallsmuster,
 Sonderwerte, Literale, Umwandlungen und Text gegen x86-64 (-O0, -O2), arm64 und riscv64.
@@ -181,15 +182,13 @@ stimmen mit dem Interpreter überein. Darum läuft `tests/lyxref/f64_runden.lyx`
 | 8 Module, Teil 2 | Units: der Interpreter führt mehrere Syntaxbäume (ein Knoten ist `Unit << 32 | Index`, Unit 0 das Hauptprogramm; die Kanten tragen die Unit mit). Die Bäume holt er aus dem Parse-Cache, den sema beim Laden der Imports füllt (wie der Codegen); Funktionen, Typen und Modulvariablen heißen je Unit, ein Name wird zuerst in der Unit des Namens gesucht, dann in den anderen (flacher Namensraum). Verschachtelte und rautenförmige Importe. Berechnete `con` (Literale, Operatoren, `as`, Namen; auch vorwärts, per Fixpunkt) | 112 |
 
 Nicht umgesetzt (rc 120): `import ... as alias`, `grant`, eine Unit ohne Quelltext im Parse-Cache
-(`.lyu`), `var` mit berechnetem Startwert (bleibt still 0, #1164), Modulaggregate (`[N]T`).
+(`.lyu`), `var` mit berechnetem Startwert (Regel: `ebnf.md` 20.1, #4079), Modulaggregate (`[N]T`).
 `std.alloc` bleibt ein Vertrag. Jede andere Unit der stdlib läuft als Quelltext; was sie braucht
 und der Interpreter nicht kennt, endet beim Erreichen mit rc 120.
 
 | 9 dynamische Felder | `T[]` mit `int64`, `uint64`, `f64`, `bool`, `pchar` als Element: nie angelegt oder `[]` (leer), Literal, `push`, `pop` (leer: Abbruch `pop from empty array`, rc 1, #3478), `len` (auch auf `T[N]`), Index lesen und schreiben, Übergabe an Funktionen (Zeiger; Wachstum verschiebt das Feld, ein Alias sieht es nicht) | 120 |
 
-Nicht umgesetzt (rc 120): `append` (**Befund, nicht behoben:** x86-64, arm64 und riscv64 hängen den
-ZEIGER des zweiten Felds als ein Element an, `append(a, b)` mit `b = [5, 6, 7]` ergibt `len(a)` + 1 und
-einen Adresswert als Element; keine Quelle legt eine Bedeutung fest), Elementtypen unter 64 Bit
+Nicht umgesetzt (rc 120): Elementtypen unter 64 Bit
 (der Compiler kürzt beim Speichern nicht: `push` von 200 in ein `int8[]` bleibt 200), Elemente mit
 Struct oder Klasse, Ansichten `a[lo..hi]`, der Typ `array`, `parallel Array`.
 
@@ -210,8 +209,8 @@ Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
 - Interfaces, `static fn`, Operatormethoden (statisch gebunden), `Get` für `a[i]`.
 - `defer` mit Block; `catch` mit den Typen `int64` und `pchar`.
 - `f32` als Feld eines Structs oder einer Klasse. Die Zuweisung rundet auf 32 Bit.
-  `ebnf.md` legt das nicht fest; gemessen auf den drei Zielen. Feldelemente
-  runden nicht.
+  Seit #4082 runden auch Locals, Parameter, Rückgaben und Feldelemente
+  (`ebnf.md` §20).
 - Felder fester Länge in Structs, als Parameter und Ergebnis; Struct-Feld als
   Argument mit Kopie und Rückschreiben (#3810).
 - `Map<K,V>` mit ganzzahligem Schlüssel: Literal, `m[k]`, `k in m`, `len`,
@@ -237,11 +236,10 @@ Das jeweils erste Hindernis der 19 Dateien ohne Urteil:
 | Builtin `open` | 3 | Dateizugriff fehlt | Dateitabelle mit Sandbox |
 | Builtins `cpu_id` | 2 | Ergebnis hängt an der Maschine | bleibt ohne Urteil |
 | Builtins `StrAppend`, `malloc` | 2 | Speichermodell des Ergebnisses nicht nachgebaut | Semantik am Laufzeithelfer ablesen, dann nachbauen |
-| Modulvariable mit berechnetem Startwert (`std.os`) | 2 | keine Regel in `ebnf.md` (#1164) | zuerst Regel festlegen |
+| Modulvariable mit berechnetem Startwert (`std.os`) | 2 | Regel in `ebnf.md` 20.1 (#4079) | Startreihenfolge im Interpreter nachbauen |
 | Parameter mit Zusatz (`data.core`) | 2 | Zusatz am Parameter nicht ausgewertet | Zusatz je Art umsetzen |
 | `parallel Array` | 2 | nicht umgesetzt | Vektorsemantik aus `ebnf.md` |
 | `test_lexer` (`dispose`) | 1 | `dispose` fehlt | Freigabe als leere Anweisung prüfen |
-| `test_append` (`append`) | 1 | `append` ohne festgelegte Bedeutung | zuerst Bedeutung festlegen |
 | `@at`/`@packed` | 1 | Byte-Layout fehlt im Speichermodell | Speichermodell mit Versatz |
 | `@overflow_check(true)` | 1 | Überlauffalle nicht umgesetzt | Falle in der Arithmetik |
 | `@redundant` | 1 | dreifache Speicherung fehlt | Wähler nachbauen |
@@ -271,16 +269,33 @@ Neu unterstützt. Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
 - `parallel Array<f32>`: anlegen, Elemente, `+ - * /` und Vorzeichen auf Variablen, `.len`.
 - Lambdas. Beim Anlegen erfasst `lyxref` die lokalen Variablen by value. Eine Zuweisung
   an eine erfasste Variable ergibt rc 120.
-- `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append`.
-  `append(a, b)` mit zwei Feldern hängt den Zeiger als ein Element an, wie der Compiler.
+- `mmap` mit Deskriptor (`MAP_PRIVATE`, Versatz 0), `unlink`, `append` (nur ein Element;
+  ein Feld derselben Elementart weist der Compiler ab, #4078).
+
+Dazu kamen:
+
+- `parallel for` (`std.rt.muster`): `lyxref` führt die Aufrufe aufsteigend aus. Ein Urteil
+  gibt es nur, wenn jeder Ablauf dasselbe liefert. Zulässig im Rumpf: eigene Variablen,
+  Steuerung, `atomic_fetch_add(@modulvariable, x)` als Anweisung und Schreiben auf
+  Elemente von Feldern. Schreibt der Rumpf ein Element, muss jeder Elementzugriff `x[i]` mit
+  der Laufvariable sein. Eine atomar beschriebene Variable darf der Rumpf nicht lesen.
+  Alles andere ergibt rc 120, auch eine Ausgabe oder ein Aufruf.
+- `cpu_id` in Units unter `std.cpu.` meldet „keine Erweiterung“. Das Programm nimmt dann den
+  Software-Weg. `cpu_id` im Programm selbst bleibt ohne Urteil, ebenso ein Aufruf einer
+  `std.cpu`-Funktion aus Code außerhalb von `std.`.
+- `std.process.spawn_argv_raw` und damit `std.os.exec`: nur `/bin/echo`, `/bin/true` und
+  `/bin/false`.
+- `rotl32`, `rotr32`, die Zielkonstanten `TARGET_*` als Wert, und `feld as int64` für ein
+  `con`-Feld aus Ganzzahlen.
+
+Die Sollwerte sind gegen x86-64, arm64 und riscv64 gemessen
+(`tests/lyxref/modul/modul_r2_rest.lyx`). Damit haben `examples/test_exec.lyx`,
+`test_exec3.lyx`, `tests/lyx/test_hmac.lyx` und `test_sha256.lyx` ein Urteil. Einzeln
+nachgemessen: 161 von 163. Den ganzen Bestandskorpus hat niemand erneut gemessen.
 
 ### Rest (Stand #4031)
 
 | Dateien ohne Urteil | Grund |
 |---|---|
-| `examples/test_exec.lyx`, `test_exec3.lyx` | Prozessstart und `sys_sendmsg` (externe Wirkung) |
-| `test_hmac.lyx`, `test_sha256.lyx` | `cpu_id`: das Ergebnis hängt an der Maschine |
-| `test_meta_safe.lyx` | liest das eigene Binary |
+| `test_meta_safe.lyx` | liest das eigene Binary (`/proc/self/exe`) |
 | `test_map_stats.lyx` | liest eine `Map` als `int64`; der Innenaufbau ist nicht Teil der Sprache |
-
-Außerdem ohne Urteil: `parallel for`.

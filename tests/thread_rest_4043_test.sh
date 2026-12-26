@@ -7,6 +7,8 @@
 #   * macOS: dasselbe (pthread_create aus libSystem).
 #   * std.rt-Pool "startet unter qemu-arm64 nicht": am 2026-12-25 nicht
 #     reproduzierbar (statisch und dynamisch, je 30-60 Laeufe); hier gehalten.
+#   * Dasselbe mit dem `extern fn free` in einer IMPORTIERTEN Unit: je nach
+#     Importreihenfolge (x86) bzw. immer (arm64/riscv64) rc 139.
 set -u
 cd "$(dirname "$0")/.."
 LYXC="${LYXC:-./lyxc}"; LYXC=$(realpath "$LYXC")   # absolut: unten wird das Verzeichnis gewechselt
@@ -95,6 +97,50 @@ sed 's/@N@/1/' "$TMP/pool.lyx" > "$TMP/pool1.lyx"
 sed 's/@N@/4/' "$TMP/pool.lyx" > "$TMP/pool4.lyx"
 sed 's/RtStartMit(@N@)/RtStart()/' "$TMP/pool.lyx" > "$TMP/pool0.lyx"
 
+# `extern fn free` in einer importierten Unit: der Ruf free(p, 64) in o.u gehoert
+# std.alloc, der Ruf free(p) in o.v der libc. libc-free auf einen std.alloc-Block
+# braeche ab; dass o.v wirklich die libc ruft, zeigt die Wiederverwendung (9 statt
+# 2). Fuer o.u ist sie neben dem Scope-Thread nicht deterministisch -- der
+# Objekttest misst sie einfaedig.
+mkdir -p "$TMP/o"
+cat > "$TMP/o/u.lyx" <<'LYX'
+unit o.u;
+import std.alloc;
+pub fn G(): int64 { var p: int64 := alloc(64); poke64(p, 1); free(p, 64); return 1; }
+LYX
+cat > "$TMP/o/v.lyx" <<'LYX'
+unit o.v;
+@cap(system.unsafe.format_string)
+extern fn free(p: int64): void link "libc.so.6";
+@cap(system.unsafe.format_string)
+extern fn malloc(n: int64): int64 link "libc.so.6";
+pub fn H(): int64 { var p: int64 := malloc(32); free(p); var r: int64 := malloc(32); if (r != p) { return 9; } free(r); return 2; }
+LYX
+for n in "ord_u u v" "ord_v v u"; do
+  read -r name a b <<< "$n"
+  cat > "$TMP/$name.lyx" <<LYX
+import o.$a;
+import o.$b;
+import std.scope;
+var s: int64 := 0;
+fn main(): int64 {
+  var e: int64 := 0; var i: int64 := 0;
+  while (i < 50) { var x: int64 := G() + H(); s := s + x; scope e { spawn fn(): int64 { var y: int64 := atomic_fetch_add(@s, G()); return 0; }; } i := i + 1; }
+  PrintInt(s); PrintLn(""); return 0;
+}
+LYX
+done
+# Gegenseite: eine extern-Deklaration gilt weiter fuer alle, die sie importieren --
+# direkt (o.a, o.b auf o.x), mittelbar (main, o.c) und per `w.*` neben std.alloc.
+printf 'unit o.x;\n@cap(system.unsafe.format_string)\nextern fn labs(x: int64): int64 link "libc.so.6";\n' > "$TMP/o/x.lyx"
+for u in a b; do printf 'unit o.%s;\nimport o.x;\npub fn F%s(): int64 { return labs(0-7); }\n' $u $u > "$TMP/o/$u.lyx"; done
+printf 'unit o.c;\nimport o.a;\npub fn Fc(): int64 { return labs(0-7) + Fa(); }\n' > "$TMP/o/c.lyx"
+mkdir -p "$TMP/w"
+printf 'unit w.f;\n@cap(system.unsafe.format_string)\nextern fn free(p: int64): void link "libc.so.6";\n@cap(system.unsafe.format_string)\nextern fn malloc(n: int64): int64 link "libc.so.6";\n' > "$TMP/w/f.lyx"
+printf 'unit o.d;\nimport std.alloc;\nimport w.*;\npub fn Fd(): int64 { var p: int64 := malloc(32); free(p); var r: int64 := malloc(32); if (r != p) { return 9; } free(r); return 2; }\n' > "$TMP/o/d.lyx"
+printf 'import o.d;\nfn main(): int64 { PrintInt(Fd()); PrintLn(""); return 0; }\n' > "$TMP/stern.lyx"
+printf 'import o.c;\nimport o.b;\nfn main(): int64 { PrintInt(labs(0-7) + Fb() + Fc()); PrintLn(""); return 0; }\n' > "$TMP/raute.lyx"
+
 # lauf <name> <erwartete Ausgabe>
 lauf() {
   local n="$1" soll="$2" ziel q z ist
@@ -114,6 +160,14 @@ lauf() {
   done
 }
 lauf frei 's=120|'
+lauf ord_u '200|'
+lauf ord_v '200|'
+lauf raute '28|'
+# nur x86-64: der IR-Weg liest `import w.*;` gar nicht (eigener Defekt)
+if "$LYXC" --std-path=. -I"$TMP" "$TMP/stern.lyx" -o "$TMP/stern" > "$TMP/stern.log" 2>&1; then
+  ist=$(timeout 60 "$TMP/stern" 2>&1 | tr '\n' '|')
+  [ "$ist" = '2|' ] && ok "stern x86_64: 2|" || nok "stern: '$ist' statt '2|'"
+else nok "stern uebersetzt nicht: $(grep -i error "$TMP/stern.log" | head -1)"; fi
 lauf arena 'corrupted=0|'
 lauf pool1 's=5050|'
 lauf pool4 's=5050|'

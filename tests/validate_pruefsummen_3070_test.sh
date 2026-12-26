@@ -291,6 +291,27 @@ if uebersetze "$TMP/alle.lyx" "$TMP/alle"; then
   fi
 fi
 
+# #4054: die Rechenbeispiele der Normgeber selbst, je mit einer falschen Ziffer.
+# PZN: IFA 2024-01-26; KVNR: Richtlinie § 290 SGB V Anlage 1; VIN: 49 CFR 565.15 Table VI.
+cat > "$TMP/norm.lyx" <<'EOF'
+unit main;
+import std.io;
+import std.validate.de_numbers;
+import std.validate.de_personal;
+import std.validate.vin;
+fn p(v: int64) { PrintInt(v); PrintStr(" "c); }
+fn main(): int64 {
+  p(DEPZNValidate("27580899"c as int64)); p(DEPZNValidate("27580898"c as int64));
+  p(DEGKVValidate("A000500015"c as int64)); p(DEGKVValidate("C000500021"c as int64)); p(DEGKVValidate("A000500016"c as int64));
+  p(VINValidate("1G4AH59H45G118341"c as int64)); p(VINValidate("1G4AH59H55G118341"c as int64));
+  return 0;
+}
+EOF
+if uebersetze "$TMP/norm.lyx" "$TMP/norm"; then
+  AUS="$("$TMP/norm" 2>&1)"
+  [ "$AUS" = "0 3 0 0 3 0 3 " ] && ok "#4054: PZN/KVNR/VIN-Beispiele der Normgeber" || nok "#4054: '$AUS' -- erwartet '0 3 0 0 3 0 3 '"
+fi
+
 echo
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

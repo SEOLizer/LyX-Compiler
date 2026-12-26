@@ -71,4 +71,16 @@ s = [x for x in s if len(x) >= 32]
 sys.exit(0 if len(s) >= 2 and len(set(s)) == len(s) and len({len(x) for x in s}) == 1 else 1)
 PY
 done
+# #4053: faellt der Zufall aus (strace injiziert EIO in getrandom), schreibt PdfSave
+# nichts und meldet -7. Vorher: AES256 schrieb den Klartext mit Rueckgabe 0.
+if command -v strace >/dev/null 2>&1 && strace -e trace=getrandom -o /dev/null true 2>/dev/null; then
+  for t in 2 3; do
+    f="$TMP/eio$t.pdf"
+    out="$(strace -f -o /dev/null -e inject=getrandom:error=EIO "$TMP/p" $t 0 benutzer eigentuemer - "$f" 2>&1)"
+    echo "$out" | grep -qx "save=-7" && [ ! -e "$f" ] && ok "typ $t: Zufall faellt aus -> -7, keine Datei" || no "typ $t ohne Zufall" "$out"
+  done
+else
+  echo "SKIP strace fehlt: Fehlerweg ohne Zufall nicht gemessen"
+fi
+
 echo "--- $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]

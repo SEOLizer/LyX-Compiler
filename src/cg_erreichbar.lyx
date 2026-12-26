@@ -61,14 +61,16 @@ import src.parser;
 import src.parse_cache;
 
 // Eintrag: {namePtr:8, nameLen:8, unitIdx:8, rumpf:8, flags:8, erreichbar:8,
-//           ausgewertet:8, frei:8} = 64 Byte
-con ER_SZ: int64 := 64;
-con ER_OFF_NAMELEN: int64 := 8;
-con ER_OFF_UNIT:    int64 := 16;
-con ER_OFF_RUMPF:   int64 := 24;
-con ER_OFF_FLAGS:   int64 := 32;
-con ER_OFF_ERR:     int64 := 40;
+//           ausgewertet:8, herkunft:8, deklaration:8} = 72 Byte
+pub con ER_SZ: int64 := 72;
+pub con ER_OFF_NAMELEN: int64 := 8;
+pub con ER_OFF_UNIT:    int64 := 16;
+pub con ER_OFF_RUMPF:   int64 := 24;
+pub con ER_OFF_FLAGS:   int64 := 32;
+pub con ER_OFF_ERR:     int64 := 40;
 con ER_OFF_AUSG:    int64 := 48;
+pub con ER_OFF_HERKUNFT: int64 := 56;  // #3671: Eintrag, der diesen erreichbar machte, -1 = Wurzel
+pub con ER_OFF_DEKL:     int64 := 64;  // Deklarationsknoten (Name, Zeile, Parameter)
 
 // flags
 con ER_F_PUB:   int64 := 1;
@@ -77,18 +79,27 @@ con ER_F_ANNO:  int64 := 2;
 // sondern eine QUELLE von Aufrufkanten -- und zwar eine, die von Anfang an
 // lebt. Der Eintrag traegt Namenslaenge 0, damit ihn keine Namensabfrage
 // findet: er beantwortet keine Frage, er liefert Kanten.
-con ER_F_METHODE: int64 := 4;
+pub con ER_F_METHODE: int64 := 4;
+// #3671: alles auf oberster Ebene, was keine Funktion ist (Modulvariablen mit
+// Anfangswert, Konstanten, @if-Bloecke, Feldvorgaben): lebende Aufrufquelle.
+pub con ER_F_WURZELKNOTEN: int64 := 8;
+// #3673: Modulvariable ohne Wirkung beim Anlegen; faellt weg, wenn kein
+// erreichbarer Rumpf ihren Namen nennt.
+pub con ER_F_GLOBAL: int64 := 16;
 
-// Tiefendeckel. Ein Rumpf mit tausend geschachtelten Ausdruecken kommt im
-// Bestand nicht vor; wird der Deckel erreicht, gilt der Teilbaum als
-// unbekannt und es werden MEHR Namen behalten (siehe Kopfkommentar).
-con ER_MAXTIEFE: int64 := 256;
+// Tiefendeckel fuer die VERSCHACHTELUNG (Geschwisterketten zaehlen nicht).
+// Wird er erreicht, ist die Analyse unvollstaendig: erUnsicher, und nichts
+// wird verworfen (#3671 -- bis dahin zaehlte jede Anweisung eines Blocks als
+// Tiefe, und hinter der 256. wurden Aufrufe still nicht mehr gesehen).
+con ER_MAXTIEFE: int64 := 1024;
 
 pub var erTab:   int64 := 0;
 pub var erAnz:   int64 := 0;
 pub var erCap:   int64 := 0;
 pub var erAktiv: int64 := 0;   // 0 = Analyse aus, Verhalten unveraendert
 pub var erFertig: int64 := 0;  // Fixpunkt gelaufen?
+pub var erUnsicher: int64 := 0; // #3671: Baumlauf abgeschnitten
+var erAktuell: int64 := 0 - 1;  // Eintrag, dessen Rumpf gerade laeuft
 pub var erBericht: int64 := 0; // 1 = jede weggelassene Funktion nennen
 // Messung fuer --gc-functions-bericht
 pub var erVerworfen: int64 := 0;
@@ -169,6 +180,14 @@ fn _nival(nodes: int64, i: int64): int64 {
   return peek64(nodes + i * PARSER_NODE_SIZE + NODE_OFF_IVAL);
 }
 
+// #3671: dieselben Zugriffe fuer die Effektanalyse (cg_effekte.lyx).
+pub fn erNk(nodes: int64, i: int64): int64 { return _nk(nodes, i); }
+pub fn erNc(nodes: int64, i: int64, c: int64): int64 { return _nc(nodes, i, c); }
+pub fn erNnext(nodes: int64, i: int64): int64 { return _nnext(nodes, i); }
+pub fn erNsval(nodes: int64, i: int64): int64 { return _nsval(nodes, i); }
+pub fn erNslen(nodes: int64, i: int64): int64 { return _nslen(nodes, i); }
+pub fn erNival(nodes: int64, i: int64): int64 { return _nival(nodes, i); }
+
 // Traegt diese Funktion eine Annotation?
 //
 // Annotationen stehen als BITFELD in iVal des NK_FUNC_DECL (parser.lyx:
@@ -202,6 +221,22 @@ pub var erGeaendert: int64 := 0;
 // Laufs -- so braucht es kein Loeschen zwischen zwei Rumpfen, und ein Zyklus
 // im Baum laeuft nicht endlos.
 //
+// Markiert JEDEN Eintrag dieses Namens. #3671: nur der erste Treffer machte
+// die gleichnamige private Funktion einer zweiten Unit unsichtbar -- ihr Rumpf
+// lief nie, und --gc-functions verwarf, was sie ruft.
+fn _erMarkiere(nm: int64, nl: int64) {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e + ER_OFF_ERR) == 0 && _erNameGleich(e, nm, nl) != 0) {
+      poke64(e + ER_OFF_ERR, 1);
+      poke64(e + ER_OFF_HERKUNFT, erAktuell);
+      erGeaendert := 1;
+    }
+    i := i + 1;
+  }
+}
+
 // WICHTIG: dem `next`-Zeiger wird auf TIEFE 0 nicht gefolgt. Der Rumpfknoten
 // einer Funktion haengt in derselben Kette wie die naechste Deklaration der
 // obersten Ebene; wer ihm dort folgt, laeuft in den restlichen Baum und
@@ -210,61 +245,97 @@ pub var erGeaendert: int64 := 0;
 // mehr verworfen. Tiefer drinnen ist `next` die Anweisungskette eines Blocks
 // und gehoert dazu.
 fn _erWalk(nodes: int64, src: int64, nc: int64, ni: int64, tiefe: int64, stamp: int64, gen: int64) {
-  if (ni < 0) { return; }
-  if (ni >= nc) { return; }                 // gepackte Nutzlast statt Knoten
-  if (tiefe >= ER_MAXTIEFE) { return; }
-  if (peek64(stamp + ni * 8) == gen) { return; }
-  poke64(stamp + ni * 8, gen);
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < nc) {          // ausserhalb = gepackte Nutzlast statt Knoten
+    if (tiefe >= ER_MAXTIEFE) { erUnsicher := 1; return; }
+    if (peek64(stamp + cur * 8) == gen) { return; }
+    poke64(stamp + cur * 8, gen);
 
-  // JEDER namenstragende Knoten zaehlt, nicht nur NK_IDENT.
-  //
-  // Der erste Wurf fragte ausschliesslich NK_IDENT ab und hat damit jedes
-  // AUFRUFZIEL uebersehen: ein Aufruf traegt den Namen am NK_CALL-Knoten
-  // SELBST (parser.lyx: `_ssv(call, _tokOff(nameTok), _tokLen(nameTok))`),
-  // es gibt kein NK_IDENT-Kind dafuer. Folge war kein zu grosses Erzeugnis,
-  // sondern ein KAPUTTES: 8409 -> 4313 Byte, also genau die Groesse des
-  // leeren Programms, und das Erzeugnis lief in eine Endlosschleife (rc 124).
-  // Eine Messung nur der GROESSE haette das als "49 % gespart" gefeiert.
-  //
-  // Deshalb wird nicht nach Knotenarten gefragt. Wer einen Namen traegt,
-  // nennt ihn -- Aufruf, Bezeichner, Methodenname, Typname. Das behaelt im
-  // Zweifel mehr, und mehr ist hier die sichere Richtung.
-  var nl: int64 := _nslen(nodes, ni);
-  if (nl > 0) {
-    var nm: int64 := src + _nsval(nodes, ni);
-    var fi: int64 := _erFinden(nm, nl);
-    if (fi >= 0) {
-      var e: int64 := erTab + fi * ER_SZ;
-      if (peek64(e + ER_OFF_ERR) == 0) {
-        poke64(e + ER_OFF_ERR, 1);
-        erGeaendert := 1;
-      }
+    // JEDER namenstragende Knoten zaehlt, nicht nur NK_IDENT.
+    //
+    // Der erste Wurf fragte ausschliesslich NK_IDENT ab und hat damit jedes
+    // AUFRUFZIEL uebersehen: ein Aufruf traegt den Namen am NK_CALL-Knoten
+    // SELBST (parser.lyx: `_ssv(call, _tokOff(nameTok), _tokLen(nameTok))`),
+    // es gibt kein NK_IDENT-Kind dafuer. Folge war kein zu grosses Erzeugnis,
+    // sondern ein KAPUTTES: 8409 -> 4313 Byte, also genau die Groesse des
+    // leeren Programms, und das Erzeugnis lief in eine Endlosschleife (rc 124).
+    // Eine Messung nur der GROESSE haette das als "49 % gespart" gefeiert.
+    //
+    // Deshalb wird nicht nach Knotenarten gefragt. Wer einen Namen traegt,
+    // nennt ihn -- Aufruf, Bezeichner, Methodenname, Typname. Das behaelt im
+    // Zweifel mehr, und mehr ist hier die sichere Richtung.
+    var nl: int64 := _nslen(nodes, cur);
+    if (nl > 0) { _erMarkiere(src + _nsval(nodes, cur), nl); }
+
+    // #3342: pool { } ruft AllocPoolBeginn/AllocPoolEnde, ohne dass der Name im
+    // Baum steht -- der Codegen setzt die Aufrufe selbst. Ohne diese Zeile
+    // wuerde --gc-functions sie verwerfen.
+    if (_nk(nodes, cur) == NK_POOL) {
+      _erMarkiere("alloc"c as int64, 5);    // cg_emitPoolAllocRoh
+      _erMarkiere("AllocPoolBeginn"c as int64, 15);
+      _erMarkiere("AllocPoolEnde"c as int64, 13);
+      // #3423 (1): die try-Bloecke rufen Stand/Zurueck (codegen_x86, ir_lower)
+      _erMarkiere("AllocPoolStand"c as int64, 14);
+      _erMarkiere("AllocPoolZurueck"c as int64, 16);
     }
-  }
 
-  // #3342: pool { } ruft AllocPoolBeginn/AllocPoolEnde, ohne dass der Name im
-  // Baum steht -- der Codegen setzt die Aufrufe selbst. Ohne diese Zeile
-  // wuerde --gc-functions sie verwerfen.
-  if (_nk(nodes, ni) == NK_POOL) {
-    var pb: int64 := _erFinden("AllocPoolBeginn"c as int64, 15);
-    var pe: int64 := _erFinden("AllocPoolEnde"c as int64, 13);
-    if (pb >= 0) { poke64(erTab + pb * ER_SZ + ER_OFF_ERR, 1); erGeaendert := 1; }
-    if (pe >= 0) { poke64(erTab + pe * ER_SZ + ER_OFF_ERR, 1); erGeaendert := 1; }
-    // #3423 (1): die try-Bloecke rufen Stand/Zurueck (codegen_x86, ir_lower)
-    var ps: int64 := _erFinden("AllocPoolStand"c as int64, 14);
-    var pz: int64 := _erFinden("AllocPoolZurueck"c as int64, 16);
-    if (ps >= 0) { poke64(erTab + ps * ER_SZ + ER_OFF_ERR, 1); erGeaendert := 1; }
-    if (pz >= 0) { poke64(erTab + pz * ER_SZ + ER_OFF_ERR, 1); erGeaendert := 1; }
+    // Ein Block traegt nur c0. Ein von sema aufgeloestes @if ist ein Block, in
+    // dessen c1/c2 noch die TOTEN Zweige haengen (#3671).
+    var cmax: int64 := 4;
+    if (_nk(nodes, cur) == NK_BLOCK) { cmax := 1; }
+    var c: int64 := 0;
+    while (c < cmax) {
+      _erWalk(nodes, src, nc, _nc(nodes, cur, c), tiefe + 1, stamp, gen);
+      c := c + 1;
+    }
+    if (tiefe == 0) { return; }
+    cur := _nnext(nodes, cur);
   }
+}
 
-  var c: int64 := 0;
-  while (c < 4) {
-    _erWalk(nodes, src, nc, _nc(nodes, ni, c), tiefe + 1, stamp, gen);
-    c := c + 1;
+// Eintrag anhaengen. `wurzel` = 1: von Anfang an erreichbar.
+fn _erEintrag(nm: int64, nl: int64, u: int64, rumpf: int64, fl: int64,
+              wurzel: int64, dekl: int64) {
+  _erWachsen();
+  var e: int64 := erTab + erAnz * ER_SZ;
+  poke64(e,                  nm);
+  poke64(e + ER_OFF_NAMELEN, nl);
+  poke64(e + ER_OFF_UNIT,    u);
+  poke64(e + ER_OFF_RUMPF,   rumpf);
+  poke64(e + ER_OFF_FLAGS,   fl);
+  poke64(e + ER_OFF_ERR,     wurzel);
+  poke64(e + ER_OFF_AUSG,    0);
+  poke64(e + ER_OFF_HERKUNFT, 0 - 1);
+  poke64(e + ER_OFF_DEKL,    dekl);
+  erAnz := erAnz + 1;
+}
+
+// Ist der Teilbaum (Typ oder Anfangswert einer Modulvariable) ohne Wirkung?
+// Nur Literale, Rechnungen daraus und eingebaute Typen; alles andere (Aufruf,
+// Name, eigener Typ mit moeglichen Feldvorgaben) bleibt erhalten.
+fn _erWirkungslos(nodes: int64, src: int64, nc: int64, ni: int64, tiefe: int64): int64 {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < nc) {
+    if (tiefe > 8) { return 0; }
+    var k: int64 := _nk(nodes, cur);
+    if (k == NK_TYPE_NAME) {
+      var nm: int64 := src + _nsval(nodes, cur);
+      var nl: int64 := _nslen(nodes, cur);
+      if (nl > 0 && _irEingebautId(nm as pchar, nl) == 0) { return 0; }
+    } else if (k != NK_LIT_INT && k != NK_LIT_FLOAT && k != NK_LIT_STR && k != NK_LIT_CHAR
+               && k != NK_LIT_BOOL && k != NK_LIT_NULL && k != NK_ARRAY_LIT && k != NK_UNOP
+               && k != NK_BINOP && k != NK_TYPE_ARRAY && k != NK_TYPE_ARRAY_FIXED) {
+      return 0;
+    }
+    var c: int64 := 0;
+    while (c < 4) {
+      if (_erWirkungslos(nodes, src, nc, _nc(nodes, cur, c), tiefe + 1) == 0) { return 0; }
+      c := c + 1;
+    }
+    if (tiefe == 0) { return 1; }
+    cur := _nnext(nodes, cur);
   }
-  if (tiefe > 0) {
-    _erWalk(nodes, src, nc, _nnext(nodes, ni), tiefe + 1, stamp, gen);
-  }
+  return 1;
 }
 
 // ── Sammeln ────────────────────────────────────────────────────────────────
@@ -291,18 +362,11 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
       var hatRumpf: int64 := 0;
       if (rumpf >= 0 && rumpf < nc) { hatRumpf := 1; }
       if (hatRumpf != 0 && nl > 0) {
-        _erWachsen();
-        var e: int64 := erTab + erAnz * ER_SZ;
-        poke64(e,                 nm);
-        poke64(e + ER_OFF_NAMELEN, nl);
-        poke64(e + ER_OFF_UNIT,    u);
-        poke64(e + ER_OFF_RUMPF,   rumpf);
         var fl: int64 := 0;
         if (_nispub(nodes, cur) != 0) { fl := fl | ER_F_PUB; }
         if (_erHatAnno(nodes, cur) != 0) { fl := fl | ER_F_ANNO; }
-        poke64(e + ER_OFF_FLAGS, fl);
-        // Wurzeln: `main`, jede Annotation, und bei --compile-unit jede
-        // oeffentliche Funktion.
+        // Wurzeln: `main`, jede Annotation, bei Bibliotheken (--compile-unit,
+        // --shared, --emit=obj) jede oeffentliche Funktion.
         var wurzel: int64 := 0;
         if (nl == 4) {
           if (peek8(nm) == 109 && peek8(nm + 1) == 97
@@ -310,10 +374,21 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
         }
         if ((fl & ER_F_ANNO) != 0) { wurzel := 1; }
         if (istCompileUnit != 0 && (fl & ER_F_PUB) != 0) { wurzel := 1; }
-        poke64(e + ER_OFF_ERR,  wurzel);
-        poke64(e + ER_OFF_AUSG, 0);
-        erAnz := erAnz + 1;
+        _erEintrag(nm, nl, u, rumpf, fl, wurzel, cur);
       }
+    }
+    // #3671: Modulvariablen (`var g: int64 := init();`), Konstanten, @if --
+    // was auf oberster Ebene keine Funktion und kein Typ ist, ruft von aussen
+    // gesehen immer. Bis dahin fiel `init` heraus und seine Marke zeigte auf
+    // die naechste Funktion (Endlosschleife zur Laufzeit).
+    else if (istCompileUnit == 0 && k == NK_VAR_DECL && _nslen(nodes, cur) > 0
+             && _nival(nodes, cur) == 0 && _nc(nodes, cur, 2) < 0
+             && _erWirkungslos(nodes, src, nc, _nc(nodes, cur, 0), 0) != 0
+             && _erWirkungslos(nodes, src, nc, _nc(nodes, cur, 1), 0) != 0) {
+      _erEintrag(src + _nsval(nodes, cur), _nslen(nodes, cur), u, cur, ER_F_GLOBAL, 0, cur);
+    }
+    else if (k != NK_TYPE_DECL && k != NK_CLASS_DECL && k != NK_IMPORT) {
+      _erEintrag(0, 0, u, cur, ER_F_WURZELKNOTEN, 1, cur);
     }
     // #2588: METHODENRUEMPFE SIND AUFRUFQUELLEN.
     //
@@ -338,6 +413,11 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
     // kennt die Tabelle die spaeteren Units noch nicht, ein Lauf jetzt wuerde
     // gegen eine halbe Tabelle fragen. Der Fixpunkt laeuft ihn dann mit.
     if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) {
+      // Feldvorgaben (c0) rufen beim Anlegen einer Instanz.
+      var felder: int64 := _nc(nodes, cur, 0);
+      if (felder >= 0 && felder < nc) {
+        _erEintrag(0, 0, u, cur, ER_F_WURZELKNOTEN, 1, cur);
+      }
       // Bit 1 von iVal = Typ-Alias; der hat keine Methoden.
       if ((_nival(nodes, cur) & 2) == 0) {
         var m: int64 := _nc(nodes, cur, 1);
@@ -345,19 +425,10 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
         while (m >= 0 && m < nc && mZahl < 10000) {
           mZahl := mZahl + 1;
           // Bit 3 von iVal = abstrakt; dort gibt es keinen Rumpf.
-          if (((_nival(nodes, m) >> 3) & 1) == 0) {
+          if (_nk(nodes, m) == NK_FUNC_DECL && ((_nival(nodes, m) >> 3) & 1) == 0) {
             var mRumpf: int64 := _nc(nodes, m, 2);
             if (mRumpf >= 0 && mRumpf < nc) {
-              _erWachsen();
-              var me: int64 := erTab + erAnz * ER_SZ;
-              poke64(me,                  0);
-              poke64(me + ER_OFF_NAMELEN, 0);
-              poke64(me + ER_OFF_UNIT,    u);
-              poke64(me + ER_OFF_RUMPF,   mRumpf);
-              poke64(me + ER_OFF_FLAGS,   ER_F_METHODE);
-              poke64(me + ER_OFF_ERR,     1);
-              poke64(me + ER_OFF_AUSG,    0);
-              erAnz := erAnz + 1;
+              _erEintrag(0, 0, u, mRumpf, ER_F_METHODE, 1, m);
             }
           }
           m := _nnext(nodes, m);
@@ -375,11 +446,12 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
 // Unit A kann ueber B eine Funktion in A brauchen, und B wird spaeter
 // gelesen als A.
 fn _erFixpunkt() {
-  var runden: int64 := 0;
+  // Kein Rundendeckel: jede Runde markiert mindestens einen Eintrag neu oder
+  // ist die letzte (#3671: bei 64 Runden blieb eine lange Kette
+  // "Gerufener steht vor Rufer" unausgewertet und wurde verworfen).
   erGeaendert := 1;
-  while (erGeaendert != 0 && runden < 64) {
+  while (erGeaendert != 0) {
     erGeaendert := 0;
-    runden := runden + 1;
     // Bei -1 beginnen: das ist die Wurzel-Unit, und dort sitzt `main`.
     var u: int64 := 0 - 1;
     while (u < pcAnz) {
@@ -411,6 +483,7 @@ fn _erFixpunkt() {
             if (peek64(e2 + ER_OFF_ERR) != 0 && peek64(e2 + ER_OFF_AUSG) == 0) {
               poke64(e2 + ER_OFF_AUSG, 1);
               gen := gen + 1;
+              erAktuell := i;
               _erWalk(nodes, src, nc, peek64(e2 + ER_OFF_RUMPF), 0, stamp, gen);
             }
           }
@@ -430,6 +503,7 @@ pub fn ErVorpass(istCompileUnit: int64, wNodes: int64, wSrc: int64,
                  wNc: int64, wHead: int64) {
   _erInit();
   erAnz := 0;
+  erUnsicher := 0;
   erVerworfen := 0;
   erBehalten  := 0;
   erWNodes := wNodes;
@@ -459,9 +533,18 @@ pub fn ErVorpass(istCompileUnit: int64, wNodes: int64, wSrc: int64,
 pub fn ErErreichbar(nm: pchar, nl: int64): int64 {
   if (erAktiv == 0)  { return 1; }
   if (erFertig == 0) { return 1; }
+  if (erUnsicher != 0) { return 1; }
   var fi: int64 := _erFinden(nm as int64, nl);
   if (fi < 0) { return 1; }
   if (peek64(erTab + fi * ER_SZ + ER_OFF_ERR) != 0) { return 1; }
+  // Gleichnamige werden gemeinsam markiert (_erMarkiere); nur eine Wurzel
+  // (Annotation, pub bei Bibliotheken) kann allein markiert sein.
+  var i: int64 := fi + 1;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e + ER_OFF_ERR) != 0 && _erNameGleich(e, nm as int64, nl) != 0) { return 1; }
+    i := i + 1;
+  }
   return 0;
 }
 
@@ -472,7 +555,35 @@ pub fn ErUnerreichbarZahl(): int64 {
   var n: int64 := 0;
   var i: int64 := 0;
   while (i < erAnz) {
-    if (peek64(erTab + i * ER_SZ + ER_OFF_ERR) == 0) { n := n + 1; }
+    if (peek64(erTab + i * ER_SZ + ER_OFF_ERR) == 0
+        && (peek64(erTab + i * ER_SZ + ER_OFF_FLAGS) & ER_F_GLOBAL) == 0) { n := n + 1; }
+    i := i + 1;
+  }
+  return n;
+}
+
+// #3673: Darf die Modulvariable wegbleiben, deren Name an `nm` beginnt?
+// Gefragt wird nach genau dieser Deklaration (Zeiger in den Unit-Quelltext):
+// eine gleichnamige mit Wirkung in einer anderen Unit bleibt.
+pub fn ErGlobalWeg(nm: pchar, nl: int64): int64 {
+  if (erAktiv == 0 || erFertig == 0 || erUnsicher != 0) { return 0; }
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e) == nm as int64 && (peek64(e + ER_OFF_FLAGS) & ER_F_GLOBAL) != 0) {
+      if (ErErreichbar(nm, nl) == 0) { return 1; }
+      return 0;
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+pub fn ErFunktionsZahl(): int64 {
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < erAnz) {
+    if ((peek64(erTab + i * ER_SZ + ER_OFF_FLAGS) & ER_F_GLOBAL) == 0) { n := n + 1; }
     i := i + 1;
   }
   return n;

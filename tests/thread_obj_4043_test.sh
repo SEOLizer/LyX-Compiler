@@ -50,6 +50,12 @@ LYX
 mkdir -p "$TMP/q"
 printf 'unit q.u;\npub fn labs(x: int64): int64 { return 1000 + x; }\n' > "$TMP/q/u.lyx"
 printf 'import q.u;\n@cap(system.unsafe.format_string)\nextern fn labs(x: int64): int64 link "libc.so.6";\npub fn lyx_lauf(): int64 { return labs(0-7); }\nfn main(): int64 { return 0; }\n' > "$TMP/kol.lyx"
+# Lyx-free (o.u) und libc-free (o.v) im selben Objekt, beide Importreihenfolgen
+mkdir -p "$TMP/o"
+printf 'unit o.u;\nimport std.alloc;\npub fn G(): int64 { var p: int64 := alloc(64); free(p, 64); var r: int64 := alloc(64); if (r != p) { return 7; } return 1; }\n' > "$TMP/o/u.lyx"
+printf 'unit o.v;\n@cap(system.unsafe.format_string)\nextern fn free(p: int64): void link "libc.so.6";\n@cap(system.unsafe.format_string)\nextern fn malloc(n: int64): int64 link "libc.so.6";\npub fn H(): int64 { var p: int64 := malloc(32); free(p); var r: int64 := malloc(32); if (r != p) { return 9; } return 2; }\n' > "$TMP/o/v.lyx"
+printf 'import o.u;\nimport o.v;\npub fn lyx_lauf(): int64 { return G() * 10 + H(); }\nfn main(): int64 { return 0; }\n' > "$TMP/ord_u.lyx"
+printf 'import o.v;\nimport o.u;\npub fn lyx_lauf(): int64 { return G() * 10 + H(); }\nfn main(): int64 { return 0; }\n' > "$TMP/ord_v.lyx"
 # Gegenseite: ohne Bindung bleibt das Objekt ohne libc bindbar (clone-Weg)
 cat > "$TMP/frei.lyx" <<'LYX'
 import std.thread;
@@ -92,6 +98,14 @@ for ziel in x86_64 arm64; do
     ist=$(timeout 60 $q "$TMP/k" 2>&1)
     [ "$ist" = corrupted=7 ] && ok "$ziel: Bindung vor gleichnamiger Unit-Funktion" || nok "$ziel Kollision: '$ist'"
   else nok "$ziel kol uebersetzt nicht: $(grep -im1 error "$TMP/k.log")"; fi
+  for n in ord_u ord_v; do
+    if "$LYXC" --std-path=. -I"$TMP" $z --emit=obj "$TMP/$n.lyx" -o "$TMP/$n.o" > "$TMP/$n.log" 2>&1; then
+      ${pre}objcopy --localize-symbol=_start --localize-symbol=main "$TMP/$n.o" "$TMP/$n.l.o"
+      ${pre}gcc "$TMP/h.c" "$TMP/$n.l.o" -o "$TMP/$n" > "$TMP/ld.log" 2>&1
+      ist=$(timeout 60 $q "$TMP/$n" 2>&1)
+      [ "$ist" = corrupted=12 ] && ok "$ziel $n: Lyx-free und libc-free" || nok "$ziel $n: '$ist' $(head -1 "$TMP/ld.log")"
+    else nok "$ziel $n uebersetzt nicht: $(grep -im1 error "$TMP/$n.log")"; fi
+  done
   if "$LYXC" --std-path=. $z --emit=obj "$TMP/frei.lyx" -o "$TMP/f.o" > "$TMP/f.log" 2>&1; then
     u=$(${pre}nm -u "$TMP/f.o" | tr -d '\n')
     [ -z "$u" ] && ok "$ziel: ohne Bindung nichts offen" || nok "$ziel: ohne Bindung offen: $u"

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tests/speicherregionen_ro_4021_test.sh -- ro-Region (#4021): globale Skalare mit konstantem
 # Anfangswert, Zuweisung = Compilerfehler, auf x86-64 zusaetzlich mprotect beim Start.
+# Seit #4021 auch arm64/riscv64.
 # Gemessen wird die WIRKUNG: Lesen liefert den Wert; poke ueber die Adresse faultet (rc 139),
 # derselbe poke auf eine rw-Region gelingt; Nachbarvariablen vor und hinter der Region bleiben
 # schreibbar (Regionsgroesse kein Vielfaches von 4096); @capabilities-Programm startet.
@@ -63,6 +64,23 @@ fn main(): int64 { poke64(@$2, 2); return peek64(@$2); }"; then no "$1" "$(grep 
 poke poke.ro a 139
 poke poke.rw r 2
 
+# arm64/riscv64 (mprotect in main): ro faultet, rw nicht; Nachbarn davor/dahinter schreibbar.
+for z in "linux-arm64 ${QEMU_ARM64:-}" "linux-riscv64 ${QEMU_RISCV64:-}"; do
+  set -- $z
+  [ -z "${2:-}" ] && { echo "SKIP poke.$1"; continue; }
+  for fall in "ro a 139" "rw r 2" "nachbar n 9"; do
+    read -r name var soll <<<"$fall"
+    if ! bau "p$name$1" "$1" "var vor: int64 := 7;
+var a: int64 region ROM := 1;
+var r: int64 region RAM := 1;
+var n: int64 := 1;
+fn main(): int64 { vor := 7; poke64(@$var, 2); var e: int64 := peek64(@$var); if ($var == n && vor == 7) { return 9; } return e; }"; then
+      no "poke.$name.$1" "$(grep -h error "$TMP/p$name$1.err" | head -1)"; continue; fi
+    ( ulimit -c 0; "$2" "$TMP/p$name$1" ) 2>/dev/null; rc=$?
+    [ $rc = $soll ] && ok "poke.$name.$1" || no "poke.$name.$1" "rc=$rc soll $soll"
+  done
+done
+
 nein zuweisung 'var a: int64 region ROM := 1;
 fn main(): int64 { a := 2; return a; }' "schreibgeschuetzt (ro), Zuweisung"
 nein zuweisung.asm-out 'var a: int64 region ROM := 1;
@@ -87,6 +105,12 @@ nein redundant '@redundant var a: int64 region ROM := 1;
 fn main(): int64 { return a; }' "@redundant in einer ro-Region"
 nein obj 'var a: int64 region ROM := 1;
 fn main(): int64 { return a; }' "brauchen ein Linux-Programm" --emit=obj
+
+for z in linux-arm64; do
+  if bau "obj_$z" "$z" 'var a: int64 region ROM := 1;
+fn main(): int64 { return a; }' --emit=obj; then no "obj.$z" "ohne Fehler"
+  else grep -q "brauchen ein Linux-Programm" "$TMP/obj_$z.err" && ok "obj.$z" || no "obj.$z" "$(grep -h error "$TMP/obj_$z.err" | head -1)"; fi
+done
 
 # mprotect am Anfang von main darf argc/argv nicht zerstoeren.
 if bau argv linux 'var a: int64 region ROM := 1;

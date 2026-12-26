@@ -60,6 +60,9 @@ An `extern fn` bleiben unbekannte Capability-Namen (zum Beispiel `system.ffi`) g
 Eine `fs.*`-Capability ohne `path:` gibt ihre Rechte überall frei.
 Trägt ein `path:` dieselben Rechte, meldet der Compiler das.
 Beispiel: Neben `fs.exec` bleibt Lesen trotz `fs.read(path:)` überall offen.
+Das ist eine Grenze von Landlock: `execve` verlangt Ausführen **und** Lesen an der Datei
+(gemessen mit Linux 7.0: eine Regel `/` nur mit `EXECUTE` verweigert auch den Start eines
+statischen Programms). Ausführen überall heißt deshalb Lesen überall.
 Höchstgrenzen: 32 `port:`/`host:`, 16 `process.exec(path:)`, 32 `fs.*(path:)`. Mehr Angaben sind ein Fehler.
 Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_rest_4023_test.sh`.
 

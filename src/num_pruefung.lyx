@@ -1,0 +1,1323 @@
+// src/num_pruefung.lyx — Epic #3646 (NUM): die gemeinsame Beschreibung einer
+// num-Funktion. Nach sema, vor der Codeerzeugung: erlaubt sind nur gerade
+// Ausdruecke aus + - * / und gepruefte Wandlungen (#3651, NUM006). Heraus kommt
+// je Funktion eine Operationsliste, die die Analyse (#3652) und die
+// Codeerzeuger (#3653/#3654) lesen — es gibt keine zweite Uebersetzung des AST.
+unit src.num_pruefung;
+
+import src.parser;
+import src.std.alloc;
+import src.std.io;
+
+// ── Beschreibung ─────────────────────────────────────────────────────────
+
+pub con NOP_PARAM: int64 := 1;   // a = Parameterindex (Eingabewandlung = Rundungsstelle)
+pub con NOP_KONST: int64 := 2;   // a = Tokenindex des Literals, b = Vorzeichen (0/1)
+pub con NOP_ADD:   int64 := 3;   // a, b = Operationsindizes
+pub con NOP_SUB:   int64 := 4;
+pub con NOP_MUL:   int64 := 5;
+pub con NOP_DIV:   int64 := 6;   // Fehlerstelle: Divisor null
+pub con NOP_NEG:   int64 := 7;
+
+pub con NUM_OPS_MAX:    int64 := 256;
+pub con NUM_PARAMS_MAX: int64 := 8;
+
+// Funktionssatz (Offsets in Byte)
+pub con NF_NODE:     int64 := 0;    // NK_FUNC_DECL der Wurzel-Unit
+pub con NF_PROF:     int64 := 8;    // Profil wie in parser.NumProfilBau
+pub con NF_HERKUNFT: int64 := 16;   // 1 Funktion, 2 Unit, 3 Kommandozeile
+pub con NF_ZEILE:    int64 := 24;   // Zeile des Profils
+pub con NF_ABSTOK:   int64 := 32;   // Token der Toleranz abs (0 = fehlt = 0)
+pub con NF_RELTOK:   int64 := 40;
+pub con NF_NOPS:     int64 := 48;
+pub con NF_NPAR:     int64 := 56;
+pub con NF_ERGEBNIS: int64 := 64;   // Operationsindex des Rueckgabewerts
+pub con NF_PARAMS:   int64 := 72;   // je NP_SZ
+pub con NF_OPS:      int64 := 584;  // je NO_SZ
+pub con NF_ABSB:     int64 := 16968;  // Toleranz abs als binary64, abgerundet (#3656)
+pub con NF_RELB:     int64 := 16976;
+pub con NF_REST:     int64 := 16984;  // 1: exakter Resttest |b*r - a| moeglich
+pub con NF_SRC:      int64 := 16992; // Quelltext der Unit (Knotennummern gelten je Unit)
+pub con NF_NAME:     int64 := 17000; // Funktionsname (Zeiger, Laenge) fuer @stack_limit
+pub con NF_NAMELEN:  int64 := 17008;
+pub con NF_SZ:       int64 := 17016;
+
+// Parameter
+pub con NP_NODE:     int64 := 0;
+pub con NP_LO:       int64 := 8;
+pub con NP_HI:       int64 := 16;
+pub con NP_BEREICH:  int64 := 24;   // 1 = Eingabebereich bekannt
+pub con NP_GENUTZT:  int64 := 32;
+pub con NP_SZ:       int64 := 64;
+
+// Operation
+pub con NO_ART:  int64 := 0;
+pub con NO_A:    int64 := 8;
+pub con NO_B:    int64 := 16;
+pub con NO_NODE: int64 := 24;
+pub con NO_K24:  int64 := 32;   // Literal, auf 24 Bit gerundet (binary64-Bits)
+pub con NO_KLO:  int64 := 40;   // Einschliessung des exakten Literals (#3656)
+pub con NO_KHI:  int64 := 48;
+pub con NO_KEXAKT: int64 := 56;
+pub con NO_SZ:   int64 := 64;
+
+var _p: Parser;
+var _fn: int64 := 0;       // Satz der laufenden Funktion
+var _fehler: int64 := 0;
+var _wurzel: int64 := -1;
+var _locN: int64 := 0;     // lokale num-Variablen: Knoten, Operationsindex
+var _locTab: int64 := 0;
+pub var numFnTab: int64 := 0;   // Zeiger auf Funktionssaetze (je 8 Byte)
+pub var numFnN:   int64 := 0;
+var _fnCap: int64 := 0;
+pub var numUnit:  pchar := 0 as pchar;   // #3660: Name der importierten Unit (Meldungen)
+
+// #3660: Schluessel ist (Quelltext, Knoten), Knotennummern wiederholen sich je Unit.
+pub fn NumFnSatz(src: int64, node: int64): int64 {
+  var i: int64 := 0;
+  while (i < numFnN) {
+    var f: int64 := peek64(numFnTab + i * 8);
+    if (peek64(f + NF_NODE) == node && peek64(f + NF_SRC) == src) { return f; }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// #3661: ist die Funktion (Quelltext, Name) eine adaptive num-Funktion?
+pub fn NumAdaptivName(src: int64, nm: int64, nl: int64): int64 {
+  var i: int64 := 0;
+  while (i < numFnN) {
+    var f: int64 := peek64(numFnTab + i * 8);
+    if (peek64(f + NF_SRC) == src && (peek64(f + NF_PROF) & 255) == 2 && peek64(f + NF_NAMELEN) == nl) {
+      var p: int64 := peek64(f + NF_NAME);
+      var j: int64 := 0;
+      while (j < nl && peek8(p + j) == peek8(nm + j)) { j := j + 1; }
+      if (j == nl) { return 1; }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// ── Exakte Arithmetik (#3652) ────────────────────────────────────────────
+//
+// Ganzzahl beliebiger Breite: [0] Vorzeichen -1/0/1, [8] Glieder, ab [16] je
+// ein Glied mit 24 Bit (damit Produktsummen nicht ueber int64 laufen). Bruch:
+// [0] Zaehler, [8] Nenner > 0. Alles in einer Arena, die je Eingabe zurueckfaellt.
+// Passt etwas nicht, steht _nbUeber und die Analyse meldet NUM004.
+
+con NB_BITS:  int64 := 24;
+con NB_MASKE: int64 := 16777215;
+con NB_MAX:   int64 := 250;          // Glieder (6000 Bit)
+con NB_ARENA: int64 := 16777216;
+
+var _ar: int64 := 0;
+var _arPos: int64 := 0;
+var _arNot: int64 := 0;              // Ersatzsatz, wenn die Arena voll ist
+var _nbUeber: int64 := 0;
+var _qNot: int64 := 0;               // Ersatzbruch 0/0-Glieder bei voller Arena
+
+fn _nbNeu(len: int64): int64 {
+  var n: int64 := len;
+  if (n > NB_MAX) { _nbUeber := 1; n := NB_MAX; }
+  var sz: int64 := 16 + n * 8;
+  if (_arPos + sz > NB_ARENA) { _nbUeber := 1; return _arNot; }
+  var p: int64 := _ar + _arPos;
+  _arPos := _arPos + sz;
+  var i: int64 := 0;
+  while (i < sz) { poke64(p + i, 0); i := i + 8; }
+  poke64(p + 8, n);
+  return p;
+}
+
+fn _len(a: int64): int64 { return peek64(a + 8); }
+fn _sg(a: int64): int64 { return peek64(a); }
+fn _gl(a: int64, i: int64): int64 { if (i >= _len(a)) { return 0; } return peek64(a + 16 + i * 8); }
+fn _setGl(a: int64, i: int64, v: int64) { if (i < _len(a)) { poke64(a + 16 + i * 8, v); } }
+
+fn _norm(a: int64, sg: int64): int64 {
+  var n: int64 := _len(a);
+  while (n > 0 && _gl(a, n - 1) == 0) { n := n - 1; }
+  poke64(a + 8, n);
+  if (n == 0) { poke64(a, 0); } else { poke64(a, sg); }
+  return a;
+}
+
+fn nbInt(v: int64): int64 {
+  var a: int64 := _nbNeu(3);
+  var m: int64 := v;
+  var sg: int64 := 1;
+  if (v < 0) { m := 0 - v; sg := -1; }   // INT64_MIN: Bitmuster stimmt, unten maskiert
+  _setGl(a, 0, m & NB_MASKE);
+  _setGl(a, 1, (m >> 24) & NB_MASKE);
+  _setGl(a, 2, (m >> 48) & 65535);
+  return _norm(a, sg);
+}
+
+fn _cmpBetrag(a: int64, b: int64): int64 {
+  var i: int64 := _len(a);
+  if (_len(b) > i) { i := _len(b); }
+  while (i > 0) {
+    i := i - 1;
+    if (_gl(a, i) > _gl(b, i)) { return 1; }
+    if (_gl(a, i) < _gl(b, i)) { return -1; }
+  }
+  return 0;
+}
+
+fn _addBetrag(a: int64, b: int64, sg: int64): int64 {
+  var n: int64 := _len(a);
+  if (_len(b) > n) { n := _len(b); }
+  var r: int64 := _nbNeu(n + 1);
+  var c: int64 := 0;
+  var i: int64 := 0;
+  while (i <= n) {
+    var s: int64 := _gl(a, i) + _gl(b, i) + c;
+    _setGl(r, i, s & NB_MASKE);
+    c := s >> NB_BITS;
+    i := i + 1;
+  }
+  return _norm(r, sg);
+}
+
+fn _subBetrag(a: int64, b: int64, sg: int64): int64 {   // |a| >= |b|
+  var n: int64 := _len(a);
+  var r: int64 := _nbNeu(n);
+  var c: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var s: int64 := _gl(a, i) - _gl(b, i) - c;
+    c := 0;
+    if (s < 0) { s := s + NB_MASKE + 1; c := 1; }
+    _setGl(r, i, s);
+    i := i + 1;
+  }
+  return _norm(r, sg);
+}
+
+fn nbAdd(a: int64, b: int64): int64 {
+  if (_sg(b) == 0) { return a; }
+  if (_sg(a) == 0) { return b; }
+  if (_sg(a) == _sg(b)) { return _addBetrag(a, b, _sg(a)); }
+  if (_cmpBetrag(a, b) >= 0) { return _subBetrag(a, b, _sg(a)); }
+  return _subBetrag(b, a, _sg(b));
+}
+
+fn nbNeg(a: int64): int64 {
+  var r: int64 := _nbNeu(_len(a));
+  var i: int64 := 0;
+  while (i < _len(a)) { _setGl(r, i, _gl(a, i)); i := i + 1; }
+  return _norm(r, 0 - _sg(a));
+}
+
+fn nbSub(a: int64, b: int64): int64 { return nbAdd(a, nbNeg(b)); }
+
+fn nbMul(a: int64, b: int64): int64 {
+  if (_sg(a) == 0 || _sg(b) == 0) { return nbInt(0); }
+  var r: int64 := _nbNeu(_len(a) + _len(b));
+  var i: int64 := 0;
+  while (i < _len(a)) {
+    var c: int64 := 0;
+    var x: int64 := _gl(a, i);
+    var j: int64 := 0;
+    while (j < _len(b)) {
+      var s: int64 := _gl(r, i + j) + x * _gl(b, j) + c;
+      _setGl(r, i + j, s & NB_MASKE);
+      c := s >> NB_BITS;
+      j := j + 1;
+    }
+    var k: int64 := i + _len(b);
+    while (c != 0 && k < _len(r)) {
+      var s2: int64 := _gl(r, k) + c;
+      _setGl(r, k, s2 & NB_MASKE);
+      c := s2 >> NB_BITS;
+      k := k + 1;
+    }
+    i := i + 1;
+  }
+  return _norm(r, _sg(a) * _sg(b));
+}
+
+fn nbShl(a: int64, n: int64): int64 {
+  if (_sg(a) == 0 || n == 0) { return a; }
+  var w: int64 := n / NB_BITS;
+  var b: int64 := n - w * NB_BITS;
+  var r: int64 := _nbNeu(_len(a) + w + 1);
+  var i: int64 := 0;
+  while (i < _len(a)) {
+    var v: int64 := _gl(a, i) << b;
+    _setGl(r, i + w, _gl(r, i + w) | (v & NB_MASKE));
+    _setGl(r, i + w + 1, v >> NB_BITS);
+    i := i + 1;
+  }
+  return _norm(r, _sg(a));
+}
+
+fn nbShr(a: int64, n: int64): int64 {
+  var w: int64 := n / NB_BITS;
+  var b: int64 := n - w * NB_BITS;
+  if (w >= _len(a)) { return nbInt(0); }
+  var r: int64 := _nbNeu(_len(a) - w);
+  var i: int64 := 0;
+  while (i < _len(a) - w) {
+    var v: int64 := _gl(a, i + w) >> b;
+    if (b > 0) { v := v | ((_gl(a, i + w + 1) << (NB_BITS - b)) & NB_MASKE); }
+    _setGl(r, i, v);
+    i := i + 1;
+  }
+  return _norm(r, _sg(a));
+}
+
+fn nbBits(a: int64): int64 {
+  if (_sg(a) == 0) { return 0; }
+  var t: int64 := _gl(a, _len(a) - 1);
+  var n: int64 := (_len(a) - 1) * NB_BITS;
+  while (t != 0) { t := t >> 1; n := n + 1; }
+  return n;
+}
+
+fn _tz(a: int64): int64 {
+  var i: int64 := 0;
+  while (i < _len(a) && _gl(a, i) == 0) { i := i + 1; }
+  if (i >= _len(a)) { return 0; }
+  var t: int64 := _gl(a, i);
+  var n: int64 := i * NB_BITS;
+  while ((t & 1) == 0) { t := t >> 1; n := n + 1; }
+  return n;
+}
+
+// floor(|a| / |d|), nur wenn der Quotient unter 2^62 bleibt (sonst -1).
+// Der Rest (|a| - q*|d|) landet in _rest.
+var _rest: int64 := 0;
+fn nbQuot(a: int64, d: int64): int64 {
+  var r: int64 := a;
+  if (_sg(a) < 0) { r := nbNeg(a); }
+  var dd: int64 := d;
+  if (_sg(d) < 0) { dd := nbNeg(d); }
+  var i: int64 := nbBits(r) - nbBits(dd);
+  if (i > 61) { return -1; }
+  var q: int64 := 0;
+  while (i >= 0) {
+    var t: int64 := nbShl(dd, i);
+    if (_cmpBetrag(r, t) >= 0) { r := _subBetrag(r, t, 1); q := q | (1 << i); }
+    i := i - 1;
+  }
+  _rest := r;
+  return q;
+}
+
+// ── Brueche ──
+
+fn qNeu(n: int64, d: int64): int64 {
+  var zn: int64 := n;
+  var nn: int64 := d;
+  if (_sg(d) < 0) { zn := nbNeg(n); nn := nbNeg(d); }
+  if (_sg(zn) == 0) { nn := nbInt(1); }
+  else {
+    var k: int64 := _tz(zn);
+    var k2: int64 := _tz(nn);
+    if (k2 < k) { k := k2; }
+    if (k > 0) { zn := nbShr(zn, k); nn := nbShr(nn, k); }
+  }
+  if (_arPos + 16 > NB_ARENA) { _nbUeber := 1; return _qNot; }
+  var q: int64 := _ar + _arPos;
+  _arPos := _arPos + 16;
+  poke64(q, zn);
+  poke64(q + 8, nn);
+  return q;
+}
+
+fn qZ(q: int64): int64 { return peek64(q); }
+fn qN(q: int64): int64 { return peek64(q + 8); }
+fn qInt(v: int64): int64 { return qNeu(nbInt(v), nbInt(1)); }
+fn qSg(q: int64): int64 { return _sg(qZ(q)); }
+fn qAdd(a: int64, b: int64): int64 { return qNeu(nbAdd(nbMul(qZ(a), qN(b)), nbMul(qZ(b), qN(a))), nbMul(qN(a), qN(b))); }
+fn qSub(a: int64, b: int64): int64 { return qNeu(nbSub(nbMul(qZ(a), qN(b)), nbMul(qZ(b), qN(a))), nbMul(qN(a), qN(b))); }
+fn qMul(a: int64, b: int64): int64 { return qNeu(nbMul(qZ(a), qZ(b)), nbMul(qN(a), qN(b))); }
+fn qDiv(a: int64, b: int64): int64 { return qNeu(nbMul(qZ(a), qN(b)), nbMul(qN(a), qZ(b))); }   // b != 0
+fn qAbs(a: int64): int64 { if (qSg(a) < 0) { return qNeu(nbNeg(qZ(a)), qN(a)); } return a; }
+fn qCmp(a: int64, b: int64): int64 { var d: int64 := qSub(a, b); return qSg(d); }
+fn qMax(a: int64, b: int64): int64 { if (qCmp(a, b) >= 0) { return a; } return b; }
+fn qMin(a: int64, b: int64): int64 { if (qCmp(a, b) <= 0) { return a; } return b; }
+fn qZwei(e: int64): int64 {   // 2^e
+  if (e >= 0) { return qNeu(nbShl(nbInt(1), e), nbInt(1)); }
+  return qNeu(nbInt(1), nbShl(nbInt(1), 0 - e));
+}
+
+// ── Rundung: die EINE Beschreibung, die auch die Codeerzeuger einhalten ──
+
+// |z/n| / 2^e zur naechsten Ganzzahl, bei Gleichstand zur geraden. -1: zu gross.
+fn _rundGanz(z: int64, n: int64, e: int64): int64 {
+  var a: int64 := z;
+  var d: int64 := n;
+  if (e < 0) { a := nbShl(z, 0 - e); } else { d := nbShl(n, e); }
+  var q: int64 := nbQuot(a, d);
+  if (q < 0) { return -1; }
+  var c: int64 := _cmpBetrag(nbShl(_rest, 1), d);
+  if (c > 0 || (c == 0 && (q & 1) != 0)) { q := q + 1; }
+  return q;
+}
+
+// Gleitkomma mit p signifikanten Bits (24/53). 0 = Ueberlauf.
+fn _rundGleit(q: int64, p: int64): int64 {
+  if (qSg(q) == 0) { return q; }
+  var z: int64 := qZ(q);
+  var n: int64 := qN(q);
+  var emin: int64 := -1074;
+  var emax: int64 := 1024;
+  if (p == 24) { emin := -149; emax := 128; }
+  var e: int64 := nbBits(z) - nbBits(n) - p;
+  // e so waehlen, dass floor(|q|/2^e) in [2^(p-1), 2^p) liegt.
+  var a: int64 := z;
+  var d: int64 := n;
+  if (e < 0) { a := nbShl(z, 0 - e); } else { d := nbShl(n, e); }
+  var t: int64 := nbQuot(a, d);
+  if (t >= (1 << p)) { e := e + 1; }
+  else if (t < (1 << (p - 1))) { e := e - 1; }
+  if (e < emin) { e := emin; }
+  var m: int64 := _rundGanz(z, n, e);
+  if (m < 0) { return 0; }
+  var bits: int64 := 0;
+  var h: int64 := m;
+  while (h != 0) { h := h >> 1; bits := bits + 1; }
+  if (bits + e > emax) { return 0; }
+  var mm: int64 := nbInt(m);
+  if (qSg(q) < 0) { mm := nbNeg(mm); }
+  if (e >= 0) { return qNeu(nbShl(mm, e), nbInt(1)); }
+  return qNeu(mm, nbShl(nbInt(1), 0 - e));
+}
+
+// Festkomma 32/F: k = round_even(q*2^F), k muss in int32 passen. 0 = Ueberlauf.
+fn _rundFest(q: int64, f: int64): int64 {
+  if (qSg(q) == 0) { return q; }
+  var k: int64 := _rundGanz(qZ(q), qN(q), 0 - f);
+  if (k < 0) { return 0; }
+  if (qSg(q) < 0) { k := 0 - k; }
+  if (k > 2147483647 || k < -2147483648) { return 0; }
+  return qNeu(nbInt(k), nbShl(nbInt(1), f));
+}
+
+pub fn NumRunde(prof: int64, q: int64): int64 {
+  if ((prof & 255) == 3) { return _rundFest(q, prof >> 16); }
+  return _rundGleit(q, (prof >> 8) & 255);
+}
+
+// ── Literale ──
+
+// Dezimalliteral (Ziffern, '.', Exponent, '_') als Bruch.
+fn _qText(p: int64, n: int64): int64 {
+  var z: int64 := nbInt(0);
+  var zehn: int64 := nbInt(10);
+  var stellen: int64 := 0;
+  var nachPunkt: int64 := 0;
+  var ex: int64 := 0;
+  var exNeg: int64 := 0;
+  var inEx: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var c: int64 := peek8(p + i);
+    if (c == 101 || c == 69) { inEx := 1; }
+    else if (c == 46) { nachPunkt := 1; }
+    else if (c == 45) { exNeg := 1; }
+    else if (c >= 48 && c <= 57) {
+      if (inEx != 0) { if (ex < 100000) { ex := ex * 10 + c - 48; } }
+      else {
+        z := nbAdd(nbMul(z, zehn), nbInt(c - 48));
+        if (nachPunkt != 0) { stellen := stellen + 1; }
+      }
+    }
+    i := i + 1;
+  }
+  if (exNeg != 0) { ex := 0 - ex; }
+  var k: int64 := ex - stellen;
+  if (k > 400 || k < -400) { _nbUeber := 1; return qInt(0); }
+  var d: int64 := nbInt(1);
+  while (k > 0) { z := nbMul(z, zehn); k := k - 1; }
+  while (k < 0) { d := nbMul(d, zehn); k := k + 1; }
+  return qNeu(z, d);
+}
+
+fn _qLit(node: int64): int64 {
+  if (_p.NKind(node) == NK_LIT_INT) { return qInt(_p.NIVal(node)); }
+  return _qText(_p.NSVal(node) as int64, _p.NSLen(node));
+}
+
+fn _qTol(tok: int64): int64 {
+  if (tok == 0) { return qInt(0); }
+  return _qText(_p.QuellText() + _p.TokStart(tok), _p.TokLen(tok));
+}
+
+// Vier signifikante Stellen, wissenschaftlich (fuer Meldungen und Bericht).
+fn _qDrucke(q: int64) {
+  if (qSg(q) == 0) { EPrintStr("0"c); return; }
+  var a: int64 := qAbs(q);
+  if (qSg(q) < 0) { EPrintStr("-"c); }
+  var z: int64 := qZ(a);
+  var n: int64 := qN(a);
+  var zehn: int64 := nbInt(10);
+  var e: int64 := 0;
+  while (_cmpBetrag(z, nbMul(n, zehn)) >= 0 && e < 400) { n := nbMul(n, zehn); e := e + 1; }
+  while (_cmpBetrag(z, n) < 0 && e > -400) { z := nbMul(z, zehn); e := e - 1; }
+  var m: int64 := nbQuot(nbMul(z, nbInt(1000)), n);
+  if (_cmpBetrag(nbShl(_rest, 1), n) >= 0) { m := m + 1; }
+  if (m >= 10000) { m := m / 10; e := e + 1; }
+  EPrintInt(m / 1000); EPrintStr("."c);
+  EPrintInt((m / 100) - (m / 1000) * 10);
+  EPrintInt((m / 10) - (m / 100) * 10);
+  EPrintInt(m - (m / 10) * 10);
+  EPrintStr("e"c); EPrintInt(e);
+}
+
+// ── Meldungen ────────────────────────────────────────────────────────────
+
+pub fn NumZeile(node: int64): int64 { return _p.TokLine(_p.NTokIdx(node)); }
+
+pub fn NumNameAus(node: int64) {
+  var p: int64 := _p.NSVal(node) as int64;
+  var n: int64 := _p.NSLen(node);
+  var i: int64 := 0;
+  while (i < n) { var c: int64 := peek8(p + i); EPrintStr(StrSub(p as pchar, i, 1)); i := i + 1; }
+}
+
+fn _meld(code: pchar, node: int64, was: pchar): int64 {
+  if (_fehler != 0) { return -1; }
+  _fehler := 1;
+  EPrintStr("error(line "c); EPrintInt(NumZeile(node)); EPrintStr("): "c);
+  EPrintStr(code); EPrintStr(": "c); EPrintStr(was);
+  EPrintStr("\n  Funktion "c); NumNameAus(peek64(_fn + NF_NODE));
+  if (numUnit != 0 as pchar) { EPrintStr(" (Unit "c); EPrintStr(numUnit); EPrintStr(")"c); }
+  EPrintStr("\n"c);
+  return -1;
+}
+
+fn _nein(node: int64, was: pchar): int64 { return _meld("NUM006"c, node, was); }
+
+// ── AST → Operationsliste ────────────────────────────────────────────────
+
+fn _istName(node: int64, name: pchar): bool {
+  var n: int64 := StrLen(name);
+  if (_p.NSLen(node) != n) { return false; }
+  var p: int64 := _p.NSVal(node) as int64;
+  var i: int64 := 0;
+  while (i < n) { if (peek8(p + i) != peek8(name + i)) { return false; } i := i + 1; }
+  return true;
+}
+
+fn _gleich(a: int64, b: int64): bool {
+  var n: int64 := _p.NSLen(a);
+  if (_p.NSLen(b) != n) { return false; }
+  var pa: int64 := _p.NSVal(a) as int64;
+  var pb: int64 := _p.NSVal(b) as int64;
+  var i: int64 := 0;
+  while (i < n) { if (peek8(pa + i) != peek8(pb + i)) { return false; } i := i + 1; }
+  return true;
+}
+
+fn _op(art: int64, a: int64, b: int64, node: int64): int64 {
+  var n: int64 := peek64(_fn + NF_NOPS);
+  if (n >= NUM_OPS_MAX) { return _meld("NUM004"c, node, "Ausdruck zu gross fuer die Analyse"c); }
+  var o: int64 := _fn + NF_OPS + n * NO_SZ;
+  poke64(o + NO_ART, art); poke64(o + NO_A, a); poke64(o + NO_B, b); poke64(o + NO_NODE, node);
+  poke64(_fn + NF_NOPS, n + 1);
+  return n;
+}
+
+fn _lokal(node: int64): int64 {
+  var i: int64 := 0;
+  while (i < _locN) {
+    if (_gleich(peek64(_locTab + i * 16), node)) { return i; }
+    i := i + 1;
+  }
+  return -1;
+}
+
+fn _param(node: int64): int64 {
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR)) {
+    if (_gleich(peek64(_fn + NF_PARAMS + i * NP_SZ + NP_NODE), node)) { return i; }
+    i := i + 1;
+  }
+  return -1;
+}
+
+// Eingabebereich aus dem Parametertyp. Liefert 1 = bekannt.
+fn _bereich(tn: int64, ps: int64): int64 {
+  if (tn < 0 || _p.NKind(tn) != NK_TYPE_NAME) { return 0; }
+  // Bereichstyp der Wurzel-Unit (#1082). `wraps` und importierte Typen bleiben unbekannt.
+  var d: int64 := _wurzel;
+  while (d >= 0) {
+    if (_p.NKind(d) == NK_TYPE_DECL && _gleich(d, tn)) {
+      if ((_p.NIVal(d) & 12) != 4) { return 0; }
+      var r: int64 := _p.NChild1(d);
+      if (r < 0 || _p.NChild0(r) < 0 || _p.NChild1(r) < 0) { return 0; }
+      poke64(ps + NP_LO, _p.NIVal(_p.NChild0(r)));
+      poke64(ps + NP_HI, _p.NIVal(_p.NChild1(r)));
+      return 1;
+    }
+    d := _p.NNext(d);
+  }
+  var lo: int64 := 0; var hi: int64 := 0;
+  if (_istName(tn, "int8"c) || _istName(tn, "i8"c))        { lo := -128; hi := 127; }
+  else if (_istName(tn, "int16"c) || _istName(tn, "i16"c)) { lo := -32768; hi := 32767; }
+  else if (_istName(tn, "int32"c) || _istName(tn, "i32"c)) { lo := -2147483648; hi := 2147483647; }
+  else if (_istName(tn, "uint8"c) || _istName(tn, "u8"c))  { hi := 255; }
+  else if (_istName(tn, "uint16"c) || _istName(tn, "u16"c)) { hi := 65535; }
+  else if (_istName(tn, "uint32"c) || _istName(tn, "u32"c)) { hi := 4294967295; }
+  else if (_istName(tn, "int64"c) || _istName(tn, "i64"c)) { hi := 9223372036854775807; lo := -hi - 1; }
+  else { return 0; }
+  poke64(ps + NP_LO, lo);
+  poke64(ps + NP_HI, hi);
+  return 1;
+}
+
+fn _ausdruck(e: int64): int64 {
+  if (_fehler != 0 || e < 0) { return -1; }
+  var k: int64 := _p.NKind(e);
+  if (k == NK_LIT_INT || k == NK_LIT_FLOAT) { return _op(NOP_KONST, _p.NTokIdx(e), 0, e); }
+  if (k == NK_IDENT) {
+    var l: int64 := _lokal(e);
+    if (l >= 0) { return peek64(_locTab + l * 16 + 8); }
+    if (_param(e) >= 0) { return _nein(e, "Parameter geht nur mit `as num` in die Rechnung ein"c); }
+    return _nein(e, "nur lokale num-Variablen, Parameter (`as num`) und Literale (kein globaler Zustand, keine Konstanten)"c);
+  }
+  if (k == NK_CAST) {
+    var ziel: int64 := _p.NChild1(e);
+    if (_p.NIVal(e) != 0 || ziel < 0 || !_istName(ziel, "num"c)) { return _nein(e, "im Ausdruck ist nur `as num` erlaubt"c); }
+    var q: int64 := _p.NChild0(e);
+    if (q >= 0 && _p.NKind(q) == NK_IDENT && _lokal(q) < 0 && _param(q) >= 0) {
+      var i: int64 := _param(q);
+      var ps: int64 := _fn + NF_PARAMS + i * NP_SZ;
+      if (peek64(ps + NP_BEREICH) == 0) {
+        return _meld("NUM004"c, q, "kein Eingabebereich: Parameter braucht einen Ganzzahl- oder Bereichstyp dieser Unit (importierte Typen, f32/f64 und `wraps` haben keinen)"c);
+      }
+      poke64(ps + NP_GENUTZT, 1);
+      return _op(NOP_PARAM, i, 0, e);
+    }
+    return _ausdruck(q);
+  }
+  if (k == NK_UNOP) {
+    if (_p.NIVal(e) != TK_MINUS) { return _nein(e, "nur das unaere Minus ist erlaubt"c); }
+    var a: int64 := _ausdruck(_p.NChild0(e));
+    if (a < 0) { return -1; }
+    return _op(NOP_NEG, a, 0, e);
+  }
+  if (k == NK_BINOP) {
+    var op: int64 := _p.NIVal(e);
+    var art: int64 := 0;
+    if (op == TK_PLUS) { art := NOP_ADD; }
+    if (op == TK_MINUS) { art := NOP_SUB; }
+    if (op == TK_STAR) { art := NOP_MUL; }
+    if (op == TK_SLASH) { art := NOP_DIV; }
+    if (art == 0) { return _nein(e, "nur + - * / (keine Vergleiche, Logik- oder Bitoperatoren)"c); }
+    var x: int64 := _ausdruck(_p.NChild0(e));
+    var y: int64 := _ausdruck(_p.NChild1(e));
+    if (x < 0 || y < 0) { return -1; }
+    return _op(art, x, y, e);
+  }
+  return _nein(e, "nicht freigegebene Operation im Ausdruck (keine Aufrufe, Felder, Indizes, Zeiger)"c);
+}
+
+fn _anweisung(s: int64, letzte: bool) {
+  var k: int64 := _p.NKind(s);
+  if (k == NK_VAR_DECL) {
+    if ((_p.NIVal(s) & (VAR_FLAG_REDUNDANT | VAR_FLAG_REDUNDANT_REG)) != 0) { _meld("NUM005"c, s, "num vertraegt @redundant noch nicht"c); return; }
+    var tn: int64 := _p.NChild0(s);
+    if (tn < 0 || !_istName(tn, "num"c) || _p.NIVal(s) != 0 || _p.NChild2(s) >= 0) { _nein(s, "nur `var x: num := ...;`"c); return; }
+    if (_p.NChild1(s) < 0) { _nein(s, "num-Variable ohne Startwert"c); return; }
+    if (_lokal(s) >= 0 || _param(s) >= 0) { _nein(s, "Name doppelt vergeben"c); return; }
+    var v: int64 := _ausdruck(_p.NChild1(s));
+    if (v < 0) { return; }
+    poke64(_locTab + _locN * 16, s);
+    poke64(_locTab + _locN * 16 + 8, v);
+    _locN := _locN + 1;
+    return;
+  }
+  if (k == NK_ASSIGN) {
+    var lhs: int64 := _p.NChild0(s);
+    var l: int64 := -1;
+    if (lhs >= 0 && _p.NKind(lhs) == NK_IDENT) { l := _lokal(lhs); }
+    if (l < 0) { _nein(s, "Zuweisung nur an eine lokale num-Variable"c); return; }
+    var w: int64 := _ausdruck(_p.NChild1(s));
+    if (w >= 0) { poke64(_locTab + l * 16 + 8, w); }
+    return;
+  }
+  if (k == NK_RETURN) {
+    var r: int64 := _p.NChild0(s);
+    if (!letzte) { _nein(s, "`return` nur als letzte Anweisung"c); return; }
+    if (r < 0 || _p.NKind(r) != NK_CAST || _p.NIVal(r) != 0 || _p.NChild1(r) < 0 || !_istName(_p.NChild1(r), "f64"c)) {
+      _nein(s, "Rueckgabe muss `return <num-Ausdruck> as f64;` sein"c);
+      return;
+    }
+    var v: int64 := _ausdruck(_p.NChild0(r));
+    if (v >= 0) { poke64(_fn + NF_ERGEBNIS, v); }
+    return;
+  }
+  _nein(s, "nicht freigegebene Anweisung (keine Verzweigung, Schleife, Aufrufe, I/O)"c);
+}
+
+fn _funktion(node: int64) {
+  // Nur freie Funktionen der obersten Ebene ohne Typparameter.
+  var d: int64 := _wurzel;
+  while (d >= 0 && d != node) { d := _p.NNext(d); }
+  if (d < 0) { _meld("NUM005"c, node, "num nur in freien Funktionen der obersten Ebene (nicht in Methoden oder geschachtelt)"c); return; }
+  if (_p.NChild3(node) >= 0) { _meld("NUM005"c, node, "num in generischen Funktionen ist nicht umgesetzt"c); return; }
+  var rt: int64 := _p.NChild1(node);
+  if (rt < 0 || !_istName(rt, "f64"c)) { _nein(node, "eine num-Funktion liefert f64"c); return; }
+  var prm: int64 := _p.NChild0(node);
+  while (prm >= 0) {
+    var n: int64 := peek64(_fn + NF_NPAR);
+    if (n >= NUM_PARAMS_MAX) { _meld("NUM004"c, node, "zu viele Parameter fuer die Analyse"c); return; }
+    if (_p.NChild1(prm) >= 0 || (_p.NIVal(prm) & (0 - 1 - PARAM_FLAG_CON)) != 0) { _nein(prm, "Parameter ohne `ref` und ohne Vorgabewert"c); return; }
+    if (_param(prm) >= 0) { _nein(prm, "Parametername doppelt"c); return; }
+    var ps: int64 := _fn + NF_PARAMS + n * NP_SZ;
+    poke64(ps + NP_NODE, prm);
+    poke64(ps + NP_BEREICH, _bereich(_p.NChild0(prm), ps));
+    poke64(_fn + NF_NPAR, n + 1);
+    prm := _p.NNext(prm);
+  }
+  var rumpf: int64 := _p.NChild2(node);
+  if (rumpf < 0) { _nein(node, "Funktion ohne Rumpf"c); return; }
+  var s: int64 := _p.NChild0(rumpf);
+  _locN := 0;
+  while (s >= 0 && _fehler == 0) {
+    _anweisung(s, _p.NNext(s) < 0);
+    if (_p.NNext(s) < 0 && _p.NKind(s) != NK_RETURN) { _nein(s, "die Funktion endet nicht mit `return ... as f64;`"c); }
+    s := _p.NNext(s);
+  }
+  // Ungenutzte Parameter sah niemand: ihr Typ muss trotzdem einer sein.
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR) && _fehler == 0) {
+    var ps2: int64 := _fn + NF_PARAMS + i * NP_SZ;
+    var tn: int64 := _p.NChild0(peek64(ps2 + NP_NODE));
+    if (peek64(ps2 + NP_BEREICH) == 0 && (tn < 0 || !(_istName(tn, "f64"c) || _istName(tn, "f32"c)))) {
+      _nein(peek64(ps2 + NP_NODE), "Parametertyp: Ganzzahltyp, Bereichstyp dieser Unit, f32 oder f64"c);
+    }
+    i := i + 1;
+  }
+}
+
+// ── Auswertung und Nachweis (#3652) ──────────────────────────────────────
+
+con NUM_ERSCHOEPFEND: int64 := 200000;   // bis so viele Eingaben wird jede gerechnet
+con NUM_STICHPROBEN:  int64 := 20000;
+
+pub var numBericht: int64 := 0;          // --numeric-report
+pub var numZiel: pchar := "linux-x86_64"c;
+pub var numModus: pchar := "MXCSR-Rundungsmodus"c;
+pub var numIrWeg: int64 := 0;           // #3659: adaptiv hoechstens 6 Parameter
+
+var _ex: int64 := 0;       // exakte Werte je Operation
+var _ro: int64 := 0;       // gerundete Werte je Operation
+var _werte: int64 := 0;    // Eingabe je Parameter
+var _merkAr: int64 := 0;   // Marke: alles darunter bleibt ueber die Eingaben bestehen
+
+fn _o(i: int64): int64 { return _fn + NF_OPS + i * NO_SZ; }
+fn _ps(i: int64): int64 { return _fn + NF_PARAMS + i * NP_SZ; }
+
+// Eine Eingabe: 0 ok, 1 Ueberlauf (gerundet), 2 Divisor null (bricht zur
+// Laufzeit ab), 3 die exakte Referenz ist nicht definiert.
+fn _auswerten(prof: int64): int64 {
+  var n: int64 := peek64(_fn + NF_NOPS);
+  var exFehlt: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var art: int64 := peek64(_o(i) + NO_ART);
+    var a: int64 := peek64(_o(i) + NO_A);
+    var b: int64 := peek64(_o(i) + NO_B);
+    var x: int64 := 0;
+    var r: int64 := 0;
+    if (art == NOP_PARAM) { x := qInt(peek64(_werte + a * 8)); r := NumRunde(prof, x); }
+    else if (art == NOP_KONST) { x := _qLit(peek64(_o(i) + NO_NODE)); r := NumRunde(prof, x); }
+    else {
+      var x1: int64 := peek64(_ex + a * 8);
+      var r1: int64 := peek64(_ro + a * 8);
+      var x2: int64 := 0;
+      var r2: int64 := 0;
+      if (art != NOP_NEG) { x2 := peek64(_ex + b * 8); r2 := peek64(_ro + b * 8); }
+      if (art == NOP_DIV && qSg(r2) == 0) { return 2; }
+      if (art == NOP_ADD) { x := qAdd(x1, x2); r := NumRunde(prof, qAdd(r1, r2)); }
+      else if (art == NOP_SUB) { x := qSub(x1, x2); r := NumRunde(prof, qSub(r1, r2)); }
+      else if (art == NOP_MUL) { x := qMul(x1, x2); r := NumRunde(prof, qMul(r1, r2)); }
+      else if (art == NOP_DIV) {
+        if (qSg(x2) == 0) { exFehlt := 1; x := qInt(0); } else { x := qDiv(x1, x2); }
+        r := NumRunde(prof, qDiv(r1, r2));
+      }
+      else { x := qSub(qInt(0), x1); r := NumRunde(prof, qSub(qInt(0), r1)); }
+    }
+    if (r == 0) { return 1; }
+    poke64(_ex + i * 8, x);
+    poke64(_ro + i * 8, r);
+    i := i + 1;
+  }
+  if (exFehlt != 0) { return 3; }
+  return 0;
+}
+
+fn _meldeEingabe() {
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR)) {
+    if (peek64(_ps(i) + NP_GENUTZT) != 0) {
+      EPrintStr(" "c); NumNameAus(peek64(_ps(i) + NP_NODE)); EPrintStr(" = "c); EPrintInt(peek64(_werte + i * 8));
+    }
+    i := i + 1;
+  }
+}
+
+fn _meldeProfil(f: int64) {
+  NumProfilText(peek64(f + NF_PROF));
+  var h: int64 := peek64(f + NF_HERKUNFT);
+  if (h == 1) { EPrintStr(" (Funktion, Zeile "c); EPrintInt(peek64(f + NF_ZEILE)); EPrintStr(")"c); }
+  if (h == 2) { EPrintStr(" (Unit, Zeile "c); EPrintInt(peek64(f + NF_ZEILE)); EPrintStr(")"c); }
+  if (h == 3) { EPrintStr(" (Kommandozeile)"c); }
+}
+
+// Groesse des Eingaberaums, gedeckelt bei NUM_ERSCHOEPFEND + 1.
+fn _raum(): int64 {
+  var n: int64 := 1;
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR)) {
+    if (peek64(_ps(i) + NP_GENUTZT) != 0) {
+      var lo: int64 := peek64(_ps(i) + NP_LO);
+      var hi: int64 := peek64(_ps(i) + NP_HI);
+      var w: int64 := hi - lo;
+      if (w < 0 || w >= NUM_ERSCHOEPFEND) { return NUM_ERSCHOEPFEND + 1; }
+      n := n * (w + 1);
+      if (n > NUM_ERSCHOEPFEND) { return NUM_ERSCHOEPFEND + 1; }
+    }
+    i := i + 1;
+  }
+  return n;
+}
+
+// Stichprobe s: je Parameter Raender, Nachbarn, 0, +-1, Mitte und Streupunkte.
+fn _probe(s: int64) {
+  var rest: int64 := s;
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR)) {
+    var lo: int64 := peek64(_ps(i) + NP_LO);
+    var hi: int64 := peek64(_ps(i) + NP_HI);
+    var k: int64 := rest - (rest / 41) * 41;
+    rest := rest / 41 + k * 7;   // weitere Parameter durchmischen
+    var v: int64 := hi;
+    if (k == 1) { v := lo; }
+    else if (k == 2) { v := hi - 1; }
+    else if (k == 3) { v := lo + 1; }
+    else if (k == 4) { v := 0; }
+    else if (k == 5) { v := 1; }
+    else if (k == 6) { v := -1; }
+    else if (k >= 7) { v := lo / 2 + hi / 2 + ((hi / 64) - (lo / 64)) * (k - 23) + s / 41; }
+    if (v < lo) { v := lo; }
+    if (v > hi) { v := hi; }
+    poke64(_werte + i * 8, v);
+    i := i + 1;
+  }
+}
+
+// Statische Fehlerschranke ueber Intervalle. Liefert den Bruch E (oder 0, wenn
+// nichts beweisbar ist); _yMin bekommt den kleinsten Betrag der Referenz.
+var _yMin: int64 := 0;
+
+fn _rundFehler(prof: int64, art: int64, betrag: int64): int64 {
+  if ((prof & 255) == 3) {
+    if (art == NOP_ADD || art == NOP_SUB || art == NOP_NEG) { return qInt(0); }
+    return qZwei(0 - (prof >> 16) - 1);
+  }
+  var p: int64 := (prof >> 8) & 255;
+  var tief: int64 := -1075;
+  if (p == 24) { tief := -150; }
+  return qAdd(qMul(betrag, qZwei(0 - p)), qZwei(tief));
+}
+
+fn _schranke(prof: int64): int64 {
+  var n: int64 := peek64(_fn + NF_NOPS);
+  var lo: int64 := alloc(n * 8);
+  var hi: int64 := alloc(n * 8);
+  var er: int64 := alloc(n * 8);
+  var i: int64 := 0;
+  while (i < n) {
+    var art: int64 := peek64(_o(i) + NO_ART);
+    var a: int64 := peek64(_o(i) + NO_A);
+    var b: int64 := peek64(_o(i) + NO_B);
+    var l: int64 := 0; var h: int64 := 0; var e: int64 := 0;
+    if (art == NOP_PARAM) { l := qInt(peek64(_ps(a) + NP_LO)); h := qInt(peek64(_ps(a) + NP_HI)); e := qInt(0); }
+    else if (art == NOP_KONST) {
+      l := _qLit(peek64(_o(i) + NO_NODE)); h := l;
+      var rk: int64 := NumRunde(prof, l);
+      if (rk == 0) { return 0; }
+      e := qAbs(qSub(rk, l));
+    } else if (art == NOP_NEG) {
+      l := qSub(qInt(0), peek64(hi + a * 8)); h := qSub(qInt(0), peek64(lo + a * 8)); e := peek64(er + a * 8);
+    } else {
+      var l1: int64 := peek64(lo + a * 8); var h1: int64 := peek64(hi + a * 8); var e1: int64 := peek64(er + a * 8);
+      var l2: int64 := peek64(lo + b * 8); var h2: int64 := peek64(hi + b * 8); var e2: int64 := peek64(er + b * 8);
+      var vor: int64 := 0;   // Fehler vor der eigenen Rundung
+      if (art == NOP_ADD) { l := qAdd(l1, l2); h := qAdd(h1, h2); vor := qAdd(e1, e2); }
+      else if (art == NOP_SUB) { l := qSub(l1, h2); h := qSub(h1, l2); vor := qAdd(e1, e2); }
+      else {
+        if (art == NOP_DIV) {
+          // Der GERECHNETE Divisor darf null nicht erreichen.
+          var ul: int64 := qSub(l2, e2);
+          var uh: int64 := qAdd(h2, e2);
+          if (qSg(ul) <= 0 && qSg(uh) >= 0) { return 0; }
+        }
+        var w1: int64 := 0; var w2: int64 := 0; var w3: int64 := 0; var w4: int64 := 0;
+        if (art == NOP_MUL) { w1 := qMul(l1, l2); w2 := qMul(l1, h2); w3 := qMul(h1, l2); w4 := qMul(h1, h2); }
+        else { w1 := qDiv(l1, l2); w2 := qDiv(l1, h2); w3 := qDiv(h1, l2); w4 := qDiv(h1, h2); }
+        l := qMin(qMin(w1, w2), qMin(w3, w4));
+        h := qMax(qMax(w1, w2), qMax(w3, w4));
+        var m1: int64 := qMax(qAbs(l1), qAbs(h1));
+        var m2: int64 := qMax(qAbs(l2), qAbs(h2));
+        if (art == NOP_MUL) { vor := qAdd(qAdd(qMul(e1, m2), qMul(e2, m1)), qMul(e1, e2)); }
+        else {
+          var mn: int64 := qMin(qAbs(qSub(l2, e2)), qAbs(qAdd(h2, e2)));
+          var q: int64 := qMax(qAbs(l), qAbs(h));
+          vor := qDiv(qAdd(e1, qMul(q, e2)), mn);
+        }
+      }
+      var betrag: int64 := qAdd(qMax(qAbs(l), qAbs(h)), vor);
+      if ((prof & 255) != 3 && qCmp(betrag, qZwei(1023)) >= 0) { return 0; }
+      if ((prof & 255) != 3 && ((prof >> 8) & 255) == 24 && qCmp(betrag, qZwei(127)) >= 0) { return 0; }
+      e := qAdd(vor, _rundFehler(prof, art, betrag));
+    }
+    if (_nbUeber != 0) { return 0; }
+    poke64(lo + i * 8, l); poke64(hi + i * 8, h); poke64(er + i * 8, e);
+    i := i + 1;
+  }
+  var z: int64 := peek64(_fn + NF_ERGEBNIS);
+  var zl: int64 := peek64(lo + z * 8);
+  var zh: int64 := peek64(hi + z * 8);
+  if (qSg(zl) <= 0 && qSg(zh) >= 0) { _yMin := qInt(0); } else { _yMin := qMin(qAbs(zl), qAbs(zh)); }
+  return peek64(er + z * 8);
+}
+
+// NUM002: jede Eingabe und jedes Literal muss im Profil darstellbar sein.
+fn _eingabenPruefen(prof: int64): int64 {
+  var mode: int64 := prof & 255;
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NPAR)) {
+    if (peek64(_ps(i) + NP_GENUTZT) != 0) {
+      var lo: int64 := peek64(_ps(i) + NP_LO);
+      var hi: int64 := peek64(_ps(i) + NP_HI);
+      var schlecht: int64 := 0;
+      if (mode == 3) {
+        var f: int64 := prof >> 16;
+        var oben: int64 := 2147483647 >> f;
+        var unten: int64 := -(1 << (31 - f));
+        if (hi > oben) { schlecht := hi; }
+        if (schlecht == 0 && lo < unten) { schlecht := lo; }
+      } else {
+        var g: int64 := 1 << ((prof >> 8) & 255);
+        if (hi > g) { schlecht := hi; }
+        if (schlecht == 0 && lo < -g) { schlecht := lo; }
+      }
+      if (schlecht != 0) {
+        _meld("NUM002"c, peek64(_ps(i) + NP_NODE), "Eingabe passt nicht in das Zahlenformat"c);
+        EPrintStr("  Wert "c); EPrintInt(schlecht); EPrintStr(" des Parameters "c); NumNameAus(peek64(_ps(i) + NP_NODE));
+        if (mode == 3) {
+          var k: int64 := 31;
+          var betrag: int64 := schlecht;
+          if (betrag < 0) { betrag := 0 - betrag - 1; }
+          while (k > 0 && betrag > (2147483647 >> k)) { k := k - 1; }
+          EPrintStr(" liegt ausserhalb von fixed<32,"c); EPrintInt(prof >> 16); EPrintStr(">; hoechstens "c); EPrintInt(k); EPrintStr(" Nachkommabits\n"c);
+        } else {
+          EPrintStr(" ist mit "c); EPrintInt((prof >> 8) & 255); EPrintStr(" signifikanten Bits nicht exakt darstellbar\n"c);
+        }
+        return 1;
+      }
+    }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < peek64(_fn + NF_NOPS)) {
+    if (peek64(_o(i) + NO_ART) == NOP_KONST) {
+      if (NumRunde(prof, _qLit(peek64(_o(i) + NO_NODE))) == 0) {
+        _meld("NUM002"c, peek64(_o(i) + NO_NODE), "Literal passt nicht in das Zahlenformat"c);
+        return 1;
+      }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// 0 = Vertrag bewiesen, sonst gemeldet.
+fn _nachweis(): int64 {
+  var prof: int64 := peek64(_fn + NF_PROF);
+  var kn: int64 := peek64(_fn + NF_NODE);
+  _arPos := 0;
+  _nbUeber := 0;
+  // #3657 adaptiv: nachgewiesen wird die 53-Bit-Stufe; ein Gegenbeispiel zaehlt
+  // nur, wenn auch die 24-Bit-Stufe den exakten Wert verfehlt. Ob die
+  // Laufzeitpruefung ihn dann anerkennt, entscheidet die Laufzeit (panic).
+  var adaptiv: bool := (prof & 255) == 2;
+  if (adaptiv) { prof := NUM_P53; }
+  if (_eingabenPruefen(prof) != 0) { return 1; }
+  var abs: int64 := _qTol(peek64(_fn + NF_ABSTOK));
+  var rel: int64 := _qTol(peek64(_fn + NF_RELTOK));
+  if (_nbUeber != 0) { _meld("NUM004"c, kn, "die Toleranz sprengt die Analyse"c); return 1; }
+  _ex := alloc(NUM_OPS_MAX * 8);
+  _ro := alloc(NUM_OPS_MAX * 8);
+  _werte := alloc(NUM_PARAMS_MAX * 8);
+  var npar: int64 := peek64(_fn + NF_NPAR);
+  var i: int64 := 0;
+  while (i < npar) {
+    if (peek64(_ps(i) + NP_GENUTZT) != 0) { poke64(_werte + i * 8, peek64(_ps(i) + NP_HI)); }
+    else { poke64(_werte + i * 8, 0); }
+    i := i + 1;
+  }
+  var raum: int64 := _raum();
+  var voll: bool := raum <= NUM_ERSCHOEPFEND;
+  var statisch: int64 := _schranke(prof);
+  var bewiesen: bool := false;
+  if (statisch != 0 && _nbUeber == 0) {
+    bewiesen := qCmp(statisch, qAdd(abs, qMul(rel, _yMin))) <= 0;
+  }
+  // Die Schranke ueberlebt das Zuruecksetzen der Arena.
+  var merk: int64 := _arPos;
+  var runden: int64 := raum;
+  if (!voll) { runden := NUM_STICHPROBEN; if (bewiesen) { runden := 0; } }
+  var aussen: int64 := 0;
+  var abbruch: int64 := 0;
+  var gerechnet: int64 := 0;
+  var maxZ: int64 := 0;   // groesster gemessener Fehler (Eingabe gemerkt)
+  var maxW: int64 := alloc(NUM_PARAMS_MAX * 8);
+  var erstW: int64 := alloc(NUM_PARAMS_MAX * 8);
+  var erstArt: int64 := 0;
+  var s: int64 := 0;
+  var maxMerk: int64 := 0;
+  var maxAr: int64 := alloc(65536);
+  var maxLen: int64 := 0;
+  var maxD: int64 := 0;
+  while (s < runden) {
+    if (!voll) { _probe(s); }
+    _arPos := merk;
+    _nbUeber := 0;
+    var st: int64 := _auswerten(prof);
+    if (_nbUeber != 0) { _meld("NUM004"c, kn, "Zahlen wachsen ueber die Analyse hinaus"c); return 1; }
+    var schlecht: int64 := 0;
+    if (st == 1 && (prof & 255) != 3) { schlecht := 1; }        // Ueberlauf in Gleitkomma wird nicht geprueft
+    else if (st == 1 || st == 2) { abbruch := abbruch + 1; }     // bricht zur Laufzeit ab
+    else if (st == 3) { schlecht := 3; }
+    else {
+      gerechnet := gerechnet + 1;
+      var z: int64 := peek64(_fn + NF_ERGEBNIS);
+      var y: int64 := peek64(_ex + z * 8);
+      var d: int64 := qAbs(qSub(peek64(_ro + z * 8), y));
+      if (qCmp(d, qAdd(abs, qMul(rel, qAbs(y)))) > 0) { schlecht := 2; }
+      var groesser: bool := maxZ == 0;
+      if (!groesser) { groesser := qCmp(d, _qAus(maxAr)) > 0; }
+      if (groesser) {
+        _qAb(d, maxAr);
+        maxZ := 1;
+        var j: int64 := 0;
+        while (j < npar) { poke64(maxW + j * 8, peek64(_werte + j * 8)); j := j + 1; }
+      }
+    }
+    if (schlecht != 0 && adaptiv) {
+      _arPos := merk;
+      _nbUeber := 0;
+      if (_auswerten(NUM_P24) == 0) {
+        var z24: int64 := peek64(_fn + NF_ERGEBNIS);
+        var y24: int64 := peek64(_ex + z24 * 8);
+        if (qCmp(qAbs(qSub(peek64(_ro + z24 * 8), y24)), qAdd(abs, qMul(rel, qAbs(y24)))) <= 0) { schlecht := 0; }
+      }
+      if (_nbUeber != 0) { _meld("NUM004"c, kn, "Zahlen wachsen ueber die Analyse hinaus"c); return 1; }
+    }
+    if (schlecht != 0) {
+      if (aussen == 0) {
+        erstArt := schlecht;
+        var m: int64 := 0;
+        while (m < npar) { poke64(erstW + m * 8, peek64(_werte + m * 8)); m := m + 1; }
+      }
+      aussen := aussen + 1;
+    }
+    s := s + 1;
+    if (voll) {
+      // Zaehlwerk von oben nach unten: das erste Gegenbeispiel ist das groesste.
+      var k: int64 := 0;
+      while (k < npar) {
+        if (peek64(_ps(k) + NP_GENUTZT) != 0) {
+          var v: int64 := peek64(_werte + k * 8);
+          if (v > peek64(_ps(k) + NP_LO)) { poke64(_werte + k * 8, v - 1); break; }
+          poke64(_werte + k * 8, peek64(_ps(k) + NP_HI));
+        }
+        k := k + 1;
+      }
+    }
+  }
+  if (aussen > 0) {
+    _arPos := merk;
+    var w: int64 := 0;
+    while (w < npar) { poke64(_werte + w * 8, peek64(erstW + w * 8)); w := w + 1; }
+    var st2: int64 := _auswerten(prof);
+    _meld("NUM003"c, kn, "Gegenbeispiel: die Genauigkeitszusage wird verletzt"c);
+    EPrintStr("  Profil: "c); _meldeProfil(_fn); EPrintStr("\n  Eingabe:"c); _meldeEingabe(); EPrintStr("\n"c);
+    if (erstArt == 2) {
+      var z2: int64 := peek64(_fn + NF_ERGEBNIS);
+      var y2: int64 := peek64(_ex + z2 * 8);
+      EPrintStr("  Fehler "c); _qDrucke(qAbs(qSub(peek64(_ro + z2 * 8), y2)));
+      EPrintStr(", erlaubt "c); _qDrucke(qAdd(abs, qMul(rel, qAbs(y2)))); EPrintStr("\n"c);
+    }
+    if (erstArt == 1) { EPrintStr("  Ueberlauf\n"c); }
+    if (erstArt == 3) { EPrintStr("  die exakte Rechnung teilt durch null, das Ergebnis hat keinen Wert\n"c); }
+    EPrintStr("  ausserhalb: "c); EPrintInt(aussen); EPrintStr(" von "c); EPrintInt(runden);
+    if (voll) { EPrintStr(" Eingaben (alle gerechnet)\n"c); } else { EPrintStr(" Stichproben\n"c); }
+    return 1;
+  }
+  if (!voll && !bewiesen && !adaptiv) {
+    _meld("NUM004"c, kn, "Analyse reicht nicht aus: die statische Schranke belegt den Vertrag nicht und kein Gegenbeispiel wurde gefunden -- keine Aussage, ob er erfuellbar ist"c);
+    EPrintStr("  Profil: "c); _meldeProfil(_fn); EPrintStr("; Eingaberaum groesser als "c); EPrintInt(NUM_ERSCHOEPFEND); EPrintStr("\n"c);
+    return 1;
+  }
+  if (numBericht != 0) {
+    _arPos := merk;
+    EPrintStr("== numeric-report: "c); NumNameAus(kn); EPrintStr(" (Zeile "c); EPrintInt(NumZeile(kn)); EPrintStr(")\n"c);
+    EPrintStr("Profil: "c); _meldeProfil(_fn); EPrintStr("\nZiel: "c); EPrintStr(numZiel); EPrintStr("\nStufen: "c);
+    if (adaptiv) { EPrintStr("2 (24, dann 53 Bit; jede Rueckgabe zur Laufzeit geprueft, sonst panic NUM_ACCURACY_UNPROVEN)\n"c); }
+    else { EPrintStr("1\n"c); }
+    if ((prof & 255) == 3) { EPrintStr("Rundung: round_even je Eingabe, Mul und Div auf 2^-"c); EPrintInt(prof >> 16); EPrintStr(", int32\n"c); }
+    else { EPrintStr("Rundung: IEEE, zur naechsten, bei Gleichstand gerade, "c); EPrintInt((prof >> 8) & 255); EPrintStr(" Bit, je Grundoperation einmal\n"c); }
+    var b: int64 := 0;
+    while (b < npar) {
+      if (peek64(_ps(b) + NP_GENUTZT) != 0) {
+        EPrintStr("Bereich: "c); NumNameAus(peek64(_ps(b) + NP_NODE)); EPrintStr(" in "c);
+        EPrintInt(peek64(_ps(b) + NP_LO)); EPrintStr(".."c); EPrintInt(peek64(_ps(b) + NP_HI)); EPrintStr("\n"c);
+      }
+      b := b + 1;
+    }
+    EPrintStr("Toleranz: abs "c); _qDrucke(abs); EPrintStr(", rel "c); _qDrucke(rel); EPrintStr("\n"c);
+    EPrintStr("Operationen: "c); EPrintInt(peek64(_fn + NF_NOPS)); EPrintStr("\n"c);
+    if (voll) { EPrintStr("Nachweisweg: erschoepfend, "c); EPrintInt(runden); EPrintStr(" Eingaben"c); if (bewiesen) { EPrintStr(" und statische Schranke"c); } }
+    else { EPrintStr("Nachweisweg: statische Schranke ueber den Eingabebereich"c); }
+    EPrintStr("\n"c);
+    if (bewiesen) { EPrintStr("Bewiesene Schranke: |r - y| <= "c); _qDrucke(statisch); EPrintStr("\n"c); }
+    else { EPrintStr("Bewiesene Schranke: die Toleranz selbst (jede Eingabe einzeln geprueft)\n"c); }
+    if (voll && maxZ != 0) {
+      var w3: int64 := 0;
+      while (w3 < npar) { poke64(_werte + w3 * 8, peek64(maxW + w3 * 8)); w3 := w3 + 1; }
+      EPrintStr("Messwert: groesster Fehler "c); _qDrucke(_qAus(maxAr)); EPrintStr(" bei"c); _meldeEingabe();
+      EPrintStr(", ausserhalb 0 von "c); EPrintInt(runden); EPrintStr("\n"c);
+    } else { EPrintStr("Messwert: keiner\n"c); }
+    EPrintStr("Laufzeitpruefungen: Parameterbereich (Bereichstyp) bzw. Kuerzen auf die Typbreite"c);
+    var o: int64 := 0;
+    var teilt: int64 := 0;
+    while (o < peek64(_fn + NF_NOPS)) { if (peek64(_o(o) + NO_ART) == NOP_DIV) { teilt := 1; } o := o + 1; }
+    if (teilt != 0) { EPrintStr(", Divisor ungleich null"c); }
+    if ((prof & 255) == 3) { EPrintStr(", Ueberlauf int32"c); } else { EPrintStr(", "c); EPrintStr(numModus); }
+    if (abbruch != 0) { EPrintStr(" ("c); EPrintInt(abbruch); EPrintStr(" Eingaben brechen ab)"c); }
+    EPrintStr("\n"c);
+  }
+  return 0;
+}
+
+// Ein Bruch ausserhalb der Arena ablegen und zurueckholen (groesster Fehler).
+fn _qAb(q: int64, ziel: int64) {
+  var z: int64 := qZ(q);
+  var n: int64 := qN(q);
+  var i: int64 := 0;
+  var lz: int64 := 16 + _len(z) * 8;
+  while (i < lz) { poke64(ziel + i, peek64(z + i)); i := i + 8; }
+  i := 0;
+  while (i < 16 + _len(n) * 8) { poke64(ziel + 32768 + i, peek64(n + i)); i := i + 8; }
+}
+
+fn _qAus(von: int64): int64 { return qNeu(von, von + 32768); }
+
+// ── Konstanten fuer die Codeerzeugung: dieselbe Rundung wie im Nachweis ──
+
+fn _bits64(r: int64): int64 {
+  if (qSg(r) == 0) { return 0; }
+  var z: int64 := qZ(r);
+  if (_sg(z) < 0) { z := nbNeg(z); }
+  var k: int64 := nbBits(qN(r)) - 1;   // Nenner ist 2^k
+  var bl: int64 := nbBits(z);
+  var ex: int64 := bl - 1 - k;
+  var bits: int64 := 0;
+  if (ex >= -1022) {
+    var m: int64 := 0;
+    if (bl > 53) { m := nbShr(z, bl - 53); } else { m := nbShl(z, 53 - bl); }
+    var v: int64 := _gl(m, 0) | (_gl(m, 1) << 24) | (_gl(m, 2) << 48);
+    bits := ((ex + 1023) << 52) | (v & 4503599627370495);
+  } else {
+    var s2: int64 := nbShl(z, 1074 - k);
+    bits := _gl(s2, 0) | (_gl(s2, 1) << 24) | (_gl(s2, 2) << 48);
+  }
+  if (qSg(r) < 0) { bits := bits | (1 << 63); }
+  return bits;
+}
+
+// Je Literal den Maschinenwert in NO_B ablegen: binary64-Bits bzw. k bei fixed.
+// Dazu (#3656) der 24-Bit-Wert, die Einschliessung des exakten Literals und
+// die abgerundete Toleranz fuer die Laufzeitpruefung.
+con NUM_P53: int64 := 13569;              // 1 | (53 << 8)
+con NUM_P24: int64 := 6145;               // 1 | (24 << 8)
+con NUM_INF_BITS: int64 := 9218868437227405312;
+
+// binary64-Bits des groessten darstellbaren Werts <= q (bzw. >= q bei auf=1).
+fn _rand(q: int64, auf: int64): int64 {
+  var c: int64 := NumRunde(NUM_P53, q);
+  if (c == 0) { return NUM_INF_BITS; }
+  var d: int64 := qCmp(c, q);
+  var b: int64 := _bits64(c);
+  if (d == 0 || (auf != 0 && d > 0) || (auf == 0 && d < 0)) { return b; }
+  if (qSg(c) == 0) { if (auf != 0) { return 1; } return -9223372036854775807; }
+  if ((qSg(c) > 0) == (auf != 0)) { return b + 1; }
+  return b - 1;
+}
+
+// Ganzzahl mit hoechstens 29 signifikanten Bits (Resttest: b*r bleibt exakt).
+fn _restTeiler(o: int64): bool {
+  if (peek64(o + NO_ART) == NOP_PARAM) { return true; }   // Laufzeit prueft den Betrag
+  _arPos := 0;
+  var q: int64 := _qLit(peek64(o + NO_NODE));
+  return nbBits(qN(q)) == 1 && nbBits(qZ(q)) <= 29 && qSg(q) != 0;
+}
+
+fn _exaktBlatt(o: int64): bool {
+  var art: int64 := peek64(o + NO_ART);
+  if (art == NOP_PARAM) { return true; }
+  return art == NOP_KONST && peek64(o + NO_KEXAKT) != 0;
+}
+
+fn _konstanten(prof: int64) {
+  var i: int64 := 0;
+  while (i < peek64(_fn + NF_NOPS)) {
+    if (peek64(_o(i) + NO_ART) == NOP_KONST) {
+      var node: int64 := peek64(_o(i) + NO_NODE);
+      var w: int64 := 0;
+      _arPos := 0;
+      if ((prof & 255) == 3) {
+        var rf: int64 := NumRunde(prof, _qLit(node));
+        if (qSg(rf) != 0) { w := nbQuot(nbShl(qZ(rf), prof >> 16), qN(rf)); if (qSg(rf) < 0) { w := 0 - w; } }
+      } else {
+        var p: int64 := prof;
+        if ((prof & 255) == 2) { p := NUM_P53; }
+        w := _bits64(NumRunde(p, _qLit(node)));
+        _arPos := 0;
+        var k24: int64 := NumRunde(NUM_P24, _qLit(node));
+        if (k24 == 0) { poke64(_o(i) + NO_K24, NUM_INF_BITS); } else { poke64(_o(i) + NO_K24, _bits64(k24)); }
+        _arPos := 0;
+        var q: int64 := _qLit(node);
+        poke64(_o(i) + NO_KLO, _rand(q, 0));
+        poke64(_o(i) + NO_KHI, _rand(q, 1));
+        var ex: int64 := 0;
+        if (peek64(_o(i) + NO_KLO) == peek64(_o(i) + NO_KHI)) { ex := 1; }
+        poke64(_o(i) + NO_KEXAKT, ex);
+      }
+      poke64(_o(i) + NO_B, w);
+    }
+    i := i + 1;
+  }
+  _arPos := 0;
+  poke64(_fn + NF_ABSB, _rand(_qTol(peek64(_fn + NF_ABSTOK)), 0));
+  _arPos := 0;
+  poke64(_fn + NF_RELB, _rand(_qTol(peek64(_fn + NF_RELTOK)), 0));
+  var z: int64 := _o(peek64(_fn + NF_ERGEBNIS));
+  poke64(_fn + NF_REST, 0);
+  if (peek64(z + NO_ART) == NOP_DIV) {
+    var a: int64 := _o(peek64(z + NO_A));
+    var b: int64 := _o(peek64(z + NO_B));
+    if (_exaktBlatt(a) && _exaktBlatt(b) && _restTeiler(b)) { poke64(_fn + NF_REST, 1); }
+  }
+}
+
+// #3661: Attribute, deren Pruefung am Profil haengt. 0 = in Ordnung.
+fn _attribute(node: int64, prof: int64): int64 {
+  var iv: int64 := _p.NIVal(node);
+  var adaptiv: bool := (prof & 255) == 2;
+  if (adaptiv && (iv & ANNO_FLIGHTCRIT) != 0) {
+    _meld("NUM005"c, node, "@flight_crit lehnt adaptive Profile ab (Laufzeitpruefung mit datenabhaengigen Schleifen)"c);
+    return 1;
+  }
+  if (adaptiv && _p.DalStufe(node) != 0) {
+    _meld("NUM005"c, node, "@dal lehnt adaptive Profile ab: die Laufzeithelfer tragen keine Einstufung"c);
+    return 1;
+  }
+  if (numIrWeg != 0 && ((iv >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0) {
+    _meld("NUM005"c, node, "@stack_limit wird auf den IR-Zielen nicht nachgewiesen"c);
+    return 1;
+  }
+  // #3661: lyxc._slKette zaehlt nur den Aufrufgraphen der Wurzel-Unit.
+  if (adaptiv && numUnit != 0 as pchar && ((iv >> ANNO_STACKLIMIT_SHIFT) & ANNO_STACKLIMIT_MAX) > 0) {
+    _meld("NUM005"c, node, "@stack_limit an adaptiven Funktionen wird in importierten Units nicht nachgewiesen"c);
+    return 1;
+  }
+  // #3661: @wcet zaehlt die Schleifen der Laufzeitpruefung: je Stufe n Operationen,
+  // Mul/Div je vier Ecken (Koordinaten: __lyx_num_pruefk), zwei Stufen. Statische
+  // Profile emittieren keine Schleife.
+  var w: int64 := (iv >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
+  if (adaptiv && w > 0) {
+    var n: int64 := peek64(_fn + NF_NOPS);
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while (i < n) {
+      var art: int64 := peek64(_fn + NF_OPS + i * NO_SZ + NO_ART);
+      if (art == NOP_MUL || art == NOP_DIV) { m := m + 1; }
+      i := i + 1;
+    }
+    var grenze: int64 := 2 * (n + 4 * m);
+    if (w < grenze) {
+      _meld("NUM005"c, node, "@wcet ist zu klein fuer die Laufzeitpruefung der adaptiven Stufen"c);
+      EPrintStr("  benoetigt: @wcet("c); EPrintInt(grenze); EPrintStr(") (2 Stufen x (Operationen + 4 x Mul/Div))\n"c);
+      return 1;
+    }
+  }
+  return 0;
+}
+
+// Alle freigegebenen Eintraege des Parsers pruefen und ANHAENGEN (#3660: je
+// Unit ein Aufruf). 0 = in Ordnung.
+pub fn NumPruefen(p: Parser, wurzel: int64): int64 {
+  _p := p;
+  _wurzel := wurzel;
+  _fehler := 0;
+  var anz: int64 := p.NumEintraege();
+  if (anz == 0) { return 0; }
+  if (numFnN + anz > _fnCap) {
+    var nc: int64 := (numFnN + anz) * 2;
+    var nt: int64 := alloc(nc * 8);
+    if (numFnN > 0) { memcpy(nt, numFnTab, numFnN * 8); }
+    numFnTab := nt; _fnCap := nc;
+  }
+  _locTab := alloc(NUM_OPS_MAX * 16);
+  if (_ar == 0) { _ar := alloc(NB_ARENA); _arNot := alloc(16 + NB_MAX * 8);
+    _qNot := alloc(16); poke64(_qNot, _arNot); poke64(_qNot + 8, _arNot); }
+  var i: int64 := 0;
+  while (i < anz) {
+    if (p.NumEintragFeld(i, 32) != 0) {
+      var f: int64 := alloc(NF_SZ);
+      var j: int64 := 0;
+      while (j < NF_SZ) { poke64(f + j, 0); j := j + 8; }
+      _fn := f;
+      poke64(f + NF_SRC, p.QuellText());
+      poke64(f + NF_NODE, p.NumEintragFeld(i, 0) & (NUM_IM_IF - 1));
+      poke64(f + NF_NAME, p.NSVal(peek64(f + NF_NODE)) as int64);
+      poke64(f + NF_NAMELEN, p.NSLen(peek64(f + NF_NODE)));
+      poke64(f + NF_PROF, p.NumEintragFeld(i, 8));
+      poke64(f + NF_HERKUNFT, p.NumEintragFeld(i, 32));
+      poke64(f + NF_ZEILE, p.NumEintragFeld(i, 16));
+      poke64(f + NF_ABSTOK, p.NumEintragFeld(i, 48));
+      poke64(f + NF_RELTOK, p.NumEintragFeld(i, 56));
+      _funktion(peek64(f + NF_NODE));
+      if (_fehler != 0) { return 1; }
+      if (p.NumEintragFeld(i, 24) == 0) {
+        _meld("NUM004"c, peek64(f + NF_NODE), "ohne @accuracy gibt es keinen Vertrag, den der Nachweis pruefen koennte"c);
+        return 1;
+      }
+      var prof: int64 := peek64(f + NF_PROF);
+      if (_attribute(peek64(f + NF_NODE), prof) != 0) { return 1; }
+      if (_nachweis() != 0) { return 1; }
+      // Freigabe ZULETZT: erst NUM006, Bereich und Nachweis, dann der Zielpfad.
+      if (NumProfilFrei(prof) == 0 || (numIrWeg != 0 && (prof & 255) == 2 && peek64(f + NF_NPAR) > 6)) {
+        _meld("NUM005"c, peek64(f + NF_NODE), "der Zielpfad unterstuetzt num/@accuracy/@numeric noch nicht"c);
+        EPrintStr("  Profil: "c); _meldeProfil(f); EPrintStr("\n"c);
+        return 1;
+      }
+      _konstanten(prof);
+      poke64(numFnTab + numFnN * 8, f);
+      numFnN := numFnN + 1;
+    }
+    i := i + 1;
+  }
+  return 0;
+}

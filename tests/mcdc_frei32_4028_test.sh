@@ -41,15 +41,35 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
     echo '  return k;'; echo '}'; } > v.lyx
   if "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit v.lyx -o v.elf >cc 2>&1; then no voll "uebersetzt"
   else grep -q "Platz reicht nicht" cc && ok arm-cm-voll-laut || no voll "$(head -c 160 cc)"; fi
-  cat > n.lyx <<'LYX'
-fn main(): int64 {
-  var a: int64 := 1;
-  if (a == 1 && a == 1 && a == 1 && a == 1 && a == 1 && a == 1 && a == 1 && a == 1 && a == 1) { a := 2; }
-  return a;
-}
-LYX
-  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit n.lyx -o n.elf >cc 2>&1
-  grep -q "mehr als 8 Bedingungen" cc && ok arm-cm-9-bedingungen-warnt || no arm-cm-9 "$(head -c 160 cc)"
+  # Ab 9 Bedingungen: Zeilenliste (32 Plaetze). Derselbe Bericht wie auf x86-64, fuer
+  # 9 und 31 Bedingungen.
+  for k in 9 31; do
+    python3 - "$k" > n$k.lyx <<'PY'
+import sys
+k = int(sys.argv[1])
+print("fn f(a: int64): int64 { if (%s) { return 1; } return 0; }" % " && ".join("a != %d" % i for i in range(k)))
+print("fn main(): int64 {\n  var s: int64 := f(100) + f(0) + f(3) + f(%d) + f(100);\n  return 0;\n}" % (k - 1))
+PY
+    "$LYXC" --std-path="$ROOT" --target=linux --mcdc-laufzeit n$k.lyx -o x$k >cc 2>&1 && ./x$k && "$LYXC" --mcdc-bericht=x$k.txt x$k.mcdc >/dev/null 2>&1
+    "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit n$k.lyx -o c$k.elf >cc 2>&1
+    (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel c$k.elf >/dev/null 2>&1) 2>/dev/null
+    "$LYXC" --mcdc-bericht=c$k.txt c$k.elf.mcdc >r 2>&1
+    grep -q ": abgedeckt" x$k.txt && cmp -s x$k.txt c$k.txt && ok arm-cm-$k-bedingungen-wie-x86 || no arm-cm-$k "$(diff x$k.txt c$k.txt 2>&1 | head -4) $(head -3 cc r)"
+  done
+  # Mehr als 32 verschiedene Zeilen: laut im Bericht, keine falsche Vollstaendigkeit.
+  python3 > v2.lyx <<'PY'
+print("fn f(a: int64): int64 { if (%s) { return 1; } return 0; }" % " && ".join("((a & %d) != 0 || (a & %d) != 0)" % (1 << i, 2 << i) for i in range(0, 12, 2)))
+print("fn main(): int64 {\n  var i: int64 := 4095;\n  while (i > 0) { var s: int64 := f(i); i := i - 37; }\n  return 0;\n}")
+PY
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit v2.lyx -o v2.elf >cc 2>&1
+  (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel v2.elf >/dev/null 2>&1) 2>/dev/null
+  "$LYXC" --mcdc-bericht=v2.txt v2.elf.mcdc >r 2>&1
+  grep -q "32 verschiedene Zeilen" v2.txt && grep -q "Zeilenliste voll" v2.txt && ok arm-cm-zeilenliste-voll || no arm-cm-liste "$(head -3 v2.txt r cc)"
+  python3 > g.lyx <<'PY'
+print("fn main(): int64 {\n  var a: int64 := 1;\n  if (%s) { a := 2; }\n  return a;\n}" % " && ".join(["a == 1"] * 32))
+PY
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit g.lyx -o g.elf >cc 2>&1
+  grep -q "mehr als 31 Bedingungen" cc && ok arm-cm-32-bedingungen-warnt || no arm-cm-32 "$(head -c 160 cc)"
 else echo "HINWEIS: qemu-system-arm fehlt"; fi
 
 "$LYXC" --std-path="$ROOT" --target=lyxos --mcdc-laufzeit m.lyx -o m.lbf >cc 2>&1
@@ -67,6 +87,22 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
   printf 'region A size=16384\nregion B size=16384\n' > p.txt
   printf '@redundant var a: int64 region A := 1;\n@redundant var b: int64 region B := 2;\nfn main(): int64 { return a + b; }\n' > t.lyx
   "$LYXC" --std-path="$ROOT" --speicherprofil=p.txt --target=arm-cm4 t.lyx -o t.elf >cc 2>&1 && no sram "uebersetzt" || { grep -q "7168" cc && ok arm-cm-sram-voll-laut || no sram "$(head -c 160 cc)"; }
+fi
+
+# #4026 (Nachtrag 4de9d9567), beide Teile.
+if command -v qemu-system-arm >/dev/null 2>&1; then
+  lauf() { (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel "$1" 2>&1) 2>/dev/null | grep -v "^qemu" | tr -d '\r' | paste -sd,; }
+  # SYS_OPEN scheitert (Zielpfad ist ein Verzeichnis): die -1 muss als negativ ankommen.
+  mkdir sf.elf.mcdc
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit m.lyx -o sf.elf >cc 2>&1
+  got="$(lauf sf.elf)"
+  case "$got" in *"nicht geschrieben (SYS_OPEN)"*) ok semihosting-fehler-negativ ;; *) no semihosting-vorzeichen "Ausgabe '$got'" ;; esac
+  # Die PrintFloat-Laufzeit wird nicht vermessen: der Bericht zaehlt nur die eigene Entscheidung.
+  printf 'fn main(): int64 { var a: int64 := 1; if (a == 1 && a < 2) { PrintFloat(2.5); PrintLn(""c); } exit(0); return 0; }\n' > pf.lyx
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit pf.lyx -o pf.elf >cc 2>&1
+  got="$(lauf pf.elf)"
+  "$LYXC" --mcdc-bericht=pf.txt pf.elf.mcdc >r 2>&1
+  [ "$got" = "2.500000" ] && [ "$(grep -c '^Entscheidung #' pf.txt)" = 1 ] && grep -q '(main)' pf.txt && ok printfloat-nicht-vermessen || no printfloat-vermessen "'$got' $(cat pf.txt | head -8 | paste -sd' ')"
 fi
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

@@ -70,7 +70,8 @@ eins() {
       exec env -i HOME="$t/o.d" PATH=/usr/bin:/bin setsid -w timeout -s KILL "${DIFF_FRIST:-$([ "${DIFF_LANG:-0}" = 1 ] && echo 120 || echo 30)}" \
         "$DIFF_ORAKEL" $orc "$abs" <"${DIFF_EINGABE:-/dev/null}" >"$t/o.out" 2>"$t/o.err") 2>/dev/null
     oq=$?
-    if [ $oq = 137 ] || { { [ $oq = 120 ] || [ $oq = 2 ]; } && grep -q '^lyxref: ' "$t/o.err"; }; then
+    # 124: uutils-timeout meldet so auch den KILL (GNU: 137) -- Frist, kein Urteil.
+    if [ $oq = 137 ] || [ $oq = 124 ] || { { [ $oq = 120 ] || [ $oq = 2 ]; } && grep -q '^lyxref: ' "$t/o.err"; }; then
       orakel=ohne
     else
       orakel=ja   # stderr ueber dasselbe grep wie die Zellen (es ergaenzt das letzte \n)

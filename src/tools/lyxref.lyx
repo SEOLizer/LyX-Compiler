@@ -34,7 +34,7 @@ con LR_TY_STR: int64 := 11;
 con LR_TY_VOID: int64 := 12;
 con LR_TY_NULL: int64 := 13;   // Typ des Literals `null`
 con LR_TY_F64: int64 := 14;    // Wert = f64-Bitmuster
-con LR_TY_F32: int64 := 15;    // wie im Compiler ein f64-Muster, gerundet nur durch `as f32` (#3786)
+con LR_TY_F32: int64 := 15;    // wie im Compiler ein f64-Muster, gerundet durch `as f32` und jedes Speichern (#3786, #4082)
 
 con LR_K_SKALAR: int64 := 0;
 con LR_K_STRUCT: int64 := 1;
@@ -239,7 +239,7 @@ fn istFl(t: int64): bool { return t == LR_TY_F64 || t == LR_TY_F32; }
 // Ein f64 ist ein 64-Bit-Muster; gerechnet wird auf Ganzzahlen nach IEEE 754
 // (Rundung zur naechsten, bei Gleichstand zur geraden Mantisse), nie mit einem
 // Gleitkommabefehl des Hosts. Ein f32-Wert liegt wie im Compiler als f64-Muster
-// im Fach (der Compiler rundet nur bei `as f32`, #3786).
+// im Fach (gerundet bei `as f32` und beim Speichern, #3786, #4082).
 // Entpackt: gFpS Vorzeichen, gFpK Art (0 Null, 1 endlich, 2 unendlich, 3 NaN),
 // gFpM Mantisse mit gesetztem Bit 63, gFpE Exponent: Wert = gFpM * 2^gFpE.
 var gFpS: int64;
@@ -1096,7 +1096,9 @@ fn fpIntWert(v: int64, von: int64, n: int64): int64 {
 }
 fn flAnpassen(v: int64, von: int64, nach: int64, n: int64): int64 {
   if (nach == LR_TY_F64 && istFl(von)) { return v; }
-  if (nach == LR_TY_F32 && istFl(von)) { return v; }   // ohne Cast keine Rundung (ebnf.md §20, #1127)
+  // #4082: jede Speicherstelle vom Typ f32 rundet (ebnf.md §20), auch ohne Cast.
+  if (nach == LR_TY_F32 && istFl(von)) { return fpAufF32(v); }
+  if (nach == LR_TY_F32) { return fpAufF32(fpIntWert(v, von, n)); }
   if (istFl(nach)) { return fpIntWert(v, von, n); }
   nicht("Gleitkomma an Ganzzahl ohne `as`"c, n);
   return 0;
@@ -1253,6 +1255,22 @@ fn sucheNL(name: int64, len: int64, n: int64): int64 {
   var r: int64 := findeSym(name, len, n);
   if (r < 0) { nicht("unbekannter Name"c, n); }
   return r;
+}
+// #4031: `feld as int64` ist die Adresse des Feldkopfes [cap][len][Elemente] (ebnf.md). lyxref
+// legt nur die Elemente ab; fuer ein unveraenderliches `con`-Feld aus Ganzzahlen ist eine Kopie
+// mit Kopf dasselbe. Jedes andere Feld bleibt ohne Urteil.
+fn konstFeldAdresse(w: int64, t: int64, q: int64): int64 {
+  var s: int64 := 0 - 1;
+  if (art(q) == NK_IDENT) { s := findeSym(sv(q), sl(q), q); }
+  if (s < 0 || s >= symGlobal || symRO[s] == 0 || !istGanz(tyElem[t])) { nicht("Umwandlung eines Felds, das nicht `con` ist"c, q); }
+  var z: int64 := tyLen[t];
+  var p: int64 := roh(16 + z * 8);
+  poke64(p, z);
+  poke64(p + 8, z);
+  var i: int64 := 0;
+  while (i < z) { poke64(p + 16 + i * 8, peek64(w + i * 8)); i := i + 1; }
+  gTyp := LR_TY_I64;
+  return p;
 }
 fn suche(n: int64): int64 { return sucheNL(sv(n), sl(n), n); }
 
@@ -1962,10 +1980,49 @@ fn zahlText(v: int64): int64 {
 
 var gBehandelt: int64;
 var gAllocImport: int64;   // `import std.alloc;` steht im Programm
+
+// Vertrag (#4031): steht der Knoten in einer Unit, deren Name mit `pre` beginnt?
+fn inUnit(n: int64, pre: pchar): bool {
+  var k: int64 := unitVon(n);
+  var l: int64 := StrLen(pre);
+  return k > 0 && unitNLen[k] >= l && gleich(unitName[k], l, pre as int64, l);
+}
+
+// `std.process.spawn_argv_raw` als Vertrag: fork, execve, wait4 ohne den Capability-Proxy
+// (sys_sendmsg). Nur wirkungsfreie Programme; alles andere bleibt ohne Urteil.
+fn prozessStart(n: int64): int64 {
+  if (argZahl(n) != 2) { nicht("spawn_argv_raw"c, n); }
+  var anz: int64 := argGanz(n, 0);
+  var av: int64 := argGanz(n, 1);
+  if (gSig == LR_SIG_THROW) { return 0; }
+  zeigerOk(av, n);
+  var prog: pchar := peek64(av) as pchar;
+  zeigerOk(prog as int64, n);
+  if (anz < 1 || !(StrEquals(prog, "/bin/echo"c) || StrEquals(prog, "/bin/true"c) || StrEquals(prog, "/bin/false"c))) {
+    nicht("Prozessstart ausser /bin/echo, /bin/true, /bin/false"c, n);
+  }
+  var pid: int64 := sys_fork();
+  if (pid == 0) {
+    sys_execve(prog, av, 0);
+    exit(127);
+  }
+  gTyp := LR_TY_I64;
+  if (pid < 0) { return 0 - 1; }
+  var st: int64 := 0;
+  if (sys_wait4(pid, (@st) as int64, 0) < 0) { return 0 - 1; }
+  return st;
+}
 // Zeichenketten- und Speicher-Builtins; gBehandelt = 0, wenn n keines davon ist.
 fn speicherBuiltin(n: int64): int64 {
   gBehandelt := 1;
   var z: int64 := argZahl(n);
+  // #4031: Merkmalserkennung der stdlib ist ein Vertrag -- "keine Erweiterung". Ein cpu_id
+  // im Programm selbst bleibt ohne Urteil (Ergebnis haengt an der Maschine).
+  if (istName(n, "cpu_id"c) && z == 3 && inUnit(n, "std.cpu."c)) {
+    argGanz(n, 0); argGanz(n, 1); argGanz(n, 2);
+    gTyp := LR_TY_I64;
+    return 0;
+  }
   if (istName(n, "StrLen"c) && z == 1) {
     var s: int64 := argStr(n, 0);
     if (gSig == LR_SIG_THROW) { return 0; }
@@ -1997,6 +2054,14 @@ fn speicherBuiltin(n: int64): int64 {
     if (istName(n, "rotr"c)) { rn := (64 - rn) & 63; }
     if (rn == 0) { return rx; }
     return (rx << rn) | ((rx >> (64 - rn)) & ((1 << rn) - 1));
+  }
+  if ((istName(n, "rotl32"c) || istName(n, "rotr32"c)) && z == 2) {   // #4031: untere 32 Bit, Ergebnis nullerweitert
+    var wx: int64 := argGanz(n, 0) & 4294967295;
+    var wn: int64 := argGanz(n, 1) & 31;
+    if (gSig == LR_SIG_THROW) { return 0; }
+    gTyp := LR_TY_I64;
+    if (istName(n, "rotr32"c)) { wn := (32 - wn) & 31; }
+    return ((wx << wn) | (wx >> (32 - wn))) & 4294967295;
   }
   if (istName(n, "StrCharAt"c) && z == 2) {
     var s2: int64 := argStr(n, 0);
@@ -2183,6 +2248,16 @@ fn speicherBuiltin(n: int64): int64 {
     gTyp := LR_TY_STR;
     return ad;
   }
+  if (istName(n, "atomic_fetch_add"c) && z == 2) {   // ein Faden: alter Wert zurueck
+    var fp: int64 := argAdr(n, 0);
+    var fv: int64 := argGanz(n, 1);
+    if (gSig == LR_SIG_THROW) { return 0; }
+    zeigerOk(fp, n);
+    var alt: int64 := peek64(fp);
+    poke64(fp, alt + fv);
+    gTyp := LR_TY_I64;
+    return alt;
+  }
   if (istName(n, "atomic_cas"c) && z == 3) {   // ein Faden: Lesen, Vergleichen, Schreiben
     var cp: int64 := argAdr(n, 0);
     var ce: int64 := argGanz(n, 1);
@@ -2333,9 +2408,8 @@ fn feldBuiltin(n: int64): int64 {
     var et: int64 := tyElem[gPlatzTyp];
     var pv: int64 := werte(argN(n, 1));
     if (gSig == LR_SIG_THROW) { return 0; }
-    // append(a, b) mit zwei Feldern haengt wie der Compiler (alle Ziele) den Zeiger als EIN Element an
-    var pw: int64 := pv;
-    if (!(istName(n, "append"c) && tyKind[gTyp] == LR_K_DYN && et == LR_TY_I64)) { pw := anpassen(pv, gTyp, et, n); }
+    // append(a, b) mit zwei Feldern weist der Compiler ab (#4078); hier scheitert anpassen.
+    var pw: int64 := anpassen(pv, gTyp, et, n);
     dynPlatzSchaffen(pl, 1);
     var pp: int64 := peek64(pl);
     var pn: int64 := peek64(pp + 8);
@@ -2503,6 +2577,110 @@ fn fnWertAufruf(w: int64, a0: int64, n: int64): int64 {
   return fnAufruf(peek64(w), a0, n, peek64(w + 8), peek64(w + 16));
 }
 
+// #4031: `parallel for` (std.rt.muster.RtParallelForCl). Aufsteigend nacheinander ist ein
+// zulaessiger Ablauf; ein Urteil gibt es nur, wenn jeder Ablauf dasselbe liefert. Zugelassen:
+// Rumpf-Locals, Steuerung, `atomic_fetch_add(@modulvariable, ..)` als Anweisung, Schreiben auf
+// Elemente -- dann ist JEDER Elementzugriff im Rumpf `x[i]` mit der Laufvariable.
+con LR_PF_MAX: int64 := 64;
+var pfLok: int64[64]; var pfLokLen: int64[64]; var pfLokAnz: int64;
+var pfAtom: int64[64]; var pfAtomLen: int64[64]; var pfAtomAnz: int64;
+var pfLes: int64[64]; var pfLesLen: int64[64]; var pfLesAnz: int64;
+var pfSchreibt: int64; var pfFremd: int64; var pfI: int64; var pfILen: int64;
+fn pfNein(n: int64) { nicht("parallel for, dessen Ergebnis vom Ablauf abhaengen kann"c, n); }
+fn pfLokal(n: int64): bool {
+  var i: int64 := 0;
+  while (i < pfLokAnz) { if (gleich(sv(n), sl(n), pfLok[i], pfLokLen[i])) { return true; } i := i + 1; }
+  return false;
+}
+fn pfMerkeLokal(n: int64) {
+  if (gleich(sv(n), sl(n), pfI, pfILen) || pfLokAnz >= LR_PF_MAX) { pfNein(n); }
+  pfLok[pfLokAnz] := sv(n); pfLokLen[pfLokAnz] := sl(n); pfLokAnz := pfLokAnz + 1;
+}
+fn pfIndex(n: int64) {
+  // nur Felder: `m[k]` einer Map oder `Get` einer Klasse ist kein Element je Index
+  if (art(c0(n)) != NK_IDENT || pfLokal(c0(n))) { pfNein(n); }
+  var bs: int64 := findeSym(sv(c0(n)), sl(c0(n)), c0(n));
+  if (bs < 0 || (tyKind[symTyp[bs]] != LR_K_FELD && tyKind[symTyp[bs]] != LR_K_DYN)) { pfNein(n); }
+  var ix: int64 := c1(n);
+  if (art(ix) != NK_IDENT || !gleich(sv(ix), sl(ix), pfI, pfILen)) { pfFremd := 1; pfAusdruck(ix); }
+}
+fn pfAusdruck(n: int64) {
+  if (n < 0) { return; }
+  var k: int64 := art(n);
+  if (k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_CHAR || k == NK_LIT_FLOAT || k == NK_LIT_STR) { return; }
+  if (k == NK_IDENT) {
+    if (!pfLokal(n)) {
+      if (pfLesAnz >= LR_PF_MAX) { pfNein(n); }
+      pfLes[pfLesAnz] := sv(n); pfLesLen[pfLesAnz] := sl(n); pfLesAnz := pfLesAnz + 1;
+    }
+    return;
+  }
+  if (k == NK_BINOP) { pfAusdruck(c0(n)); pfAusdruck(c1(n)); return; }
+  if (k == NK_UNOP && iv(n) != TK_AT) { pfAusdruck(c0(n)); return; }
+  if (k == NK_CAST && iv(n) == 0) { pfAusdruck(c0(n)); return; }
+  if (k == NK_INDEX) { pfIndex(n); return; }
+  pfNein(n);
+}
+fn pfAnweisungen(d: int64) {
+  var n: int64 := d;
+  while (n >= 0) {
+    var k: int64 := art(n);
+    var sicht: int64 := pfLokAnz;   // Locals gelten bis zum Ende ihres Blocks
+    if (k == NK_BLOCK) { pfAnweisungen(c0(n)); pfLokAnz := sicht; }
+    else if (k == NK_VAR_DECL) { pfAusdruck(c1(n)); pfMerkeLokal(n); }
+    else if (k == NK_ASSIGN) {
+      pfAusdruck(c1(n));
+      var z: int64 := c0(n);
+      if (art(z) == NK_INDEX) { pfSchreibt := 1; pfIndex(z); }
+      else if (art(z) != NK_IDENT || !pfLokal(z)) { pfNein(n); }
+    }
+    else if (k == NK_IF) { pfAusdruck(c0(n)); pfAnweisungen(c1(n)); pfLokAnz := sicht; pfAnweisungen(c2(n)); pfLokAnz := sicht; }
+    else if (k == NK_WHILE) { pfAusdruck(c0(n)); pfAnweisungen(c1(n)); pfLokAnz := sicht; }
+    else if (k == NK_FOR || k == NK_FOR_RANGE) {
+      pfAusdruck(c0(n)); pfAusdruck(c1(n)); pfMerkeLokal(n); pfAnweisungen(c2(n)); pfLokAnz := sicht;
+    }
+    else if (k == NK_BREAK || k == NK_CONTINUE) { }
+    else if (k == NK_EXPR_STMT && art(c0(n)) == NK_CALL && istName(c0(n), "atomic_fetch_add"c) && argZahl(c0(n)) == 2) {
+      var p: int64 := c0(c0(n));
+      if (art(p) != NK_UNOP || iv(p) != TK_AT || art(c0(p)) != NK_IDENT || pfLokal(c0(p))
+          || findeSym(sv(c0(p)), sl(c0(p)), c0(p)) >= symGlobal || pfAtomAnz >= LR_PF_MAX) { pfNein(n); }
+      pfAtom[pfAtomAnz] := sv(c0(p)); pfAtomLen[pfAtomAnz] := sl(c0(p)); pfAtomAnz := pfAtomAnz + 1;
+      pfAusdruck(nachf(p));
+    }
+    else { pfNein(n); }
+    n := nachf(n);
+  }
+}
+fn parallelFor(n: int64): int64 {
+  if (argZahl(n) != 3) { nicht("parallel for"c, n); }
+  var lam: int64 := argN(n, 2);
+  if (art(lam) != NK_CLOSURE || iv(lam) != 1) { nicht("parallel for"c, n); }
+  var von: int64 := argGanz(n, 0);
+  var bis: int64 := argGanz(n, 1);
+  if (gSig == LR_SIG_THROW) { return 0; }
+  pfLokAnz := 0; pfAtomAnz := 0; pfLesAnz := 0; pfSchreibt := 0; pfFremd := 0;
+  pfI := sv(c0(lam)); pfILen := sl(c0(lam));
+  pfAnweisungen(c2(lam));
+  if (pfSchreibt != 0 && pfFremd != 0) { pfNein(n); }
+  var a: int64 := 0;
+  while (a < pfLesAnz) {
+    var b: int64 := 0;
+    while (b < pfAtomAnz) { if (gleich(pfLes[a], pfLesLen[a], pfAtom[b], pfAtomLen[b])) { pfNein(n); } b := b + 1; }
+    a := a + 1;
+  }
+  var i: int64 := von;
+  // Der Rumpf kann keine aeussere Variable schreiben (oben geprueft): er laeuft im Rahmen
+  while (i <= bis) {
+    var marke: int64 := symAnz;
+    neuSym(pfI, pfILen, LR_TY_I64, i, 1);
+    fuehre(c2(lam));
+    symAnz := marke;
+    i := i + 1;
+  }
+  gTyp := LR_TY_VOID;
+  return 0;
+}
+
 fn aufruf(n: int64): int64 {
   if ((iv(n) & 255) == 7) { return enumErzeugen(n); }
   if (iv(n) == 1 || iv(n) == 3) { return methodenAufruf(n); }
@@ -2512,6 +2690,10 @@ fn aufruf(n: int64): int64 {
   if (gTyFn != 0) { fs := findeSym(sv(n), sl(n), n); }
   if (fs >= 0 && tyKind[symTyp[fs]] == LR_K_FN) { return fnWertAufruf(peek64(symWert + fs * 8), c0(n), n); }
   var fd: int64 := funktionSuche(n);
+  // #4031: ruft das Programm selbst die Merkmalserkennung, haengt sein Ergebnis an der Maschine
+  if (fd >= 0 && inUnit(fd, "std.cpu."c) && !inUnit(n, "std."c)) { nicht("Merkmalserkennung im Programm"c, n); }
+  if (fd >= 0 && istName(n, "RtParallelForCl"c) && inUnit(fd, "std.rt.muster"c)) { return parallelFor(n); }
+  if (fd >= 0 && istName(n, "spawn_argv_raw"c) && inUnit(fd, "std.process"c)) { return prozessStart(n); }
   if (fd < 0) {
     if (istName(n, "PrintInt"c)) {
       var v: int64 := einArg(n);
@@ -2849,6 +3031,7 @@ fn werte(n: int64): int64 {
     if (gSig == LR_SIG_THROW) { return 0; }
     var nach: int64 := typVon(c1(n));
     if (istFl(von) || istFl(nach)) { return flCast(x, von, nach, n); }
+    if (tyKind[von] == LR_K_FELD && nach == LR_TY_I64) { return konstFeldAdresse(x, von, c0(n)); }
     // pchar <-> Ganzzahl: der Zeigerwert bleibt (`0 as pchar`, `s as int64`)
     if ((von == LR_TY_STR && nach == LR_TY_I64) || (istGanz(von) && nach == LR_TY_STR)) { gTyp := nach; return x; }
     if (von == LR_TY_STR && nach == LR_TY_STR) { return x; }
@@ -3211,11 +3394,10 @@ fn fuehre(n: int64) {
     if (gSig == LR_SIG_THROW) { return; }
     if (tyKind[dt] == LR_K_KLASSE) {
       zeigerOk(dv, n);
-      // der Compiler ruft Destroy nach dem STATISCHEN Typ; weicht der dynamische ab, gibt es keine Regel
+      // wie methodenAufruf: virtuell bindet nach dem dynamischen Typ (#4069), sonst statisch
       var dm: int64 := metName(dt, "Destroy"c);
+      if (dm >= 0 && (iv(dm) & 14) != 0) { dm := metName(peek64(dv), "Destroy"c); }
       var dk: int64 := gMetKlasse;
-      var dd: int64 := metName(peek64(dv), "Destroy"c);
-      if (dd != dm) { nicht("dispose: Destroy des dynamischen Typs weicht ab"c, n); }
       if (dm >= 0) { fnAufruf(dm, -1, n, dv, dk); }
     } else if (tyKind[dt] != LR_K_DYN && tyKind[dt] != LR_K_FELD && tyKind[dt] != LR_K_MAP && dt != LR_TY_STR) { nicht("dispose auf diesen Typ"c, n); }
     return;
@@ -3422,7 +3604,8 @@ fn ladeNamen(kopf: int64) {
   }
   // Modulvariablen und Konstanten mit Literal zuerst; berechnete `con` danach, sobald alle ihre Namen
   // da sind (Fixpunkt: eine Konstante darf eine spaeter stehende nennen). Eine `var` mit berechnetem
-  // Startwert bleibt still 0 (ebnf.md §20.1, #1164): dort gibt es kein Urteil.
+  // Startwert (ebnf.md §20.1, #4079: vor main, Deklarationsreihenfolge) bildet der
+  // Interpreter nicht nach: dort gibt es kein Urteil.
 }
 
 var ladePend: int64;
@@ -3467,6 +3650,10 @@ fn sprachKonstanten() {
   konstante("FD_NONE"c, 0 - 1);
   konstante("O_RDONLY"c, 0); konstante("O_WRONLY"c, 1); konstante("O_RDWR"c, 2);
   konstante("O_CREAT"c, 64); konstante("O_TRUNC"c, 512); konstante("O_APPEND"c, 1024);
+  // #4031: Zielkonstanten auch als Laufzeitwert (Werte wie zielKonstanten: x86-64 Linux, ohne Merkmale)
+  konstante("TARGET_IS_X86_64"c, 1); konstante("TARGET_IS_ARM64"c, 0); konstante("TARGET_IS_RISCV64"c, 0);
+  konstante("TARGET_LINUX"c, 1); konstante("TARGET_WINDOWS"c, 0); konstante("TARGET_HAS_SHA2"c, 0);
+  konstante("TARGET_HAS_ZKNH"c, 0); konstante("TARGET_HAS_SHA512"c, 0); konstante("TARGET_HAS_AES"c, 0);
   symGlobal := symAnz;
 }
 
@@ -3475,7 +3662,8 @@ fn lade(kopf: int64) {
   sprachKonstanten();
   // Modulvariablen und Konstanten mit Literal zuerst; berechnete `con` danach, sobald alle ihre Namen
   // da sind (Fixpunkt: eine Konstante darf eine spaeter stehende nennen). Eine `var` mit berechnetem
-  // Startwert bleibt still 0 (ebnf.md §20.1, #1164): dort gibt es kein Urteil.
+  // Startwert (ebnf.md §20.1, #4079: vor main, Deklarationsreihenfolge) bildet der
+  // Interpreter nicht nach: dort gibt es kein Urteil.
   ladePend := roh(LR_MAXPEND * 8);
   ladePz := 0;
   ladeVars(kopf);
