@@ -68,6 +68,9 @@ Grenzen dieser Prüfung:
 - Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
 - Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
 - Der Stack von Signalbehandlern zählt nicht mit.
+- Der Wert von `max_stack` enthält die Rücksprungadresse der Vertragsfunktion (8 Byte).
+  Konzept 3.2 rechnet sie dem Aufrufer zu. Der Beleg nennt sie und die Stapelargumente des Aufrufers getrennt.
+  Das Beispiel mit 216 Byte ergibt darum 224 Byte.
 - Verträge aus Units, die nur als `.lyu` vorliegen, werden nicht geprüft.
 
 Grund für die Reihenfolge: Die Pakete liefern je eine prüfbare Metrik.

@@ -77,6 +77,42 @@ print(tiefe(fn["f"]))
 EOF
 )
 [ "$O" = "$V" ] && ok || no "objdump-Gegenrechnung" "Compiler $V, objdump $O"
+# Beispiel aus Konzept 3.2: 64 B lebend + 8 B Uebergang + max(80, 144) = 216 B.
+# Der Eintrittsuebergang von f selbst (8 B) zaehlt hier zum Wert: 224.
+B='fn h1(x: int64): int64 { var a: int64[1]; return a[0]; }
+fn h2(x: int64): int64 { var a: int64[9]; return a[0]; }
+@performance(max_stack: 224) fn f(x: int64): int64 { var y: int64 := x; return h1(y) + h2(y); }'
+gut "216-Byte-Beispiel" "$B
+$M"
+W=$(wert "$B
+$M" /max_stack)
+[ "$W" = 224 ] && ok || no "216-Byte-Beispiel Wert" "$W"
+lauf "$B
+$M" --emit-asm
+cat > t.py <<'PY'
+import re
+fn=None; d={}; peak={}; ruf={}; fertig=set()
+for l in open("c.asm"):
+    m=re.match(r'^(\w+):',l)
+    if m: fn=m.group(1); d[fn]=0; peak[fn]=0; ruf[fn]=[]; continue
+    if not fn or fn in fertig: continue
+    t=l.split('  ')[-1].strip().replace(',',' ').split()
+    if not t: continue
+    if t[0]=="push": d[fn]+=8
+    elif t[0]=="pop": d[fn]-=8
+    elif t[0]=="sub" and t[1]=="rsp": d[fn]+=int(t[2],0)
+    elif t[0]=="call": ruf[fn].append(d[fn])
+    elif t[0]=="ret": fertig.add(fn)
+    peak[fn]=max(peak[fn],d[fn])
+print(peak["h1"], peak["h2"], ruf["f"][-1])
+PY
+R=$(python3 t.py)
+[ "$R" = "80 144 64" ] && ok || no "216: Rahmen laut Disassemblat (h1 h2 f-lebend)" "$R"
+# zwei Stapelargumente (7. und 8.) getrennt ausgewiesen
+lauf "@performance(max_stack: $BIG) fn f(a: int64, b: int64, c: int64, d: int64, e: int64, g: int64, h: int64, i: int64): int64 { return a+b+c+d+e+g+h+i; }
+fn main(): int64 { return f(1,2,3,4,5,6,7,8) * 0; }" "--evidence-report ev.json"
+grep -q "Stapelargumente 16 B (nicht im Wert)" ev.json && ok || no "Aufruferargumente" "$(grep -m2 -E 'Stapel|error' ev.json log)"
+
 # Laufzeithelfer zaehlen mit (#3731: eingefuegte Aufrufe)
 p() { echo "@performance(max_stack: $BIG) fn f(x: int64): int64 { $1 return x; }"$'\n'"$M"; }
 L=$(wert "$(p '')" /max_stack); P=$(wert "$(p 'PrintInt(x);')" /max_stack)
