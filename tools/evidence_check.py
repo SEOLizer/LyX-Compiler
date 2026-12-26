@@ -66,6 +66,9 @@ def main():
         if b["compiler"].get("version") != sys.argv[4]:
             print("STALE Bericht von lyxc %s, verlangt %s" % (b["compiler"].get("version"), sys.argv[4]))
             return 1
+        if not b["obligations"]:
+            print("GESPERRT keine Verpflichtung im Bericht")
+            return 1
         offen = [p for p in b["obligations"] if p["status"] != "PASS"]
         if offen:
             print("GESPERRT " + ", ".join("%s %s" % (p["status"], p["id"]) for p in offen))

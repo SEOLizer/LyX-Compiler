@@ -37,6 +37,8 @@ PY
 pruef "synthetic: true" 2 ERROR synth.json a --freigabe "$V"
 pruef "unvollstaendig" 2 ERROR kurz.json a --freigabe "$V"
 pruef "UNPROVEN sperrt" 1 GESPERRT unproven.json a --freigabe "$V"
+python3 -c 'import json;b=json.load(open("r.json"));b["obligations"]=[];b["open_obligations"]=[];json.dump(b,open("leer.json","w"))'
+pruef "ohne Verpflichtung" 1 GESPERRT leer.json a --freigabe "$V"
 # Trampolin: veraendertes Byte im Abbild
 cp a t; printf '\xcc' | dd of=t bs=1 seek=200 conv=notrunc 2>/dev/null
 pruef "veraendertes Abbild" 1 STALE r.json t --freigabe "$V"
