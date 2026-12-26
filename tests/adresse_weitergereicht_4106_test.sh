@@ -52,4 +52,21 @@ for z in arm64 riscv64; do
   eval "o=\$OUT_$z; rc=\$RC_$z"; o="$(echo $o)"
   [ "$o" = "99 11 99 22 99 33 99 44" ] && [ "$rc" = 0 ] && pass "$z: behaltene Adresse bleibt" || fail "$z: rc=$rc [$o] $(grep -i error "$TMP/log_$z" | head -2)"
 done
+# Der Ruf meint NICHT die gleichnamige freie Funktion: Import neben Methode, verdeckendes Local,
+# verdeckender Parameter; dazu defer (Freigabe erst danach).
+mkdir -p "$TMP/q"
+printf 'unit q.z;\nvar g: int64 := 0;\npub fn h(p: int64) { g := p; }\npub fn lies(): int64 { return peek64(g); }\n' > "$TMP/q/z.lyx"
+M='fn muell() { var y: int64[6]; y[0] := 99; PrintLn(y[0]); }'
+printf 'import q.z;\ntype K = class { fn h(p: int64): int64 { return peek64(p); } };\nfn a() { var x: int64[6]; x[0] := 11; h(@x[0]); }\n%s\nfn main(): int64 { a(); muell(); PrintLn(lies()); return 0; }\n' "$M" > "$TMP/n1.lyx"
+printf 'fn h(p: int64): int64 { return peek64(p); }\nfn zurueck(p: int64): int64 { return p; }\nfn a(): int64 { var x: int64[6]; x[0] := 22; var h := zurueck; return h(@x[0]); }\n%s\nfn main(): int64 { var r: int64 := a(); muell(); PrintLn(peek64(r)); return 0; }\n' "$M" > "$TMP/n2.lyx"
+printf 'fn k(p: int64): int64 { return peek64(p); }\nfn zurueck(p: int64): int64 { return p; }\nfn h(p: int64, k: fn(int64): int64): int64 { return k(p); }\nfn a(): int64 { var x: int64[6]; x[0] := 33; return h(@x[0], zurueck); }\n%s\nfn main(): int64 { var r: int64 := a(); muell(); PrintLn(peek64(r)); return 0; }\n' "$M" > "$TMP/n3.lyx"
+printf 'fn h(p: int64) { PrintLn(peek64(p)); }\nfn a() { var x: int64[6]; x[0] := 44; defer h(@x[0]); muell(); }\n%s\nfn main(): int64 { a(); return 0; }\n' "$M" > "$TMP/n4.lyx"
+for f in "n1 99 11" "n2 99 22" "n3 99 33" "n4 99 44"; do
+  set -- $f
+  ziele_lauf "$TMP/$1.lyx" --std-path="$ROOT" -I "$TMP"
+  for z in arm64 riscv64; do
+    eval "o=\$OUT_$z; rc=\$RC_$z"; o="$(echo $o)"
+    [ "$o" = "$2 $3" ] && [ "$rc" = 0 ] && pass "$1 $z" || fail "$1 $z: rc=$rc [$o] $(grep -i error "$TMP/log_$z" | head -2)"
+  done
+done
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAIL"; exit 1; fi
