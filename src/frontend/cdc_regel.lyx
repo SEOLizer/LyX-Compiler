@@ -1,0 +1,232 @@
+// src/frontend/cdc_regel.lyx -- CDC: Profile, Widerspruch (CDC002) und
+// Freigaberegel E ⊆ A∪R, E ∩ F = ∅ (#3669, #3672; docs/cdc-spezifikation.md).
+//
+// Rechnet nicht selbst: E und die Pfade kommen aus src/cg_effekte.lyx, F aus
+// sema (semaVerboten), A aus den @capabilities der Wurzeldatei -- dieselbe
+// Vereinigung, die cg_collectCaps fuer den Filter bildet.
+
+import src.std.alloc;
+import src.parser;
+import src.sema;
+import src.cg_effekte;
+import src.security.capabilities;
+
+pub con CDC_LEGACY: int64 := 0;
+pub con CDC_STRICT: int64 := 1;
+pub con CDC_AUDIT:  int64 := 2;
+
+var cdcA:       int64 := 0;   // erlaubte Rechte (Bit je Capability-ID)
+var cdcDynamic: int64 := 0;   // @capabilities(dynamic): A ist nicht bestimmbar
+
+// Startrechte R und Laufzeitgrundlinie (Abschnitt 4). Die Konsole ist kein
+// Capability-Bit und deshalb immer erlaubt.
+fn _cdcImmer(): int64 {
+  return (1 << CAP_SYSTEM_EXIT) | (1 << CAP_SYSTEM_MEMORY_HEAP) | (1 << CAP_SYSTEM_MEMORY_STACK);
+}
+
+fn _cdcName(id: int64) { EPrintStr(cap_nameOf(id)); }
+
+// Dasselbe Recht einmal mit path: und einmal ohne: die Vereinigung aller Listen
+// hoebe die Einschraenkung still auf. Gilt fuer jedes Ziel. (port:/host: ist die
+// dokumentierte Vereinigung, capability_args_wirkung_3890.)
+pub fn CdcPfadDoppelt(p: Parser, kopf: int64): int64 {
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var nackt: int64 := 0;
+  var eng: int64 := 0;
+  var n: int64 := kopf;
+  while (n >= 0) {
+    if (p.NKind(n) == NK_CAPABILITY_ATTR) {
+      var d: int64 := p.NChild0(n);
+      while (d >= 0) {
+        var id: int64 := reg.LookupId(p.NSVal(d), p.NSLen(d));
+        if (id >= 0) {
+          var an: int64 := p.NChild0(d);
+          if (an < 0) { nackt := nackt | (1 << id); }
+          while (an >= 0) {
+            var k: int64 := p.NSVal(an) as int64;
+            if (p.NSLen(an) == 4 && peek8(k) == 'p' && peek8(k + 1) == 'a' && peek8(k + 2) == 't' && peek8(k + 3) == 'h') {
+              eng := eng | (1 << id);
+            }
+            an := p.NNext(an);
+          }
+        }
+        d := p.NNext(d);
+      }
+    }
+    n := p.NNext(n);
+  }
+  var fehler: int64 := 0;
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((nackt & eng & (1 << b)) != 0) {
+      EPrintStr("error: CDC005: "c); _cdcName(b);
+      EPrintStrLn(" steht einmal mit und einmal ohne path: -- die Einschraenkung entfiele"c);
+      fehler := fehler + 1;
+    }
+    b := b + 1;
+  }
+  return fehler;
+}
+
+// A sammeln und A ∩ F pruefen. Rueckgabe: Zahl der Fehler.
+pub fn CdcWiderspruch(p: Parser, kopf: int64, src: int64, profil: int64): int64 {
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  cdcA := 0;
+  cdcDynamic := 0;
+  var n: int64 := kopf;
+  while (n >= 0) {
+    if (p.NKind(n) == NK_CAPABILITY_ATTR) {
+      if (p.NIVal(n) == 1) { cdcDynamic := 1; }
+      var d: int64 := p.NChild0(n);
+      while (d >= 0) {
+        var id: int64 := reg.LookupId(p.NSVal(d), p.NSLen(d));
+        if (id >= 0) { cdcA := cdcA | (1 << id); }
+        d := p.NNext(d);
+      }
+    }
+    n := p.NNext(n);
+  }
+  var fehler: int64 := 0;
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((cdcA & semaVerboten & (1 << b)) != 0) {
+      EPrintStr("error: CDC002: "c); _cdcName(b);
+      EPrintStrLn(" steht in @capabilities und in @forbid"c);
+      fehler := fehler + 1;
+    }
+    b := b + 1;
+  }
+  if (cdcDynamic != 0 && profil == CDC_STRICT) {
+    EPrintStrLn("error: CDC004: @capabilities(dynamic) hat keine pruefbare Menge (strict)"c);
+    fehler := fehler + 1;
+  }
+  return fehler;
+}
+
+fn _cdcListe(p: Parser, reg: CapabilityRegistry, klausel: int64): int64 {
+  var bits: int64 := 0;
+  var d: int64 := p.NChild0(klausel);
+  while (d >= 0) {
+    var id: int64 := reg.LookupId(p.NSVal(d), p.NSLen(d));
+    if (id >= 0) { bits := bits | (1 << id); }
+    d := p.NNext(d);
+  }
+  return bits;
+}
+
+// #3672, Abschnitt 7 (strict): die erreichbaren Effekte eines Imports liegen in
+// seinem grant und in restrict ∩ A. Sema prueft dort nicht mehr die Deklaration.
+fn _cdcImporte(p: Parser, kopf: int64, src: int64): int64 {
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var fehler: int64 := 0;
+  var n: int64 := kopf;
+  while (n >= 0) {
+    if (p.NKind(n) == NK_IMPORT) {
+      var g: int64 := p.NChild1(n);
+      var r: int64 := p.NChild2(n);
+      var darf: int64 := 0 - 1;
+      if (g >= 0) { darf := _cdcListe(p, reg, g); }
+      if (r >= 0) { darf := darf & _cdcListe(p, reg, r) & cdcA; }
+      if (g >= 0 || r >= 0) {
+        var zuviel: int64 := EffektImport(p.NSVal(n) as int64, p.NSLen(n)) & (~(darf | _cdcImmer()));
+        var b: int64 := 0;
+        while (b < CAP_COUNT) {
+          if ((zuviel & (1 << b)) != 0) {
+            EPrintStr("error: CDC003: Import "c); sys_write(2, p.NSVal(n) as int64, p.NSLen(n));
+            EPrintStr(" erreicht einen Effekt ausserhalb von grant/restrict: "c); _cdcName(b); EPrintStrLn(""c);
+            EffektKette(b);
+            fehler := fehler + 1;
+          }
+          b := b + 1;
+        }
+        if ((zuviel & EffektUnbekannt()) != 0) {
+          EPrintStr("error: CDC004: Import mit grant/restrict hat unbekannte Effekte: "c);
+          sys_write(2, p.NSVal(n) as int64, p.NSLen(n)); EPrintStrLn(""c);
+          fehler := fehler + 1;
+        }
+      }
+    }
+    n := p.NNext(n);
+  }
+  return fehler;
+}
+
+// Die Freigaberegel. Setzt eine gelaufene EffektAnalyse voraus.
+// Rueckgabe: Zahl der Fehler.
+pub fn CdcPruefen(p: Parser, kopf: int64, src: int64, profil: int64): int64 {
+  var e: int64 := EffektMenge();
+  var streng: bool := profil == CDC_STRICT;
+  var fehler: int64 := 0;
+  var mangel: int64 := 0;      // Befunde, die nur im Bericht stehen (audit)
+  EffektAusgabe(2);
+
+  // CDC001: in jedem Profil.
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((e & semaVerboten & (1 << b)) != 0) {
+      EPrintStrLn("error: CDC001: Verbotene Operation ist erreichbar"c);
+      EffektKette(b);
+      EPrintStr("  Verbot: @forbid([");  _cdcName(b); EPrintStrLn("])"c);
+      fehler := fehler + 1;
+    }
+    b := b + 1;
+  }
+
+  // CDC003: erreichbarer Effekt ohne Recht (legacy: wie bisher).
+  if (profil != CDC_LEGACY) {
+    var ohne: int64 := e & (~(cdcA | _cdcImmer() | semaVerboten));
+    b := 0;
+    while (b < CAP_COUNT) {
+      if ((ohne & (1 << b)) != 0) {
+        if (streng) { EPrintStr("error: "c); fehler := fehler + 1; } else { EPrintStr("audit: "c); mangel := mangel + 1; }
+        EPrintStr("CDC003: Effekt ohne Recht: "c); _cdcName(b); EPrintStrLn(""c);
+        EffektKette(b);
+      }
+      b := b + 1;
+    }
+  }
+
+  // CDC004: Effekt unbekannt.
+  var offen: bool := (e & EffektUnbekannt()) != 0;
+  if (offen) {
+    if (streng) {
+      EPrintStrLn("error: CDC004: Effekt unbekannt, keine Freigabe im strengen Profil"c);
+      EffektOffene();
+      fehler := fehler + 1;
+    } else if (profil == CDC_AUDIT) {
+      EPrintStrLn("audit: CDC004: Effekt unbekannt"c);
+      EffektOffene();
+      mangel := mangel + 1;
+    } else if (semaVerboten != 0) {
+      EPrintStrLn("warning: CDC004: Effekt unbekannt, @forbid ist nicht nachgewiesen (UNPROVEN)"c);
+      EffektOffene();
+    }
+  }
+
+  if (streng) { fehler := fehler + _cdcImporte(p, kopf, src); }
+
+  var angenommen: int64 := EffektAnnahmen();   // 0 keine, 1 mit Angabe, 2 ohne
+  if (profil != CDC_LEGACY || semaVerboten != 0) {
+    if (profil != CDC_LEGACY) {
+      EffektAnnahmenListe();
+      // Ungenutzte Rechte erst, wenn nichts offen oder angenommen ist.
+      if (!offen && angenommen == 0) {
+        b := 0;
+        while (b < CAP_COUNT) {
+          if ((cdcA & (~e) & (1 << b)) != 0) { EPrintStr("  ungenutztes Recht: "c); _cdcName(b); EPrintStrLn(""c); }
+          b := b + 1;
+        }
+      }
+    }
+    var urteil: pchar := "PASS"c;
+    if (fehler != 0 || mangel != 0) { urteil := "FAIL"c; }
+    else if (offen || angenommen == 2) { urteil := "UNPROVEN"c; }
+    else if (angenommen == 1) { urteil := "PASS (ASSUMED)"c; }
+    if (profil != CDC_LEGACY) { EPrintStr("CDC-Ergebnis: "c); EPrintStrLn(urteil); }
+  }
+  EffektAusgabe(1);
+  return fehler;
+}

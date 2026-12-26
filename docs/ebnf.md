@@ -283,7 +283,9 @@ eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 # 3. Program Structure
 
 ```ebnf
-Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
+Program             = { ModuleDocAttr } [ UnitDecl ] [ ForbidAttr ] { TopDecl } EOF ;
+(* #3667: ForbidAttr (Abschnitt 22) steht nach UnitDecl, vor dem ersten
+   ImportDecl und der ersten anderen TopDecl, hoechstens einmal je Datei. *)
 
 UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Der Name endet mit dem letzten
@@ -826,11 +828,13 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
                       [ ":" Type ]
                       "link"
                       StringLiteral
-                      [ "grant" ( CapabilityList | CapabilityPath ) ]
-                      [ "restrict" ( CapabilityList | CapabilityPath ) ]
+                      [ "grant" ( "[" CapabilityList "]" | CapabilityPath ) ]
+                      [ "restrict" ( "[" CapabilityList "]" | CapabilityPath ) ]
                       [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Die Deklaration endet mit dem
-   Linkstring; danach liest der Parser keinen Code mehr ueber. *)
+   Linkstring; danach liest der Parser keinen Code mehr ueber.
+   `grant` und `restrict` an `extern fn` werden geprueft gelesen und wirken
+   nicht; der Uebersetzer warnt. *)
 
 (* WSP-07: externes Daten-Symbol. Der Linkage-String steht DIREKT nach `extern`
    (Unterscheidung von ExternFnDecl, wo `fn` folgt). Der Bezeichner liefert an
@@ -3388,6 +3392,10 @@ End of canonical grammar.
 ```ebnf
 (* Capability annotation for functions, modules and classes *)
 CapabilityAttr    = "@capabilities" "(" ( "[" CapabilityList "]" | "dynamic" ) ")" ;
+
+(* #3667: Verbote gelten programmweit; alle Dateien und Units zusammen.
+   Keine Argumente, kein "@fastpath", leere Liste und unbekannter Name: CDC005. *)
+ForbidAttr        = "@forbid" "(" "[" CapabilityList "]" ")" ;
 
 UsesCallerCap     = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
 

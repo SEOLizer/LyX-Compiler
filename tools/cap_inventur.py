@@ -266,7 +266,7 @@ def kurz(masken):
     return "+".join(x.replace("LANDLOCK_ACCESS_FS_", "").strip() for x in masken.split("|"))
 
 
-ARGWERT = {"path": '"/tmp"', "host": '"10.0.0.1"', "port": "443", "pin": "4",
+ARGWERT = {"path": '"/tmp"', "chip": "1", "host": '"10.0.0.1"', "port": "443", "pin": "4",
            "bus": "1", "cs": "1", "vendor": "1", "product": "2"}
 
 

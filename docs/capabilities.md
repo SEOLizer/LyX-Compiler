@@ -264,7 +264,7 @@ Danach verhält sich das Programm so, als stünden die Namen einzeln da.
 
 | Capability | Argument | Gerät | Beschreibung |
 |-----------|---------|-------|-------------|
-| `hardware.gpio` | *(keine)* | `/dev/gpiochip0` | GPIO |
+| `hardware.gpio` | `chip: N` (0..255, nur Ganzzahlliteral) | `/dev/gpiochipN`, ohne Angabe `gpiochip0` | GPIO |
 | `hardware.i2c` | `bus: N` | `/dev/i2c-N` | I2C-Bus |
 | `hardware.spi` | `bus: N, cs: M` | `/dev/spidevN.M` | SPI-Bus |
 | `hardware.usb` | *(keine)* | `/dev/bus/usb` | USB-Gerät |
@@ -562,6 +562,19 @@ extern fn fwrite(ptr: int64, size: int64, n: int64, f: int64): int64 link "libc.
 ---
 
 ## 9. CLI-Werkzeuge
+
+### 9.0 `@forbid` und `--capability-profile`
+
+```lyx
+@capabilities([fs.read(path: "/etc/myapp")])
+@forbid([network, process.exec, fs.write])
+import std.fs;
+```
+
+`@forbid` steht im Dateikopf, einmal je Datei, nur als Liste und ohne Argumente.
+Ein erreichbarer verbotener Effekt bricht die Übersetzung ab (`CDC001`).
+`lyxc --capability-profile=strict` verlangt zusätzlich, dass jeder erreichbare Effekt ein Recht hat.
+Die Regeln stehen in [cdc-effekte.md](cdc-effekte.md).
 
 ### 9.1 `--migrate-capabilities`
 
