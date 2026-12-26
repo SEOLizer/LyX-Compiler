@@ -16,6 +16,7 @@ import src.lexer;
 import src.cg_erreichbar;
 import src.security.capabilities;
 import src.security.effekte;
+import src.herkunft;
 
 con EFX_NF_EXTERN:  int64 := 1;   // Deklaration ohne Rumpf
 con EFX_NF_METHODE: int64 := 2;
@@ -24,6 +25,8 @@ con EFX_NF_FELDFN:  int64 := 8;   // Feld mit Funktionszeigertyp
 con EFX_NF_TYP:     int64 := 16;  // Typ-/Enum-Name (Konstruktor, Umwandlung)
 con EFX_NF_GLOBAL:  int64 := 32;  // Modulvariable
 con EFX_NF_FN:      int64 := 64;  // Funktion mit Rumpf (auch innere)
+con EFX_NF_VTR:     int64 := 128; // extern fn aus dem vertrauten Baum (ASSUMED)
+con EFX_NF_VTR_NA:  int64 := 256; // ... ohne jede Angabe
 
 con EFX_W: int64 := 9;            // Wertemenge: [0] = Anzahl (-1 unbekannt), bis 8 Werte
 con EFX_MAXOFFEN: int64 := 200;   // gemeldete UNPROVEN-Stellen
@@ -86,7 +89,7 @@ fn _efxH(nm: int64, nl: int64): int64 {
 fn _efxSuch(nm: int64, nl: int64): int64 {
   var i: int64 := peek64(efxHash + _efxH(nm, nl) * 8) - 1;
   while (i >= 0) {
-    var e: int64 := efxTab + i * 40;
+    var e: int64 := efxTab + i * 48;
     if (peek64(e + 8) == nl && _efxGleich(peek64(e), nm, nl) != 0) { return e; }
     i := peek64(efxKette + i * 8) - 1;
   }
@@ -98,14 +101,14 @@ fn _efxName(nm: int64, nl: int64, fl: int64): int64 {
   if (e == 0) {
     if (efxAnz >= efxCap) {
       var neu: int64 := efxCap * 2;
-      var nt: int64 := alloc(neu * 40);
+      var nt: int64 := alloc(neu * 48);
       var nk: int64 := alloc(neu * 8);
-      memcpy(nt, efxTab, efxAnz * 40);
+      memcpy(nt, efxTab, efxAnz * 48);
       memcpy(nk, efxKette, efxAnz * 8);
       efxTab := nt; efxKette := nk; efxCap := neu;
     }
-    e := efxTab + efxAnz * 40;
-    poke64(e, nm); poke64(e + 8, nl); poke64(e + 16, 0); poke64(e + 24, 0 - 1); poke64(e + 32, 0 - 1);
+    e := efxTab + efxAnz * 48;
+    poke64(e, nm); poke64(e + 8, nl); poke64(e + 16, 0); poke64(e + 24, 0 - 1); poke64(e + 32, 0 - 1); poke64(e + 40, 0);
     var h: int64 := _efxH(nm, nl);
     poke64(efxKette + efxAnz * 8, peek64(efxHash + h * 8));
     poke64(efxHash + h * 8, efxAnz + 1);
@@ -135,11 +138,70 @@ fn _efxHatFnTyp(n: int64, tiefe: int64): int64 {
   return 0;
 }
 
+// ── extern fn aus dem vertrauten Baum (cdc-spezifikation.md Abschnitt 9) ──
+// Vertrauen nach Herkunft der Datei (src/herkunft.lyx), nie nach Namen. Die
+// eigene Angabe zaehlt, sonst die der Unit, sonst "nicht angegeben"; in jedem
+// Fall ASSUMED. Fremde extern fn bleiben unbekannt.
+var efxStdPfad: pchar := 0 as pchar;
+var efxReg: CapabilityRegistry;
+
+fn _efxVertraut(u: int64): int64 {
+  if (u < 0) { return 0; }
+  // Name UND Herkunft, dieselbe Regel wie beim Import in sema.lyx (#2202).
+  var nm: pchar := pcNameVon(u);
+  if (pcNameLen(u) < 4) { return 0; }
+  var std: bool := (StrCharAt(nm, 0) & 255) == 115 && (StrCharAt(nm, 1) & 255) == 116 && (StrCharAt(nm, 2) & 255) == 100;
+  var src: bool := (StrCharAt(nm, 0) & 255) == 115 && (StrCharAt(nm, 1) & 255) == 114 && (StrCharAt(nm, 2) & 255) == 99;
+  if ((!std && !src) || (StrCharAt(nm, 3) & 255) != 46) { return 0; }
+  var fd: int64 := open(pcPfad(u) as pchar, 0, 0);
+  if (fd < 0) { return 0; }
+  var v: int64 := HerkunftImBaum(fd, efxStdPfad);
+  close(fd);
+  return v;
+}
+
+// Rechte einer NK_CAPABILITY_ATTR; ein unbekannter Name ist `unbekannt`.
+fn _efxAttrBits(a: int64): int64 {
+  var bits: int64 := 0;
+  if (a < 0 || a >= efxNc || erNk(efxNodes, a) != NK_CAPABILITY_ATTR) { return 0; }
+  var d: int64 := erNc(efxNodes, a, 0);
+  var z: int64 := 0;
+  while (d >= 0 && d < efxNc && z < 1000) {
+    var id: int64 := efxReg.LookupId(_efxKnotenName(d) as pchar, erNslen(efxNodes, d));
+    if (id < 0) { bits := bits | EFF_UNBEKANNT; } else { bits := bits | (1 << id); }
+    d := erNnext(efxNodes, d);
+    z := z + 1;
+  }
+  return bits;
+}
+
+// Angabe der Unit: die Attribute der obersten Ebene, die nicht an einer
+// Funktion oder einem Typ haengen.
+fn _efxUnitBits(kopf: int64): int64 {
+  var bits: int64 := 0;
+  var cur: int64 := kopf;
+  var z: int64 := 0;
+  while (cur >= 0 && cur < efxNc && z < 100000) {
+    if (erNk(efxNodes, cur) == NK_CAPABILITY_ATTR) {
+      var w: int64 := erNnext(efxNodes, cur);
+      if (w < 0 || w >= efxNc || (erNk(efxNodes, w) != NK_FUNC_DECL && erNk(efxNodes, w) != NK_TYPE_DECL && erNk(efxNodes, w) != NK_CLASS_DECL)) {
+        bits := bits | _efxAttrBits(cur);
+      }
+    }
+    cur := erNnext(efxNodes, cur);
+    z := z + 1;
+  }
+  return bits;
+}
+
 // Namen einer Unit einsammeln. Die Knotentabelle wird FLACH durchlaufen: so
 // faellt keine Deklaration heraus, egal wie tief sie steht.
 fn _efxSammeln(u: int64) {
   _efxBaum(u);
   if (efxNodes == 0 || efxSrc == 0) { return; }
+  var vertraut: int64 := _efxVertraut(u);
+  var unitBits: int64 := 0;
+  if (vertraut != 0) { unitBits := _efxUnitBits(pcHead(u)); }
   var n: int64 := 0;
   while (n < efxNc) {
     var k: int64 := erNk(efxNodes, n);
@@ -149,7 +211,15 @@ fn _efxSammeln(u: int64) {
       if (r >= 0 && r < efxNc && erNk(efxNodes, r) == NK_BLOCK) {
         _efxName(_efxKnotenName(n), nl, EFX_NF_FN);
       } else if (erNc(efxNodes, n, 3) != 0 - 1) {
-        _efxName(_efxKnotenName(n), nl, EFX_NF_EXTERN);
+        if (vertraut == 0) { _efxName(_efxKnotenName(n), nl, EFX_NF_EXTERN); }
+        else {
+          var bits: int64 := _efxAttrBits(erNc(efxNodes, n, 2)) | 0;
+          if (bits == 0) { bits := unitBits; }
+          var fl: int64 := EFX_NF_VTR;
+          if (bits == 0) { fl := fl | EFX_NF_VTR_NA; }
+          var x: int64 := _efxName(_efxKnotenName(n), nl, fl);
+          poke64(x + 40, peek64(x + 40) | bits);
+        }
       }
     } else if (k == NK_FIELD_DECL && nl > 0) {
       if (_efxHatFnTyp(erNc(efxNodes, n, 0), 0) != 0) { _efxName(_efxKnotenName(n), nl, EFX_NF_FELDFN); }
@@ -470,6 +540,28 @@ fn _efxEigene(nm: int64, nl: int64): int64 {
   return 0;
 }
 
+// Annahmen: {Eintrag, Knoten, Name, Laenge, ohne Angabe}; je Name eine.
+var efxAn:    int64 := 0;
+var efxAnN:   int64 := 0;
+var efxAnNA:  int64 := 0;   // mindestens eine ohne Angabe: nie PASS
+
+fn _efxAnnahmeRuf(n: int64, nm: pchar, nl: int64, fl: int64) {
+  var e: int64 := _efxSuch(nm as int64, nl);
+  _efxNimm(peek64(e + 40), n, nm as int64, nl);
+  var na: int64 := 0;
+  if ((fl & EFX_NF_VTR_NA) != 0) { na := 1; efxAnNA := 1; }
+  var i: int64 := 0;
+  while (i < efxAnN) {
+    var q: int64 := efxAn + i * 40;
+    if (peek64(q + 24) == nl && _efxGleich(peek64(q + 16), nm as int64, nl) != 0) { return; }
+    i := i + 1;
+  }
+  if (efxAnN >= EFX_MAXOFFEN) { return; }
+  var o: int64 := efxAn + efxAnN * 40;
+  poke64(o, efxEintrag); poke64(o + 8, n); poke64(o + 16, nm as int64); poke64(o + 24, nl); poke64(o + 32, na);
+  efxAnN := efxAnN + 1;
+}
+
 fn _efxRuf(n: int64) {
   var nl: int64 := erNslen(efxNodes, n);
   var iv: int64 := erNival(efxNodes, n) & 255;
@@ -480,12 +572,14 @@ fn _efxRuf(n: int64) {
     if ((fl & EFX_NF_OFFEN) != 0) { _efxUnbewiesen(3, n, nm, nl); }
     else if ((fl & EFX_NF_FELDFN) != 0) { _efxUnbewiesen(2, n, nm, nl); }
     else if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); }
+    else if ((fl & EFX_NF_VTR) != 0) { _efxAnnahmeRuf(n, nm as pchar, nl, fl); }
     else if ((fl & (EFX_NF_METHODE | EFX_NF_FN | EFX_NF_TYP)) == 0) { _efxUnbewiesen(6, n, nm, nl); }
     return;
   }
   if (_efxIstLokal(nm, nl) != 0 || (fl & EFX_NF_GLOBAL) != 0) { _efxUnbewiesen(2, n, nm, nl); return; }
   if ((fl & EFX_NF_FN) != 0 && _efxEigene(nm, nl) != 0) { return; }   // Kante in cg_erreichbar
   if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); return; }
+  if ((fl & EFX_NF_VTR) != 0) { _efxAnnahmeRuf(n, nm as pchar, nl, fl); return; }
   var e: int64 := EffektBuiltin(nm, nl);
   if (e != EFF_KEIN_EINTRAG) {
     var art: int64 := EffektArgArt(nm, nl);
@@ -563,11 +657,16 @@ fn _efxHeapStelle(adr: int64): int64 {
   return 0;
 }
 
-pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
+pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64, stdPfad: pchar) {
+  efxStdPfad := stdPfad;
+  efxReg := new CapabilityRegistry();
+  efxReg.Init();
+  efxAn := alloc(EFX_MAXOFFEN * 40);
+  efxAnN := 0; efxAnNA := 0;
   efxWurzel := wurzelDatei;
   efxKopf := kopf;
   efxCap := 4096; efxAnz := 0;
-  efxTab := alloc(efxCap * 40);
+  efxTab := alloc(efxCap * 48);
   efxKette := alloc(efxCap * 8);
   efxHash := alloc(65536 * 8);
   efxE := 0;
@@ -714,6 +813,15 @@ pub fn EffektBericht() {
     PrintStrLn(""c);
     j := j + 1;
   }
+  var an: int64 := 0;
+  while (an < efxAnN) {
+    var q2: int64 := efxAn + an * 40;
+    PrintStr("  ASSUMED extern '"c); _efxStr(peek64(q2 + 16), peek64(q2 + 24));
+    if (peek64(q2 + 32) != 0) { PrintStr("' Effekt nicht angegeben: "c); } else { PrintStr("' nach Angabe: "c); }
+    _efxPfad(peek64(q2), 0);
+    PrintStrLn(""c);
+    an := an + 1;
+  }
   if (efxAnnahme != 0) { PrintStrLn("  ASSUMED geerbte Deskriptoren sind keine Sockets"c); }
   if (erUnsicher != 0) { PrintStrLn("  UNPROVEN Baum zu tief verschachtelt, Analyse unvollstaendig"c); }
   // Dieses Urteil steht fest (der Codegen kann nur noch Speicher ergaenzen).
@@ -772,5 +880,9 @@ pub fn EffektAbschluss() {
     b := b + 1;
   }
   PrintStrLn("}"c);
-  if ((efxE & EFF_UNBEKANNT) == 0) { PrintStrLn("Effektergebnis: PASS"c); }
+  if ((efxE & EFF_UNBEKANNT) == 0) {
+    if (efxAnNA != 0) { PrintStrLn("Effektergebnis: UNPROVEN"c); }
+    else if (efxAnN > 0) { PrintStrLn("Effektergebnis: PASS (ASSUMED)"c); }
+    else { PrintStrLn("Effektergebnis: PASS"c); }
+  }
 }

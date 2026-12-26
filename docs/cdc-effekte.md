@@ -76,7 +76,7 @@ außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` u
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
-- Aufruf einer `extern fn` (ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
+- Aufruf einer fremden `extern fn` (vertraute siehe unten; ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
 - Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
 - virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
   Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
@@ -87,6 +87,21 @@ E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
+
+## `extern fn` aus dem vertrauten Baum
+
+Vertraut ist eine Unit `std.*` oder `src.*`, deren Datei im maßgeblichen Baum liegt
+(`--std-path`, sonst die Installation; `cdc-spezifikation.md` Abschnitt 9).
+Der Aufruf ist dann nicht `unbekannt`, sondern eine Annahme. Als Effekt zählt die
+Angabe an der Deklaration, sonst die Angabe der Unit. Der Bericht nennt jede
+Annahme mit einer Zeile `ASSUMED` und Pfad.
+
+| Lage | Ergebnis, wenn sonst nichts `unbekannt` ist |
+|---|---|
+| jede Annahme mit Angabe | `PASS (ASSUMED)` |
+| mindestens eine ohne Angabe | `UNPROVEN` |
+
+Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
 
 ## Entfernen (#3673)
 
