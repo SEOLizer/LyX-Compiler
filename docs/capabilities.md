@@ -243,6 +243,20 @@ Manifest geregelt.
 
 Jede dieser Capabilities (außer `network.raw`) gibt zusätzlich die Datenübertragung auf bestehenden Sockets frei: `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`/`getsockopt`, `getsockname`/`getpeername`, `close`. Welche Sockets entstehen dürfen, bestimmen `socket()`, `connect()` und `bind()` der jeweiligen Capability (#2120: `sendto`/`recvfrom` fehlten bis 1.2.14C bei `network.unix` und `network.tcp.bind`).
 
+#### Gruppen (versioniert)
+
+Eine Gruppe steht für eine feste Liste von Rechten. Der Compiler setzt die Liste ein.
+Danach verhält sich das Programm so, als stünden die Namen einzeln da.
+
+| Gruppe | Version | Mitglieder |
+|---|---:|---|
+| `network` | 1 | `network.tcp.bind`, `network.tcp.connect`, `network.udp.bind`, `network.udp.connect`, `network.unix`, `network.raw` |
+| `fs.mutate` | 1 | `fs.write`, `fs.create`, `fs.delete`, `fs.perm`, `fs.xattr` |
+
+- Nur diese zwei Namen sind Gruppen. Es gibt keine Präfixregel.
+- Eine Gruppe nimmt keine Argumente und kein `@fastpath` (`CDC005`).
+- Neue Mitglieder bekommen eine neue Gruppenversion.
+
 #### Hardware
 
 | Capability | Argument | Gerät | Beschreibung |

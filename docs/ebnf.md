@@ -3378,6 +3378,10 @@ CapabilityDecl    = CapabilityPath
 
 CapabilityPath    = CapSegment { "." CapSegment } ;
 
+(* Gruppen: die Pfade "network" und "fs.mutate" stehen fuer feste Listen von
+   Rechten (docs/capabilities.md). Sie nehmen weder CapabilityArgList noch
+   "@fastpath" (CDC005). *)
+
 (* Ein Segment ist ein NAME, keine Ausdrucksform: auch reservierte Woerter
    sind zulaessig. `process.signal` ist der gaengige Fall — `signal` ist ein
    Schluesselwort und war bis 1.0.17F nicht schreibbar, obwohl die Capability

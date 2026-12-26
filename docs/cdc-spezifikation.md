@@ -106,7 +106,7 @@ Mitglieder (Entwurf), einzeln aufgezählt und aus der Registry geprüft:
 | beschreibbare Abbildung | als `fs.write` erfasst | `docs/cdc-effekte.md` |
 
 Herkunft dieser Tabellen: Gruppen **Nutzer**, Mitglieder und Regeln **Entwurf**.
-Die Gruppen setzt #3668 um.
+Die Gruppen sind umgesetzt (#3668). Der Bericht nennt die Version noch nicht.
 
 ## 6. Plattformanforderungen von `strict`
 
