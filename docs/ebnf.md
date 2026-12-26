@@ -568,7 +568,8 @@ NumericDirective    = NumericAttr ";" ;
    ueber die Erfuellbarkeit). Bis 200000 Eingaben wird jede gerechnet, darueber
    gilt eine Intervallschranke, sonst Stichproben. --numeric-report gibt
    Profil, Bereich, Toleranz, Nachweisweg, bewiesene Schranke, Messwert und
-   Laufzeitpruefungen aus (auf stderr). *)
+   Laufzeitpruefungen aus (auf stderr); je @decision(exact)-Stelle zusaetzlich
+   eine JSON-Zeile `== decision-report: {...}` (Schema lyx.decision/0.1). *)
 
 (* #3403: Linterwarnungen an der Stelle unterdruecken. Steht vor einer
    Deklaration (Funktion, Methode, verschachtelte Funktion, Variable) ODER vor
