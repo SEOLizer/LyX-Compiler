@@ -187,7 +187,8 @@ muster "unbekannte Nummer: Stub meldet und beendet" "$TMP/unb.bin" "$(printf 'ly
 
 # Der macOS-x86_64-Compiler selbst muss baubar sein (tools/build_dist.sh macos-x86_64:
 # --target=macosx64 --format=macho src/lyxc.lyx) -- bis hier hing das an acht Nummern.
-if (ulimit -v 8000000; "$LYXC" --target=macosx64 --format=macho --std-path="$ROOT" "$ROOT/src/lyxc.lyx" -o "$TMP/lyxc_mac" > "$TMP/lyxc_mac.log" 2>&1) \
+# Selbstbau: ueber die 60 s des Guards (#1294) -- auf belasteter Maschine 70..100 s Wandzeit.
+if (export LYXC_TIMEOUT=600 LYXC_VM_KB=8000000; "$LYXC" --target=macosx64 --format=macho --std-path="$ROOT" "$ROOT/src/lyxc.lyx" -o "$TMP/lyxc_mac" > "$TMP/lyxc_mac.log" 2>&1) \
    && [ "$(head -c 4 "$TMP/lyxc_mac" | od -An -tx1 | tr -d ' \n')" = "cffaedfe" ] && ! grep -q "^error" "$TMP/lyxc_mac.log"; then
   echo "PASS src/lyxc.lyx baut fuer macosx64 (Mach-O)"; PASS=$((PASS+1))
 else echo "FAIL src/lyxc.lyx baut nicht fuer macosx64: $(grep -m1 error "$TMP/lyxc_mac.log")"; FAIL=$((FAIL+1)); fi

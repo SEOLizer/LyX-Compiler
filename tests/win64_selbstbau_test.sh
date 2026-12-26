@@ -37,7 +37,8 @@ LYX
 # "ist das PE syscallfrei" -- das zweite prueft win64_syscalls_test.sh mit
 # einer eigenen Schranke. Ohne den Schalter wuerde dieser Test etwas
 # anderes messen als seinen Zweck.
-if ! ( cd "$ROOT" && timeout 900 "$LYXC" --std-path="$ROOT" --target=win64 --format=pe --win64-syscalls=warnen \
+# Selbstbau: ueber die 60 s des Guards (#1294) -- auf belasteter Maschine 70..100 s Wandzeit.
+if ! ( cd "$ROOT" && LYXC_TIMEOUT=900 timeout 900 "$LYXC" --std-path="$ROOT" --target=win64 --format=pe --win64-syscalls=warnen \
          src/lyxc.lyx -o "$TMP/lyxc.exe" ) >"$TMP/bau.log" 2>&1; then
   nok "lyxc nach win64 uebersetzen: $(grep -m1 -i error "$TMP/bau.log")"
   echo; echo "Ergebnis: $PASS PASS, $FAIL FAIL"; exit 1
