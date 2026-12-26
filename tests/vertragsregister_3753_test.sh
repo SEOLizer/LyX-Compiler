@@ -16,14 +16,18 @@ lauf() { printf '%s\n' "$1" > "$TMP/c.lyx"; "$LYXC" --std-path="$ROOT" "$TMP/c.l
 MAIN='fn main(): int64 { return 0; }'
 prog() { # zielart attribut
   case "$1" in
-    fn)     echo "$2 fn f(): int64 { return 1; }"$'\n'"$MAIN" ;;
-    methode) echo "type K = class { x: int64; $2 fn f(): int64 { return 1; } };"$'\n'"$MAIN" ;;
-    nested) echo "fn main(): int64 { $2 fn f(): int64 { return 1; } return 0; }" ;;
-    extern) echo "$2 extern fn getpid(): int64;"$'\n'"$MAIN" ;;
+    fn)     echo "$2 fn f(x: int64): int64 { return x; }"$'\n'"$MAIN" ;;
+    methode) echo "type K = class { x: int64; $2 fn f(y: int64): int64 { return y; } };"$'\n'"$MAIN" ;;
+    nested) echo "fn main(): int64 { $2 fn f(x: int64): int64 { return x; } return 0; }" ;;
+    extern) echo "$2 extern fn getpid(x: int64): int64 link \"libc.so.6\";"$'\n'"$MAIN" ;;
     klasse) echo "$2 type K = class { x: int64; };"$'\n'"$MAIN" ;;
     struct) echo "$2 type S = struct { x: int64; };"$'\n'"$MAIN" ;;
     var)    echo "$2 var g: int64 := 1;"$'\n'"$MAIN" ;;
     alias)  echo "$2 type T = int64;"$'\n'"$MAIN" ;;
+    feld)   echo "type K = class { $2 x: int64; };"$'\n'"$MAIN" ;;
+    konst)  echo "$2 con C: int64 := 1;"$'\n'"$MAIN" ;;
+    import) echo "$2 import std.io;"$'\n'"$MAIN" ;;
+    unit)   printf '%s unit c;\n%s\n' "$2" "$MAIN" ;;
   esac
 }
 
@@ -35,23 +39,41 @@ flight_crit|@flight_crit|fn methode nested
 integrity|@integrity(mode: software_lockstep)|fn methode nested
 critical|@critical|fn methode
 dal|@dal(C)|fn
-capabilities|@capabilities([system.exit])|fn methode extern klasse
-uses_caller_cap|@uses_caller_cap([system.exit])|fn methode'
+capabilities|@capabilities([system.exit])|fn methode extern klasse unit import
+uses_caller_cap|@uses_caller_cap([system.exit])|fn methode
+export|@export|fn
+cap|@cap(system.exit)|extern
+jni|@jni(class="t.K", method="a")|fn
+lifecycle|@lifecycle(x)|fn
+operation|@operation(id: "a.b", version: "1.0.0")|fn
+energy|@energy(3)|fn nested extern klasse struct var alias konst import unit
+accuracy|@numeric(mode: precision, bits: 53) @accuracy(abs: 1.0)|fn
+numeric|@numeric(mode: precision, bits: 53)|fn
+confidential|@confidential|struct alias
+no_log|@no_log|struct alias
+local_only|@local_only|struct alias
+flow_sink|@flow_sink(kind: "log", data: [0])|fn methode extern'
+
+# Jedes Vertragsattribut des Registers braucht eine Zeile: ein neues ohne
+# Faelle macht den Test rot.
+for n in $(grep -o '^con VT_ATTRS: pchar := "[^"]*' "$ROOT/src/frontend/vertraege.lyx" | sed 's/.*"//' | tr ';' '\n' | awk '$4 == 1 {print $1}'); do
+  grep -q "^$n|" <<< "$TABELLE" && ok || no "$n" "Vertragsattribut ohne Positiv-/Negativfall in TABELLE"
+done
 
 while IFS='|' read -r name attr ziele; do
-  for z in fn methode nested extern klasse struct var alias; do
+  for z in fn methode nested extern klasse struct var alias feld konst import unit; do
     lauf "$(prog "$z" "$attr")"; rc=$?
     case " $ziele " in
       *" $z "*)
-        if grep -qE 'gilt nur fuer|unbekanntes Attribut' "$TMP/log"; then no "$name an $z (erlaubt)" "$(grep -m1 -E 'gilt nur|unbekannt' "$TMP/log")"; else ok; fi ;;
+        if grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion|Parse error' "$TMP/log"; then no "$name an $z (erlaubt)" "$(grep -m1 -E 'gilt nur|unbekannt' "$TMP/log")"; else ok; fi ;;
       *)
-        if [ "$rc" != 0 ] && grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion' "$TMP/log"; then ok; else no "$name an $z (verboten)" "rc=$rc $(grep -m1 -i error "$TMP/log")"; fi ;;
+        if [ "$rc" != 0 ] && grep -qE 'gilt nur fuer|unbekanntes Attribut|geschachtelten Funktion|nur an einer freien Funktion|gilt nur an einer FUNKTION|link-Klausel|LYX-IFC-002' "$TMP/log"; then ok; else no "$name an $z (verboten)" "rc=$rc $(grep -m1 -i error "$TMP/log")"; fi ;;
     esac
   done
   # Doppelung an derselben Deklaration; reine Marken ohne Wert sind harmlos doppelt
-  case "$name" in critical|flight_crit) continue ;; esac
-  lauf "$(prog fn "$attr $attr")"; rc=$?
-  if [ "$rc" != 0 ] && grep -q "steht doppelt" "$TMP/log"; then ok; else no "$name doppelt" "rc=$rc"; fi
+  case "$name" in critical|flight_crit|energy) continue ;; esac   # energy: Direktive
+  lauf "$(prog "${ziele%% *}" "$attr $attr")"; rc=$?
+  if [ "$rc" != 0 ] && grep -qE "steht doppelt|zweites @" "$TMP/log"; then ok; else no "$name doppelt" "rc=$rc"; fi
 done <<< "$TABELLE"
 
 # Die Codes je Familie
