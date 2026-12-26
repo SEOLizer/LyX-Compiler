@@ -13,8 +13,9 @@ Handler) als `<programm>.mcdc` neben dem Erzeugnis
 - **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001800` (1520 Byte), die Zähler ab
   `0x20001E00` (32 Entscheidungen). Ab 9 Bedingungen hält die Zeilenliste dort 32 Zeilen, ab 32
   Bedingungen n+1 (statt 256). Entscheidungen, deren Block nicht in die Arena passt, erhalten nur
-  den Zähler; der Übersetzer warnt. Mit kurzen Namen endet das bei etwa 50 Bedingungen: 255
-  Bedingungen brauchen 16 KiB Zeilen, das SRAM hat 8 KiB. Den Platz vergibt der Übersetzer in
+  den Zähler; der Übersetzer warnt. Gemessen mit einer Entscheidung und Namen wie `b(12)==1`:
+  52 Bedingungen passen, ab 53 bleibt nur der Zähler. 255 Bedingungen brauchen 16 KiB Zeilen.
+  Das SRAM hat 8 KiB. Den Platz vergibt der Übersetzer in
   Quelltextreihenfolge; mehr als 32 Entscheidungen bleiben ein Fehler. Die Datei entsteht per
   Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit `-semihosting` läuft das nicht.
   Der Stapel beginnt unter der Arena. Läuft er in die Modulvariablen, endet das Programm mit
@@ -49,7 +50,7 @@ Jeder Block (ab Arena-Offset 8, lückenlos, Ende bei `blen == 0`):
 | 64 + Bitmapgröße | Rest bis `blen` | Namensbereich: `n` NUL-terminierte Bedingungsnamen in Auswertungsreihenfolge, dann Füllnullen |
 
 Bitmapgröße: `max(8, 2^(2n+1) / 8)` Byte für `n` bis 8. Ab 9 Bedingungen steht an ihrer Stelle eine
-Zeilenliste von 16 + 2048·W Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen (arm-cm: 32, also 16 + 256·W Byte) zu je W u64. W ist die Zahl der Wörter je Zeile, aufgerundet (2n+1)/64: bis 31 Bedingungen 1 (Liste 2064 Byte), bei 255 Bedingungen 8. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
+Zeilenliste von 16 + 2048·W Byte: u64 Anzahl, u64 Überlaufmarke, 256 Zeilen (arm-cm: Z = 32 Zeilen, ab 32 Bedingungen Z = n+1, also 16 + 8·W·Z Byte) zu je W u64. W ist die Zahl der Wörter je Zeile, aufgerundet (2n+1)/64: bis 31 Bedingungen 1 (Liste 2064 Byte), bei 255 Bedingungen 8. Der Namensbereich ist neu (#3289). Ein Block ohne ihn
 (`blen == 64 + Bitmapgröße`, Dateien älterer Übersetzer) bleibt lesbar; der Bericht nennt dann keine Namen.
 Ein Name ist der aus dem Syntaxbaum zurückgerechnete Quelltext der Bedingung, höchstens 39 Zeichen
 (länger: gekürzt auf `..` am Ende). Nicht darstellbare Teile erscheinen als `..`; verschachtelte

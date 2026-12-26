@@ -70,6 +70,35 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
   done
 fi
 
+# #4117: volle Zeilenliste ueber __lyx_mcdc_recw (34 Bedingungen, 35 Plaetze) darf weder die
+# Zaehler noch den naechsten Block treffen.
+if command -v qemu-system-arm >/dev/null 2>&1; then
+  python3 > u.lyx <<'PY'
+c = " && ".join("(b(%d)==1 || b(%d)==1)" % (i, i + 1) for i in range(0, 34, 2))
+print("var v: int64 := 0;\nfn b(i: int64): int64 { return (v >> i) & 1; }")
+print("fn g(): int64 { if (%s) { return 1; } return 0; }" % c)
+print("fn h(a: int64, c: int64): int64 { if (a > 0 && c > 0) { return 1; } return 0; }")
+print("fn main(): int64 {\n  var i: int64 := 1;\n  var x: int64 := 88172645463325252;")
+print("  while (i <= 200) { x := x ^ (x << 13); x := x ^ (x >> 7); x := x ^ (x << 17); v := x | (x >> 3); var s: int64 := g(); i := i + 1; }")
+print("  var t: int64 := h(1, 1) + h(0, 1) + h(1, 0);")
+print("  PrintInt(McdcAuswertungen(0)); PrintStr(\",\"c); PrintInt(McdcAuswertungen(1)); PrintStr(\",\"c); PrintInt(McdcWahr(1)); PrintLn(\"\"); return 0;\n}")
+PY
+  "$LYXC" --std-path="$ROOT" --mcdc-laufzeit u.lyx -o u.bin >cc 2>&1; timeout 60 ./u.bin >xa 2>&1
+  "$LYXC" --mcdc-bericht=u.x u.bin.mcdc >cc 2>&1
+  rm -f u.elf.mcdc u.cm
+  "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit u.lyx -o u.elf >cc 2>&1
+  timeout 30 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel u.elf >aus 2>&1
+  "$LYXC" --mcdc-bericht=u.cm u.elf.mcdc >r 2>&1
+  if grep -q "35 verschiedene Zeilen" u.cm && grep -q "Zeilenliste voll" u.cm; then ok "arm-cm n=34: Zeilenliste voll bei 35"
+  else no "arm-cm n=34 voll" "$(grep -m3 -i zeile u.cm) $(head -1 cc)"; fi
+  if grep -q "^200,3,1$" aus && grep -q "^200,3,1$" xa; then ok "arm-cm n=34: Zaehler dahinter unversehrt"
+  else no "arm-cm Zaehler" "$(head -2 aus) x86 $(head -2 xa)"; fi
+  # zweite Entscheidung: alles ab ihrer Kopfzeile
+  zwei() { awk '/^Entscheidung #1 /{p=1} p' "$1"; }
+  if [ -n "$(zwei u.x)" ] && [ "$(zwei u.x)" = "$(zwei u.cm)" ]; then ok "arm-cm n=34: zweite Entscheidung wie x86-64"
+  else no "arm-cm zweite Entscheidung" "$(diff <(zwei u.x) <(zwei u.cm) | head -3)"; fi
+fi
+
 # Ueber der Grenze (255): kein Block, der Uebersetzer sagt es.
 programm 256 0
 for z in $ZIELE; do
