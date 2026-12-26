@@ -79,6 +79,7 @@ Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_r
 | `vendor:`, `product:` | beim Start eine Landlock-Regel je passendem Geräteknoten, `/dev/bus/usb` bleibt nur auflistbar | nur Ganzzahlliterale; siehe unten |
 
 Mehrere Angaben desselben Namens vereinigen sich.
+Steht ein Name mit `path:` und zugleich ohne Argument da, bricht die Übersetzung mit `CDC005` ab.
 Eine Angabe ohne durchsetzbare Einschränkung hält das ganze Recht offen.
 Ist `network.tcp.connect` eingeschränkt, sperrt der Filter `MSG_FASTOPEN`.
 Ist `network.tcp.bind` eingeschränkt, führt der Proxy auch `listen` aus.
