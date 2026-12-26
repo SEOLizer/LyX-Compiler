@@ -153,10 +153,12 @@ laut "fn-Feld mit Einheit" 'type S = struct { h: fn(M): M; }; fn main(): int64 {
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
 printf 'unit u.glob;\nimport u.einh;\npub var gm: Km := 2;\n' > "$TMP/u/glob.lyx"
-printf 'import u.glob;\nfn main(): int64 { var m: M := gm; return 0; }\n' > "$TMP/n.lyx"
-for t in $IR; do
-  "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" --target=$t -o "$TMP/ng.$t" > "$TMP/l" 2>&1; rc=$?
-  [ $rc != 0 ] && grep -q "#3894" "$TMP/l" && pass "$t weist ab: importierte utype-Modulvariable" || fail "$t: importierte Modulvariable rc $rc"
+printf 'import u.glob;\nfn main(): int64 { var m: M := gm; return (m as int64) / 100; }\n' > "$TMP/n.lyx"
+for t in $IR; do   # #4113: seit der Freigabe rechnet die importierte Modulvariable um (2 Km = 2000 M)
+  [ $t = arm64 ] && q="$QEMU_ARM64" || q="$QEMU_RISCV64"
+  rm -f "$TMP/ng.$t"; "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" --target=$t -o "$TMP/ng.$t" > "$TMP/l" 2>&1
+  $q "$TMP/ng.$t" > /dev/null 2>&1; rc=$?
+  [ $rc = 20 ] && pass "$t: importierte utype-Modulvariable" || fail "$t: importierte Modulvariable rc $rc"
 done
 # wasm32: Umrechnung am Rueckgabewert (FloatToStr gibt es dort nicht).
 NODE="$(command -v node || command -v nodejs)"
