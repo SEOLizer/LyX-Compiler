@@ -20,12 +20,13 @@ else no "Fuzzlauf"; cat "$TMP/lauf"; fi
 # gegenprobe NAME RUMPF MUSTER — falscher Compiler, ein Mutationsfall.
 gegenprobe() {
   printf '#!/bin/sh\n%s\n' "$2" > "$TMP/cc"; chmod +x "$TMP/cc"
-  if LYXC="$TMP/cc" bash "$F" -n "${4:-1}" -t 1 -o "$TMP/rot" > "$TMP/g" 2>&1 || ! grep -q "$3" "$TMP/g"; then
+  if LYXC="$TMP/cc" bash "$F" -n "${4:-1}" -t "${5:-10}" -o "$TMP/rot" > "$TMP/g" 2>&1 || ! grep -q "$3" "$TMP/g"; then
     no "Gegenprobe $1: $(tail -3 "$TMP/g")"; else ok "Gegenprobe $1"; fi
 }
 gegenprobe Signal 'kill -SEGV $$' 'FAIL fall-1: Frist oder Signal'
-# -n 0: nur die festen Sonden, die erste haengt. Frist 1 s je Sonde.
-gegenprobe Haenger 'case "$(cat p.lyx)" in "") exec sleep 30;; esac; echo error; exit 1' 'FAIL leer: Frist' 0
+# -n 0: nur die festen Sonden, die erste haengt. Frist 1 s je Sonde; die anderen
+# Gegenproben 10 s, sonst wird unter Last aus dem Signal eine Frist.
+gegenprobe Haenger 'case "$(cat p.lyx)" in "") exec sleep 30;; esac; echo error; exit 1' 'FAIL leer: Frist' 0 1
 gegenprobe "alles angenommen" 'exit 0' 'FAIL leer: angenommen'
 # Ein markierter Befund deckt nur sein Symptom: Absturz auf dem Nullbyte ist rot,
 # und eine behobene Sonde meldet die veraltete Markierung.
