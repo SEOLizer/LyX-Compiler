@@ -66,6 +66,17 @@ cp "$TMP/ua.orig" "$TMP/x/ua.lyu"; sed -i 's/linux-x86_64/linux-x86_63/' "$TMP/x
 abbruch "anderes Ziel: Abbruch" x "anderes Ziel" "${P53[@]}"
 cp "$TMP/ua.orig" "$TMP/x/ua.lyu"
 
+# Beschaedigter Vermerk: eine Zeichenketten-Laenge ueber das Satzende hinaus.
+python3 - "$TMP/x/ua.lyu" <<'PY'
+import sys
+p = sys.argv[1]; d = bytearray(open(p, 'rb').read())
+i = d.rindex(b'\x02\x00dA')
+d[i] = 255; d[i + 1] = 255
+open(p, 'wb').write(d)
+PY
+abbruch "beschaedigter Vermerk: Abbruch" x "beschaedigt" "${P53[@]}"
+cp "$TMP/ua.orig" "$TMP/x/ua.lyu"
+
 # Transitiv: uf bindet nur die .lyu von ud ein, traegt ihren Code und ihren Vermerk.
 printf '%s\n' 'unit uf;' 'import ud;' 'pub fn g(): f64 { return dD(999); }' > "$TMP/x/uf.lyx"
 if bau x uf.lyx uf.lyu --compile-unit --with-objcode "${P53[@]}"; then
