@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """#3754: unabhaengiger Pruefer fuer lyx.evidence/1.0.
 
-  tools/evidence_check.py <bericht.json> <erzeugnis>
+  tools/evidence_check.py <bericht.json> <erzeugnis> [--freigabe <compilerversion>]
 
 Ausgabe: erste Zeile OK, STALE oder ERROR. rc 0 / 1 / 2.
-Er bewertet keine Freigabe und prueft keine Signatur.
+Ohne --freigabe bewertet er keine Freigabe. Mit --freigabe gibt er nur frei
+(OK), wenn alle Verpflichtungen PASS sind und die Compiler-Version stimmt;
+sonst GESPERRT bzw. STALE (rc 1). Er prueft keine Signatur.
 """
 import hashlib
 import json
@@ -40,8 +42,8 @@ def schema(b):
 
 
 def main():
-    if len(sys.argv) != 3:
-        print("ERROR Aufruf: evidence_check.py <bericht.json> <erzeugnis>")
+    if len(sys.argv) not in (3, 5) or (len(sys.argv) == 5 and sys.argv[3] != "--freigabe"):
+        print("ERROR Aufruf: evidence_check.py <bericht.json> <erzeugnis> [--freigabe <version>]")
         return 2
     try:
         with open(sys.argv[1], encoding="utf-8") as f:
@@ -56,8 +58,18 @@ def main():
         print("ERROR", e)
         return 2
     if ist != soll:
+        if any(p["id"].split("/")[-1].startswith("max_") for p in b["obligations"]):
+            print("LYX-PERF-006: Abbild weicht vom Nachweis ab", file=sys.stderr)
         print("STALE Erzeugnis passt nicht zum Bericht: %s statt %s" % (ist, soll))
         return 1
+    if len(sys.argv) == 5:
+        if b["compiler"].get("version") != sys.argv[4]:
+            print("STALE Bericht von lyxc %s, verlangt %s" % (b["compiler"].get("version"), sys.argv[4]))
+            return 1
+        offen = [p for p in b["obligations"] if p["status"] != "PASS"]
+        if offen:
+            print("GESPERRT " + ", ".join("%s %s" % (p["status"], p["id"]) for p in offen))
+            return 1
     print("OK", ist)
     return 0
 

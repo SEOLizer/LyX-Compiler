@@ -142,7 +142,8 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | `--explain-performance` | zeigt Auswahl und Ablehnungsgründe | der Entwickler muss die Wahl nachvollziehen | Entwurf |
 | unbekannter Wert | Fehler | kein stiller Default | Entwurf |
 
-Heute weist lyxc `--perf-report` als unbekannten Schalter ab.
+Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut. `--perf-search` folgt mit #3739.
+`tools/evidence_check.py <bericht> <erzeugnis> --freigabe <version>` gibt nur frei, wenn Hash und Compiler-Version stimmen und jede Verpflichtung `PASS` ist.
 
 ## 8. Andere Ziele
 
