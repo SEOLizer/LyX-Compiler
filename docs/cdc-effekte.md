@@ -64,6 +64,14 @@ Callback) macht die Funktion erreichbar.
 - Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
   macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
 
+## Speicheranforderungen (erst nach dem Codegen)
+
+Lokale Felder, `pchar + pchar`, Laufzeithelfer und Anfangswerte fordern Speicher an,
+ohne dass ein Builtin im Quelltext steht. Der Codegen merkt sich je Funktion, dass er
+eine Anforderung erzeugt hat; daraus wird `system.memory.heap`. Eine Anforderung
+außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` und
+`PASS` erst nach dem Codegen; bricht er ab, gibt es kein `PASS`.
+
 ## Offene Ziele: UNPROVEN (#3676)
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:

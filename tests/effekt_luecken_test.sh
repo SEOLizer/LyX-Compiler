@@ -29,6 +29,11 @@ fn main(): int64 { var x: pchar := j("a"c, "b"c); return 0; }' "system.memory.he
 menge import    'import uu;
 fn main(): int64 { return UA(); }' "system.memory.heap"
 
+menge anfangswert 'var g: pchar := "a"c + "b"c;
+fn main(): int64 { return 0; }' "system.memory.heap"
+menge lambda      'fn mk(): fn(int64): int64 { return fn(x: int64): int64 { var a: int64[512]; a[0] := x; return a[0]; }; }
+fn main(): int64 { var f: fn(int64): int64 := mk(); return 0; }' "system.memory.heap"
+
 # read auf fd 0 braucht fs.read; unter system.exit allein endet es mit SIGSYS.
 menge stdin 'fn main(): int64 { var p: int64 := 0; return read(0, p as pchar, 0); }' "fs.read"
 bau stdinl '@capabilities([system.exit])
