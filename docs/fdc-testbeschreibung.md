@@ -116,7 +116,7 @@ Entscheidbar ist dann nur ein Vergleich mit `result` allein, sonst bleibt die Be
 `FAIL` entsteht nie aus dem Beweis, nur aus einer ausgeführten Belegung.
 
 Teilmenge des Rumpfs: Parameter und Modulvariablen mit `bool`, `u8`..`u64`, `i8`..`i64`;
-`var`, `con`, `:=`, `if`, `return`; `con` der Unit mit Ganzzahlliteral; `+ - * / %`, `!`, `&&`, `||`, Vergleiche, `as`.
+`var`, `con`, `:=`, `if`, `return`; `con` der Unit mit Typ `int64` und Ganzzahlliteral; `+ - * / %`, `!`, `&&`, `||`, Vergleiche, `as`.
 Aufrufe, Schleifen, Zeiger, Felder, Float, Bit- und Schiebeoperatoren und `@`-Direktiven ergeben `UNSUPPORTED`.
 Der Beweis kennt keine Produkte zweier Variablen und teilt nur durch positive Konstanten.
 Die Prüfung gilt nur für das Ziel x86-64 Linux.
@@ -165,11 +165,11 @@ atomic_store(@lk, 0);                                 // auch als Startwert von 
 Die Reservierung ist belegt, wenn alle Punkte gelten:
 
 - Jeder Pfad der Funktion sperrt höchstens einmal.
-- Jeder Zugriff auf den Stand liegt zwischen Sperren und Freigeben.
+- Jeder Zugriff auf eine Variable mit `global`-Zeile liegt zwischen Sperren und Freigeben.
 - Vor jedem `return` ist die Sperre frei.
 - Jede andere Funktion der Unit fasst Stand und Sperre nur zwischen den beiden Formen an,
   beide auf der obersten Ebene ihres Rumpfs.
-- Stand und Sperre sind nicht `pub`, und die Unit enthält keinen `asm`-Block.
+- Diese Variablen und die Sperre sind nicht `pub`, und die Unit enthält keinen `asm`-Block.
 
 Sonst bleibt die Verpflichtung `UNPROVEN`; der Bericht nennt die Ursache.
 Andere atomare Verfahren, zum Beispiel eine Schleife mit `atomic_cas` auf dem Stand, prüft `lyxc` nicht.
@@ -210,6 +210,8 @@ Der Alterszähler sättigt an der oberen Grenze von `bound`.
 - IDs sind 1 bis 3; nach dem Ende eines Vorgangs startet nie dieselbe ID.
 - `bound` hat einen Bereich in 1 .. 64 und ist die gültige Grenze; alle Werte daraus sind Anfangszustände.
 - Jede andere Modulvariable beginnt an ihrer unteren Bereichsgrenze; der Quelltext muss denselben Startwert haben.
+- Der Startwert der Grenze im Quelltext muss in ihrem Bereich liegen.
+- Als Grenzwechsel versucht `lyxc`: keinen, jeden gültigen Wert, je einen darunter und darüber und den größten Wert des Typs.
 - Die Bereiche der `input`-Zeilen begrenzen die Ereignisse nicht. `assume` ist mit `timeout` nicht zugelassen.
 
 | Ergebnis | Bedeutung |

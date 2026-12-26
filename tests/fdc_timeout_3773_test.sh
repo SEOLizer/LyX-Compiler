@@ -81,6 +81,19 @@ pruefe "ungueltige Grenze gekappt" FAIL TESTED "grenze 9" 's/^  if (limit >= 1 \
 pruefe "ungueltige Grenze uebernommen" UNPROVEN - "Wert 9" 's/limit <= 8/limit <= 9/'
 pruefe "Antwort nach dem Takt" FAIL TESTED "antwort" 's/^  if (st != 0 \&\& reply == cur) { st := 0; age := 0; }$//;s/^    if (age >= lim) { st := 2; return cur; }$/    if (age >= lim) { st := 2; if (reply == cur) { st := 0; } return cur; }\n  }\n  if (st != 0 \&\& reply == cur) { st := 0; age := 0; }\n  if (tick == 99) {/'
 
+# Startwert der Grenze ausserhalb des Bereichs: diesen Zustand sieht die Suche nie.
+modell "" ""
+pruefe "Startwert der Grenze ausserhalb" UNPROVEN - "Startwert im Quelltext" 's/^var lim: u8 := 1;/var lim: u8 := 0;/'
+# Ungueltige Grenze UNTER dem Bereich [2 .. 8] und der groesste Wert des Typs.
+modell "" ""
+sed -i 's/^global lim: u8 \[1 .. 8\]/global lim: u8 [2 .. 8]/' m.fdc
+sed 's/limit >= 1 \&\& limit <= 8/limit >= 2 \&\& limit <= 8/;s/^var lim: u8 := 1;/var lim: u8 := 2;/' gut.lyx > zwei.lyx
+cp gut.lyx gut.orig; cp zwei.lyx gut.lyx
+pruefe "Bereich 2..8 korrekt" PASS EXHAUSTIVE ""
+pruefe "Grenze unter dem Bereich" FAIL TESTED "grenze 1" 's/^  if (limit >= 2 \&\& limit <= 8) { lim := limit; }$/&\n  if (limit == 1) { lim := 2; }/'
+pruefe "groesster Typwert" FAIL TESTED "grenze 255" 's/^  if (limit >= 2 \&\& limit <= 8) { lim := limit; }$/&\n  if (limit == 255) { lim := 2; }/'
+cp gut.orig gut.lyx
+
 # ── Offene Nachweise sind nie PASS ─────────────────────────────────────────
 modell "" "budget 20"
 pruefe "Budget erschoepft" UNPROVEN - "Zustandsbudget erschoepft"

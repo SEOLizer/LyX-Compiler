@@ -203,6 +203,25 @@ pruefe "cas ohne Schleife" UNSUPPORTED - "Aufruf"
 sperr "${SICHER/used >= capacity/used > capacity}" ""
 pruefe "Sperre und Grenze falsch" FAIL TESTED "Zwischenbelegung"
 
+# Jede global-Zeile steht unter der Sperre, auch eine Kapazitaet als Modulvariable.
+printf 'var lk: int64 := 0;\nvar used: u32 := 0;\nvar grenze: u32 := 4;\nfn compare(capacity: u32, n: u32): bool {\n  var c: u32 := grenze;\n%s\n  if (used >= c) { atomic_store(@lk, 0); return false; }\n  used := used + 1;\n  atomic_store(@lk, 0);\n  return true;\n}\nfn setzen(x: u32) { grenze := x; }\nfn main(): int64 { return 0; }\n' "$AN" > g.lyx
+cat > m.fdc <<'FDC'
+model opstack version 1
+symbol g.compare
+input capacity: u32
+input n: u32
+global used: u32 [0 .. 7]
+global grenze: u32 [0 .. 7]
+assume used <= grenze owner "a" source "b"
+resource opstack state used capacity grenze take 0 put 1 accept result shared lock lk
+FDC
+pruefe "Kapazitaet ohne Sperre gelesen" UNPROVEN - "ohne Sperre"
+# ensures bekommt kein PASS, wenn die Sperrdisziplin verletzt ist.
+sperr "${SICHER/$AB return false;/return false;}" ""
+modell "" "" "" "shared lock lk"
+sed -i 's/take 2 \* n/take 0/' m.fdc; echo 'ensures result == result' >> m.fdc
+pruefe "ensures bei gehaltener Sperre" UNPROVEN - "gehaltener Sperre" fdc_ensures_1
+
 # ── Operandenspeicher, Queue, Stack: getrennte Ressourcen-IDs ──────────────
 cat > g.lyx <<'LYX'
 var ops: u32 := 0;

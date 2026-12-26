@@ -165,6 +165,16 @@ modell rest 'result == 0' 'c:u64:[0 .. 100]' 'u:u64:[0 .. 100]'
 sed -i 's/^ensures/assume c > 100 owner "a" source "b"\nensures/' m.fdc
 pruefe "leere Domaene" UNPROVEN - "keine zulaessige Belegung"
 
+# ── Benannte Konstante: nur int64. u64 vergleicht der Codegen vorzeichenlos ──
+rumpf 'con G: int64 := 5;
+fn kl(a: int64): bool { return a < G; }'
+modell kl 'result == (a < 5)' 'a:int64:[0 .. 9]'
+pruefe "con int64" PASS EXHAUSTIVE ""
+rumpf 'con G: u64 := 5;
+fn kl(a: int64): bool { return a < G; }'
+modell kl 'result == (a < 5)' 'a:int64:[0 .. 9]'
+pruefe "con u64" UNSUPPORTED - "Name ohne Modellzeile"
+
 # ── Ziel ohne Maschinensemantik ─────────────────────────────────────────────
 rumpf "$GUT"
 modell gut "$SOLL" c:u32: i:u32: t:u32: need:u32:

@@ -54,7 +54,7 @@ Der Beweis gilt für Zeiten in -2^61 .. 2^61.
 
 ## Zeitbasis
 
-Jede Nutzung meldet `tFrueh` als Ablesung der Uhr. `FdcUhrAblesen` meldet weitere Ablesungen.
+Jede Erfassung und jede Nutzung zählen als Ablesung der Uhr. `FdcUhrAblesen` meldet weitere Ablesungen.
 Ist eine Ablesung kleiner als die vorige, verwirft die Unit die Zeitbasis.
 Ein Rücksprung und ein Zählerumbruch sind nicht unterscheidbar.
 Nach einem Neustart der Quelle rufen Sie `FdcUhrNeustart` auf.
