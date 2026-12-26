@@ -3367,6 +3367,9 @@ CapabilityAttr    = "@capabilities" "(" ( "[" CapabilityList "]" | "dynamic" ) "
 
 UsesCallerCap     = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
 
+(* Je Deklaration hoechstens eine CapabilityAttr, eine UsesCallerCap und ein
+   "@cap"; eine zweite Angabe ist der Fehler CDC005. *)
+
 CapabilityList    = CapabilityDecl { "," CapabilityDecl } ;
 
 CapabilityDecl    = CapabilityPath
