@@ -85,7 +85,7 @@ out="$( ( ulimit -v 8000000; "$LYXC" base.lyx -o base.out --std-path="$ROOT" -AW
 case "$out" in *"W0"*) no "-A allein schaltet den Linter ein" "$out";; *) ok "-A allein schaltet den Linter NICHT ein";; esac
 
 # ---- Abweisung unbekannter Namen (laut, Exit 2, kein Erzeugnis) ---------------
-for bad in -AW999 -AW000 -Afoo -DW041 "--lint-deny=W007,xyz" "--lint-allow=" "-W" "-AW07x"; do
+for bad in -AW999 -AW000 -Afoo -DW042 "--lint-deny=W007,xyz" "--lint-allow=" "-W" "-AW07x"; do
   rm -f bad.out
   ( ulimit -v 8000000; "$LYXC" base.lyx -o bad.out --std-path="$ROOT" $bad >bad.log 2>&1 ); r=$?
   if [ $r -ne 0 ] && [ ! -e bad.out ] && grep -q "Lint-Code\|Schalter" bad.log; then ok "weist $bad ab (rc=$r, kein Erzeugnis)"; else no "weist $bad ab" "rc=$r $(head -c 200 bad.log | tr '\n' ' ')"; fi

@@ -13,11 +13,11 @@ no() { echo "FAIL $1: ${2:-}"; FAIL=$((FAIL+1)); }
 DOC="$ROOT/docs/num-praezision.md"
 awk -v d="$TMP" '/^<!-- beispiel: /{n=$3; c=$4; if (c=="-->") c=""; print n" "c > (d"/liste"); next}
   /^```lyx$/ && n {f=1; next} /^```$/ && f {f=0; n=""; next} f {print > (d"/"n)}' "$DOC"
-[ "$(wc -l < "$TMP/liste")" = 2 ] && ok "zwei Beispiele" || no "Beispiele" "$(cat "$TMP/liste")"
+[ "$(wc -l < "$TMP/liste")" = 3 ] && ok "drei Beispiele" || no "Beispiele" "$(cat "$TMP/liste")"
 while read -r datei code; do
   if [ -z "$code" ]; then
     "$LYXC" "$TMP/$datei" --std-path="$ROOT" -o "$TMP/a" > "$TMP/log" 2>&1 || { no "$datei" "$(grep -i error "$TMP/log")"; continue; }
-    out=$("$TMP/a"); soll=$(sed -n 's/^Ausgabe: `\([0-9.]*\)`.*/\1/p' "$DOC")
+    out=$("$TMP/a"); soll=$(awk -v n="$datei" '$0 ~ "^<!-- beispiel: "n {s=1} s && /^Ausgabe: `/ {split($0, t, "`"); print t[2]; exit}' "$DOC")
     [ "$out" = "$soll" ] && ok "$datei liefert $soll" || no "$datei" "'$out' statt '$soll'"
   else
     ! "$LYXC" "$TMP/$datei" --std-path="$ROOT" -o "$TMP/b" > "$TMP/log" 2>&1 && grep -q "$code" "$TMP/log" && ok "$datei: $code" || no "$datei" "$(head -5 "$TMP/log")"

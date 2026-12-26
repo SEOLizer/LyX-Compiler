@@ -138,6 +138,71 @@ fn degrees(raw: Raw): f64 {
 fn main(): int64 { return 0; }
 ```
 
+## Exakte Entscheidungen an Schwellen
+
+Der Vertrag oben bindet den Wert, nicht die Entscheidung.
+`degrees(203)` darf mit `adaptive` `20,299999237060546875` liefern.
+Die Zusage hält, `degrees(203) >= 20.3` ist trotzdem falsch.
+Mit `@decision(exact)` vergleicht `lyxc` den mathematischen Wert mit dem Literal.
+
+Die Zusage gilt nur für die markierte Bedingung und ihre `num`-Funktion.
+Sie sagt nichts über Messunsicherheit, Hysterese oder Sensorausfall.
+
+<!-- beispiel: entscheidung.lyx -->
+```lyx
+import std.io;
+
+type Raw = int64 range -1000..1000;
+
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: adaptive, bits: 24, max_bits: 53)
+fn degrees(raw: Raw): f64 {
+    var x: num := raw as num;
+    return (x / 10) as f64;
+}
+
+fn main(): int64 {
+    var raw: Raw := 203;
+    @decision(exact) if (degrees(raw) >= 20.3) {
+        PrintStrLn("an"c);
+    }
+    return 0;
+}
+```
+
+Ausgabe: `an`. Ohne die Markierung bleibt die Ausgabe leer.
+`lyxc` übersetzt die Bedingung in `raw >= 203` und ruft `degrees` dort nicht auf.
+
+### Freigegeben
+
+| Punkt | Freigabe |
+| --- | --- |
+| Ziele | ausführbares Programm für Linux x86-64, arm64, riscv64 und lyxos |
+| Profile | precision 53, fixed 32/F, adaptive 24 nach 53 |
+| Funktion | `num`-Funktion derselben Unit, ein ganzzahliger Parameter |
+| Bedingung | `f(x) OP Literal` mit `>=`, `>`, `<=`, `<`, `==`, `!=` |
+
+Alles andere endet mit einer Diagnose `DEC001` bis `DEC008`.
+Die Grammatik und die Bedeutung der Codes stehen in `docs/ebnf.md`.
+Der Aufruf entfällt, also auch seine Abbrüche.
+Kann die Funktion für eine Eingabe abbrechen, meldet `lyxc` `DEC004`.
+
+`--numeric-report` gibt je Stelle eine JSON-Zeile mit dem Plan aus.
+
+### Linterhinweis W041
+
+Der Hinweis nennt unmarkierte Vergleiche, die nachweislich anders entscheiden.
+Er ist aus, bis Sie ihn wählen:
+
+```
+lyxc sensor.lyx --std-path=<Pfad zum Repository> -o sensor --lint -W041
+```
+
+Der Hinweis nennt die erste abweichende Eingabe.
+Er ändert nichts am Programm.
+Er schweigt, wenn er keinen Fall belegen kann.
+Das gilt auch für Eingabebereiche über 200000 Werte.
+
 ## Messwerte
 
 Gemessen am 2026-12-26 mit `lyxc` 1.3.14B, Stand #3661, auf Linux x86-64.
@@ -167,3 +232,43 @@ Langsamste Eingabe: je Eingabe zählt die kleinste Zeit aus 5 Paketen.
 Die Zeile zeigt davon den größten Wert.
 Bestzeiten liegen unter dem Median der Laufzeit. Vergleichen Sie beide Zeilen nicht.
 Unter Last wechselt die langsamste Eingabe von Lauf zu Lauf.
+
+## Messwerte der exakten Entscheidung
+
+Gemessen am 2026-12-26 auf Linux x86-64, Intel Core i5-8250U.
+Die Maschine war belastet: Last 12 bis 35 bei 8 Threads.
+Die Zeiten streuen stark. Die Befehlszahl hängt nicht von der Last ab.
+
+Methode: `bash tools/dec_leistung.sh`, 9 Läufe je Variante, abwechselnd, auf CPU 2.
+Je Lauf 2 000 000 Entscheidungen. Befehle je Entscheidung zählen die Messschleife mit.
+Zeiten sind der Median mit kleinstem und größtem Lauf in Nanosekunden.
+
+Durchsatz, gleichverteilte Eingaben:
+
+| Variante | Befehle | ns: Median (min bis max) |
+| --- | --- | --- |
+| von Hand `raw >= 203` | 34,1 | 28,8 (18,0 bis 52,9) |
+| markiert | 34,1 | 23,3 (18,0 bis 179,8) |
+| markiert, mit Anzeigewert | 89,9 | 36,9 (29,2 bis 144,8) |
+| von Hand, mit Anzeigewert | 89,9 | 35,7 (28,2 bis 216,6) |
+| Wert berechnen und vergleichen | 89,4 | 45,7 (34,9 bis 235,8) |
+| adaptive unmarkiert (fachlich abweichend) | 4702 | 1625 (1328 bis 1948) |
+| adaptive markiert | 33,1 | 21,3 (17,2 bis 65,2) |
+
+Ergebnis: markiert und von Hand führen gleich viele Befehle aus.
+Unter x86-64 sind beide Programme byteweise gleich (`tests/dec_lauf_test.sh`).
+Die Zeitunterschiede zwischen ihnen sind deshalb Rauschen.
+Das gilt auch für schwellennahe Eingaben und nur Gleichheit.
+Dort weichen die Befehlszahlen ebenfalls nicht ab.
+Die Latenzmessung mit abhängiger Eingabekette zeigt dasselbe.
+
+| Messgröße | markiert und von Hand | Wert und Vergleich |
+| --- | --- | --- |
+| Programmgröße (Byte) | 122632 | 122632 |
+| Rahmen der Messschleife (Byte) | 200 | 200 |
+| Übersetzungszeit, Median (ms) | 399 und 378 | 458 |
+| Ersatzrechnung zur Laufzeit | keine | keine |
+
+Die Programmgröße ist durch Seitenausrichtung gleich.
+Die Übersetzungszeit schwankt mit der Last stärker als zwischen den Varianten.
+

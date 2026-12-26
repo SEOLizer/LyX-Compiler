@@ -584,10 +584,10 @@ NumericDirective    = NumericAttr ";" ;
    einer Anweisung (if, while, for, Block, ...) und gilt fuer genau diese Stelle
    samt Rumpf. Der Parser nimmt das Attribut nach dem Lexen aus der Tokenfolge:
    es erreicht Baum und .lyu nicht, das Erzeugnis ist mit und ohne bitgleich.
-   Ein Name, der mit "W" und einer Ziffer beginnt, aber kein Code W001..W040 ist,
+   Ein Name, der mit "W" und einer Ziffer beginnt, aber kein Code W001..W041 ist,
    wird abgewiesen. *)
 AllowAttr           = "@allow" "(" LintName { "," LintName } ")" ;
-LintName            = "W001" | "W002" | ... | "W040" | "defekt" | "stil" ;
+LintName            = "W001" | "W002" | ... | "W041" | "defekt" | "stil" ;
 
 IntegrityAttr       = "@integrity" "(" IntegrityParams ")" ;
 
