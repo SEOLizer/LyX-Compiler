@@ -58,7 +58,6 @@ if [ $RC = 0 ] && cmp -s "$TMP/p" "$TMP/ohne" && grep -q '^LYX-FLOW-001' "$TMP/p
 schalter() { bau "${@:3}"; if [ $RC != 0 ] && [ ! -e "$TMP/p" ] && grep -q "$2" "$TMP/p.log"; then ok "$1"; else nok "$1"; fi; }
 schalter unbekannt    LYX-IFC-005 --flow=voll
 schalter ohne_wert    LYX-IFC-005 --flow
-schalter strict       LYX-IFC-005 --flow=strict
 schalter herab        LYX-IFC-006 --flow=explicit --flow=off
 schalter herab_davor  LYX-IFC-006 --flow=report --flow=explicit
 schalter ziel         LYX-IFC-008 --flow=explicit --target=arm64
@@ -77,7 +76,8 @@ o=[x for x in json.load(open(sys.argv[1]))["obligations"] if x["kind"]=="flow"]
 print(o[0]["status"] if o else "-")' "$TMP/e.json" 2>/dev/null; }
 S="$(bericht explicit "$(m 'var p: Password := "g"c; var ok: bool := StrEquals(p, "x"c);')")"
 if [ "$S" = PASS ]; then ok bericht_pass; else nok "bericht_pass $S"; fi
-S="$(bericht explicit "fn f(s: pchar) { }
+S="$(bericht explicit "@cap(system.exit)
+extern fn f(s: pchar) link \"libc.so.6\";
 $(m 'var p: Password := "g"c; f(p);')")"
 if [ "$S" = UNPROVEN ]; then ok bericht_offen; else nok "bericht_offen $S"; fi
 S="$(bericht report "$(m 'var p: Password := "g"c; PrintLn(p);')")"
