@@ -1,0 +1,149 @@
+# Numerische Präzision mit `num`
+
+Diese Anleitung beschreibt, wie Sie in `lyxc` eine zulässige Abweichung vorgeben.
+Der Compiler wählt dann das Rechenverfahren und weist es nach.
+Grundlage ist Epic #3646. Die Grammatik steht in `docs/ebnf.md`.
+
+## Voraussetzungen
+
+- `lyxc` ab dem Stand mit #3660, #3661 und #3662.
+- Ziel: Linux x86-64, arm64, riscv64 oder lyxos.
+
+## Erstes Beispiel
+
+`raw` ist ein Sensorwert. Die Funktion liefert `raw / 10` als `f64`.
+Die Abweichung darf höchstens 0,000001 betragen.
+
+<!-- beispiel: sensor.lyx -->
+```lyx
+import std.io;
+
+type Raw = int64 range -1000..1000;
+
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: fixed, width: 32, frac: 19)
+fn degrees(raw: Raw): f64 {
+    var x: num := raw as num;
+    var divisor: num := 10;
+    return (x / divisor) as f64;
+}
+
+fn main(): int64 {
+    PrintFloat(degrees(999));
+    PrintStrLn(""c);
+    return 0;
+}
+```
+
+```
+lyxc sensor.lyx --std-path=<Pfad zum Repository> -o sensor && ./sensor
+```
+
+Ausgabe: `99.900000`. `PrintFloat` rundet auf 6 Nachkommastellen.
+Der berechnete Wert ist 99,89999961853027, denn Festkomma speichert 99,9 nicht exakt.
+Die Abweichung beträgt etwa 0,0000004 und liegt unter der Zusage.
+
+## Der Vertrag
+
+`y` ist der mathematisch exakte Wert des Ausdrucks. `r` ist die Rückgabe.
+Jede erfolgreiche Rückgabe erfüllt `|r - y| <= abs + rel * |y|`.
+Kann der Compiler das nicht nachweisen, bricht er ab.
+Kann die Laufzeit es nicht nachweisen, endet das Programm mit `panic`.
+
+## Profile
+
+| Profil | Schreibweise | Verhalten |
+| --- | --- | --- |
+| precision | `@numeric(mode: precision, bits: 24)` oder `bits: 53` | Gleitkomma nach IEEE 754, Rundung zur nächsten |
+| adaptive | `@numeric(mode: adaptive, bits: 24, max_bits: 53)` | 24 Bit, bei Bedarf 53 Bit, jede Rückgabe geprüft |
+| fixed | `@numeric(mode: fixed, width: 32, frac: 0` bis `31)` | 32-Bit-Festkomma |
+
+Ein Profil gilt für eine Funktion oder, mit Semikolon am Dateikopf, für die Unit.
+Die Rangfolge ist: Funktion vor Unit vor Kommandozeile.
+
+```
+lyxc sensor.lyx --numeric-mode=precision --numeric-precision=53
+lyxc sensor.lyx --numeric-mode=adaptive --numeric-precision=24 --numeric-max-precision=53
+lyxc sensor.lyx --numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction-bits=19
+```
+
+`--numeric-report` gibt je Funktion den Nachweis aus.
+
+## Mehrere Units
+
+Importierte Units dürfen `num` benutzen.
+Eine Unit-Direktive gilt nur in ihrer Unit.
+Die Kommandozeile gilt auch für Funktionen importierter Units ohne eigenes Profil.
+Eine vorkompilierte Unit (`.lyu`) enthält nie `num`-Code.
+`--compile-unit` bricht für eine solche Unit mit NUM005 ab.
+Das gilt auch für Units, die eine `num`-Unit importieren.
+
+## Attribute an `num`-Funktionen
+
+| Attribut | Stand |
+| --- | --- |
+| `@energy(N)` | zulässig; jede Stufe rechnet bitgleich |
+| `@wcet(N)` | zulässig; adaptive braucht `N >= 2 * (Operationen + 4 * Mul/Div)` |
+| `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit |
+| `@flight_crit` | zulässig für precision und fixed, nicht für adaptive |
+| `@dal(Stufe)` | zulässig für precision und fixed, nicht für adaptive |
+| `@integrity`, `@redundant`, `@critical` | NUM005 |
+
+## Diagnosen
+
+| Code | Bedeutung |
+| --- | --- |
+| NUM001 | Profil fehlt oder widerspricht sich |
+| NUM002 | Eingabe passt nicht in das Format |
+| NUM003 | Gegenbeispiel: der Vertrag wird verletzt |
+| NUM004 | Die Analyse reicht nicht aus |
+| NUM005 | Ziel oder Attribut unterstützt den Vertrag nicht |
+| NUM006 | Seiteneffekt oder nicht erlaubte Operation |
+
+## Ein Gegenbeispiel
+
+Mit 24 signifikanten Bits ist die Zusage für diese Funktion nicht haltbar.
+Der Compiler bricht mit NUM003 ab und nennt die Eingabe.
+
+<!-- beispiel: fehler.lyx NUM003 -->
+```lyx
+type Raw = int64 range -1000..1000;
+
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: precision, bits: 24)
+fn degrees(raw: Raw): f64 {
+    var x: num := raw as num;
+    var divisor: num := 10;
+    return (x / divisor) as f64;
+}
+
+fn main(): int64 { return 0; }
+```
+
+## Messwerte
+
+Gemessen am 2026-12-26 mit `lyxc` 1.3.14B, Stand #3661, auf Linux x86-64.
+CPU: Intel Core i5-8250U. Die Maschine war belastet: Last etwa 19 bei 8 Threads.
+Die Zeiten streuen deshalb stark. Vergleichen Sie Größenordnungen, keine Nachkommastellen.
+
+Methode: `tools/num_messung.sh -r 15` baut `degrees` je Profil.
+Zuerst prüft es alle 2001 Eingaben gegen die Zusage.
+Nur vertragstreue Profile werden gemessen: 53 Bit, fixed 32/19, fixed 32/21, adaptive.
+24 Bit sowie fixed 32/16 und 32/18 verletzen die Zusage.
+Die Läufe wechseln zwischen den Profilen ab und laufen mit `taskset` auf CPU 3.
+
+| Messgröße | 53 Bit | fixed 32/19 | fixed 32/21 | adaptive |
+| --- | --- | --- | --- | --- |
+| Laufzeit je Aufruf, Median (ns) | 68 | 118 | 116 | 4724 |
+| Quartile (ns) | 51 bis 93 | 74 bis 269 | 98 bis 155 | 3760 bis 6647 |
+| Kleinster und größter Lauf (ns) | 29 bis 300 | 43 bis 593 | 70 bis 434 | 2641 bis 8682 |
+| Ungünstigste Eingabe (ns, Median aus 3) | 24 | 55 | 48 | 11707 |
+| Befehle je Aufruf | 62 | 77 | 77 | 4622 |
+| Programmgröße (Byte) | 126488 | 126520 | 126520 | 155568 |
+| Stack der Aufrufkette (Byte) | 88 | 72 | 72 | 5848 |
+| Übersetzungszeit, Median (ms) | 1021 | 542 | 599 | 799 |
+| Wiederholungen (2. Stufe) | entfällt | entfällt | entfällt | 832 von 2001 (41,6 %) |
+
+Die Befehlszahl hängt nicht von der Last ab. Sie enthält die Messschleife.
+Die ungünstigste Eingabe ist je Eingabe die kleinste Zeit aus 5 Paketen.
+Unter Last wechselt die ungünstigste Eingabe von Lauf zu Lauf.

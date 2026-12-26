@@ -703,6 +703,7 @@ a `grant` matching the module declaration.
 - [Compiler Manual](docs/COMPILER_MANUAL.md)
 - [Language Specification](docs/SPEC.md) and [Grammar](docs/ebnf.md)
 - [Data Types](docs/DATATYPES.md)
+- [Numerische Präzision mit `num`](docs/num-praezision.md) (German)
 - [Changelog](CHANGELOG.md)
 
 ## Contributing
