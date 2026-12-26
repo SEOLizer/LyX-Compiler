@@ -1,0 +1,159 @@
+// std.fdc_frische -- Frische, Zeitbezug und Herkunft von Messwerten (#3776).
+//
+// Ein Messwert traegt Einheit, Erfassungsintervall (Zeit +/- Unsicherheit),
+// Uhrendomaene, Herkunft, Sequenz und Gueltigkeit. Den Wert gibt es nur ueber
+// FdcNutzen/FdcNutzenPaar, also mit dem Zeitpunkt der Nutzung.
+//
+//   var u: int64 := FdcUhrNeu("sensor");                 // eine Zeitbasis
+//   var m: int64 := FdcMessNeu(21, "grad", u, 80, 1, "fuehler1", 7);
+//   var w: int64 := 0;
+//   if (FdcNutzen(m, "grad", 100, 100, 20, @w) == FDC_FR_OK) { ... }
+//
+// Zeiten sind ganze Ticks der Uhr (Beispiel ms), 0 <= Zeit <= 2^61.
+// Messwerte sind unveraenderlich bis auf FdcMessVerwerfen.
+// shortcut: Messwerte werden nie freigegeben; bei Dauerlauf braucht es free().
+
+unit std.fdc_frische;
+
+import std.alloc;
+
+pub con FDC_FR_OK:        int64 := 0;
+pub con FDC_FR_E_UNGUELTIG: int64 := 1;  // kein Messwert oder verworfen
+pub con FDC_FR_E_EINHEIT: int64 := 2;
+pub con FDC_FR_E_UHR:     int64 := 3;    // verschiedene Uhrendomaenen
+pub con FDC_FR_E_BASIS:   int64 := 4;    // Zeitbasis seit der Erfassung ungueltig
+pub con FDC_FR_E_ZUKUNFT: int64 := 5;
+pub con FDC_FR_E_ALT:     int64 := 6;
+pub con FDC_FR_E_ABSTAND: int64 := 7;
+pub con FDC_FR_E_BEREICH: int64 := 8;    // Zeitangaben ausserhalb 0..2^61
+
+con ZEITMAX: int64 := 2305843009213693952;   // 2^61: Summen bleiben in int64
+
+// Uhr:      name, epoche, letzte Ablesung                             = 24 B
+// Messwert: wert, einheit, lo, hi, uhr, epoche, herkunft, seq, gueltig = 72 B
+
+pub fn FdcUhrNeu(name: pchar): int64 {
+  var u: int64 := alloc(24);
+  poke64(u, name as int64); poke64(u + 8, 0); poke64(u + 16, 0);
+  return u;
+}
+
+// Neustart der Quelle: alle bisherigen Erfassungen dieser Uhr verfallen.
+pub fn FdcUhrNeustart(u: int64) { poke64(u + 8, peek64(u + 8) + 1); poke64(u + 16, 0); }
+
+// Ablesung melden. Ein kleinerer Stand als zuvor ist ein Ruecksprung oder ein
+// Umbruch -- beides ist nicht unterscheidbar und verwirft die Zeitbasis.
+// Rueckgabe: false, wenn die Basis dabei verworfen wurde.
+pub fn FdcUhrAblesen(u: int64, jetzt: int64): bool {
+  if (jetzt < peek64(u + 16)) {
+    FdcUhrNeustart(u);
+    poke64(u + 16, jetzt);
+    return false;
+  }
+  poke64(u + 16, jetzt);
+  return true;
+}
+
+fn _satz(wert: int64, einheit: int64, lo: int64, hi: int64, uhr: int64, herkunft: int64, seq: int64, gueltig: int64): int64 {
+  var m: int64 := alloc(72);
+  poke64(m, wert); poke64(m + 8, einheit); poke64(m + 16, lo); poke64(m + 24, hi);
+  poke64(m + 32, uhr); poke64(m + 40, peek64(uhr + 8)); poke64(m + 48, herkunft);
+  poke64(m + 56, seq); poke64(m + 64, gueltig);
+  return m;
+}
+
+fn _aktuell(m: int64): bool { return peek64(m + 40) == peek64(peek64(m + 32) + 8); }
+
+// 0 bei Zeitangaben ausserhalb des Bereichs oder ohne Uhr.
+pub fn FdcMessNeu(wert: int64, einheit: pchar, uhr: int64, erfasst: int64, unsicherheit: int64, herkunft: pchar, seq: int64): int64 {
+  if (uhr == 0 || erfasst < 0 || erfasst > ZEITMAX || unsicherheit < 0 || unsicherheit > ZEITMAX) { return 0; }
+  return _satz(wert, einheit as int64, erfasst - unsicherheit, erfasst + unsicherheit, uhr, herkunft as int64, seq, 1);
+}
+
+// Kopieren und Reparieren verjuengen nicht: Zeiten, Herkunft und Zeitbasis bleiben.
+pub fn FdcMessKopie(m: int64): int64 {
+  var k: int64 := alloc(72);
+  memcpy(k, m, 72);
+  return k;
+}
+pub fn FdcMessReparieren(m: int64, wert: int64): int64 {
+  var k: int64 := FdcMessKopie(m);
+  poke64(k, wert);
+  return k;
+}
+
+pub fn FdcMessVerwerfen(m: int64) { poke64(m + 64, 0); }
+
+// Abgeleiteter Wert: aelteste und juengste Herkunftszeit beider Eingaben.
+// 0, wenn eine Eingabe ungueltig oder veraltet-basiert ist oder die Uhren
+// verschieden sind (dann erst FdcMessUmrechnen).
+pub fn FdcMessAbleiten(a: int64, b: int64, wert: int64, einheit: pchar, herkunft: pchar, seq: int64): int64 {
+  if (a == 0 || b == 0 || peek64(a + 64) == 0 || peek64(b + 64) == 0) { return 0; }
+  if (peek64(a + 32) != peek64(b + 32) || !_aktuell(a) || !_aktuell(b)) { return 0; }
+  var lo: int64 := peek64(a + 16);
+  if (peek64(b + 16) < lo) { lo := peek64(b + 16); }
+  var hi: int64 := peek64(a + 24);
+  if (peek64(b + 24) > hi) { hi := peek64(b + 24); }
+  return _satz(wert, einheit as int64, lo, hi, peek64(a + 32), herkunft as int64, seq, 1);
+}
+
+// Dokumentierte Uhrenbeziehung: ziel = quelle + versatz, Fehler hoechstens
+// `fehler`. Ohne diesen Aufruf sind zwei Uhren nicht vergleichbar.
+pub fn FdcMessUmrechnen(m: int64, ziel: int64, versatz: int64, fehler: int64): int64 {
+  if (m == 0 || ziel == 0 || peek64(m + 64) == 0 || !_aktuell(m)) { return 0; }
+  if (fehler < 0 || fehler > ZEITMAX || versatz < 0 - ZEITMAX || versatz > ZEITMAX) { return 0; }
+  var lo: int64 := peek64(m + 16) + versatz - fehler;
+  var hi: int64 := peek64(m + 24) + versatz + fehler;
+  if (lo < 0 - ZEITMAX || hi > ZEITMAX) { return 0; }
+  return _satz(peek64(m), peek64(m + 8), lo, hi, ziel, peek64(m + 48), peek64(m + 56), 1);
+}
+
+// Die reine Zeitbedingung: max(a+,b+) <= t, t - min(a-,b-) <= maxAlter,
+// max(a+ - b-, b+ - a-) <= maxAbstand. Die fruehste Nutzung gilt fuer das
+// Zukunftsverbot, die spaeteste fuer das Alter. Alle Werte in -2^61 .. 2^61.
+pub fn FdcFrisch(aLo: int64, aHi: int64, bLo: int64, bHi: int64, tFrueh: int64, tSpaet: int64, maxAlter: int64, maxAbstand: int64): int64 {
+  if (aHi > tFrueh) { return FDC_FR_E_ZUKUNFT; }
+  if (bHi > tFrueh) { return FDC_FR_E_ZUKUNFT; }
+  if (tSpaet - aLo > maxAlter) { return FDC_FR_E_ALT; }
+  if (tSpaet - bLo > maxAlter) { return FDC_FR_E_ALT; }
+  if (aHi - bLo > maxAbstand) { return FDC_FR_E_ABSTAND; }
+  if (bHi - aLo > maxAbstand) { return FDC_FR_E_ABSTAND; }
+  return FDC_FR_OK;
+}
+
+fn _pruefen(m: int64, einheit: pchar): int64 {
+  if (m == 0 || peek64(m + 64) == 0) { return FDC_FR_E_UNGUELTIG; }
+  if (!StrEquals(peek64(m + 8) as pchar, einheit)) { return FDC_FR_E_EINHEIT; }
+  if (!_aktuell(m)) { return FDC_FR_E_BASIS; }
+  return FDC_FR_OK;
+}
+
+// Zwei Werte gemeinsam nutzen. tFrueh..tSpaet: moeglicher Zeitpunkt der
+// Nutzung. `aus` erhaelt die Werte nur bei FDC_FR_OK (16 Byte).
+pub fn FdcNutzenPaar(a: int64, b: int64, einheitA: pchar, einheitB: pchar, tFrueh: int64, tSpaet: int64, maxAlter: int64, maxAbstand: int64, aus: int64): int64 {
+  var e: int64 := _pruefen(a, einheitA);
+  if (e != FDC_FR_OK) { return e; }
+  e := _pruefen(b, einheitB);
+  if (e != FDC_FR_OK) { return e; }
+  if (peek64(a + 32) != peek64(b + 32)) { return FDC_FR_E_UHR; }
+  if (tFrueh < 0 || tSpaet < tFrueh || tSpaet > ZEITMAX || maxAlter < 0 || maxAlter > ZEITMAX || maxAbstand < 0) { return FDC_FR_E_BEREICH; }
+  // Die Nutzung ist selbst eine Ablesung: ein Ruecksprung verwirft die Basis.
+  if (!FdcUhrAblesen(peek64(a + 32), tFrueh)) { return FDC_FR_E_BASIS; }
+  e := FdcFrisch(peek64(a + 16), peek64(a + 24), peek64(b + 16), peek64(b + 24), tFrueh, tSpaet, maxAlter, maxAbstand);
+  if (e != FDC_FR_OK) { return e; }
+  poke64(aus, peek64(a)); poke64(aus + 8, peek64(b));
+  return FDC_FR_OK;
+}
+
+// Ein Wert allein: nur Zukunft und Alter. `aus` 8 Byte.
+pub fn FdcNutzen(m: int64, einheit: pchar, tFrueh: int64, tSpaet: int64, maxAlter: int64, aus: int64): int64 {
+  var w: int64 := alloc(16);
+  var e: int64 := FdcNutzenPaar(m, m, einheit, einheit, tFrueh, tSpaet, maxAlter, ZEITMAX * 2, w);
+  if (e == FDC_FR_OK) { poke64(aus, peek64(w)); }
+  return e;
+}
+
+pub fn FdcMessErfasstAb(m: int64): int64 { return peek64(m + 16); }
+pub fn FdcMessErfasstBis(m: int64): int64 { return peek64(m + 24); }
+pub fn FdcMessHerkunft(m: int64): pchar { return peek64(m + 48) as pchar; }
+pub fn FdcMessSequenz(m: int64): int64 { return peek64(m + 56); }

@@ -116,7 +116,7 @@ Entscheidbar ist dann nur ein Vergleich mit `result` allein, sonst bleibt die Be
 `FAIL` entsteht nie aus dem Beweis, nur aus einer ausgeführten Belegung.
 
 Teilmenge des Rumpfs: Parameter und Modulvariablen mit `bool`, `u8`..`u64`, `i8`..`i64`;
-`var`, `con`, `:=`, `if`, `return`; `+ - * / %`, `!`, `&&`, `||`, Vergleiche, `as`.
+`var`, `con`, `:=`, `if`, `return`; `con` der Unit mit Ganzzahlliteral; `+ - * / %`, `!`, `&&`, `||`, Vergleiche, `as`.
 Aufrufe, Schleifen, Zeiger, Felder, Float, Bit- und Schiebeoperatoren und `@`-Direktiven ergeben `UNSUPPORTED`.
 Der Beweis kennt keine Produkte zweier Variablen und teilt nur durch positive Konstanten.
 Die Prüfung gilt nur für das Ziel x86-64 Linux.
