@@ -62,8 +62,18 @@ fn main(): int64 {
 "$TMP/kuerzen" 2>/dev/null
 if [ "$(wc -c < "$TMP/ok/a")" -eq 1 ] && [ "$(wc -c < "$TMP/nein/a")" -eq 6 ]; then
   ok "truncate wirkt nur unter path:"
-elif [ "$(uname -r | cut -d. -f1)" -lt 6 ]; then echo "HINWEIS Kernel ohne Landlock-ABI 3: truncate nicht pruefbar"
+elif ! strace -e trace=landlock_create_ruleset "$TMP/kuerzen" 2>&1 | grep -q 'VERSION) = \([3-9]\|[1-9][0-9]\)'; then echo "HINWEIS Kernel ohne Landlock-ABI 3: truncate nicht pruefbar"
 else nok "truncate: ok=$(wc -c < "$TMP/ok/a") nein=$(wc -c < "$TMP/nein/a")"; fi
+
+# Kernel unter ABI 3 (per strace vorgetaeuscht): das Bit faellt heraus, das
+# Programm startet.
+if command -v strace >/dev/null 2>&1; then
+  strace -f -o "$TMP/abi.st" -e trace=landlock_create_ruleset,landlock_add_rule \
+    -e inject=landlock_create_ruleset:retval=2:when=1 "$TMP/kuerzen" 2>/dev/null; rc=$?
+  if [ $rc -eq 0 ] && grep -q 'handled_access_fs=' "$TMP/abi.st" && ! grep -q 'TRUNCATE' "$TMP/abi.st"; then
+    ok "unter ABI 3 ohne TRUNCATE gestartet"
+  else nok "ABI 2: rc=$rc $(grep -m3 landlock "$TMP/abi.st")"; fi
+else echo "HINWEIS strace fehlt: ABI-2-Zweig nicht pruefbar"; fi
 
 # Zweites @capabilities an derselben Deklaration: Fehler statt still verworfen.
 for fall in '@capabilities([fs.read])
@@ -74,6 +84,10 @@ fn main(): int64 { return 0; }' \
   @capabilities([system.exit])
   fn m(): void { }
 };
+fn main(): int64 { return 0; }' \
+  '@cap(system.exit)
+@cap(system.time)
+extern fn getpid(): int32 link "libc.so.6";
 fn main(): int64 { return 0; }'; do
   bau doppelt "$fall"
   if [ $? -ne 0 ] && grep -q 'CDC005' "$TMP/doppelt.eff"; then ok "doppeltes @capabilities ist CDC005"
