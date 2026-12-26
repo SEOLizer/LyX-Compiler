@@ -638,6 +638,74 @@ pub type WcetCheck = class {
   // Iterationen eines Teilbaums
   // ------------------------------------------------------------------
 
+  // #4089: vom Compiler erzeugte Heap-Anforderungen zaehlen wie `alloc`/`free`
+  // von Hand -- keine Schranke. Ausgenommen ist das Feld im Rahmen; dieselbe
+  // Regel wie ebnf.md (#3202) und der x86-Codegen.
+  fn wc_breite(t: int64): int64 {
+    if (t < 0) { return 0; }
+    var o: int64 := self.wc_soff(t);
+    var l: int64 := self.wc_slen(t);
+    if (self.wc_isLit(o, l, "int8"c) != 0 || self.wc_isLit(o, l, "uint8"c) != 0
+        || self.wc_isLit(o, l, "char"c) != 0) { return 1; }
+    if (self.wc_isLit(o, l, "int16"c) != 0 || self.wc_isLit(o, l, "uint16"c) != 0) { return 2; }
+    if (self.wc_isLit(o, l, "int32"c) != 0 || self.wc_isLit(o, l, "uint32"c) != 0
+        || self.wc_isLit(o, l, "f32"c) != 0) { return 4; }
+    if (self.wc_isLit(o, l, "int64"c) != 0 || self.wc_isLit(o, l, "uint64"c) != 0
+        || self.wc_isLit(o, l, "int"c) != 0 || self.wc_isLit(o, l, "bool"c) != 0
+        || self.wc_isLit(o, l, "f64"c) != 0) { return 8; }
+    return 0;   // unbekannt: nicht im Rahmen nachweisbar
+  }
+
+  // 1: `name` wird in der Kette anders gebraucht als v[i], len(v), dispose v.
+  fn wc_entkommt(x: int64, off: int64, len: int64): int64 {
+    while (x >= 0) {
+      var k: int64 := self.wc_kind(x);
+      var a: int64 := self.wc_c0(x);
+      var direkt: int64 := 0;
+      if (a >= 0 && self.wc_kind(a) == NK_IDENT && self.wc_nameEq(self.wc_soff(a), self.wc_slen(a), off, len) != 0) {
+        if (k == NK_INDEX || k == NK_DISPOSE) { direkt := 1; }
+        if (k == NK_CALL && self.wc_isLit(self.wc_soff(x), self.wc_slen(x), "len"c) != 0) { direkt := 1; }
+      }
+      if (k == NK_IDENT && self.wc_nameEq(self.wc_soff(x), self.wc_slen(x), off, len) != 0) { return 1; }
+      if (direkt == 0 && self.wc_entkommt(a, off, len) != 0) { return 1; }
+      if (self.wc_entkommt(self.wc_c1(x), off, len) != 0 || self.wc_entkommt(self.wc_c2(x), off, len) != 0
+          || self.wc_entkommt(self.wc_c3(x), off, len) != 0) { return 1; }
+      x := self.wc_next(x);
+    }
+    return 0;
+  }
+
+  fn wc_imRahmen(vd: int64, fnBody: int64): int64 {
+    var t: int64 := self.wc_c0(vd);
+    if (t < 0 || self.wc_kind(t) != NK_TYPE_ARRAY_FIXED) { return 0; }
+    var w: int64 := self.wc_breite(self.wc_c0(t));
+    if (w == 0 || self.wc_constInt(self.wc_c1(t)) == 0) { return 0; }
+    if (self.wcConstVal < 0 || self.wcConstVal > 2048 / w) { return 0; }
+    if (self.wc_entkommt(fnBody, self.wc_soff(vd), self.wc_slen(vd)) != 0) { return 0; }
+    return 1;
+  }
+
+  // Ist `name` in `x` ein Feld im Rahmen?
+  fn wc_rahmenName(x: int64, off: int64, len: int64, fnBody: int64): int64 {
+    while (x >= 0) {
+      if (self.wc_kind(x) == NK_VAR_DECL && self.wc_nameEq(self.wc_soff(x), self.wc_slen(x), off, len) != 0) {
+        return self.wc_imRahmen(x, fnBody);
+      }
+      if (self.wc_rahmenName(self.wc_c0(x), off, len, fnBody) != 0 || self.wc_rahmenName(self.wc_c1(x), off, len, fnBody) != 0
+          || self.wc_rahmenName(self.wc_c2(x), off, len, fnBody) != 0 || self.wc_rahmenName(self.wc_c3(x), off, len, fnBody) != 0) { return 1; }
+      x := self.wc_next(x);
+    }
+    return 0;
+  }
+
+  fn wc_heap(was: pchar): int64 {
+    self.wc_err();
+    EPrintStr("@wcet ist nicht nachweisbar -- "c);
+    EPrintStr(was);
+    EPrintStrLn(" fordert Speicher an oder gibt ihn frei und traegt wie `alloc`/`free` keine Schranke (#4089)"c);
+    return WC_UNPROVABLE;
+  }
+
   // Summiert ueber die Geschwisterkette; WC_UNPROVABLE steckt an.
   fn wc_itersList(ni: int64, fnBody: int64): int64 {
     var sum: int64 := 0;
@@ -748,6 +816,27 @@ pub type WcetCheck = class {
       var args: int64 := self.wc_itersKids(ni, fnBody);
       if (args == WC_UNPROVABLE) { return WC_UNPROVABLE; }
       return c + args;
+    }
+    // #4089: erzeugte Allokationen.
+    if (k == NK_NEW) { return self.wc_heap("`new`"c); }
+    if (k == NK_MAP_LIT || k == NK_SET_LIT) { return self.wc_heap("ein Map-/Set-Literal"c); }
+    if (k == NK_CLOSURE) { return self.wc_heap("eine Closure"c); }
+    if (k == NK_ARRAY_LIT) { return self.wc_heap("ein Array-Literal ausserhalb eines Feldes im Rahmen"c); }
+    if (k == NK_DISPOSE) {
+      var dz: int64 := self.wc_c0(ni);
+      if (dz >= 0 && self.wc_kind(dz) == NK_IDENT
+          && self.wc_rahmenName(fnBody, self.wc_soff(dz), self.wc_slen(dz), fnBody) != 0) { return 0; }
+      return self.wc_heap("`dispose`"c);
+    }
+    if (k == NK_VAR_DECL) {
+      var vt: int64 := self.wc_c0(ni);
+      if (vt >= 0 && (self.wc_kind(vt) == NK_TYPE_ARRAY || self.wc_kind(vt) == NK_TYPE_ARRAY_FIXED)) {
+        if (self.wc_imRahmen(ni, fnBody) == 0) {
+          return self.wc_heap("ein Feld ausserhalb des Rahmens (dynamisch, ueber 2048 Byte oder entkommend)"c);
+        }
+        var lit: int64 := self.wc_c1(ni);
+        if (lit >= 0 && self.wc_kind(lit) == NK_ARRAY_LIT) { return self.wc_itersList(self.wc_c0(lit), fnBody); }
+      }
     }
     // Eine geschachtelte Funktion gehoert nicht in die Rechnung der aeusseren.
     if (k == NK_FUNC_DECL) { return 0; }
