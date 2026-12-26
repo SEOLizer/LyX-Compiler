@@ -149,6 +149,22 @@ Grenzen: `--compile-unit`, `--emit=obj` und `--shared` werden statisch geprüft,
 Sandbox für den Aufrufer. Bei `--compile-unit` fehlen die Speicheranforderungen des Codegens.
 Alle Methoden importierter Units gelten als erreichbar.
 
+## Prüfung am fertigen Code (#3674)
+
+Nach der Codeerzeugung liest `src/frontend/cdc_artefakt.lyx` die Systemaufrufe des Erzeugnisses.
+Der Lauf folgt Aufrufen und Sprüngen ab dem Programmstart und ab jeder erreichbaren Funktion.
+Die Installationsblöcke der Sandbox bleiben aus.
+Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
+
+| Stelle | Ergebnis |
+|---|---|
+| Nummer steht in der Grundlinie oder ist durch A oder E gedeckt | kein Befund |
+| nur ein Recht aus `@forbid` deckt sie | `CDC001` |
+| sonst | `CDC003` (`strict` Fehler, `audit` Bericht) |
+| Nummer nicht lesbar, `int 0x80`, `sysenter` | `CDC004`, `UNPROVEN` |
+
+Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc` ruft es für große Blöcke.
+
 ## Entfernen (#3673)
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
