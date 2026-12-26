@@ -36,6 +36,11 @@ done
 mk '' '' "  @redundant var r: Raw := raw;
   @decision(exact) if (degrees(r) >= 20.3) { return 1; }"; weist "@redundant Argument -> DEC007" 'DEC007'
 
+mk '' '' "$M"; sed -i '1i @integrity(mode: scrubbed, interval: 100)\nunit p;' "$TMP/p.lyx"; weist "@integrity(scrubbed) an der Unit -> DEC007" 'DEC007'
+# @energy als Attribut vor einer Funktion traegt NUM in diesem Fall nicht
+# (NUM005, auch ohne @decision); die Anweisungsform unten geht.
+mk '' '@energy(1)' "$M"; weist "@energy(1) als Attribut -> NUM005" 'NUM005'
+
 # @wcet: gezaehlt wird weiter mit dem ersetzten Aufruf (obere Schranke).
 mk '@wcet(100)' '@wcet(128)' "$M"; laeuft "@wcet(128) markiert"
 mk '@wcet(100)' '@wcet(64)' "$M"; weist "@wcet(64) zu klein" '@wcet'

@@ -12,9 +12,9 @@ ok() { echo "PASS $1"; PASS=$((PASS+1)); }
 no() { echo "FAIL $1: ${2:-}"; FAIL=$((FAIL+1)); }
 P53=(--numeric-mode=precision --numeric-precision=53)
 
-# modell <divisor>
+# modell <divisor> [profil]
 modell() {
-  printf '%s\n' '@numeric(mode: precision, bits: 53);' 'unit m;' 'pub type Raw = int64 range -1000..1000;' \
+  printf '%s\n' "@numeric(${2:-mode: precision, bits: 53});" 'unit m;' 'pub type Raw = int64 range -1000..1000;' \
     '@accuracy(abs: 0.000001, rel: 0.0)' 'pub fn degrees(raw: Raw): f64 {' '  var x: num := raw as num;' \
     "  var d: num := $1;" '  return (x / d) as f64;' '}' > "$TMP/m.lyx"; }
 cat > "$TMP/a.lyx" <<'E'
@@ -58,15 +58,52 @@ for div in 10:203 20:406; do
   mv "$TMP/m.lyx" "$TMP/m.weg"
   grenze "nur .lyu, Divisor ${div%:*}" "${div#*:}"
 done
-# Beschaedigte Formel: keine Grenze.
-python3 -I -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); assert b"var d: num" in b; open(p,"wb").write(b.replace(b"var d: num", b"var d; num"))' "$TMP/m.lyu"
+# Fixed und adaptiv ebenso aus der .lyu.
+for prof in 'mode: fixed, width: 32, frac: 19' 'mode: adaptive, bits: 24, max_bits: 53'; do
+  modell 10 "$prof"
+  (cd "$TMP" && "$LYXC" m.lyx --std-path="$ROOT" --compile-unit --with-objcode -o m.lyu >/dev/null 2>&1)
+  mv "$TMP/m.lyx" "$TMP/m.weg"
+  grenze "nur .lyu, $prof" 203
+done
+# Stelle in einer Quell-Unit, Modell nur als .lyu, die Wurzel ohne Stelle.
+printf '%s\n' 'unit s;' 'import m;' 'type R = int64 range -1000..1000;' 'pub fn an(i: int64): int64 {' '  var r: R := i;' \
+  '  @decision(exact) if (degrees(r) >= 20.3) { return 1; }' '  return 0;' '}' > "$TMP/s.lyx"
+printf '%s\n' 'import s;' 'import std.io;' 'fn main(): int64 {' '  PrintInt(an(202)); PrintInt(an(203)); PrintStr("\n"c); return 0;' '}' > "$TMP/n.lyx"
+stelle_unit() {
+  rm -f "$TMP/aus"
+  out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" -o aus 2>&1)"
+  if [ "$("$TMP/aus" 2>/dev/null)" = "01" ]; then ok "$1"; else no "$1" "$(grep -E 'error|DEC|NUM' <<<"$out" | head -3)"; fi
+}
+stelle_unit "Stelle in Unit, Modell nur .lyu"
+# Geaenderte Formel (10 -> 20) bei altem Code: Pruefsumme passt nicht.
+modell 10
+(cd "$TMP" && "$LYXC" m.lyx --std-path="$ROOT" --compile-unit --with-objcode -o m.lyu >/dev/null 2>&1)
+mv "$TMP/m.lyx" "$TMP/m.weg"
+python3 -I -c 'import sys; p=sys.argv[1]; b=open(p,"rb").read(); assert b"d: num := 10" in b; open(p,"wb").write(b.replace(b"d: num := 10", b"d: num := 20"))' "$TMP/m.lyu"
 rm -f "$TMP/a"
 out="$(cd "$TMP" && "$LYXC" a.lyx --std-path="$ROOT" -I "$TMP" -o a 2>&1)"
-if grep -qE "DEC002|NUM00" <<<"$out" && [ ! -e "$TMP/a" ]; then ok "beschaedigte Formel -> abgewiesen"; else no "beschaedigte Formel" "$(grep -E 'error|DEC|NUM' <<<"$out" | head -3)"; fi
-rm -f "$TMP/m.lyu"
+if grep -q 'DEC002: .lyu beschaedigt' <<<"$out" && [ ! -e "$TMP/a" ]; then ok "widerspruechliche Formel -> abgewiesen"; else no "widerspruechliche Formel" "$(grep -E 'error|DEC|NUM' <<<"$out" | head -3)"; fi
+rm -f "$TMP/m.lyu"; modell 10   # ab hier wieder mit Quelle
+# Raute: die Wurzel importiert s und m, s importiert m.
+printf '%s\n' 'import s;' 'import m;' 'import std.io;' 'type R = int64 range -1000..1000;' 'fn main(): int64 {' '  var r: R := 203;' \
+  '  PrintInt(an(202)); @decision(exact) if (degrees(r) >= 20.3) { PrintInt(1); } PrintStr("\n"c); return 0;' '}' > "$TMP/n.lyx"
+rm -f "$TMP/aus"
+out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" -o aus 2>&1)"
+if [ "$("$TMP/aus" 2>/dev/null)" = "01" ]; then ok "Raute s+m"; else no "Raute" "$(grep -E 'error|DEC|NUM' <<<"$out" | head -3)"; fi
+# Gesperrte Ausgabewege: auch die Stelle in der Unit erzeugt nichts.
+printf '%s\n' 'import s;' 'fn main(): int64 { return an(203); }' > "$TMP/n.lyx"
+for schalter in --target=arm_cm --target=arm-cm4 --target=arm-cm33 --target=macos-x86_64 --target=macosx64 --target=macos-arm64 \
+  --target=windows-x86_64 --target=win64 --target=windows-arm64 --target=i386 --target=linux-i386 --target=arm32 --target=armhf \
+  --target=linux-arm32 --target=esp32 --target=esp32s3 --target=wasm32 --target=wasm --target=stablehlo --target=mlir \
+  --target=android --target=android-arm64 --target=android-x86_64 --target=lyxos-kernel --emit=obj --emit=lbf --compile-unit \
+  --shared --mcdc --mcdc-laufzeit --dump-ir --provenance --emit-asm --lint-only; do
+  rm -f "$TMP/aus"
+  out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" "$schalter" -o aus 2>&1)"; rc=$?
+  if [ $rc -eq 0 ] || [ -e "$TMP/aus" ]; then no "Unit-Stelle mit $schalter" "rc=$rc $(tail -2 <<<"$out")"; fi
+done
+[ $FAIL -eq 0 ] && ok "Unit-Stelle: gesperrte Wege erzeugen nichts"
 
 # Modell ohne Bereichsbeweis an der Stelle bleibt DEC004.
-mv "$TMP/m.weg" "$TMP/m.lyx"
 printf 'import m;\nfn main(): int64 { var v: int64 := 5000; @decision(exact) if (degrees(v) >= 20.3) { } return 0; }\n' > "$TMP/n.lyx"
 out="$(cd "$TMP" && "$LYXC" n.lyx --std-path="$ROOT" -I "$TMP" -o aus 2>&1)"
 if grep -q DEC004 <<<"$out"; then ok "Import ohne Bereich -> DEC004"; else no "Bereich" "$(grep -E 'error|DEC' <<<"$out" | head -3)"; fi

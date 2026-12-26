@@ -194,7 +194,11 @@ Liegt die Quelle neben der `.lyu`, gilt die Quelle.
 | `@flight_crit`, `@dal`, `@integrity`, `@redundant` | nicht freigegeben, `DEC007` |
 | `@wcet` | gilt; gezählt wird weiter der ersetzte Aufruf |
 | `@stack_limit` | gilt; gemessen wird das erzeugte Programm ohne den Aufruf |
-| `@energy` | gilt; es gibt nur eine Fassung des Vergleichs |
+| `@energy(N);` | gilt; es gibt nur eine Fassung des Vergleichs |
+
+Die Sperre gilt auch für `@integrity(mode: scrubbed)` vor `unit`.
+`@energy(N)` als Attribut vor einer Funktion meldet hier `NUM005`.
+Das gilt auch ohne `@decision(exact)`.
 
 Alles andere endet mit einer Diagnose `DEC001` bis `DEC008`.
 Die Grammatik und die Bedeutung der Codes stehen in `docs/ebnf.md`.

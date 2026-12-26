@@ -606,37 +606,52 @@ pub type DecModell = class {
   kopf: int64;
   sym: int64;
   node: int64;
-  offen: int64;   // .lyu: 1 = Symbol noch unbekannt, 2 = in dieser Runde gebunden
+  offen: int64;      // .lyu: 1 = Symbol noch unbekannt, 2 = in dieser Runde gebunden
+  name: int64;
+  nameLen: int64;
+  text: int64;       // .lyu: Formel, erst beim ersten Gebrauch geprueft (0 = geladen)
+  unitName: int64;
   next: DecModell;
 };
 var _mk: DecModell;
 var _mn: int64 := 0;
 
-pub fn DecModellMerken(p: Parser, kopf: int64, sym: int64, node: int64) {
+fn _neuesModell(sym: int64, name: int64, len: int64): DecModell {
   var e: DecModell := new DecModell();
-  e.p := p; e.kopf := kopf; e.sym := sym; e.node := node; e.offen := 0;
+  e.sym := sym; e.name := name; e.nameLen := len; e.offen := 0; e.text := 0;
   if (_mn > 0) { e.next := _mk; }
   _mk := e;
   _mn := _mn + 1;
+  return e;
+}
+
+pub fn DecModellMerken(p: Parser, kopf: int64, sym: int64, node: int64) {
+  var e: DecModell := _neuesModell(sym, p.NSVal(node) as int64, p.NSLen(node));
+  e.p := p; e.kopf := kopf; e.node := node;
 }
 
 // Aus einer .lyu kommt das Modell vor den Symbolen: erst offen ablegen, nach
 // dem Eintragen ueber den Namen binden. Zwei gleichnamige = keines.
-pub fn DecModellOffen(p: Parser, kopf: int64, node: int64) {
-  DecModellMerken(p, kopf, -1, node);
-  _mk.offen := 1;
+pub fn DecModellOffen(name: int64, len: int64, text: int64, unitName: int64) {
+  var e: DecModell := _neuesModell(-1, name, len);
+  e.text := text; e.unitName := unitName; e.offen := 1;
+}
+
+fn _bytesGleich(a: int64, b: int64, n: int64): bool {
+  var i: int64 := 0;
+  while (i < n) {
+    if (peek8(a + i) != peek8(b + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
 }
 
 pub fn DecModellBinden(sym: int64, name: int64, len: int64) {
   var e: DecModell := _mk;
   var i: int64 := _mn;
   while (i > 0) {
-    if (e.offen != 0 && e.p.NSLen(e.node) == len) {
-      var j: int64 := 0;
-      while (j < len && peek8(e.p.NSVal(e.node) as int64 + j) == peek8(name + j)) { j := j + 1; }
-      if (j == len) {
-        if (e.offen == 1) { e.sym := sym; e.offen := 2; } else { e.sym := -3; }
-      }
+    if (e.offen != 0 && e.nameLen == len && _bytesGleich(e.name, name, len)) {
+      if (e.offen == 1) { e.sym := sym; e.offen := 2; } else { e.sym := -3; }
     }
     i := i - 1;
     if (i > 0) { e := e.next; }
@@ -653,12 +668,13 @@ pub fn DecModelleSchliessen() {
   }
 }
 
-// Nummer (ab 1) des Modells zum Symbol, 0 = keines.
-pub fn DecModellNr(sym: int64): int64 {
+// Nummer (ab 1) des Modells zum Symbol, 0 = keines. Symbolnummern werden
+// wiederverwendet, deshalb muss auch der Name passen.
+pub fn DecModellNr(sym: int64, name: int64, len: int64): int64 {
   var e: DecModell := _mk;
   var i: int64 := _mn;
   while (i > 0) {
-    if (e.sym == sym) { return i; }
+    if (e.sym == sym && e.nameLen == len && _bytesGleich(e.name, name, len)) { return i; }
     i := i - 1;
     if (i > 0) { e := e.next; }
   }
@@ -670,6 +686,56 @@ fn _modell(nr: int64): DecModell {
   var i: int64 := _mn;
   while (i > nr) { e := e.next; i := i - 1; }
   return e;
+}
+
+// .lyu-Formel parsen und wie eine Quell-Unit durch NUM pruefen. false = unbrauchbar.
+fn _laden(e: DecModell): bool {
+  if (e.text == 0) { return true; }
+  var mq: Parser := new Parser();
+  mq.Init(e.text as pchar, StrLen(e.text as pchar));
+  mq.numFreigabe := 1;
+  var kopf: int64 := mq.Parse();
+  if (mq.hadError != 0) { return false; }
+  numUnit := e.unitName as pchar;
+  var rc: int64 := NumPruefen(mq, kopf);
+  numUnit := 0 as pchar;
+  if (rc != 0) { return false; }
+  var d: int64 := kopf;
+  while (d >= 0) {
+    if (mq.NKind(d) == NK_FUNC_DECL && mq.NSLen(d) == e.nameLen && _bytesGleich(mq.NSVal(d) as int64, e.name, e.nameLen)) {
+      e.p := mq; e.kopf := kopf; e.node := d; e.text := 0;
+      return true;
+    }
+    d := mq.NNext(d);
+  }
+  return false;
+}
+
+// FNV-1a: Art 20 traegt sie ueber Name und Formel.
+pub fn DecHash(h: int64, s: int64, n: int64): int64 {
+  if (h == 0) { h := 0xcbf29ce484222325; }
+  var i: int64 := 0;
+  while (i < n) { h := (h ^ peek8(s + i)) * 1099511628211; i := i + 1; }
+  return h;
+}
+
+// ── #3701: Stellen in Units ───────────────────────────────────────────────
+// Geprueft werden sie in sema, eingesetzt erst mit der Wurzel (DecAnwenden):
+// auf gesperrten Ausgabewegen bleibt NK_DECISION auch in Units stehen.
+
+pub type DecUnit = class {
+  p: Parser;
+  next: DecUnit;
+};
+var _uk: DecUnit;
+var _un: int64 := 0;
+
+pub fn DecUnitMerken(p: Parser) {
+  var e: DecUnit := new DecUnit();
+  e.p := p;
+  if (_un > 0) { e.next := _uk; }
+  _uk := e;
+  _un := _un + 1;
 }
 
 // ── #3701: .lyu-Modell (Art 20) ───────────────────────────────────────────
@@ -754,6 +820,15 @@ pub fn DecLyuSammeln(q: Parser, wurzel: int64) {
           t := q.NNext(t);
         }
         len := _ausschnitt(q, buf, len, d, true);
+        // Satz: str name, u64 FNV ueber Name und Formel, Formel (str = u16 + Bytes).
+        var nl: int64 := q.NSLen(d);
+        var satzB: int64 := alloc(len + nl + 10);
+        poke16(satzB, nl);
+        memcpy(satzB + 2, q.NSVal(d) as int64, nl);
+        poke64(satzB + 2 + nl, DecHash(DecHash(0, q.NSVal(d) as int64, nl), buf, len));
+        memcpy(satzB + 10 + nl, buf, len);
+        buf := satzB;
+        len := len + nl + 10;
         if (decTextN >= _textCap) {
           var nc: int64 := decTextN * 2 + 8;
           var nt: int64 := alloc(nc * 16);
@@ -779,6 +854,10 @@ fn _stelle(wurzel: int64): int64 {
   var mkopf: int64 := wurzel;
   if (_feld(DS_MODELL) != 0) {
     var m: DecModell := _modell(_feld(DS_MODELL));
+    if (!_laden(m)) {
+      _meld("DEC002"c, "die Formel der .lyu ist nicht auswertbar; die Unit neu vorkompilieren"c);
+      return 1;
+    }
     mp := m.p; mkopf := m.kopf; fd := m.node;
   }
   var sp: Parser := _p;
@@ -786,7 +865,7 @@ fn _stelle(wurzel: int64): int64 {
   var fdOk: bool := fd >= 0 && _p.NKind(fd) == NK_FUNC_DECL && _istOberste(mkopf, fd);
   _p := sp;
   if (!fdOk) {
-    _meld("DEC002"c, "links muss eine num-Funktion direkt aufgerufen werden, definiert in dieser Unit oder in einer importierten mit Quelltext (kein .lyu, keine Methode, keine Variable)"c);
+    _meld("DEC002"c, "links muss eine num-Funktion direkt aufgerufen werden, definiert in dieser Unit oder in einer importierten (Quelle oder .lyu mit Formel; keine Methode, keine Variable)"c);
     return 1;
   }
   var satz: int64 := NumFnSatz(mp.QuellText(), fd);
@@ -810,6 +889,8 @@ fn _stelle(wurzel: int64): int64 {
   _p := mp;
   if (_attributSperrt(fd)) { sperrt := true; }
   _p := sp;
+  // `@integrity(mode: scrubbed)` vor `unit` steht an keiner Funktion.
+  if (sp.unitIntegrityScrubbed != 0 || mp.unitIntegrityScrubbed != 0) { sperrt := true; }
   if (sperrt) { _meld("DEC007"c, "Attributkombination nicht freigegeben (@flight_crit, @redundant, @integrity, @dal)"c); return 1; }
 
   // Freigegeben je Profil einzeln (#3694, #3696, #3697); die Entscheidung
@@ -892,6 +973,18 @@ fn _stelle(wurzel: int64): int64 {
 // #3694: die geprueften Plaene einsetzen -- nach Linter und Analysen, unmittelbar
 // vor der Codeerzeugung. Ohne Plan bleibt NK_DECISION stehen (Codegen bricht ab).
 pub fn DecAnwenden(p: Parser) {
+  var e: DecUnit := _uk;
+  var j: int64 := _un;
+  while (j > 0) {
+    _anwenden(e.p);
+    j := j - 1;
+    if (j > 0) { e := e.next; }
+  }
+  _un := 0;
+  _anwenden(p);
+}
+
+fn _anwenden(p: Parser) {
   var i: int64 := 0;
   while (i < p.decAnzahl) {
     var plan: int64 := peek64(p.decTab + i * DS_SZ + DS_PLAN);
