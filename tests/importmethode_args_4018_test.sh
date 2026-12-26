@@ -35,7 +35,7 @@ fn main(): int64 {
   var k: K := new K(1, 2);
   var e: E := new E();
   var h: H; h.k := k;
-  k.f(3); k.f(-3); k.f(N); k.f(-N); k.f(2.5); k.v(5); K.st(6); h.k.f(7); e.f(8); k.s("ok"c); k.g("abc"c);
+  k.f(3); k.f(-3); k.f(N); k.f(-N); k.f(2.5); k.v(5); K.st(6); h.k.f(7); e.f(8); k.s("ok"c); k.g("abc"c as int64);
   k.m(b: 2, a: 1); k.v(x: 9); K.st(x: 9); e.m(b: 4, a: 3); h.k.m(5, b: 6);
   var n: K := new K(b: 2, a: 1); var j: E2 := new E2();
   return 0;

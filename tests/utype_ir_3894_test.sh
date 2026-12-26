@@ -147,16 +147,18 @@ laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: 
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 laut "Funktionswert ohne passenden fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
 laut "fn-Typ mit anderer Einheit" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
-laut "fn-Variable an ungeprueftem Ziel" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; return 0; }'
+gleich "fn-Variable kopiert (#4113)" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; var a: Km := 2; PrintLn(g(a) as int64); return 0; }' "2000" "$ALLE"
 laut "Methodenwert" 'type K = class { fn m(x: M): int64 { return 1; } }; fn main(): int64 { var k: K := new K(); var f := k.m; return 0; }'
-laut "fn-Feld mit Einheit" 'type S = struct { h: fn(M): M; }; fn main(): int64 { return 0; }'
+gleich "fn-Feld mit Einheit (#4113)" 'type S = struct { h: fn(M): M; }; fn d(x: M): M { return x; } fn main(): int64 { var s: S; s.h := d; var a: Km := 2; PrintLn(s.h(a) as int64); return 0; }' "2000" "$ALLE"
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
 printf 'unit u.glob;\nimport u.einh;\npub var gm: Km := 2;\n' > "$TMP/u/glob.lyx"
-printf 'import u.glob;\nfn main(): int64 { var m: M := gm; return 0; }\n' > "$TMP/n.lyx"
-for t in $IR; do
-  "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" --target=$t -o "$TMP/ng.$t" > "$TMP/l" 2>&1; rc=$?
-  [ $rc != 0 ] && grep -q "#3894" "$TMP/l" && pass "$t weist ab: importierte utype-Modulvariable" || fail "$t: importierte Modulvariable rc $rc"
+printf 'import u.glob;\nfn main(): int64 { var m: M := gm; return (m as int64) / 100; }\n' > "$TMP/n.lyx"
+for t in $IR; do   # #4113: seit der Freigabe rechnet die importierte Modulvariable um (2 Km = 2000 M)
+  [ $t = arm64 ] && q="$QEMU_ARM64" || q="$QEMU_RISCV64"
+  rm -f "$TMP/ng.$t"; "$LYXC" "$TMP/n.lyx" --std-path="$ROOT" -I "$TMP" --target=$t -o "$TMP/ng.$t" > "$TMP/l" 2>&1
+  $q "$TMP/ng.$t" > /dev/null 2>&1; rc=$?
+  [ $rc = 20 ] && pass "$t: importierte utype-Modulvariable" || fail "$t: importierte Modulvariable rc $rc"
 done
 # wasm32: Umrechnung am Rueckgabewert (FloatToStr gibt es dort nicht).
 NODE="$(command -v node || command -v nodejs)"

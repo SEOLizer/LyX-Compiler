@@ -70,12 +70,12 @@ Nachweis: `tests/capability_args_wirkung_3890_test.sh`, `tests/capability_args_r
 |---|---|---|
 | `path:` an `fs.*` | Landlock-Regel je Pfad | `fs.perm`: keine Wirkung, Meldung |
 | `port:` an `network.tcp.connect`, `network.tcp.bind`, `network.udp.bind`, `network.udp.connect` | der Proxy prüft den Port vor `connect`, `bind` und `listen` | |
-| `host:` an denselben vier Namen | der Proxy prüft ein IPv4- oder IPv6-Literal oder -Netz | Rechnername und Zonenkennung (`%eth0`): keine Wirkung, Meldung; ein Port daneben gilt |
+| `host:` an denselben vier Namen | der Proxy prüft ein IPv4- oder IPv6-Literal oder -Netz | Rechnername und Zonenkennung (`%eth0`): abgewiesen (#4116) |
 | `port:`, `host:` an `network.udp.connect` neben `network.udp.bind`, `network.unix` oder `network.raw` | keine, Meldung | diese Namen erlauben Senden an jede Adresse |
-| `port:`, `host:` an `network.unix`, `network.raw` | keine, Meldung | |
+| `port:`, `host:` an `network.unix`, `network.raw` | keine, Meldung | ein Rechnername als `host:` wird abgewiesen (#4116) |
 | `process.exec(path:)` | der Proxy startet nur genau diese Zeichenkette | absolut; kein Vergleich der Datei hinter dem Pfad; neben `fs.exec` umgehbar, Meldung |
 | `bus:`, `cs:` | wählen die Gerätedatei der Landlock-Regel | |
-| `pin:` | wählt nur `/dev/gpiochip0` oder `1`, Meldung | die Leitung steht hinter einem Zeiger im `ioctl` |
+| `pin:` | abgewiesen (#4116) | die Leitung steht hinter einem Zeiger im `ioctl`; `hardware.gpio` gibt `/dev/gpiochip0` frei |
 | `vendor:`, `product:` | beim Start eine Landlock-Regel je passendem Geräteknoten, `/dev/bus/usb` bleibt nur auflistbar | nur Ganzzahlliterale; siehe unten |
 
 Mehrere Angaben desselben Namens vereinigen sich.
@@ -153,7 +153,7 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 18 | `network.udp.connect` | - | close, sendto, recvfrom, sendmsg, recvmsg, shutdown, getsockname, getpeername, socketpair, setsockopt, getsockopt, recvmmsg, sendmmsg | - | ja | 0x4 | host: Proxy, port: Proxy |
 | 19 | `network.unix` | - | close, socket [bedingt(arg0=0x1)], connect, accept, sendto, recvfrom, sendmsg, recvmsg, shutdown, bind, listen, getsockname, getpeername, socketpair, setsockopt, getsockopt, accept4, recvmmsg, sendmmsg | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
 | 20 | `network.raw` | - | socket [bedingt(arg0=0x2&arg1=0x3 oder arg0=0x11&arg1=0x3)] | - | - | 0x4 | host: ohne Wirkung, port: ohne Wirkung |
-| 21 | `hardware.gpio` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0xb400)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: ohne Wirkung |
+| 21 | `hardware.gpio` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0xb400)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/gpiochip0:(fehlt, keine Regel) | - | 0x100 | pin: abgewiesen |
 | 22 | `hardware.i2c` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x700)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/i2c-0:EXECUTE+WRITE_FILE+READ_FILE | - | 0x100 | bus: Landlock |
 | 23 | `hardware.spi` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x6b00)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/spidev0.0:(fehlt, keine Regel) | - | 0x100 | bus: Landlock, cs: Landlock |
 | 24 | `hardware.usb` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)], close, ioctl [bedingt(arg1=0x5500)], openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x9/0xb/0xc/0xd)] | /dev/bus/usb:EXECUTE+WRITE_FILE+READ_FILE+READ_DIR | - | 0x100 | vendor: Landlock, product: Landlock |

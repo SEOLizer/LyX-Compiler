@@ -924,7 +924,11 @@ mit SIGFPE (rc 136); mit `--runtime-checks` meldet er vorher `division overflow`
 `+`, `-`, `*` brechen ohne Prüfung still um. `@overflow_check(true)` bricht mit
 `integer overflow detected` ab — bei `int64` und `uint64` an der Operation, bei
 schmaleren Typen beim Speichern des Ergebnisses; ein Konstantenausdruck, der
-überläuft, wird nicht weggefaltet. Geprüft wird auf dem AST-Weg (x86-64).
+überläuft, wird nicht weggefaltet. Unäres Minus zählt als `0 - x`. Eine
+implizite Verengung, vor der der Compiler warnt (#3405), bricht ab, wenn der
+Wert nicht in das Ziel passt. Der ausdrückliche Cast `as` schneidet auch mit
+Prüfung ab: er ist der Weg, eine Kürzung zu verlangen. Geprüft wird auf x86-64,
+arm64, riscv64, wasm32 und lyxos.
 
 ## Variablen
 

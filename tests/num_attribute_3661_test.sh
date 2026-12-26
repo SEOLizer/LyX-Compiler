@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # tests/num_attribute_3661_test.sh — #3661: @wcet, @stack_limit, @flight_crit,
 # @dal mit num. Je Attribut: zugelassen nur mit wirkender Pruefung
-# (sonst rot), Gegenbeispiel abgewiesen. @energy/@integrity/@redundant bleiben NUM005.
+# (sonst rot), Gegenbeispiel abgewiesen. @energy bleibt NUM005 (#4104: @integrity/@redundant sind zugelassen).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -50,7 +50,12 @@ bau "$A $AD @stack_limit($adapt) $F"$'\n'"$M" && { ok "stack_limit adaptiv $adap
 [ "$adapt" -ge $((stat + 4096)) ] && ok "stack_limit zaehlt die Helfer (statisch $stat, adaptiv $adapt)" || no "Helfer fehlen" "statisch $stat adaptiv $adapt"
 # Deklarationen VOR der num-Funktion: die Helfer duerfen nicht verloren gehen.
 weist "stack_limit zaehlt die Helfer auch hinter anderen Deklarationen" "die Aufrufkette belegt" 'type Raw = int64 range -9..9;'$'\n'"$A $AD @stack_limit(200) $F"$'\n'"$M"
-bau "$A $P @stack_limit(65536) $F"$'\n'"$M" --target=arm64; grep -q NUM005 "$TMP/log" && ok "stack_limit arm64 NUM005" || no "stack arm64" "$(fehlt)"
+# #4087: dieselbe Kettensumme auf den IR-Zielen, samt Laufzeithelfern der adaptiven Fassung.
+for z in arm64 riscv64 lyxos; do
+  bau "$A $AD @stack_limit(65536) $F"$'\n'"$M" --target=$z && ok "stack_limit adaptiv $z grosszuegig" || no "stack $z gross" "$(fehlt)"
+  bau "$A $AD @stack_limit(200) $F"$'\n'"$M" --target=$z; grep -q '@stack_limit(200) verletzt' "$TMP/log" && ok "stack_limit adaptiv $z zu klein" || no "stack $z klein" "$(fehlt)"
+  bau "$A $AD @stack_limit(4096) $F"$'\n'"$M" --target=$z; grep -q 'die Aufrufkette belegt' "$TMP/log" && ok "stack_limit zaehlt die Helfer ($z)" || no "Helfer fehlen $z" "$(fehlt)"
+done
 
 # ── @flight_crit ─────────────────────────────────────────────────────────
 for p in "$P" "$FX"; do
@@ -105,8 +110,7 @@ for q in arg sc; do
 done
 
 # ── bleibt abgewiesen ────────────────────────────────────────────────────
-weist "integrity" "NUM005" "$A $P @integrity(mode: software_lockstep) $F"$'\n'"$M"
-weist "redundant an num-Variable" "NUM005" "$A $P fn d(raw: int8): f64 { @redundant var x: num := raw as num; return x as f64; }"$'\n'"$M"
+weist "redundant(register) an num-Variable" "NUM005" "$A $P fn d(raw: int8): f64 { @redundant(register) var x: num := raw as num; return x as f64; }"$'\n'"$M"
 
 echo "== $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

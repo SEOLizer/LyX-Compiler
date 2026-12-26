@@ -71,15 +71,28 @@ lyxc sensor.lyx --numeric-mode=fixed --numeric-fixed-width=32 --numeric-fraction
 ```
 
 `--numeric-report` gibt je Funktion den Nachweis aus.
+Weist der Compiler eine Funktion ab, steht am Ende `Ergebnis: abgewiesen NUMxxx`.
+Ein abgewiesener Bericht nennt keine Schranke und keinen Messwert.
 
 ## Mehrere Units
 
 Importierte Units dürfen `num` benutzen.
 Eine Unit-Direktive gilt nur in ihrer Unit.
 Die Kommandozeile gilt auch für Funktionen importierter Units ohne eigenes Profil.
-Eine vorkompilierte Unit (`.lyu`) enthält nie `num`-Code.
-`--compile-unit` bricht für eine solche Unit mit NUM005 ab.
-Das gilt auch für Units, die eine `num`-Unit importieren.
+`--compile-unit` übersetzt `num`-Units für x86-64, arm64, riscv64 und lyxos.
+Für x86-64 braucht die vorkompilierte Unit (`.lyu`) `--with-objcode`.
+Die `.lyu` vermerkt je Funktion Profil, Vertrag, Ziel und Compilerstand.
+`--unit-info` zeigt diese Vermerke.
+Das Einbinden bricht in drei Fällen mit NUM005 ab:
+
+- Die `.lyu` stammt von einem anderen Compilerstand.
+- Die `.lyu` wurde für ein anderes Ziel nachgewiesen.
+- Ein Profil kam von der Kommandozeile, und Sie nennen jetzt ein anderes oder keines.
+
+Dann übersetzen Sie die Unit mit denselben Angaben neu.
+
+Mit `--compile-unit` bricht NUM005 außerdem in zwei Fällen ab:
+`@integrity(mode: scrubbed)` und `@stack_limit` an einer adaptiven Funktion.
 
 ## Attribute an `num`-Funktionen
 
@@ -89,7 +102,10 @@ Das gilt auch für Units, die eine `num`-Unit importieren.
 | `@stack_limit(N)` | nur x86-64; der Stapel der Laufzeitprüfung zählt mit; in importierten Units nicht für adaptive |
 | `@flight_crit` | nur x86-64; zulässig für precision und fixed, nicht für adaptive |
 | `@dal(Stufe)` | zulässig für precision und fixed, nicht für adaptive |
-| `@energy`, `@integrity`, `@redundant`, `@critical` | NUM005 |
+| `@integrity(mode: software_lockstep)` | nur x86-64; der Rumpf rechnet zweimal, Abweichung bricht mit 133 ab |
+| `@integrity(mode: scrubbed)` | nur x86-64; der Sweep prüft auch die Tabellen der adaptiven Stufen |
+| `@redundant var x: num` | jeder Wert der Variablen liegt dreifach, jedes Lesen stimmt ab |
+| `@redundant(register)`, `@energy`, `@critical` | NUM005 |
 
 ## Diagnosen
 
@@ -122,6 +138,107 @@ fn degrees(raw: Raw): f64 {
 fn main(): int64 { return 0; }
 ```
 
+## Exakte Entscheidungen an Schwellen
+
+Der Vertrag oben bindet den Wert, nicht die Entscheidung.
+`degrees(203)` darf mit `adaptive` `20,299999237060546875` liefern.
+Die Zusage hält, `degrees(203) >= 20.3` ist trotzdem falsch.
+Mit `@decision(exact)` vergleicht `lyxc` den mathematischen Wert mit dem Literal.
+
+Die Zusage gilt nur für die markierte Bedingung und ihre `num`-Funktion.
+Sie sagt nichts über Messunsicherheit, Hysterese oder Sensorausfall.
+
+<!-- beispiel: entscheidung.lyx -->
+```lyx
+import std.io;
+
+type Raw = int64 range -1000..1000;
+
+@accuracy(abs: 0.000001, rel: 0.0)
+@numeric(mode: adaptive, bits: 24, max_bits: 53)
+fn degrees(raw: Raw): f64 {
+    var x: num := raw as num;
+    return (x / 10) as f64;
+}
+
+fn main(): int64 {
+    var raw: Raw := 203;
+    @decision(exact) if (degrees(raw) >= 20.3) {
+        PrintStrLn("an"c);
+    }
+    return 0;
+}
+```
+
+Ausgabe: `an`. Ohne die Markierung bleibt die Ausgabe leer.
+`lyxc` übersetzt die Bedingung in `raw >= 203` und ruft `degrees` dort nicht auf.
+
+### Freigegeben
+
+| Punkt | Freigabe |
+| --- | --- |
+| Ziele | ausführbares Programm für Linux x86-64, arm64, riscv64 und lyxos |
+| Profile | precision 53, fixed 32/F, adaptive 24 nach 53 |
+| Funktion | `num`-Funktion derselben oder einer importierten Unit, ein ganzzahliger Parameter |
+| Bedingung | `f(x) OP Literal` mit `>=`, `>`, `<=`, `<`, `==`, `!=` |
+
+Auch eine importierte Unit darf markierte Bedingungen enthalten.
+Bei jeder Übersetzung berechnet `lyxc` die Grenze neu aus der Funktion.
+Eine `.lyu` enthält dafür die Funktion samt Profil und Bereichstyp als Quelltext.
+Liegt die Quelle neben der `.lyu`, gilt die Quelle.
+
+### Grad 2
+
+Die `num`-Funktion darf den Parameter auch quadrieren, etwa `x * x / 10`.
+Höhere Grade und veränderliche Divisoren bleiben `DEC003`.
+Dann gibt es keine einzelne Grenze für `x`.
+`lyxc` baut stattdessen eine Vorprüfung mit exaktem Abschluss:
+
+1. Die Funktion rechnet den Näherungswert.
+2. Liegt er außerhalb zweier fester Schwellen, ist die Antwort sicher.
+3. Sonst entscheidet ein Ganzzahlpolynom `P(x)`, ohne Rundung.
+
+Die Schwellen folgen aus `@accuracy(abs:, rel:)` und dem größten Wert im Bereich.
+`P(x)` muss im ganzen Bereich in `int64` passen, sonst `DEC006`.
+Die Vorprüfung ruft die Funktion zweimal auf.
+Deshalb ist eine solche Stelle in einer Funktion mit `@wcet` `DEC007`.
+
+Die Vorprüfung ist nicht schneller als das Polynom allein (Messwerte unten).
+
+### Schutzattribute
+
+| Attribut | Verhalten mit `@decision(exact)` |
+| --- | --- |
+| `@flight_crit`, `@dal`, `@integrity`, `@redundant` | nicht freigegeben, `DEC007` |
+| `@wcet` | gilt; gezählt wird weiter der ersetzte Aufruf |
+| `@stack_limit` | gilt; gemessen wird das erzeugte Programm ohne den Aufruf |
+| `@energy(N);` | gilt; es gibt nur eine Fassung des Vergleichs |
+
+Die Sperre gilt auch für `@integrity(mode: scrubbed)` vor `unit`.
+`@energy(N)` als Attribut vor einer Funktion meldet hier `NUM005`.
+Das gilt auch ohne `@decision(exact)`.
+
+Alles andere endet mit einer Diagnose `DEC001` bis `DEC008`.
+Die Grammatik und die Bedeutung der Codes stehen in `docs/ebnf.md`.
+Der Aufruf entfällt, also auch seine Abbrüche.
+Kann die Funktion für eine Eingabe abbrechen, meldet `lyxc` `DEC004`.
+
+`--numeric-report` gibt je Stelle eine JSON-Zeile mit dem Plan aus.
+
+### Linterhinweis W041
+
+Der Hinweis nennt unmarkierte Vergleiche, die nachweislich anders entscheiden.
+Er ist aus, bis Sie ihn wählen:
+
+```
+lyxc sensor.lyx --std-path=<Pfad zum Repository> -o sensor --lint -W041
+```
+
+Der Hinweis nennt die erste abweichende Eingabe.
+Er ändert nichts am Programm.
+Er schweigt, wenn er keinen Fall belegen kann.
+Das gilt auch für Eingabebereiche über 200000 Werte.
+
 ## Messwerte
 
 Gemessen am 2026-12-26 mit `lyxc` 1.3.14B, Stand #3661, auf Linux x86-64.
@@ -151,3 +268,59 @@ Langsamste Eingabe: je Eingabe zählt die kleinste Zeit aus 5 Paketen.
 Die Zeile zeigt davon den größten Wert.
 Bestzeiten liegen unter dem Median der Laufzeit. Vergleichen Sie beide Zeilen nicht.
 Unter Last wechselt die langsamste Eingabe von Lauf zu Lauf.
+
+## Messwerte der exakten Entscheidung
+
+Gemessen am 2026-12-26 auf Linux x86-64, Intel Core i5-8250U.
+Die Maschine war belastet: Last 12 bis 35 bei 8 Threads.
+Die Zeiten streuen stark. Die Befehlszahl hängt nicht von der Last ab.
+
+Methode: `bash tools/dec_leistung.sh`, 9 Läufe je Variante, abwechselnd, auf CPU 2.
+Je Lauf 2 000 000 Entscheidungen. Befehle je Entscheidung zählen die Messschleife mit.
+Zeiten sind der Median mit kleinstem und größtem Lauf in Nanosekunden.
+
+Durchsatz, gleichverteilte Eingaben:
+
+| Variante | Befehle | ns: Median (min bis max) |
+| --- | --- | --- |
+| von Hand `raw >= 203` | 34,1 | 28,8 (18,0 bis 52,9) |
+| markiert | 34,1 | 23,3 (18,0 bis 179,8) |
+| markiert, mit Anzeigewert | 89,9 | 36,9 (29,2 bis 144,8) |
+| von Hand, mit Anzeigewert | 89,9 | 35,7 (28,2 bis 216,6) |
+| Wert berechnen und vergleichen | 89,4 | 45,7 (34,9 bis 235,8) |
+| adaptive unmarkiert (fachlich abweichend) | 4702 | 1625 (1328 bis 1948) |
+| adaptive markiert | 33,1 | 21,3 (17,2 bis 65,2) |
+
+Ergebnis: markiert und von Hand führen gleich viele Befehle aus.
+Unter x86-64 sind beide Programme byteweise gleich (`tests/dec_lauf_test.sh`).
+Die Zeitunterschiede zwischen ihnen sind deshalb Rauschen.
+Das gilt auch für schwellennahe Eingaben und nur Gleichheit.
+Dort weichen die Befehlszahlen ebenfalls nicht ab.
+Die Latenzmessung mit abhängiger Eingabekette zeigt dasselbe.
+
+| Messgröße | markiert und von Hand | Wert und Vergleich |
+| --- | --- | --- |
+| Programmgröße (Byte) | 122632 | 122632 |
+| Rahmen der Messschleife (Byte) | 200 | 200 |
+| Übersetzungszeit, Median (ms) | 399 und 378 | 458 |
+| Ersatzrechnung zur Laufzeit | keine | keine |
+
+Die Programmgröße ist durch Seitenausrichtung gleich.
+Die Übersetzungszeit schwankt mit der Last stärker als zwischen den Varianten.
+
+Grad 2 (`x * x / 10 >= 4.9`), gleiche Methode, 7 Läufe, Last 4 bis 7:
+
+| Variante, gleichverteilte Eingaben | Befehle | ns: Median (min bis max) |
+| --- | --- | --- |
+| nur `P(x)` von Hand | 39,5 | 8,3 (7,8 bis 11,5) |
+| markiert (Vorprüfung) | 101,8 | 25,2 (24,2 bis 26,7) |
+| Wert berechnen und vergleichen | 97,0 | 24,9 (23,9 bis 25,9) |
+
+Der ungünstigste Pfad liegt bei `x = 7`, also bei Gleichheit.
+Dort laufen beide Aufrufe und `P(x)`: 180,5 Befehle, 43,5 ns.
+Das Polynom allein braucht dort 33,5 Befehle.
+
+
+Mit `adaptive` (24 bis 53 Bit) rechnet die Vorprüfung deutlich länger.
+Bei `x = 7` sind es 10552 Befehle je Entscheidung.
+Median: 1567 ns (1471 bis 1785), 5 Läufe mit je 200 000 Entscheidungen.

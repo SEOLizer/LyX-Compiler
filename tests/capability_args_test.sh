@@ -94,22 +94,48 @@ $M" "Pin ausserhalb"
 # waere dort jetzt selbst falsch und ist deshalb entfallen; gemessen wird sie
 # hier nur noch fuer die Argumente, die weiterhin folgenlos sind. Den
 # Laufzeitnachweis fuehrt tests/caps_ffi_inference_test.sh.
-warns "pin an hardware.gpio" \
+# #4116: pin: und Rechnernamen haelt niemand -- abgewiesen statt gewarnt.
+rejects "pin an hardware.gpio" \
   "@capabilities([hardware.gpio(pin: 4)])
-$M" "NICHT durchgesetzt"
+$M" "pin: ist nicht durchsetzbar"
 
 # --- 3. PortSpec: die Bereichsform aus §22 --------------------------------
-warns "PortSpec-Bereich parst" \
-  "@capabilities([network.tcp.connect(host: \"example.com\":8000-9000), system.exit])
-$M" "NICHT durchgesetzt"
+quiet "PortSpec-Bereich parst" \
+  "@capabilities([network.tcp.connect(host: \"10.0.0.1\":8000-9000), system.exit])
+$M"
 
-warns "PortSpec Einzelport" \
-  "@capabilities([network.tcp.connect(host: \"example.com\":8000), system.exit])
-$M" "NICHT durchgesetzt"
+quiet "PortSpec Einzelport" \
+  "@capabilities([network.tcp.connect(host: \"10.0.0.1\":8000), system.exit])
+$M"
 
-warns "PortSpec Wildcard" \
-  "@capabilities([network.tcp.connect(host: \"example.com\":*), system.exit])
-$M" "NICHT durchgesetzt"
+quiet "PortSpec Wildcard" \
+  "@capabilities([network.tcp.connect(host: \"10.0.0.0/8\":*), system.exit])
+$M"
+
+for h in '\"example.com\"' '\"example.com\":8000' '\"10.0.0.0/40\"'; do
+  h="${h//\\/}"
+  rejects "host $h ist keine Adresse" \
+    "@capabilities([network.tcp.connect(host: $h), system.exit])
+$M" "nicht durchsetzbar"
+done
+
+for c in network.unix network.raw; do
+  rejects "Rechnername an $c" \
+    "@capabilities([$c(host: \"example.com\"), system.exit])
+$M" "Rechnername ist nicht durchsetzbar"
+done
+
+rejects "pin in restrict" \
+  "import std.io restrict [hardware.gpio(pin: 4)];
+$M" "pin: ist nicht durchsetzbar"
+
+rejects "Rechnername in restrict" \
+  "import std.io restrict [network.tcp.connect(host: \"example.com\")];
+$M" "Rechnername ist nicht durchsetzbar"
+
+rejects "Rechnername in grant" \
+  "import std.io grant [network.tcp.connect(host: \"example.com\")];
+$M" "Rechnername ist nicht durchsetzbar"
 
 rejects "PortSpec-Bereich verdreht" \
   "@capabilities([network.tcp.connect(host: \"a\":9000-8000)])

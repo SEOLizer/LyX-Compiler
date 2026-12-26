@@ -8,7 +8,7 @@
 #   0   der Gast nennt "lyxc <Version aus Makefile>"
 #   1   anderer Stand: Programm bricht ab (Ring-3-Fehler auf der seriellen
 #       Konsole) oder keine Versionszeile im Terminal
-#   77  Voraussetzung fehlt (KVM, QEMU, OVMF, tesseract, LyxOS-Abbild) — LAUT,
+#   77  Voraussetzung fehlt (QEMU, OVMF, tesseract, LyxOS-Abbild) — LAUT,
 #       und ausdruecklich NICHT gruen: ein uebersprungener Lauf belegt nichts
 #
 # Warum es das gibt: der Linux-Lader (src.tools.lbf.loader) fuehrt LyxOS-Abbilder
@@ -25,6 +25,8 @@
 #            LYXC         Compiler (Standard ./lyxc)
 #            LYX_LBF      fertiges lyxc.lbf statt es zu bauen
 #            WORK         Arbeitsverzeichnis fuer Kopien (Standard mktemp)
+#            LYXOS_KVM    1/0 erzwingt KVM bzw. TCG (tests/lib/lyxos_kvm.sh, #4118);
+#                         TCG dauert statt einer Minute rund zehn
 # Ins lyx-os-Verzeichnis wird NIE geschrieben; alles geschieht auf Kopien.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -37,7 +39,7 @@ cleanup() { [ -n "$QPID" ] && kill "$QPID" 2>/dev/null; [ -z "${KEEP:-}" ] && rm
 trap cleanup EXIT
 skip() { echo "SKIP (77): $1 — das ist KEIN Nachweis"; exit 77; }
 
-[ -c /dev/kvm ] && [ -w /dev/kvm ] || skip "kein schreibbares /dev/kvm"
+. "$ROOT/tests/lib/lyxos_kvm.sh"
 command -v qemu-system-x86_64 >/dev/null || skip "qemu-system-x86_64 fehlt"
 command -v tesseract >/dev/null || skip "tesseract fehlt"
 command -v mcopy >/dev/null || skip "mtools (mcopy) fehlt"
@@ -68,20 +70,51 @@ IMG="$WORK/boot.img"; cp "$BOOT" "$IMG"; cp "$DATA" "$WORK/data.img"; cp "$OVMF_
 mcopy -o -i "$IMG@@$((2048*512))" "$LBF" ::/bin/lyxc.lbf || { echo "FAIL: lyxc.lbf nicht ins Abbild kopierbar"; exit 1; }
 LBFSIZE="$(stat -c %s "$LBF")"
 
-SER="$WORK/ser.txt"; SOCK="$WORK/q.sock"; : > "$SER"
-qemu-system-x86_64 -enable-kvm -cpu host -smp 2 -machine pc -m 1024M \
-  -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE",readonly=on -drive if=pflash,format=raw,unit=1,file="$WORK/vars.fd" \
-  -drive file="$IMG",format=raw,if=ide,index=0 -drive file="$WORK/data.img",format=raw,if=ide,index=1 \
-  -netdev user,id=n0 -device e1000,netdev=n0 -display none -serial file:"$SER" -no-reboot \
-  -qmp unix:"$SOCK",server,nowait >/dev/null 2>&1 </dev/null &
-QPID=$!
-for i in $(seq 1 90); do grep -q "Plaetze eingesammelt" "$SER" 2>/dev/null && break; sleep 1; done
-grep -q "Plaetze eingesammelt" "$SER" || { echo "FAIL: LyxOS kam in 90 s nicht hoch"; exit 1; }
-sleep 12   # Desktop und Terminal fertig aufbauen lassen
+SER="$WORK/ser.txt"; SOCK="$WORK/q.sock"; QLOG="$WORK/qemu.log"
+# starte <kvm|tcg>: frische Abbildkopien (ein abgebrochener Boot hat schon
+# hineingeschrieben), booten, auf die Bootmarke warten.
+starte() {
+  local accel="-enable-kvm -cpu host" frist=90 ruhe=12
+  # TCG: gemessen 380 s bis zur Bootmarke bei Last 33, bei Last 100 ueber 900 s.
+  [ "$1" = tcg ] && accel="-accel tcg -cpu max" && frist=1800 && ruhe=60
+  cp "$IMG" "$WORK/lauf.img"; cp "$DATA" "$WORK/data.img"; cp "$OVMF_VARS" "$WORK/vars.fd"; : > "$SER"; rm -f "$SOCK"
+  qemu-system-x86_64 $accel -smp 2 -machine pc -m 1024M \
+    -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE",readonly=on -drive if=pflash,format=raw,unit=1,file="$WORK/vars.fd" \
+    -drive file="$WORK/lauf.img",format=raw,if=ide,index=0 -drive file="$WORK/data.img",format=raw,if=ide,index=1 \
+    -netdev user,id=n0 -device e1000,netdev=n0 -display none -serial file:"$SER" -no-reboot \
+    -qmp unix:"$SOCK",server,nowait >"$QLOG" 2>&1 </dev/null &
+  QPID=$!
+  for i in $(seq 1 $frist); do
+    grep -q "Plaetze eingesammelt" "$SER" 2>/dev/null && break
+    lyxos_kvm_defekt "$QLOG" && return 1
+    kill -0 "$QPID" 2>/dev/null || break
+    sleep 1
+  done
+  grep -q "Plaetze eingesammelt" "$SER" || return 1
+  sleep $ruhe   # Desktop und Terminal fertig aufbauen lassen
+}
+MODUS=tcg; lyxos_kvm_nutzbar && MODUS=kvm
+[ "$MODUS" = tcg ] && echo "hinweis: ohne KVM (TCG) -- VirtualBox-VM aktiv, /dev/kvm fehlt oder LYXOS_KVM=0"
+if ! starte "$MODUS"; then
+  if [ "$MODUS" = kvm ] && lyxos_kvm_defekt "$QLOG"; then
+    echo "hinweis: KVM auf diesem Wirt gestoert ($(grep -m1 KVM "$QLOG")) -- neuer Lauf mit TCG"
+    kill "$QPID" 2>/dev/null; wait "$QPID" 2>/dev/null; MODUS=tcg; starte tcg
+  fi
+fi
+grep -q "Plaetze eingesammelt" "$SER" || { echo "FAIL: LyxOS kam nicht hoch ($MODUS)"; tail -3 "$QLOG"; exit 1; }
 
 python3 "$QTYPE" "$SOCK" "lyxc --version
 " >/dev/null 2>&1 || { echo "FAIL: Eingabe per QMP gescheitert"; exit 1; }
-sleep 10
+WARTE=10; [ "$MODUS" = tcg ] && WARTE=300
+for i in $(seq 1 $WARTE); do
+  grep -qE "^lyxc $WANT|ring-3 fault" "$SER" && break
+  # Unter TCG ging das Enter verloren (Zeile getippt, nichts gestartet): solange
+  # der Kernel das Programm nicht laedt, nachreichen. Ein Enter zu viel schadet nicht.
+  [ "$MODUS" = tcg ] && [ $((i % 60)) = 0 ] && ! grep -q '/bin/lyxc.lbf' "$SER" && python3 "$QTYPE" "$SOCK" "
+" >/dev/null 2>&1
+  sleep 1
+done
+sleep 10   # das Terminal zeichnet nach
 python3 - "$SOCK" "$WORK/scr.ppm" <<'PY'
 import json,socket,sys
 s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); f=s.makefile('rw')
@@ -92,7 +125,8 @@ PY
 python3 -c "
 from PIL import Image
 Image.open('$WORK/scr.ppm').crop((80,110,980,420)).resize((1800,620)).save('$WORK/scr.png')"
-TEXT="$(tesseract "$WORK/scr.png" - 2>/dev/null)"
+# Ein Thread: die OpenMP-Threads verklemmen sich unter Last fast (#4118).
+TEXT="$(OMP_THREAD_LIMIT=1 tesseract "$WORK/scr.png" - 2>/dev/null)"
 echo "$TEXT" | sed '/^$/d' | head -8 | sed 's/^/   | /'
 
 # Hat der Kernel WIRKLICH unsere Datei geladen? (Das Protokoll nennt Pfad und Groesse.)

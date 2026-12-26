@@ -138,7 +138,7 @@ printf 'type S = class { m: Map<int64,int64>; };\nfn main(): int64 { var o: S :=
 for z in "x86_64 -" "arm64 ${QEMU_ARM64:-false}" "riscv64 ${QEMU_RISCV64:-false}"; do
   set -- $z; [ "$2" = - ] && q="" || q="$2"
   [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1 && continue
-  for f in "imp $(printf 'ja\n5.000000\n3.000000\n1.500000')" "rumpf $(printf '1207\n91\n41')"; do
+  for f in "imp $(printf 'ja\n5.000000\n5.000000\n1.500000')" "rumpf $(printf '1207\n91\n41')"; do
     n="${f%% *}"; e="${f#* }"
     if (cd "$T" && "$LYXC" --std-path="$ROOT" --target=$1 $n.lyx -o $n) >"$T/$n.log" 2>&1; then
       got="$($q "$T/$n" 2>&1)"; [ "$got" = "$e" ] && ok "$1 $n: Map-Feld" || nok "$1 $n: $(echo "$got" | tr '\n' ' ')"
