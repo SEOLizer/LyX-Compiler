@@ -94,6 +94,8 @@ weg() {   # NAME ZIEL MELDUNG QUELLE
 weg zu-gross arm-cm4 "7168 Byte" 'var a: [2000]int64;'
 weg align arm-cm4 "@align ueber 8" '@align(64) var a: [4]int64;'
 weg align-xtensa esp32 "@align ueber 8" '@align(64) var a: [4]int64;'
+weg align-struct arm-cm4 "@align ueber 8" $'type P = struct { x: int64; };\n@align(64) var s: P;'
+weg align-literal arm-cm4 "@align ueber 8" '@align(64) var a: [2]int64 := [1, 2];'
 # lokale Aggregate bleiben abgewiesen (kein Heap) -- die Modulform ist der Unterschied
 printf 'fn main(): int64 { var a: [4]int64; a[1] := 2; return a[1]; }\n' > "$TMP/w.lyx"
 if bau arm-cm4 w.lyx w; then no lokal "uebersetzt"; elif grep -q "alloc/new" "$TMP/cc"; then ok lokal; else no lokal "$(grep -i error "$TMP/cc" | head -2)"; fi
