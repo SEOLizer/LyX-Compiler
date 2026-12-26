@@ -5,6 +5,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$ROOT/tests/lib/qemu.sh"   # QEMU_ARM64, QEMU_RISCV64 (#2048)
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); }
@@ -16,8 +17,8 @@ fx() { echo "fixed, width: 32, frac: $1"; }
 # NUM_ZIEL=arm64|riscv fuehrt dieselbe Tabelle auf dem IR-Weg unter qemu (#3659).
 ZIEL="${NUM_ZIEL:-}"; ZF=(); RUN=()
 case "$ZIEL" in
-  arm64) ZF=(--target=arm64); RUN=(qemu-aarch64) ;;
-  riscv) ZF=(--target=riscv); RUN=(qemu-riscv64) ;;
+  arm64) ZF=(--target=arm64); RUN=("$QEMU_ARM64") ;;
+  riscv) ZF=(--target=riscv); RUN=("$QEMU_RISCV64") ;;
 esac
 
 # fall <name> <profil> <toleranz> <parametertypen/-liste> <rumpf> <aufruf> <erwartung>

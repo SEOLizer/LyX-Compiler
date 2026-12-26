@@ -7,7 +7,8 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
-for q in qemu-aarch64 qemu-riscv64; do command -v $q >/dev/null || { echo "SKIP: $q fehlt"; exit 77; }; done
+. "$ROOT/tests/lib/qemu.sh"   # QEMU_ARM64, QEMU_RISCV64 (#2048)
+[ -n "$QEMU_ARM64" ] && [ -n "$QEMU_RISCV64" ] || { echo "SKIP: qemu fuer arm64/riscv64 fehlt"; exit 77; }
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { echo "PASS $1"; PASS=$((PASS+1)); }
@@ -35,7 +36,7 @@ s = s.replace('    if (degrees(f[0]) != soll) {', '''    var vor: int64 := __lyx
 s = s.replace('PrintInt(falsch); PrintStrLn(""c);\n  return 0;', 'PrintInt(falsch); PrintStr(" versuch2 "c); PrintInt(__lyx_num_zweit); PrintStrLn(""c);\n  return 0;')
 open(p, 'w').write(s)
 PY
-for z in "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+for z in "arm64 $QEMU_ARM64" "riscv $QEMU_RISCV64"; do
   set -- $z
   for v in p53 p24 fx ad; do
     soll="zeilen 2001 falsch 0"; [ $v = ad ] && soll="$soll versuch2 832"
@@ -61,7 +62,7 @@ fn f(a: int8): f64 { var x: num := a as num; return x as f64; }
 fn main(): int64 { fpcr_set($1); var y: f64 := f(1); return 3; }
 EOL
   if bau "$TMP/m.lyx" "$TMP/m" --target=arm64; then
-    qemu-aarch64 "$TMP/m" > "$TMP/o" 2>&1; rc=$?
+    "$QEMU_ARM64" "$TMP/m" > "$TMP/o" 2>&1; rc=$?
     if [ $2 = 1 ]; then [ $rc -ne 3 ] && grep -q FPCR "$TMP/o" && ok "FPCR $3 bricht ab" || no "FPCR $3" "rc=$rc"
     else [ $rc -eq 3 ] && ok "FPCR $3 laeuft" || no "FPCR $3" "rc=$rc $(cat "$TMP/o")"; fi
   else no "Bau FPCR" "$(fehlt)"; fi
@@ -85,7 +86,7 @@ printf '%s\n' 'import std.io;' 'type R = int64 range 16777217..16777217;' '@accu
 printf '%s\n' 'type K = int64 range -9..9;' '@accuracy(rel: 0.000000000001)' '@numeric(mode: adaptive, bits: 24, max_bits: 53)' \
   'fn f(a: K): f64 { var x: num := a as num; var d: num := 10; return (x / d) as f64; }' \
   'fn main(): int64 { var i: int64 := 0; var s: f64 := 0.0; while (i < 50000) { s := s + f(1); i := i + 1; } return 0; }' > "$TMP/mem.lyx"
-for z in "linux env" "arm64 qemu-aarch64" "riscv qemu-riscv64"; do
+for z in "linux env" "arm64 $QEMU_ARM64" "riscv $QEMU_RISCV64"; do
   set -- $z
   if bau "$TMP/rg.lyx" "$TMP/b" --target=$1; then $2 "$TMP/b" > "$TMP/o" 2>&1; rc=$?
     [ $rc -ne 3 ] && grep -q Bereichstyp "$TMP/o" && ok "$1 Bereichspruefung" || no "$1 Bereich" "rc=$rc"
