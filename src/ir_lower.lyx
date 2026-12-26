@@ -2816,6 +2816,8 @@ pub type IRLower = class {
   utFnN:      int64;
   utFnOk:     int64;   // gepruefte Nennungen (Byte je Knoten der Hauptdatei)
   utFnOkN:    int64;
+  utFnKopf:     int64;   // #4113: Deklarationskette der Hauptdatei
+  utFnParam:    int64;   // #4113: es gibt fn-Parameter mit Einheit
   utFnNodes:  int64;
   utNe:       int64;
   ftyBuf:       int64;   // #3894: Typknoten fremder Namen (_neuerTypKnoten)
@@ -2983,7 +2985,7 @@ pub type IRLower = class {
     self.modSeenBuf := alloc(65536); self.modSeenPair := alloc(32768);
     self.modSeenN := 0; self.modSeenUsed := 0;
     self.impLstSrc := 0; self.impLstNodes := 0; self.impLstCnt := 0;
-    self.tsRt := 0 - 1; self.tsDecl := 0 - 1; self.utTab := 0; self.utN := 0; self.utScharf := 0; self.utVerd := 0; self.utVerdN := 0; self.utDim := 0; self.utSig := 0; self.utSigN := 0; self.utFnN := 0; self.utFnOk := 0;
+    self.tsRt := 0 - 1; self.tsDecl := 0 - 1; self.utFnKopf := 0 - 1; self.utFnParam := 0; self.utTab := 0; self.utN := 0; self.utScharf := 0; self.utVerd := 0; self.utVerdN := 0; self.utDim := 0; self.utSig := 0; self.utSigN := 0; self.utFnN := 0; self.utFnOk := 0;
     self.ftyBuf := 0; self.ftyN := 0; self.ftyCap := 0; self.impFehlt := 0;
     self.impLstHead := 0; self.impLstN := 0;
     self.impLstNurDekl := 0;   // #2014
@@ -4890,6 +4892,7 @@ self.irAliasRuf := 0;
     if (expr < 0) { 
       return self.allocTemp();  // Allocate temp anyway for safety
     }
+    if self.utScharf != 0 { self._utFnWaechter(expr); }   // #4113
     if (self.nodeKind(expr) == NK_DECISION) {   // #3690: der IR-Weg ist nicht freigegeben
       EPrintStrLn("error: DEC007: @decision ist auf dem IR-Weg nicht freigegeben"c);
       exit(1);
@@ -4897,7 +4900,7 @@ self.irAliasRuf := 0;
     // #4042: fuer die Dauer des indirekten Aufrufs die Parametertypen merken.
     if (self.nodeKind(expr) == NK_CALL || self.nodeKind(expr) == NK_CALL_PTR) && self.irRufIn != expr + 1 {
       var rft: int64 := self._rufGlMaske(expr);
-      if rft != 0 {
+      if rft != 0 || self._utRufSig(expr) >= 0 {
         var rIn: int64 := self.irRufIn; var rA: int64 := self.irRufArg0; var rT: int64 := self.irRufTyp;
         self.irRufIn := expr + 1;
         var a0: int64 := self.nodeC1(expr);
@@ -5077,7 +5080,6 @@ self.irAliasRuf := 0;
     // Locals declared via NK_VAR_DECL still unhandled — separate step.
     // Globals also unhandled — see work/android.md for the open list.
     if (k == NK_IDENT) {
-      self._utFnNennung(expr);
       var dest: int64 := self.allocTemp();
       if self.curFunc >= 0 {
         var idName: pchar := self.nodeSVal(expr);
@@ -5517,6 +5519,11 @@ self.irAliasRuf := 0;
     // (9223372036854775807), ebenso `f() + f()`, `k.Get() + 1.0` ging nur,
     // weil der RECHTE Operand ein Literal war. Die Herkuenfte zaehlt
     // _f64Herkunft auf.
+    // #4113: Ruf ueber einen fn-Wert mit Einheit (auch Alias einer importierten Unit).
+    if k == NK_CALL || k == NK_CALL_PTR {
+      var rs: int64 := self._utRufSig(expr);
+      if rs >= 0 && self._utFindTn(self.nodeC1(rs)) >= 0 { return 1; }
+    }
     if k == NK_CALL || k == NK_FIELD || k == NK_CALL_PTR { return self._f64Herkunft(expr); }
     // WP-SIMD: Element einer parallel-Array<f32> wird als f64 geladen (cvtss2sd) → f64-Ausdruck.
     //
@@ -5806,15 +5813,6 @@ self.irAliasRuf := 0;
     free(probe, UT_SIG_SZ);
   }
 
-  // #4042: eine fn-Variable mit Einheit darf nur dorthin fliessen, wo die
-  // Flusspruefung sie freigab -- der Sichtbereich ist erst hier bekannt.
-  fn _utFnNennung(nd: int64) {
-    if self.utFnN == 0 || self.nodes != self.utFnNodes || self._utFnName(self.nodeSVal(nd), self.nodeSLen(nd)) == 0 { return; }
-    if self._utFnTypHat(self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd))) == 0 { return; }
-    if nd < self.utFnOkN && peek8(self.utFnOk + nd) != 0 { return; }
-    self._utFehler("fn-Variable mit Einheit als Wert an ungeprueftem Ziel"c);
-  }
-
   // #4042: ein Funktionswert rechnet nicht um -- laut, ausser die Flusspruefung
   // (_utFnPruefen) hat diese Nennung an ein Ziel mit denselben Einheiten freigegeben.
   fn _utWertSperre(nd: int64) {
@@ -5823,187 +5821,339 @@ self.irAliasRuf := 0;
     self._utFehler("Funktion oder Methode mit utype als Wert"c);
   }
 
-  // Nennt der fn-Typknoten t eine Einheit?
-  fn _utFnTypHat(t: int64): int64 {
-    if t < 0 || self.nodeKind(t) != NK_FN_PTR { return 0; }
-    if self._utFindTn(self.nodeC1(t)) >= 0 { return 1; }
-    var p: int64 := self.nodeC0(t);
+  // #4113: Signaturknoten zu einem Typknoten: fn/method-Typ, Lambda, Funktion oder
+  // Alias (auch importiert, dann als Kopie in die laufende Tabelle), sonst -1.
+  // Dieselbe Frage wie cg_fnTypKnoten (x86).
+  fn _utFnTyp(t: int64): int64 {
+    if t < 0 { return 0 - 1; }
+    var k: int64 := self.nodeKind(t);
+    if k == NK_FN_PTR || k == NK_METHOD_PTR || k == NK_CLOSURE || k == NK_FUNC_DECL { return t; }
+    if k != NK_TYPE_NAME { return 0 - 1; }
+    var np: pchar := self.nodeSVal(t);
+    var nl: int64 := self.nodeSLen(t);
+    var d: int64 := self._findTypeDecl(np, nl);
+    if d >= 0 {
+      var z: int64 := self.nodeC0(d);
+      if z >= 0 && (self.nodeKind(z) == NK_FN_PTR || self.nodeKind(z) == NK_METHOD_PTR) { return z; }
+      return 0 - 1;
+    }
+    // Alias einer importierten Unit: Knoten in die laufende Tabelle kopieren.
+    var g: int64 := self._tregFind(np, nl);
+    if g < 0 { return 0 - 1; }
+    var fs: int64 := peek64(self._tregSrc + g * 8);
+    var fnn: int64 := peek64(self._tregNodes + g * 8);
+    var fc: int64 := peek64(self._tregCnt + g * 8);
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := fs as pchar; self.nodes := fnn; self.nodeCount := fc;
+    var z: int64 := self.nodeC0(peek64(self._tregIdx + g * 8));
+    var ist: bool := z >= 0 && (self.nodeKind(z) == NK_FN_PTR || self.nodeKind(z) == NK_METHOD_PTR);
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+    if !ist { return 0 - 1; }
+    return self._importTypKopie(fs, fnn, fc, z);
+  }
+
+  // Typknoten des Glieds p einer Parameterkette der Signatur n.
+  fn _utParTyp(n: int64, p: int64): int64 {
+    var k: int64 := self.nodeKind(n);
+    if k == NK_CLOSURE || k == NK_FUNC_DECL { return self.nodeC0(p); }
+    return p;
+  }
+
+  fn _utSigHatUt(n: int64): int64 {
+    if self._utFindTn(self.nodeC1(n)) >= 0 { return 1; }
+    var p: int64 := self.nodeC0(n);
     while p >= 0 {
-      if self._utFindTn(p) >= 0 { return 1; }
+      var t: int64 := self._utParTyp(n, p);
+      if self._utFindTn(t) >= 0 { return 1; }
+      var zt: int64 := self._utFnTyp(t);   // fn(fn(Km): M)
+      if zt >= 0 && self._utSigHatUt(zt) != 0 { return 1; }
       p := self.nodeNext(p);
     }
     return 0;
   }
 
-  // Name einer Variablen/eines Parameters vom fn-Typ t mit Einheit in die
-  // Signaturtabelle: Aufrufe ueber sie wandeln wie ein Aufruf der Funktion.
-  fn _utFnMerke(vd: int64, t: int64, erlaubt: int64) {
-    var e: int64 := alloc(UT_SIG_SZ);
-    var i: int64 := 0;
-    while i < 16 { poke64(e + 32 + i * 8, 0 - 1); i += 1; }
-    var p: int64 := self.nodeC0(t);
-    i := 0;
+  fn _utSigGleich(x: int64, y: int64): int64 {
+    if self._utFindTn(self.nodeC1(x)) != self._utFindTn(self.nodeC1(y)) { return 0; }
+    var a: int64 := self.nodeC0(x);
+    var b: int64 := self.nodeC0(y);
+    while a >= 0 && b >= 0 {
+      var at: int64 := self._utParTyp(x, a);
+      var bt: int64 := self._utParTyp(y, b);
+      if self._utFindTn(at) != self._utFindTn(bt) { return 0; }
+      var fa: int64 := self._utFnTyp(at);
+      var fb: int64 := self._utFnTyp(bt);
+      var ua: int64 := 0; var ub: int64 := 0;
+      if fa >= 0 { ua := self._utSigHatUt(fa); }
+      if fb >= 0 { ub := self._utSigHatUt(fb); }
+      if (ua != 0 || ub != 0) && (fa < 0 || fb < 0 || self._utSigGleich(fa, fb) == 0) { return 0; }
+      a := self.nodeNext(a);
+      b := self.nodeNext(b);
+    }
+    if a >= 0 || b >= 0 { return 0; }
+    return 1;
+  }
+
+  // Nennt der Funktionstyp zum Typknoten t eine Einheit?
+  fn _utWertHatUt(t: int64): int64 {
+    var f: int64 := self._utFnTyp(t);
+    if f < 0 { return 0; }
+    return self._utSigHatUt(f);
+  }
+
+  // Die Flusspruefung gilt nur der Hauptdatei (importierte Units duerfen keine
+  // fn-Typen mit Einheit verwenden, _utStellenPruefen).
+  fn _utFnAktiv(): bool {
+    return self.utScharf != 0 && self.utFnOk != 0 && self.nodes == self.utFnNodes;
+  }
+
+  fn _utFrei(nd: int64) {
+    if nd >= 0 && nd < self.utFnOkN { poke8(self.utFnOk + nd, 1); }
+  }
+
+  // Signatur des Werts q, sonst -1.
+  fn _utQuelle(q: int64): int64 {
+    var k: int64 := self.nodeKind(q);
+    if k == NK_CLOSURE { return q; }
+    var s: int64 := self._utFnTyp(self._exprTypeNode(q));
+    if s < 0 && k == NK_IDENT && self._localTypeNode(self.nodeSVal(q), self.nodeSLen(q)) < 0
+       && self._localIdx(self.nodeSVal(q), self.nodeSLen(q)) < 0 {
+      var d: int64 := self.utFnKopf;
+      while d >= 0 {
+        if self.nodeKind(d) == NK_FUNC_DECL && self.nodeC3(d) == -1
+           && self.seq(self.nodeSVal(d), self.nodeSLen(d), self.nodeSVal(q), self.nodeSLen(q)) { return d; }
+        d := self.nodeNext(d);
+      }
+    }
+    return s;
+  }
+
+  // #4042/#4113: Wert q fliesst in ein Ziel mit Typknoten zt. Nennt eine Seite
+  // Einheiten, muessen beide je Platz DIESELBE tragen: gewandelt wird nur am
+  // Aufruf, nach dem fn-Typ. Dieselbe Regel wie cg_utFluss/cg_utFnFluss (x86).
+  fn _utFluss(zt: int64, q: int64) {
+    if q < 0 || !self._utFnAktiv() { return; }
+    var k: int64 := self.nodeKind(q);
+    if k == 108 || k == NK_LIT_NULL { if k == 108 { self._utFluss(zt, self.nodeC0(q)); } return; }
+    var ft: int64 := self._utFnTyp(zt);
+    if ft < 0 && zt >= 0 && (self.nodeKind(zt) == NK_TYPE_ARRAY || self.nodeKind(zt) == NK_TYPE_ARRAY_FIXED) {
+      if k == NK_ARRAY_LIT {
+        var e: int64 := self.nodeC0(q);
+        while e >= 0 { self._utFluss(self.nodeC0(zt), e); e := self.nodeNext(e); }
+        return;
+      }
+      var et: int64 := self._utFnTyp(self.nodeC0(zt));
+      var qt: int64 := self._exprTypeNode(q);
+      var qe: int64 := 0 - 1;
+      if qt >= 0 && (self.nodeKind(qt) == NK_TYPE_ARRAY || self.nodeKind(qt) == NK_TYPE_ARRAY_FIXED) { qe := self._utFnTyp(self.nodeC0(qt)); }
+      var az: int64 := 0; var aq: int64 := 0;
+      if et >= 0 { az := self._utSigHatUt(et); }
+      if qe >= 0 { aq := self._utSigHatUt(qe); }
+      if (az != 0 || aq != 0) && (et < 0 || qe < 0 || self._utSigGleich(et, qe) == 0) {
+        self._utFehler("Arrays von fn-Typen haben nicht dieselben Einheiten"c);
+      }
+      return;
+    }
+    var qs: int64 := self._utQuelle(q);
+    var zu: int64 := 0; var qu: int64 := 0;
+    if ft >= 0 { zu := self._utSigHatUt(ft); }
+    if qs >= 0 { qu := self._utSigHatUt(qs); }
+    if zu == 0 && qu == 0 { return; }
+    if ft < 0 || qs < 0 || self._utSigGleich(ft, qs) == 0 {
+      self._utFehler("Funktionswert und fn-Typ haben nicht dieselben Einheiten"c);
+    }
+    self._utFrei(q);
+  }
+
+  // #4113: `var f := <fn-Wert>` ohne Typangabe -- die Variable traegt die
+  // Signatur des Werts. Liefert deren Knoten (Typ des Locals), sonst -1.
+  // Ein blanker Funktionsname bleibt abgewiesen (wie cg_genStmt, x86).
+  fn _utVarSig(q: int64): int64 {
+    if q < 0 || !self._utFnAktiv() { return 0 - 1; }
+    var k: int64 := self.nodeKind(q);
+    var s: int64 := 0 - 1;
+    if k == NK_CLOSURE { s := q; }
+    else { s := self._utFnTyp(self._exprTypeNode(q)); }
+    if s < 0 || self._utSigHatUt(s) == 0 { return 0 - 1; }
+    self._utFrei(q);
+    return s;
+  }
+
+  // Ein Funktionswert mit Einheiten, den keine Flusspruefung freigab (wie
+  // cg_utFnWaechter, x86).
+  fn _utFnWaechter(nd: int64) {
+    if nd >= self.utFnOkN || !self._utFnAktiv() || peek8(self.utFnOk + nd) != 0 { return; }
+    var k: int64 := self.nodeKind(nd);
+    var hat: int64 := 0;
+    if k == NK_CLOSURE { hat := self._utSigHatUt(nd); }
+    else if k == NK_IDENT || k == NK_FIELD || k == NK_INDEX || k == NK_CALL || k == NK_CALL_PTR {
+      hat := self._utWertHatUt(self._exprTypeNode(nd));
+    }
+    if hat != 0 { self._utFehler("Funktionswert mit Einheiten an ein Ziel ohne passenden fn-Typ"c); }
+  }
+
+  // Signatur des gerufenen WERTS (Variable, Parameter, Feld, Zeiger), sonst -1.
+  // Dieselbe Frage wie cg_rufFnTyp (x86).
+  fn _utRufSig(nd: int64): int64 {
+    if self.utScharf == 0 { return 0 - 1; }
+    var k: int64 := self.nodeKind(nd);
+    if k == NK_CALL_PTR { return self._utFnTyp(self._exprTypeNode(self.nodeC0(nd))); }
+    if k != NK_CALL { return 0 - 1; }
+    if self.nodeIVal(nd) == 0 { return self._utFnTyp(self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd))); }
+    if self.nodeIVal(nd) != 1 || self.nodeC0(nd) < 0 { return 0 - 1; }
+    var bt: int64 := self._exprTypeNode(self.nodeC0(nd));
+    var cd: int64 := self._typeNodeToDecl(bt);
+    if cd >= 0 { return self._utFnTyp(self._fieldTypeNodeIn(cd, self.nodeSVal(nd), self.nodeSLen(nd))); }
+    return self._utFnTyp(self._importFeldTyp(bt, self.nodeSVal(nd), self.nodeSLen(nd)));
+  }
+
+  // Einheit des Parameters i der Signatur s.
+  fn _utSigTypParam(s: int64, i: int64): int64 {
+    var p: int64 := self.nodeC0(s);
+    var n: int64 := 0;
+    while n < i && p >= 0 { p := self.nodeNext(p); n += 1; }
+    if p < 0 { return 0 - 1; }
+    return self._utFindTn(self._utParTyp(s, p));
+  }
+
+  // Hat die Methode m (oder irgendeine namens np) einen fn-Parameter mit Einheit?
+  fn _utFnParamHat(m: int64): int64 {
+    var p: int64 := self.nodeC0(m);
     while p >= 0 {
-      if i >= 16 { self._utFehler("utype an mehr als 16 Parametern"c); }
-      poke64(e + 32 + i * 8, self._utFindTn(p));
-      poke8(erlaubt + p, 1);
-      i += 1;
+      if self._utWertHatUt(self.nodeC0(p)) != 0 { return 1; }
       p := self.nodeNext(p);
-    }
-    poke64(e, self.nodeSVal(vd) as int64); poke64(e + 8, self.nodeSLen(vd));
-    var r: int64 := 0 - 1;
-    var rt: int64 := self.nodeC1(t);
-    if rt >= 0 { r := self._utFindTn(rt); poke8(erlaubt + rt, 1); }
-    poke64(e + 16, r); poke64(e + 24, i);
-    var alt: int64 := self._utSigFind(self.nodeSVal(vd), self.nodeSLen(vd));
-    if alt != 0 {
-      var k: int64 := 16;
-      while k < UT_SIG_SZ {
-        if peek64(alt + k) != peek64(e + k) { self._utFehler("Name mit verschiedenen Einheiten (fn-Typ, Funktion oder Methode)"c); }
-        k += 8;
-      }
-    } else {
-      if self.utSigN >= 512 { self._utFehler("mehr als 512 Funktionen mit utype"c); }
-      if self.utSig == 0 { self.utSig := alloc(512 * UT_SIG_SZ); }
-      memcpy(self.utSig + self.utSigN * UT_SIG_SZ, e, UT_SIG_SZ);
-      self.utSigN += 1;
-    }
-    free(e, UT_SIG_SZ);
-  }
-
-  // Wert `q` fliesst in die fn-Variable `n`: nur null, eine gleichartige
-  // fn-Variable oder eine Funktion dieser Datei mit genau denselben Einheiten.
-  fn _utFnQuelle(q: int64, np: pchar, nl: int64, kopf: int64) {
-    if q < 0 || self.nodeKind(q) == NK_LIT_NULL { return; }
-    var ziel: int64 := self._utSigFind(np, nl);
-    var quelle: int64 := 0;
-    var probe: int64 := alloc(UT_SIG_SZ);
-    if self.nodeKind(q) == NK_IDENT {
-      if self._utFnName(self.nodeSVal(q), self.nodeSLen(q)) != 0 {
-        quelle := self._utSigFind(self.nodeSVal(q), self.nodeSLen(q));
-      } else {
-        var d: int64 := kopf;
-        while d >= 0 {
-          if self.nodeKind(d) == NK_FUNC_DECL && self.nodeC3(d) == -1
-             && self.seq(self.nodeSVal(d), self.nodeSLen(d), self.nodeSVal(q), self.nodeSLen(q)) {
-            self._utSigLies(d, probe); quelle := probe;
-          }
-          d := self.nodeNext(d);
-        }
-      }
-    }
-    var gleich: int64 := 0;
-    if quelle != 0 && ziel != 0 {
-      gleich := 1;
-      var k: int64 := 16;
-      while k < UT_SIG_SZ {
-        if peek64(quelle + k) != peek64(ziel + k) { gleich := 0; }
-        k += 8;
-      }
-    }
-    free(probe, UT_SIG_SZ);
-    if gleich == 0 { self._utFehler("Funktionswert und fn-Typ haben nicht dieselben Einheiten"c); }
-    poke8(self.utFnOk + q, 1);
-  }
-
-  // Ist p der Name einer Variablen/eines Parameters vom fn-Typ mit Einheit?
-  fn _utFnName(p: pchar, l: int64): int64 {
-    var i: int64 := 0;
-    while i < self.utFnN {
-      var d: int64 := peek64(self.utFnDekl + i * 8);
-      if self.seq(p, l, self.nodeSVal(d), self.nodeSLen(d)) { return 1; }
-      i += 1;
     }
     return 0;
   }
 
-  // #4042: fn-Typ mit Einheit (lokale Variable, Parameter einer freien Funktion).
-  // Streng nach Namen: jede Deklaration dieses Namens traegt denselben fn-Typ,
-  // jede Nennung ist ein geprueftes Ziel oder eine gepruefte Quelle.
-  fn _utFnPruefen(kopf: int64, erlaubt: int64) {
-    self.utFnN := 0; self.utFnNodes := self.nodes; self.utFnOkN := self.nodeCount;
-    self.utFnOk := alloc(self.nodeCount + 8);
-    var k: int64 := 0;
-    while k < self.nodeCount { poke8(self.utFnOk + k, 0); k += 1; }
-    var oben: int64 := alloc(self.nodeCount + 8);
-    k := 0;
-    while k < self.nodeCount { poke8(oben + k, 0); k += 1; }
-    var frei: int64 := alloc(self.nodeCount + 8);
-    k := 0;
-    while k < self.nodeCount { poke8(frei + k, 0); k += 1; }
-    var d: int64 := kopf;
+  fn _utMethodeMitFnEinheit(np: pchar, nl: int64): int64 {
+    var d: int64 := self.utFnKopf;
     while d >= 0 {
-      poke8(oben + d, 1);
-      if self.nodeKind(d) == NK_FUNC_DECL && self.nodeC3(d) == -1 {
-        var p: int64 := self.nodeC0(d);
-        while p >= 0 { poke8(frei + p, 1); p := self.nodeNext(p); }
+      if self.nodeKind(d) == NK_TYPE_DECL {
+        var m: int64 := self.nodeC1(d);
+        while m >= 0 {
+          if self.nodeKind(m) == NK_FUNC_DECL && self.seq(self.nodeSVal(m), self.nodeSLen(m), np, nl) && self._utFnParamHat(m) != 0 { return 1; }
+          m := self.nodeNext(m);
+        }
       }
       d := self.nodeNext(d);
     }
-    self.utFnDekl := alloc(256 * 8);
-    k := 0;
-    while k < self.nodeCount {
-      var kk: int64 := self.nodeKind(k);
-      var t: int64 := 0 - 1;
-      if (kk == NK_VAR_DECL && peek8(oben + k) == 0) || (kk == NK_PARAM && peek8(frei + k) != 0) { t := self.nodeC0(k); }
-      if self._utFnTypHat(t) != 0 {
-        if self.utFnN >= 256 { self._utFehler("mehr als 256 fn-Variablen mit utype"c); }
-        poke64(self.utFnDekl + self.utFnN * 8, k);
-        self.utFnN += 1;
-        self._utFnMerke(k, t, erlaubt);
-      }
-      k += 1;
-    }
-    if self.utFnN == 0 { return; }
-    // Aufrufe gelten dem Namen: ein anderer fn-Typ oder eine Funktion gleichen
-    // Namens wuerde mit den falschen Einheiten gewandelt.
-    k := 0;
-    while k < self.nodeCount {
-      var kk: int64 := self.nodeKind(k);
-      var t: int64 := 0 - 1;
-      if kk == NK_VAR_DECL || kk == NK_PARAM { t := self.nodeC0(k); }
-      if (kk == NK_FUNC_DECL || (t >= 0 && self.nodeKind(t) == NK_FN_PTR && self._utFnTypHat(t) == 0))
-         && self._utFnName(self.nodeSVal(k), self.nodeSLen(k)) != 0 {
-        self._utFehler("Name einer fn-Variablen mit Einheit ist auch Funktion oder anderer fn-Typ"c);
-      }
-      k += 1;
-    }
-    // Quellen: Startwert, Zuweisung, Argument an fn-Parameter.
-    k := 0;
-    while k < self.nodeCount {
-      var kk: int64 := self.nodeKind(k);
-      if kk == NK_VAR_DECL && self._utFnTypHat(self.nodeC0(k)) != 0 && peek8(oben + k) == 0 {
-        self._utFnQuelle(self.nodeC1(k), self.nodeSVal(k), self.nodeSLen(k), kopf);
-      }
-      if kk == NK_ASSIGN {
-        var z: int64 := self.nodeC0(k);
-        if z >= 0 && self.nodeKind(z) == NK_IDENT && self._utFnName(self.nodeSVal(z), self.nodeSLen(z)) != 0 {
-          poke8(self.utFnOk + z, 1);
-          self._utFnQuelle(self.nodeC1(k), self.nodeSVal(z), self.nodeSLen(z), kopf);
-        }
-      }
-      if kk == NK_CALL && self.nodeIVal(k) == 0 {
-        var d2: int64 := kopf;
-        while d2 >= 0 {
-          if self.nodeKind(d2) == NK_FUNC_DECL && self.seq(self.nodeSVal(d2), self.nodeSLen(d2), self.nodeSVal(k), self.nodeSLen(k)) {
-            var p: int64 := self.nodeC0(d2);
-            var a: int64 := self.nodeC0(k);
-            while p >= 0 && a >= 0 {
-              if self._utFnTypHat(self.nodeC0(p)) != 0 {
-                if self.nodeKind(a) == 108 { self._utFehler("benanntes Argument an fn-Parameter mit Einheit"c); }
-                self._utFnQuelle(a, self.nodeSVal(p), self.nodeSLen(p), kopf);
-              }
-              p := self.nodeNext(p);
-              a := self.nodeNext(a);
-            }
+    return 0;
+  }
+
+  // Ueber die Basisklasse gerufen gilt deren Signatur: gleichnamige Methoden
+  // muessen dieselben Einheiten tragen. `obj.m` als Wert liefe vorbei.
+  fn _utMethodenGleich(m: int64) {
+    var d: int64 := self.utFnKopf;
+    while d >= 0 {
+      if self.nodeKind(d) == NK_TYPE_DECL {
+        var o: int64 := self.nodeC1(d);
+        while o >= 0 {
+          if o != m && self.nodeKind(o) == NK_FUNC_DECL && self.seq(self.nodeSVal(o), self.nodeSLen(o), self.nodeSVal(m), self.nodeSLen(m))
+             && self._utSigGleich(m, o) == 0 {
+            self._utFehler("gleichnamige Methoden mit verschiedenen Einheiten am fn-Parameter"c);
           }
-          d2 := self.nodeNext(d2);
+          o := self.nodeNext(o);
         }
+      }
+      d := self.nodeNext(d);
+    }
+    var w: int64 := 0;
+    while w < self.nodeCount {
+      if self.nodeKind(w) == NK_FIELD && self.seq(self.nodeSVal(w), self.nodeSLen(w), self.nodeSVal(m), self.nodeSLen(m)) {
+        self._utFehler("Methodenwert mit fn-Parameter mit Einheit"c);
+      }
+      w += 1;
+    }
+  }
+
+  // Die Einheiten-Namen direkt in einem fn-Typ (geschachtelte nicht).
+  fn _utFnInneres(erlaubt: int64, t: int64) {
+    var p: int64 := self.nodeC0(t);
+    while p >= 0 {
+      if self._utFindTn(p) >= 0 { poke8(erlaubt + p, 1); }
+      p := self.nodeNext(p);
+    }
+    var r: int64 := self.nodeC1(t);
+    if r >= 0 && self._utFindTn(r) >= 0 { poke8(erlaubt + r, 1); }
+  }
+
+  // Typknoten t an erlaubter Stelle: fn-Typ, `[N]fn` oder Alias darauf. Ein
+  // dynamisches Array schriebe per push an der Pruefung vorbei.
+  fn _utFnTypErlauben(erlaubt: int64, aliasOk: int64, t: int64) {
+    if t < 0 { return; }
+    if self.nodeKind(t) == NK_FN_PTR || self.nodeKind(t) == NK_METHOD_PTR { self._utFnInneres(erlaubt, t); }
+    else if self.nodeKind(t) == NK_TYPE_ARRAY_FIXED || (self.nodeKind(t) == NK_TYPE_ARRAY && self.nodeC1(t) >= 0) {
+      self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC0(t));
+    } else if self._utFnTyp(t) >= 0 { poke8(aliasOk + t, 1); }
+  }
+
+  fn _utFnDeklStellen(erlaubt: int64, aliasOk: int64, f: int64) {
+    self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC1(f));
+    var p: int64 := self.nodeC0(f);
+    while p >= 0 { self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC0(p)); p := self.nodeNext(p); }
+    if self._utFnParamHat(f) != 0 { self.utFnParam := 1; }
+  }
+
+  // #4042/#4113: wo in der Hauptdatei ein fn-Typ Einheiten nennen darf -- jeder
+  // Fluss dorthin wird beim Lowering geprueft. Wie cg_utFnStellen (x86).
+  fn _utFnStellen(kopf: int64, erlaubt: int64, aliasOk: int64) {
+    self.utFnNodes := self.nodes; self.utFnKopf := kopf; self.utFnOkN := self.nodeCount;
+    self.utFnOk := alloc(self.nodeCount + 8);
+    var global: int64 := alloc(self.nodeCount + 8);
+    var k: int64 := 0;
+    while k < self.nodeCount { poke8(self.utFnOk + k, 0); poke8(global + k, 0); k += 1; }
+    k := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      if kk == NK_CALL_PTR { self._utFrei(self.nodeC0(k)); }
+      if kk == NK_BINOP && self.nodeC0(k) >= 0 && self.nodeC1(k) >= 0 {
+        if self.nodeKind(self.nodeC0(k)) == NK_LIT_NULL { self._utFrei(self.nodeC1(k)); }
+        if self.nodeKind(self.nodeC1(k)) == NK_LIT_NULL { self._utFrei(self.nodeC0(k)); }
       }
       k += 1;
     }
-    free(oben, self.nodeCount + 8);
-    free(frei, self.nodeCount + 8);
+    var d: int64 := kopf;
+    while d >= 0 {
+      poke8(global + d, 1);
+      if self.nodeKind(d) == NK_FUNC_DECL { self._utFnDeklStellen(erlaubt, aliasOk, d); }
+      if self.nodeKind(d) == NK_VAR_DECL { self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC0(d)); }
+      if self.nodeKind(d) == NK_TYPE_DECL {
+        var z: int64 := self.nodeC0(d);
+        if z >= 0 && (self.nodeKind(z) == NK_FN_PTR || self.nodeKind(z) == NK_METHOD_PTR) { self._utFnInneres(erlaubt, z); }
+        else {
+          while z >= 0 { self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC0(z)); z := self.nodeNext(z); }
+          var m: int64 := self.nodeC1(d);
+          while m >= 0 {
+            if self.nodeKind(m) == NK_FUNC_DECL {
+              self._utFnDeklStellen(erlaubt, aliasOk, m);
+              // Konstruktoren werden statisch ueber ihre Klasse gerufen.
+              if !self.seq(self.nodeSVal(m), self.nodeSLen(m), "Create", 6) && self._utFnParamHat(m) != 0 { self._utMethodenGleich(m); }
+            }
+            m := self.nodeNext(m);
+          }
+        }
+      }
+      d := self.nodeNext(d);
+    }
+    k := 0;
+    while k < self.nodeCount {
+      var kk: int64 := self.nodeKind(k);
+      if kk == NK_VAR_DECL && peek8(global + k) == 0 { self._utFnTypErlauben(erlaubt, aliasOk, self.nodeC0(k)); }
+      if kk == NK_CLOSURE {
+        var lp: int64 := self.nodeC0(k);
+        while lp >= 0 {
+          var lt: int64 := self.nodeC0(lp);
+          if lt >= 0 && self._utFindTn(lt) >= 0 { poke8(erlaubt + lt, 1); }
+          self._utFnTypErlauben(erlaubt, aliasOk, lt);
+          lp := self.nodeNext(lp);
+        }
+        var lr: int64 := self.nodeC1(k);
+        if lr >= 0 && self._utFindTn(lr) >= 0 { poke8(erlaubt + lr, 1); }
+        self._utFnTypErlauben(erlaubt, aliasOk, lr);
+      }
+      k += 1;
+    }
+    free(global, self.nodeCount + 8);
   }
 
   // Einheit des Parameters i einer Funktion namens p, sonst -1.
@@ -6044,6 +6194,8 @@ self.irAliasRuf := 0;
       else if kk == NK_CAST { z := self.nodeC1(k); }
       else if kk == NK_TYPE_DECL && (self.nodeIVal(k) & 2) != 0 { z := self.nodeC0(k); }   // #4042: Alias
       if z >= 0 && z < self.nodeCount { poke8(erlaubt + z, 1); }
+      // #4113: Einheiten im fn-Alias, auch einer importierten Unit -- geprueft wird die Verwendung.
+      if kk == NK_TYPE_DECL && z >= 0 && (self.nodeKind(z) == NK_FN_PTR || self.nodeKind(z) == NK_METHOD_PTR) { self._utFnInneres(erlaubt, z); }
       // #4042: Ziel eines `^T`, wie cg_utStellenPruefen.
       if kk == NK_TYPE_NAME && self.nodeSLen(k) == 1 && peek8(self.nodeSVal(k) as int64) == 94 && self.nodeC0(k) >= 0 { poke8(erlaubt + self.nodeC0(k), 1); }
       k += 1;
@@ -6081,15 +6233,29 @@ self.irAliasRuf := 0;
       }
       k += 1;
     }
-    if kopf >= 0 { self._utFnPruefen(kopf, erlaubt); }
+    // Eigene Liste fuer Aliasnamen: oben gelten var- und Feldtypen pauschal als erlaubt.
+    var aliasOk: int64 := alloc(self.nodeCount + 8);
+    k := 0;
+    while k < self.nodeCount { poke8(aliasOk + k, 0); k += 1; }
+    if kopf >= 0 { self._utFnStellen(kopf, erlaubt, aliasOk); }
     k := 0;
     while k < self.nodeCount {
+      if self.nodeKind(k) == NK_TYPE_NAME && peek8(aliasOk + k) == 0 && self._findTypeDeclAlias(k) != 0 {
+        self._utFehler("fn-Typ-Alias mit Einheiten an dieser Stelle"c);
+      }
       if self.nodeKind(k) == NK_TYPE_NAME && peek8(erlaubt + k) == 0
          && self._utFind(self.nodeSVal(k), self.nodeSLen(k)) >= 0 {
         self._utFehler("utype mit Faktor/Grenzen als fn-Typ, Typargument, Alias oder Closure-Parameter"c);
       }
       k += 1;
     }
+  }
+
+  // Nennt der Typname k einen fn-Alias mit Einheiten?
+  fn _findTypeDeclAlias(k: int64): int64 {
+    var f: int64 := self._utFnTyp(k);
+    if f < 0 || f == k { return 0; }
+    return self._utSigHatUt(f);
   }
 
   // Zwei Faktoren derselben Dimension als Array-Element nur in der Hauptdatei:
@@ -6241,14 +6407,12 @@ self.irAliasRuf := 0;
       var gd: int64 := self._callDeclNi(nd);
       if gd >= 0 && self.nodeC1(gd) >= 0 { return self._utFindTn(self._genRetTyp(gd, nd)); }
     }
+    if k == NK_CALL || k == NK_CALL_PTR {   // Ruf ueber einen Wert: sein fn-Typ, nicht der Name
+      var rs: int64 := self._utRufSig(nd);
+      if rs >= 0 { return self._utFindTn(self.nodeC1(rs)); }
+    }
     if k == NK_CALL {   // #4042: Rueckgabe einer Funktion oder Methode
-      if self.nodeIVal(nd) == 0 {   // Ruf ueber eine Variable: ihr fn-Typ, nicht der Name
-        var vt: int64 := self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd));
-        if vt >= 0 {
-          if self.nodeKind(vt) != NK_FN_PTR || self.nodeC1(vt) < 0 { return 0 - 1; }
-          return self._utFindTn(self.nodeC1(vt));
-        }
-      }
+      if self.nodeIVal(nd) == 0 && self._localTypeNode(self.nodeSVal(nd), self.nodeSLen(nd)) >= 0 { return 0 - 1; }
       var e: int64 := self._utSigFind(self.nodeSVal(nd), self.nodeSLen(nd));
       if e != 0 {
         if self.nodeIVal(nd) == 1 {   // Methode: die Deklaration der Empfaengerklasse zaehlt
@@ -6275,6 +6439,7 @@ self.irAliasRuf := 0;
     if k == NK_IDENT || k == NK_FIELD || k == NK_CAST { if self._utVon(nd) < 0 { return 1; } return 0; }
     if k == NK_UNOP || k == NK_NOT_NULL { return self._utOhne(self.nodeC0(nd)); }
     if k == NK_BINOP { if self._utOhne(self.nodeC0(nd)) == 0 { return 0; } return self._utOhne(self.nodeC1(nd)); }
+    if (k == NK_CALL || k == NK_CALL_PTR) && self._utRufSig(nd) >= 0 { if self._utVon(nd) < 0 { return 1; } return 0; }
     if k == NK_CALL {
       // #4042: das Ergebnis einer eigenen Funktion traegt die Einheit ihrer Rueckgabe.
       if self._utSigFind(self.nodeSVal(nd), self.nodeSLen(nd)) != 0 { if self._utVon(nd) < 0 { return 1; } return 0; }
@@ -7968,11 +8133,24 @@ self.irAliasRuf := 0;
       var ud: int64 := 0 - 1;
       if decl >= 0 {
         if i < pc { ud := self._utDeklParam(decl, m, i); }
-      } else if arg0 >= 0 && self.irRufArg0 == arg0 + 1 && self.nodeKind(self.irRufIn - 1) == NK_CALL && self.nodeIVal(self.irRufIn - 1) == 0 {
-        // Aufruf ueber eine fn-Variable: die Einheiten ihres Typs (nach Namen).
-        ud := self._utSigParam(self.nodeSVal(self.irRufIn - 1), self.nodeSLen(self.irRufIn - 1), i);
       } else {
-        ud := self._utSigParam(np, nl, i);
+        // Aufruf ueber einen Funktionswert: die Einheiten seines Typs.
+        var rs: int64 := 0 - 1;
+        if arg0 >= 0 && self.irRufArg0 == arg0 + 1 { rs := self._utRufSig(self.irRufIn - 1); }
+        if rs >= 0 { ud := self._utSigTypParam(rs, i); }
+        else {
+          if self.utFnParam != 0 && i == 0 && self._utMethodeMitFnEinheit(np, nl) != 0 {
+            self._utFehler("Aufruf mit fn-Parameter mit Einheit an unbekanntem Ziel"c);
+          }
+          ud := self._utSigParam(np, nl, i);
+        }
+      }
+      // #4113: Funktionswert an einen fn-Parameter.
+      if a >= 0 && decl >= 0 && m < 0 && i < pc {
+        var fp: int64 := self.nodeC0(decl);
+        var fi: int64 := 0;
+        while fi < i && fp >= 0 { fp := self.nodeNext(fp); fi += 1; }
+        if fp >= 0 { self._utFluss(self.nodeC0(fp), a); }
       }
       if gx >= 0 && decl >= 0 && m < 0 && i < pc {
         var gp: int64 := self.nodeC0(decl);
@@ -18612,6 +18790,7 @@ self.irAliasRuf := 0;
       // #2133: ohne Typangabe haelt die Variable einen Satz genau dann, wenn
       // der Startwert einer ist (_clVarMerken liest die Entscheidung).
       self.clVdSatz := 0;
+      var vdSig: int64 := 0 - 1;   // #4113: Signatur eines fn-Werts ohne Typangabe
       if vdInit >= 0 && self.nodeC0(stmt) < 0 {
         if self.nodeKind(vdInit) == NK_CLOSURE { self.clVdSatz := 0; }
         else if self._clSatzWert(vdInit) != 0 { self.clVdSatz := 1; }
@@ -18625,6 +18804,8 @@ self.irAliasRuf := 0;
           self.litIdxW := self._idxBreiteTyp(self._arrElemTyp(self._genSubst(self.nodeC0(stmt))));
         }
         self._feldLitZeiger(self._genSubst(self.nodeC0(stmt)), vdInit);   // #4115
+        if self.nodeC0(stmt) >= 0 { self._utFluss(self.nodeC0(stmt), vdInit); }
+        else { vdSig := self._utVarSig(vdInit); }
         var vdTemp: int64 := 0;
         if self._clTypIstClosure(self.nodeC0(stmt)) != 0 { vdTemp := self._clAlsSatz(vdInit); }   // #3171
         else { vdTemp := self.lowerExpr(vdInit); }
@@ -18883,6 +19064,7 @@ self.irAliasRuf := 0;
       // seinen Rueckgabetyp in c1 wie ein `fn(...)`-Typ, und ein Aufruf ueber
       // das Local muss ihn kennen (_clRufLiefertFnWert).
       var vdTyp: int64 := self.nodeC0(stmt);
+      if vdTyp < 0 && vdSig >= 0 { vdTyp := vdSig; }   // #4113
       if vdTyp < 0 && vdInit >= 0 {
         if self.nodeKind(vdInit) == NK_CLOSURE { vdTyp := vdInit; }
         // #2262: ein Array-Literal bzw. Tupel `(a, b)` als Startwert — wie das
@@ -20707,6 +20889,9 @@ self.irAliasRuf := 0;
       // dann NK_CLOSURE, Rueckgabetyp ebenfalls in c1) genauso, wie auf x86.
       // Bis 1.2.16A packte es nicht ein — `var a := mk(10); a(1)` mit einem
       // erfassenden inneren Lambda sprang den Satz als Code an.
+      if self.curFunc >= 0 && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE) {
+        self._utFluss(self.nodeC1(self.curFunc), retVal);   // #4113
+      }
       var retTemp: int64 := 0;
       if self.curFunc >= 0
          && (self.nodeKind(self.curFunc) == NK_FUNC_DECL || self.nodeKind(self.curFunc) == NK_CLOSURE)
@@ -20730,7 +20915,7 @@ self.irAliasRuf := 0;
           // wie cg_retToF64 auf x86 (#2004); die beiden muessen uebereinstimmen.
           var rtn: int64 := self._genSubst(self.nodeC1(self.curFunc));
           var rud: int64 := 0 - 1;
-          if self.utN != 0 && self.nodeKind(self.curFunc) == NK_FUNC_DECL && rtn >= 0 { rud := self._utFindTn(rtn); }   // #4042
+          if self.utN != 0 && rtn >= 0 { rud := self._utFindTn(rtn); }   // #4042, auch Lambda
           retTemp := self._utAblage(retTemp, retVal, self._tnGleit(rtn), rud);
           retTemp := self._schmalKuerzen(retTemp, rtn);   // #4082: nach der Wandlung
         }
@@ -20839,6 +21024,11 @@ self.irAliasRuf := 0;
           EPrintStrLn("  Ohne Einfangen passt das Lambda; sonst die Werte als Parameter uebergeben."c);
           exit(1);
         }
+      }
+      if self.utScharf != 0 {   // #4113
+        var azt: int64 := self._exprTypeNode(target);
+        if azt < 0 && self.nodeKind(target) == NK_IDENT { azt := self._localTypeNode(self.nodeSVal(target), self.nodeSLen(target)); }
+        self._utFluss(azt, val);
       }
       var valTemp: int64 := 0;
       if asgSatz != 0 { valTemp := self._clAlsSatz(val); }
@@ -24070,6 +24260,7 @@ self.irAliasRuf := 0;
           wert := self._mapNeu(16);
         } else if art == 1 {
           self._feldLitZeiger(self.nodeC0(d), self.nodeC1(d));   // #4115
+          self._utFluss(self.nodeC0(d), self.nodeC1(d));   // #4113
           wert := self.lowerExpr(self.nodeC1(d));
           // #2139: auf die deklarierte Breite — `var e8: int8 := f() * 60`
           // hielt 300 statt 44. Dieselbe Kuerzung wie beim Local.

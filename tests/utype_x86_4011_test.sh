@@ -111,7 +111,7 @@ laut() { # name, quelle
 laut "fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
 laut "match mit int- und f64-Zweig" 'fn main(): int64 { var i: int64 := 2; var m: M := match i { case 1 => 2.5 case _ => 1 }; return 0; }'
 laut "Funktion als Wert" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
-laut "Closure-Parameter" 'fn main(): int64 { var f := fn(x: M): int64 { return 1; }; return 0; }'
+gleich "Closure-Parameter ohne Typangabe (#4113)" 'fn main(): int64 { var f := fn(x: M): int64 { return x as int64; }; var a: Km := 2; PrintLn(f(a)); return 0; }' "2000"
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 
 [ "$FAIL" = 0 ] && echo "ALL PASS" && exit 0; exit 1

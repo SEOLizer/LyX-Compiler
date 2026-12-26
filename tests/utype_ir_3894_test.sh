@@ -147,9 +147,9 @@ laut "match-Wert unbekannter Art" 'fn main(): int64 { var i: int64 := 1; var n: 
 laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m: M := peekf64(@a); return 0; }'
 laut "Funktionswert ohne passenden fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
 laut "fn-Typ mit anderer Einheit" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
-laut "fn-Variable an ungeprueftem Ziel" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; return 0; }'
+gleich "fn-Variable kopiert (#4113)" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; var a: Km := 2; PrintLn(g(a) as int64); return 0; }' "2000" "$ALLE"
 laut "Methodenwert" 'type K = class { fn m(x: M): int64 { return 1; } }; fn main(): int64 { var k: K := new K(); var f := k.m; return 0; }'
-laut "fn-Feld mit Einheit" 'type S = struct { h: fn(M): M; }; fn main(): int64 { return 0; }'
+gleich "fn-Feld mit Einheit (#4113)" 'type S = struct { h: fn(M): M; }; fn d(x: M): M { return x; } fn main(): int64 { var s: S; s.h := d; var a: Km := 2; PrintLn(s.h(a) as int64); return 0; }' "2000" "$ALLE"
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
 printf 'unit u.glob;\nimport u.einh;\npub var gm: Km := 2;\n' > "$TMP/u/glob.lyx"
