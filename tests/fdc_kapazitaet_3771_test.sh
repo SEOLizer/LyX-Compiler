@@ -133,6 +133,76 @@ pruefe "shared" UNPROVEN - "Reservierung"
 rumpf "${GUT/>= capacity/> capacity}"
 pruefe "shared und falsch" FAIL TESTED "Zwischenbelegung"
 
+# ── Reservierung unter einer Sperre (`shared lock <name>`) ─────────────────
+# sperr <Rumpf> [Zusatz ausserhalb der Funktion] [Deklaration Sperre]
+sperr() {
+  printf '%s\nvar used: u32 := 0;\nfn compare(capacity: u32, n: u32): bool {\n%s\n}\n%s\nfn main(): int64 { return 0; }\n' "${3:-var lk: int64 := 0;}" "$1" "$2" > g.lyx
+}
+modell "" "" "" "shared lock lk"
+sed -i 's/take 2 \* n/take 0/' m.fdc
+AN='  while (atomic_cas(@lk, 0, 1) != 0) { cpu_pause(); }'
+AB='atomic_store(@lk, 0);'
+KERN="  if (used >= capacity) { $AB return false; }
+  used := used + 1;"
+SICHER="$AN
+$KERN
+  $AB
+  return true;"
+LESER="fn stand(): u32 {
+$AN
+  var v: u32 := used;
+  $AB
+  return v;
+}"
+sperr "$SICHER" "$LESER"
+pruefe "Sperre" PASS STATIC_PROOF ""
+grep -qF 'nur unter der Sperre' r.json && ok || no "Sperre Annahme" "fehlt"
+grep -qF 'kein weiterer Schreiber' r.json && no "Sperre Annahme" "alte Annahme steht noch" || ok
+sperr "${SICHER/$AN/}" ""
+pruefe "ohne Sperren" UNPROVEN - "ohne Sperre"
+sperr "$AN
+  if (used >= capacity) { $AB return false; }
+  $AB
+  used := used + 1;
+  return true;" ""
+pruefe "Freigabe vor dem Schreiben" UNPROVEN - "ohne Sperre"
+sperr "$AN
+  if (used >= capacity) { $AB return false; }
+  $AB
+$AN
+  used := used + 1;
+  $AB
+  return true;" ""
+pruefe "zweimal gesperrt" UNPROVEN - "zweites Sperren"
+sperr "${SICHER/$AB return false;/return false;}" ""
+pruefe "return mit Sperre" UNPROVEN - "gehaltener Sperre"
+sperr "$SICHER" "fn leeren() { used := 0; }"
+pruefe "fremder Schreiber" UNPROVEN - "ausserhalb der Sperre auf used"
+sperr "$SICHER" "fn brechen() { $AB }"
+pruefe "fremdes Freigeben" UNPROVEN - "ausserhalb der Sperre auf lk"
+sperr "$SICHER" "fn zeiger(): int64 {
+$AN
+  var p: int64 := @used;
+  $AB
+  return p;
+}"
+pruefe "Adresse des Stands" UNPROVEN - "ausserhalb der Sperre auf used"
+sperr "$SICHER" "fn f(x: bool) {
+$AN
+  if (x) { $AB }
+  used := 0;
+  $AB
+}"
+pruefe "bedingte Freigabe im Fremdpfad" UNPROVEN - "ausserhalb der Sperre"
+sperr "$SICHER" "" "var lk: u32 := 0;"
+pruefe "Sperre u32" UNPROVEN - "8 Byte"
+sperr "$SICHER" ""; sed -i 's/^var used/pub var used/' g.lyx
+pruefe "pub-Stand" UNPROVEN - "pub-Variable"
+sperr "${SICHER/$AN/  var a: int64 := atomic_cas(@lk, 0, 1);}" ""
+pruefe "cas ohne Schleife" UNSUPPORTED - "Aufruf"
+sperr "${SICHER/used >= capacity/used > capacity}" ""
+pruefe "Sperre und Grenze falsch" FAIL TESTED "Zwischenbelegung"
+
 # ── Operandenspeicher, Queue, Stack: getrennte Ressourcen-IDs ──────────────
 cat > g.lyx <<'LYX'
 var ops: u32 := 0;

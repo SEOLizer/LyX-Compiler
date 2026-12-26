@@ -139,6 +139,72 @@ con IE_MUL: int64 := 7;    con IE_DIV: int64 := 8;  con IE_MOD: int64 := 9;
 con IE_CMP: int64 := 10;   con IE_AND: int64 := 11; con IE_OR: int64 := 12;
 con IE_CAST: int64 := 13;  con IE_BOOL: int64 := 14;
 con IS_SPEICHERN: int64 := 1;  con IS_IF: int64 := 2;  con IS_RETURN: int64 := 3;
+con IS_SPERREN: int64 := 4;    con IS_FREI: int64 := 5;
+
+// #3771: Reservierung ueber eine Sperre (`shared lock <name>`).
+var fpSperre: pchar := 0 as pchar;   // "" = keine
+var fpBekannt:  int64 := 0;          // im Zielrumpf gedeutete Namensknoten
+var fpBekanntN: int64 := 0;
+var fpSperrGrund: pchar := 0 as pchar;   // "" = Reservierung belegt
+var fpSperrPfade: int64 := 0;
+con FP_MAXBEKANNT: int64 := 1024;
+
+fn _fpMerk(n: int64) {
+  if (fpBekanntN < FP_MAXBEKANNT) { poke64(fpBekannt + fpBekanntN * 8, n); fpBekanntN := fpBekanntN + 1; }
+}
+
+// `name(args...)`: der Knoten des Arguments i, -1 wenn es kein solcher Aufruf ist.
+fn _fpArg(n: int64, name: pchar, anz: int64, i: int64): int64 {
+  if (!VpGueltigK(n) || VpArt(n) != NK_CALL || VpWertVon(n) != 0 || !StrEquals(VpNameVon(n), name)) { return 0 - 1; }
+  var a: int64 := VpKind_(n, 0);
+  var k: int64 := 0;
+  var r: int64 := 0 - 1;
+  while (VpGueltigK(a) && k <= anz) {
+    if (k == i) { r := a; }
+    a := VpNach(a);
+    k := k + 1;
+  }
+  if (k != anz) { return 0 - 1; }
+  return r;
+}
+
+fn _fpLit(n: int64, v: int64): bool { return VpGueltigK(n) && VpArt(n) == NK_LIT_INT && VpWertVon(n) == v; }
+
+// `@<Sperre>`: der Namensknoten, sonst -1.
+fn _fpAdresse(n: int64): int64 {
+  if (!VpGueltigK(n) || VpArt(n) != NK_UNOP || VpWertVon(n) != TK_AT) { return 0 - 1; }
+  var x: int64 := VpKind_(n, 0);
+  if (!VpGueltigK(x) || VpArt(x) != NK_IDENT || !StrEquals(VpNameVon(x), fpSperre)) { return 0 - 1; }
+  return x;
+}
+
+// while (atomic_cas(@L, 0, 1) != 0) { cpu_pause(); }   (Rumpf darf leer sein)
+fn _fpSperrKnoten(n: int64): int64 {
+  if (!VpGueltigK(n) || VpArt(n) != NK_WHILE || VpGueltigK(VpKind_(n, 2))) { return 0 - 1; }
+  var c: int64 := VpKind_(n, 0);
+  if (!VpGueltigK(c) || VpArt(c) != NK_BINOP || VpWertVon(c) != TK_NEQ || !_fpLit(VpKind_(c, 1), 0)) { return 0 - 1; }
+  var cas: int64 := VpKind_(c, 0);
+  if (!_fpLit(_fpArg(cas, "atomic_cas"c, 3, 1), 0) || !_fpLit(_fpArg(cas, "atomic_cas"c, 3, 2), 1)) { return 0 - 1; }
+  var b: int64 := VpKind_(n, 1);
+  if (!VpGueltigK(b) || VpArt(b) != NK_BLOCK) { return 0 - 1; }
+  var s: int64 := VpKind_(b, 0);
+  if (VpGueltigK(s)) {
+    if (VpArt(s) != NK_EXPR_STMT || VpGueltigK(VpNach(s))) { return 0 - 1; }
+    var p: int64 := VpKind_(s, 0);
+    if (!VpGueltigK(p) || VpArt(p) != NK_CALL || !StrEquals(VpNameVon(p), "cpu_pause"c) || VpGueltigK(VpKind_(p, 0))) { return 0 - 1; }
+  }
+  return _fpAdresse(_fpArg(cas, "atomic_cas"c, 3, 0));
+}
+
+// atomic_store(@L, 0) als Anweisung oder Startwert von `var`.
+fn _fpFreiKnoten(n: int64): int64 {
+  if (!VpGueltigK(n)) { return 0 - 1; }
+  var c: int64 := 0 - 1;
+  if (VpArt(n) == NK_EXPR_STMT) { c := VpKind_(n, 0); }
+  else if (VpArt(n) == NK_VAR_DECL) { c := VpKind_(n, 1); }
+  if (!_fpLit(_fpArg(c, "atomic_store"c, 2, 1), 0)) { return 0 - 1; }
+  return _fpAdresse(_fpArg(c, "atomic_store"c, 2, 0));
+}
 
 con FP_MAXSLOT: int64 := 64;
 
@@ -183,6 +249,7 @@ pub fn FpModellStart(rueckTyp: pchar) {
   fpWert := alloc(FP_MAXSLOT * 8);
   fpKonst := alloc(256 * 8); fpKonstN := 0;
   fpSlotN := 0; fpSicht := 0; fpEinN := 0;
+  fpBekannt := alloc(FP_MAXBEKANNT * 8); fpBekanntN := 0;
   fpRueck := FpTyp(rueckTyp);
 }
 
@@ -232,6 +299,7 @@ fn _fpAus(n: int64, tiefe: int64): int64 {
     var s: int64 := _fpFinde(VpNameVon(n));
     if (s < 0) { _fpNein(n, StrConcat("Name ohne Modellzeile (input/global) oder lokale Variable: "c, VpNameVon(n))); return leer; }
     fpUnsigE := _fpUnsig(peek64(fpSlotTyp + s * 8));
+    _fpMerk(n);
     return _fpE(IE_VAR, 0, 0, s);
   }
   if (k == NK_UNOP) {
@@ -311,6 +379,12 @@ fn _fpAnweisung(n: int64, tiefe: int64): int64 {
   var k: int64 := VpArt(n);
   if (k == NK_BLOCK) { return _fpBlock(n, tiefe); }
   if (k == NK_PERFORMANCE) { return 0; }
+  if (StrLen(fpSperre) > 0) {
+    var sn: int64 := _fpSperrKnoten(n);
+    if (sn >= 0) { _fpMerk(sn); return _fpS(IS_SPERREN, 0, 0, 0); }
+    sn := _fpFreiKnoten(n);
+    if (sn >= 0) { _fpMerk(sn); return _fpS(IS_FREI, 0, 0, 0); }
+  }
   if (k == NK_IF) {
     var c: int64 := _fpAus(VpKind_(n, 0), 0);
     var t: int64 := _fpBlock(VpKind_(n, 1), tiefe);
@@ -336,9 +410,10 @@ fn _fpAnweisung(n: int64, tiefe: int64): int64 {
     if (!VpGueltigK(ziel) || VpArt(ziel) != NK_IDENT) { _fpNein(n, "Zuweisung an Zeiger, Feld oder Element"c); return 0; }
     var s: int64 := _fpFinde(VpNameVon(ziel));
     if (s < 0) { _fpNein(n, StrConcat("Zuweisung an Name ohne global-Zeile: "c, VpNameVon(ziel))); return 0; }
+    _fpMerk(ziel);
     return _fpS(IS_SPEICHERN, _fpAus(VpKind_(n, 1), 0), s, 0);
   }
-  _fpNein(n, "Anweisung (nur var, :=, if, return)"c);
+  _fpNein(n, "Anweisung (nur var, :=, if, return und die Sperrformen)"c);
   return 0;
 }
 
@@ -350,6 +425,155 @@ pub fn FpRumpfLesen() {
   if (!VpGueltigK(b)) { _fpNein(0 - 1, "Funktion ohne Rumpf"c); return; }
   fpRumpf := _fpBlock(b, 0);
 }
+
+// ── Sperrdisziplin (#3771) ────────────────────────────────────────────────
+// Jeder Pfad: hoechstens einmal sperren, den Stand nur gesperrt anfassen, vor
+// jedem return wieder freigeben.
+var fpGeschuetzt: int64 := 0;    // je Platz: 1 = durch die Sperre geschuetzt
+
+fn _fpLiest(k: int64): bool {
+  var op: int64 := peek64(k);
+  if (op == IE_CONST || op == IE_BOOL) { return false; }
+  if (op == IE_VAR) { return peek64(fpGeschuetzt + peek64(k + 24) * 8) != 0; }
+  if (_fpLiest(peek64(k + 8))) { return true; }
+  if (op == IE_NEG || op == IE_NOT || op == IE_CAST) { return false; }
+  return _fpLiest(peek64(k + 16));
+}
+
+// zustand: 0 nie gesperrt, 1 gesperrt, 2 freigegeben.
+fn _fpSperrPfad(s: int64, cont: int64, zustand: int64): pchar {
+  var cur: int64 := s;
+  var c: int64 := cont;
+  var z: int64 := zustand;
+  while (true) {
+    if (cur == 0) {
+      if (c == 0) { return ""c; }
+      cur := peek64(c);
+      c := peek64(c + 8);
+      continue;
+    }
+    var op: int64 := peek64(cur);
+    var nach: int64 := peek64(cur + 32);
+    if (op == IS_SPERREN) {
+      if (z != 0) { return "zweites Sperren auf einem Pfad (die Zusage gilt nicht durchgehend)"c; }
+      z := 1;
+    } else if (op == IS_FREI) {
+      if (z != 1) { return "Freigeben ohne Sperre"c; }
+      z := 2;
+    } else if (op == IS_IF) {
+      if (z != 1 && _fpLiest(peek64(cur + 8))) { return "Stand wird ohne Sperre gelesen"c; }
+      var rest: int64 := c;
+      if (nach != 0) { rest := _liste(nach, c); }
+      fpSperrPfade := fpSperrPfade + 1;
+      if (fpSperrPfade > 512) { return "mehr als 512 Pfade"c; }
+      var r: pchar := _fpSperrPfad(peek64(cur + 16), rest, z);
+      if (StrLen(r) > 0) { return r; }
+      return _fpSperrPfad(peek64(cur + 24), rest, z);
+    } else if (op == IS_RETURN) {
+      if (z != 1 && _fpLiest(peek64(cur + 8))) { return "Stand wird ohne Sperre gelesen"c; }
+      if (z == 1) { return "return mit gehaltener Sperre"c; }
+      return ""c;
+    } else {
+      var p: int64 := peek64(cur + 16);
+      if (z != 1 && (peek64(fpGeschuetzt + p * 8) != 0 || _fpLiest(peek64(cur + 8)))) { return "Stand wird ohne Sperre gelesen oder geschrieben"c; }
+    }
+    cur := nach;
+  }
+  return ""c;
+}
+
+// Andere Funktionen der Unit: als gesperrt gedeutete Namen merken. Nur
+// bekannte Knotenarten; alles andere bleibt unerklaert.
+fn _fpDeuten(n: int64, marke: int64, tiefe: int64) {
+  if (!VpGueltigK(n) || tiefe > 200) { return; }
+  var k: int64 := VpArt(n);
+  if (k == NK_IDENT) { poke8(marke + n, 1); return; }
+  if (k == NK_UNOP && VpWertVon(n) == TK_AT) { return; }
+  if (k == NK_UNOP || k == NK_CAST || k == NK_RETURN || k == NK_EXPR_STMT) { _fpDeuten(VpKind_(n, 0), marke, tiefe + 1); }
+  else if (k == NK_BINOP || k == NK_ASSIGN) { _fpDeuten(VpKind_(n, 0), marke, tiefe + 1); _fpDeuten(VpKind_(n, 1), marke, tiefe + 1); }
+  else if (k == NK_VAR_DECL || k == NK_CON_DECL) { _fpDeuten(VpKind_(n, 1), marke, tiefe + 1); }
+  else if (k == NK_IF) {
+    _fpDeuten(VpKind_(n, 0), marke, tiefe + 1); _fpDeuten(VpKind_(n, 1), marke, tiefe + 1); _fpDeuten(VpKind_(n, 2), marke, tiefe + 1);
+  } else if (k == NK_BLOCK || (k == NK_CALL && VpWertVon(n) == 0)) {
+    var a: int64 := VpKind_(n, 0);
+    var z: int64 := 0;
+    while (VpGueltigK(a) && z < 4096) { _fpDeuten(a, marke, tiefe + 1); a := VpNach(a); z := z + 1; }
+  }
+}
+
+fn _fpIstGeschuetzt(name: pchar): bool {
+  if (StrEquals(name, fpSperre)) { return true; }
+  var i: int64 := 0;
+  while (i < fpEinN) {
+    if (peek64(fpGeschuetzt + i * 8) != 0 && StrEquals(peek64(fpSlotName + i * 8) as pchar, name)) { return true; }
+    i := i + 1;
+  }
+  return false;
+}
+
+// Kein anderer Zugriff auf Stand oder Sperre in der Unit ausserhalb der Sperre.
+// Andere Units erreichen eine Modulvariable ohne `pub` nicht.
+fn _fpSperrUnit(): pchar {
+  var kopf: int64 := VpBindStellen();
+  var anz: int64 := VpKnotenAnz();
+  var marke: int64 := alloc(anz + 1);
+  memset(marke, 0, anz + 1);
+  var i: int64 := 0;
+  while (i < fpBekanntN) { poke8(marke + peek64(fpBekannt + i * 8), 1); i := i + 1; }
+  var d: int64 := kopf;
+  while (VpGueltigK(d)) {
+    var k: int64 := VpArt(d);
+    if (k == NK_VAR_DECL && _fpIstGeschuetzt(VpNameVon(d))) {
+      if (VpIstPub(d)) { return StrConcat("pub-Variable, andere Units koennen sie beschreiben: "c, VpNameVon(d)); }
+      poke8(marke + d, 1);
+    }
+    if (k == NK_FUNC_DECL && d != VpBindKnoten() && VpGueltigK(VpKind_(d, 2))) {
+      var s: int64 := VpKind_(VpKind_(d, 2), 0);
+      var haelt: bool := false;
+      var z: int64 := 0;
+      while (VpGueltigK(s) && z < 4096) {
+        var sp: int64 := _fpSperrKnoten(s);
+        var fr: int64 := _fpFreiKnoten(s);
+        if (sp >= 0 && !haelt) { poke8(marke + sp, 1); haelt := true; }
+        else if (fr >= 0 && haelt) { poke8(marke + fr, 1); haelt := false; }
+        else if (haelt) { _fpDeuten(s, marke, 0); }
+        s := VpNach(s);
+        z := z + 1;
+      }
+    }
+    d := VpNach(d);
+  }
+  var n: int64 := 0;
+  while (n < anz) {
+    var a: int64 := VpArt(n);
+    if (a == NK_ASM) { return "asm-Block in der Unit: Zugriffe nicht erkennbar"c; }
+    if (peek8(marke + n) == 0 && a != NK_LIT_STR && _fpIstGeschuetzt(VpNameVon(n))) {
+      return StrConcat(StrConcat("Zugriff ausserhalb der Sperre auf "c, VpNameVon(n)), StrConcat(" in Zeile "c, IntToStr(VpZeileVon(n))));
+    }
+    n := n + 1;
+  }
+  return ""c;
+}
+
+fn _fpSperrPruefen() {
+  fpSperrGrund := ""c;
+  if (StrLen(fpSperre) == 0) { return; }
+  var t: int64 := FpTyp(VpGlobalTyp(fpSperre));
+  if (t != 64 && t != 164) { fpSperrGrund := "die Sperre braucht eine Modulvariable mit int64 oder u64 (atomic_* wirkt auf 8 Byte)"c; return; }
+  if (_fpFinde(fpSperre) >= 0) { fpSperrGrund := "die Sperre darf nicht zugleich global-Zeile sein"c; return; }
+  fpGeschuetzt := alloc(FP_MAXSLOT * 8);
+  memset(fpGeschuetzt, 0, FP_MAXSLOT * 8);
+  var r: int64 := 0;
+  while (r < fpResN) {
+    if (peek64(fpRes + r * 48 + 40) > 1) { poke64(fpGeschuetzt + peek64(fpRes + r * 48) * 8, 1); }
+    r := r + 1;
+  }
+  fpSperrPfade := 0;
+  fpSperrGrund := _fpSperrPfad(fpRumpf, 0, 0);
+  if (StrLen(fpSperrGrund) == 0) { fpSperrGrund := _fpSperrUnit(); }
+}
+
+pub fn FpReserviert(): bool { return StrLen(fpSperre) > 0 && StrLen(fpSperrGrund) == 0; }
 
 // ── Maschinenauswerter ────────────────────────────────────────────────────
 var fpEnv: int64 := 0;
@@ -408,6 +632,12 @@ pub con FP_MAXRES: int64 := 8;
 
 pub fn FpRessource(global: int64, kap: int64, take: int64, put: int64, acc: int64, shared: int64) {
   if (fpResN >= FP_MAXRES) { return; }
+  // shared: 0 nein, 1 ohne Sperre, sonst der Name der Sperre. Eine zweite,
+  // andere Sperre belegt nichts.
+  if (shared > 1) {
+    if (StrLen(fpSperre) == 0) { fpSperre := shared as pchar; }
+    else if (!StrEquals(fpSperre, shared as pchar)) { shared := 1; }
+  }
   var e: int64 := fpRes + fpResN * 48;
   poke64(e, global); poke64(e + 8, kap); poke64(e + 16, take); poke64(e + 24, put);
   poke64(e + 32, acc); poke64(e + 40, shared);
@@ -422,6 +652,7 @@ var fpAnnN: int64 := 0;
 pub fn FpZieleStart() {
   fpRes := alloc(FP_MAXRES * 48); fpResN := 0;
   fpEns := alloc(64 * 8); fpEnsN := 0;
+  fpSperre := ""c; fpSperrGrund := ""c;
   fpAnn := alloc(64 * 8); fpAnnN := 0;
 }
 pub fn FpEnsures(e: int64) { poke64(fpEns + fpEnsN * 8, e); fpEnsN := fpEnsN + 1; }
@@ -475,6 +706,8 @@ fn _fpLaufe(s: int64) {
       var c: int64 := _fpWertM(peek64(cur + 8));
       if (fpUndef != 0) { return; }
       if (c != 0) { _fpLaufe(peek64(cur + 16)); } else { _fpLaufe(peek64(cur + 24)); }
+    } else if (op == IS_SPERREN || op == IS_FREI) {
+      // ohne Wirkung auf den Zustand; die Disziplin prueft _fpSperrPfad
     } else if (op == IS_RETURN) {
       var w: int64 := _fpWertM(peek64(cur + 8));
       fpResult := _fpMerkKuerzung(w, fpRueck, "Rueckgabewert"c);
@@ -1061,6 +1294,7 @@ fn _fsLauf(s: int64, cont: int64, env: int64, pc: int64) {
       _fsLauf(peek64(cur + 24), rest, env, _liste(_ffNicht(f), pc));
       return;
     }
+    if (op == IS_SPERREN || op == IS_FREI) { cur := nach; continue; }
     if (op == IS_RETURN) {
       var w: int64 := _fsAus(peek64(cur + 8), env, pc);
       var wb: int64 := fsBool;
@@ -1157,6 +1391,7 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
     return;
   }
   while (z < nz) { _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, ""c); z := z + 1; }
+  _fpSperrPruefen();
 
   // Werte je Eingabe: alle (kleine Domaene) oder Grenzen und Konstanten.
   var werte: int64 := alloc(FP_MAXSLOT * 8);
@@ -1243,8 +1478,12 @@ pub fn FpPruefen(lo: int64, hi: int64, voll: int64, offen64: int64, konst: int64
     // EXHAUSTIVE nur, wenn wirklich alle Belegungen gelaufen sind.
     if (peek64(fpStat + z * 8) == PF_FAIL && vollst != 0 && zuEnde != 0) { poke64(fpArt + z * 8, PF_EXHAUSTIVE); }
     if (peek64(fpStat + z * 8) == PF_UNPROVEN) {
-      if (z >= fpEnsN && peek64(fpRes + (z - fpEnsN) * 48 + 40) != 0) {
-        _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "gemeinsam genutzte Ressource: Reservierung bis zum Abschluss ist nicht pruefbar, ein Vorabvergleich genuegt nicht"c);
+      var sh: int64 := 0;
+      if (z >= fpEnsN) { sh := peek64(fpRes + (z - fpEnsN) * 48 + 40); }
+      if (sh == 1) {
+        _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "gemeinsam genutzte Ressource: Reservierung bis zum Abschluss ist ohne Sperre nicht belegt, ein Vorabvergleich genuegt nicht"c);
+      } else if (sh > 1 && StrLen(fpSperrGrund) > 0) {
+        _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, StrConcat("Reservierung nicht belegt: "c, fpSperrGrund));
       } else if (peek64(fpGueltig + z * 8) == 0) {
         _fpSetz(z, PF_UNPROVEN, PF_KEINE_ART, "keine zulaessige Belegung gefunden (Annahmen oder 0 <= Stand <= capacity widersprechen sich)"c);
       } else if (vollst != 0 && zuEnde != 0 && ueber == 0 && peek64(fpUnklar + z * 8) == 0) {

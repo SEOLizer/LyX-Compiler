@@ -45,7 +45,7 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `trigger <ausdruck>` | Auslöser, der erreichbar sein muss |
 | `ensures <ausdruck>` | Nachbedingung; geprüft am Rumpf der Funktion |
 | `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
-| `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared]` | Kapazitätsbilanz der Modulvariable `<global>` |
+| `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared [lock <sperre>]]` | Kapazitätsbilanz der Modulvariable `<global>` |
 | `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
@@ -144,7 +144,34 @@ Bei Modulvariablen nimmt der Bericht an, dass kein anderer sie währenddessen be
 Wer erst schreibt und dann entnimmt, braucht daher `U + P <= C`.
 Eine Teiländerung vor einer Ablehnung ist zulässig, wenn die Funktion sie zurücknimmt.
 Jede Ressource hat eine eigene ID und eine eigene Modulvariable.
-Mit `shared` bleibt die Verpflichtung offen: die Reservierung bis zum Abschluss prüft `lyxc` nicht.
+Mit `shared` allein bleibt die Verpflichtung offen: ein Vorabvergleich reserviert nichts.
+
+### Reservierung unter einer Sperre
+
+```
+resource opstack state used capacity capacity take 0 put 1 accept result shared lock lk
+```
+
+`lk` ist eine Modulvariable mit `int64` oder `u64` und keine `global`-Zeile.
+`lyxc` erkennt genau zwei Formen:
+
+```
+while (atomic_cas(@lk, 0, 1) != 0) { cpu_pause(); }   // cpu_pause() ist wahlfrei
+atomic_store(@lk, 0);                                 // auch als Startwert von `var`
+```
+
+Die Reservierung ist belegt, wenn alle Punkte gelten:
+
+- Jeder Pfad der Funktion sperrt höchstens einmal.
+- Jeder Zugriff auf den Stand liegt zwischen Sperren und Freigeben.
+- Vor jedem `return` ist die Sperre frei.
+- Jede andere Funktion der Unit fasst Stand und Sperre nur zwischen den beiden Formen an,
+  beide auf der obersten Ebene ihres Rumpfs.
+- Stand und Sperre sind nicht `pub`, und die Unit enthält keinen `asm`-Block.
+
+Sonst bleibt die Verpflichtung `UNPROVEN`; der Bericht nennt die Ursache.
+Andere atomare Verfahren, zum Beispiel eine Schleife mit `atomic_cas` auf dem Stand, prüft `lyxc` nicht.
+Zugriffe über Zeigerarithmetik prüft `lyxc` nicht; der Bericht führt das als Annahme.
 Schreibzugriffe über Zeiger oder Puffer liegen außerhalb der Teilmenge (`UNSUPPORTED`).
 
 ## Grenzen
