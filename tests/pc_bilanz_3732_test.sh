@@ -200,6 +200,51 @@ EOF
 grep -qE "f scope=closure $S Byte" c.map && ok || no "Bereichskarte" "$(grep -A3 Vertragsbereiche c.map)"
 LO=$(wert "$(cs $BIG ', scope: "local"')" .f/max_code_size)
 [ "$LO" = "$F" ] && ok || no "scope local" "$LO statt $F"
+# Unabhaengig von der Karte (#3734): Funktionen aus objdump -z finden (f an
+# seinem Direktwert), Huelle selbst ablaufen. Die Zahl des Compilers ist die
+# Summe der Funktionsbereiche; abgelaufen sind davon alle Bytes bis auf tote
+# (zweiter Epilog, Fuellbytes).
+OB='fn g(x: int64): int64 { var y: int64 := 0; while (y < x) { y := y + 3; } return y; }
+@performance(max_code_size: 1000000) fn f(x: int64): int64 { return g(x) + 987654321; }
+fn main(): int64 { return f(1) * 0; }'
+OS=$(wert "$OB" .f/max_code_size)
+lauf "$OB"
+cat > u.py <<'PY'
+import re,subprocess,struct
+b=open("c","rb").read()
+entry=struct.unpack_from("<Q",b,24)[0]
+out=subprocess.run(["objdump","-b","binary","-m","i386:x86-64","-M","intel","-D","-z","--insn-width=15",
+    "--adjust-vma=0x400000","c"],capture_output=True,text=True).stdout
+ins={}
+for l in out.splitlines():
+    p=l.split("\t")
+    if len(p)==3: ins[int(p[0].strip()[:-1],16)]=(len(p[1].split()),p[2].split())
+ziele=sorted({int(t[1],16) for n,t in ins.values() if t[:1]==["call"] and len(t)==2 and t[1].startswith("0x")})
+def nach(a): return next(z for z in ziele+[len(b)+0x400000] if z>a)
+def lauf(a):
+    seen=set(); fns=set(); st=[a]
+    while st:
+        a=st.pop()
+        while a in ins and a not in seen:
+            seen.add(a); n,t=ins[a]
+            if a in ziele: fns.add(a)
+            if t[0]=="call": st.append(int(t[1],16))
+            elif t[0].startswith("j") or t[0].startswith("loop"):
+                st.append(int(t[1],16))
+                if t[0]=="jmp": break
+            elif t[0] in ("ret","ud2"): break
+            a+=n
+    return seen,fns
+def bytes_(seen): return sum(ins[a][0] for a in seen)
+f=[z for z in ziele if any("0x3ade68b1" in " ".join(ins[a][1]) for a in ins if z<=a<nach(z))]
+assert len(f)==1, f
+seen,fns=lauf(f[0])
+bereiche=sum(nach(z)-z for z in fns)
+print(bytes_(seen), bereiche, len(fns))
+PY
+read -r AB BE NF < <(python3 u.py)
+# Kein Byte zu wenig; ueberzaehlt wird nur Totes (hoechstens 64 B je Funktion)
+[ "$OS" = "$BE" ] && [ "$NF" = 2 ] && [ "$AB" -le "$OS" ] && [ $((OS - AB)) -le $((64 * NF)) ] && ok || no "objdump ohne Karte" "Compiler $OS, Bereiche ${BE:-?} ($NF Funktionen), abgelaufen ${AB:-?}"
 # local braucht keine geschlossene Huelle
 gut "local mit FFI" "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.6\";
 @performance(max_code_size: $BIG, scope: \"local\") fn f(x: int64): int64 { return getpid() as int64; }
