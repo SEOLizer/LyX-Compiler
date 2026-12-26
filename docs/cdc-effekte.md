@@ -98,7 +98,7 @@ Annahme mit einer Zeile `ASSUMED` und Pfad.
 
 | Lage | Ergebnis, wenn sonst nichts `unbekannt` ist |
 |---|---|
-| jede Annahme mit Angabe | `PASS (ASSUMED)` |
+| jede Annahme mit Angabe, auch die Deskriptor-Annahme | `PASS (ASSUMED)` |
 | mindestens eine ohne Angabe | `UNPROVEN` |
 
 Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.

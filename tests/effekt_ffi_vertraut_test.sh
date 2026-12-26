@@ -23,7 +23,7 @@ unit "$D/baum" "" ""
 pruefe "ohne Angabe: ASSUMED" "ASSUMED extern 'vtr_ruf' Effekt nicht angegeben: main (" "$D/baum" baum
 pruefe "ohne Angabe: nie PASS" "Effektergebnis: UNPROVEN" "$D/baum" baum
 unit "$D/baum" "" "@capabilities([fs.read])"
-pruefe "eigene Angabe" "fs.read" "$D/baum" baum
+pruefe "eigene Angabe" "Effektmenge: {fs.read}" "$D/baum" baum
 pruefe "eigene Angabe: ASSUMED" "Effektergebnis: PASS (ASSUMED)" "$D/baum" baum
 unit "$D/baum" "@capabilities([fs.meta])" ""
 pruefe "Angabe der Unit" "Effektmenge: {fs.meta}" "$D/baum" baum
@@ -31,6 +31,11 @@ pruefe "Angabe der Unit" "Effektmenge: {fs.meta}" "$D/baum" baum
 unit "$D/fremd" "@capabilities([fs.read])" ""
 cp "$D/fremd/std/vtr.lyx" "$D/baum/std/vtr.lyx.alt"
 pruefe "fremd bleibt unbekannt" "UNPROVEN extern-Aufruf (FFI) 'vtr_ruf'" "$D/baum" fremd
+
+# Gleicher Name vertraut und fremd: der schlechtere Fall gilt.
+unit "$D/baum" "" "@capabilities([fs.read])"
+printf 'import std.vtr;\n@cap(network.tcp.connect)\nextern fn vtr_ruf(x: int64): int64 link "libc.so.6";\nfn main(): int64 { VtrRuf(); return 0; }\n' > "$D/a.lyx"
+pruefe "gleicher Name fremd und vertraut" "UNPROVEN extern-Aufruf (FFI) 'vtr_ruf'" "$D/baum" baum
 
 [ "$FEHLER" -eq 0 ] && echo "ALL PASS"
 exit "$FEHLER"
