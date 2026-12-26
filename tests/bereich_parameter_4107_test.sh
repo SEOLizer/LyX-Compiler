@@ -44,5 +44,5 @@ pruefe stapel 'PrintLn(n(1,1,1,1,1,1,1,1,z));' "1" 1
 pruefe lambda 'var l := fn(x: R): int64 { return x; }; PrintLn(l(z));' "1" 1
 pruefe feld 'var s: S; s.a := z; PrintLn(s.a);' "1" 1
 # Die Meldung muss die des Bereichstyps sein, nicht irgendein Abbruch.
-cat "$TMP/out_arm64" "$TMP/err_arm64" | grep -q "$M" && pass "Meldung arm64" || fail "Meldung arm64"
+cat "$TMP/out_arm64" "$TMP/err_arm64" | grep -c "$M" >/dev/null && pass "Meldung arm64" || fail "Meldung arm64"
 if [ "$FAIL" -eq 0 ]; then echo "ALL PASS"; else echo "$FAIL FAIL"; exit 1; fi

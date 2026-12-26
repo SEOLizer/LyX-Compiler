@@ -20,7 +20,7 @@ printf '%s\n' 'import u.r;' 'fn main(): int64 { var i: int64 := 362; var w: W :=
   '  PrintLn((w as int64) + (p as int64) + (n as int64)); var m: P := k as P; PrintLn(m as int64); return 0; }' > v.lyx
 # k = 2000 liegt ausserhalb von P -> Abbruch beim Importeur
 "$LYXC" v.lyx --std-path="$ROOT" -o v > log 2>&1
-if [ -x v ]; then o="$(./v 2>&1)"; rc=$?; [ $rc != 0 ] && echo "$o" | grep -q "^157$" && echo "$o" | grep -qi "range" && pass "x86: Werte und range-Abbruch aus der .lyu" || fail "x86: rc=$rc [$o]"
+if [ -x v ]; then o="$(./v 2>&1)"; rc=$?; [ $rc != 0 ] && echo "$o" | grep -c "^157$" >/dev/null && echo "$o" | grep -ci "range" >/dev/null && pass "x86: Werte und range-Abbruch aus der .lyu" || fail "x86: rc=$rc [$o]"
 else fail "x86: $(grep -m1 error log)"; fi
 printf '%s\n' 'import u.r;' 'fn main(): int64 { var s: S := 9 as S; PrintLn(s as int64); return 0; }' > s.lyx
 "$LYXC" s.lyx --std-path="$ROOT" -o s > log 2>&1
@@ -31,7 +31,7 @@ printf '%s\n' 'import u.r;' 'fn main(): int64 { var p: P := 101; return 0; }' > 
 for a in arm64 riscv64; do
   [ $a = arm64 ] && q="$QEMU_ARM64" || q="$QEMU_RISCV64"
   "$LYXC" v.lyx --std-path="$ROOT" --target=$a -o v$a > log 2>&1
-  if [ -x v$a ]; then o="$($q ./v$a 2>&1)"; rc=$?; [ $rc != 0 ] && echo "$o" | grep -q "^157$" && ! echo "$o" | grep -qx 2 && pass "$a: Werte, Faktor und range-Abbruch aus der .lyu" || fail "$a: rc=$rc [$o]"
+  if [ -x v$a ]; then o="$($q ./v$a 2>&1)"; rc=$?; [ $rc != 0 ] && echo "$o" | grep -c "^157$" >/dev/null && ! echo "$o" | grep -cx 2 >/dev/null && pass "$a: Werte, Faktor und range-Abbruch aus der .lyu" || fail "$a: rc=$rc [$o]"
   else fail "$a: $(grep -m1 error log)"; fi
 done
 echo "Summary: $FAIL FAIL"; [ $FAIL = 0 ]
