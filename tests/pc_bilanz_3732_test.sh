@@ -145,6 +145,22 @@ print(a["f"]-a["g"], a["e"]-a["f"], a["main"]-a["e"], 0)
 EOF
 )
 [ "$S" = $((F+G)) ] && [ "$E" = $((EE+G)) ] && ok || no "closure = Funktion + Helfer" "f=$S ($F+$G) e=$E ($EE+$G)"
+# objdump: f und g dekodieren lueckenlos, die naechste Marke ist Befehlsgrenze
+O=$(python3 - <<'EOF'
+import re,subprocess
+a={}
+for l in open("c.map"):
+    m=re.match(r'\s+0x([0-9a-f]+)\s+0x[0-9a-f]+\s+\d+\s+(\S+)$',l)
+    if m: a[m.group(2)]=int(m.group(1),16)
+for v,n in (("g","f"),("f","e")):
+    out=subprocess.run(["objdump","-b","binary","-m","i386:x86-64","-D","-z","--no-show-raw-insn","--adjust-vma=0x400000",
+        f"--start-address={a[v]}",f"--stop-address={a[n]+16}","c"],capture_output=True,text=True).stdout
+    ad=[int(x,16) for x in re.findall(r'^\s*([0-9a-f]+):\t',out,re.M)]
+    bad=[l for l in out.splitlines() if "(bad)" in l and int(l.split(":")[0],16)<a[n]]
+    if a[n] not in ad or bad: print("Grenze",v,n)
+EOF
+)
+[ -z "$O" ] && ok || no "objdump-Grenzen" "$O"
 grep -qE "f scope=closure $S Byte" c.map && ok || no "Bereichskarte" "$(grep -A3 Vertragsbereiche c.map)"
 LO=$(wert "$(cs $BIG ', scope: "local"')" .f/max_code_size)
 [ "$LO" = "$F" ] && ok || no "scope local" "$LO statt $F"
@@ -173,6 +189,11 @@ fehler "importierte Unit" 'import iu;
 fn main(): int64 { return h(0); }' "iu.lyx:2: LYX-PERF-002: h: max_stack 8"
 
 # ── nur das statische Programm wird geprueft ──────────────────────────────
+printf '@performance(max_heap: 0) pub fn h(): int64 { return 0; }\nfn main(): int64 { return h(); }\n' > w.lyx
+for s in --emit=obj --shared; do
+  rm -f w.out; "$LYXC" --std-path="$ROOT" $s w.lyx -o w.out > log 2>&1
+  [ $? != 0 ] && [ ! -e w.out ] && grep -q 'LYX-PERF-001' log && ok || no "$s" "$(grep -m2 -E 'PERF|rror' log)"
+done
 printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
 rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
 [ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
