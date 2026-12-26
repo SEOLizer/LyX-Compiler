@@ -139,11 +139,11 @@ Linux-Programm für x86-64, arm64 oder riscv64 schützt die Region beim Start zu
 `mprotect` (auf x86-64 vor dem seccomp-Filter; arm64 und riscv64 erzeugen keinen): Ein `poke64` über die Adresse bricht mit
 SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf lyxos, wasm32, arm-cm und xtensa ist
 `ro` nur die Prüfung des Compilers, kein MMU-Schutz. `ro` mit `--emit=obj` oder `--shared`
-weist der Übersetzer ab. arm64 rechnet mit 4096-Byte-Seiten: Ein Kernel mit 16- oder
-64-KiB-Seiten lehnt `mprotect` ab, und das Programm endet beim Start.
-Auf arm64 liegt ein `ro`-Block auf einer 64-KiB-Grenze (Kerne mit 16K- oder 64K-Seiten, #4115). Eine
-Region mit `base=` muss auf solchen Kernen selbst auf die Seitengröße des Kerns ausgerichtet sein:
-der Übersetzer verlangt nur 4096.
+weist der Übersetzer ab.
+
+Auf arm64 beginnt ein `ro`-Block auf einer 64-KiB-Grenze und füllt 64 KiB (#4115). So nimmt auch
+ein Kernel mit 16- oder 64-KiB-Seiten `mprotect` an. Eine Region mit `base=` richten Sie selbst
+auf die Seitengröße des Kernels aus. Der Übersetzer verlangt nur 4096.
 
 **Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
 Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
