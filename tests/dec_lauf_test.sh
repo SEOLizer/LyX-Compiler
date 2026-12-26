@@ -53,6 +53,10 @@ pruefe "20.3 exakt, -O0"           '@decision(exact)' 'degrees(raw) >= 20.3' "au
 pruefe "> 20.3"                    '@decision(exact)' 'degrees(raw) > 20.3' "aus aus an"
 pruefe "== 20.3"                   '@decision(exact)' 'degrees(raw) == 20.3' "aus an aus"
 pruefe "!= 20.3"                   '@decision(exact)' 'degrees(raw) != 20.3' "an aus an"
+# Alle sechs Operatoren mit und ohne Markierung (bei 20.3 stimmen beide ueberein).
+for fall in ">=|aus an an" ">|aus aus an" "<=|an an aus" "<|an aus aus" "==|aus an aus" "!=|an aus an"; do
+  for m in '@decision(exact)' ''; do pruefe "${fall%|*} 20.3 ${m:-ohne Markierung}" "$m" "degrees(raw) ${fall%|*} 20.3" "${fall#*|}"; done
+done
 pruefe "konstant falsch"           '@decision(exact)' 'degrees(raw) == 20.35' "aus aus aus"
 pruefe "konstant wahr"             '@decision(exact)' 'degrees(raw) < 100.1' "an an an"
 
