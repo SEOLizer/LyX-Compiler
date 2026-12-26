@@ -284,6 +284,8 @@ eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 
 ```ebnf
 Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
+(* #3667: ForbidAttr (Abschnitt 22) steht nach UnitDecl, vor dem ersten
+   ImportDecl und der ersten anderen TopDecl, hoechstens einmal je Datei. *)
 
 UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Der Name endet mit dem letzten
@@ -3388,6 +3390,10 @@ End of canonical grammar.
 ```ebnf
 (* Capability annotation for functions, modules and classes *)
 CapabilityAttr    = "@capabilities" "(" ( "[" CapabilityList "]" | "dynamic" ) ")" ;
+
+(* #3667: Verbote gelten programmweit; alle Dateien und Units zusammen.
+   Keine Argumente, kein "@fastpath", leere Liste und unbekannter Name: CDC005. *)
+ForbidAttr        = "@forbid" "(" "[" CapabilityList "]" ")" ;
 
 UsesCallerCap     = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
 
