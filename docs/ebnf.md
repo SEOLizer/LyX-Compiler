@@ -492,10 +492,11 @@ FlightCritAttr      = "@flight_crit" ;
    .lyu (Flag bit0 der Signatur). *)
 MustUseAttr         = "@must_use" ;
 
-(* #3648: numerische Praezision (Epic #3646). Freigegeben sind auf dem
-   x86-64-Programmweg `precision bits=53` (#3653) und `fixed width=32` (#3654);
-   alles andere (andere Ziele und Ausgabeformen, precision 24, adaptive,
-   unvertraegliche Attribute) ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
+(* #3648: numerische Praezision (Epic #3646). Freigegeben sind fuer Programme auf
+   x86-64 (#3653-#3657) sowie arm64, riscv64 und lyxos (#3659): `precision
+   bits=24|53`, `adaptive` und `fixed width=32`; alles andere (andere Ziele und
+   Ausgabeformen, importierte Units, unvertraegliche Attribute, adaptive mit mehr
+   als sechs Parametern auf den IR-Zielen) ist NUM005, fehlendes Profil NUM001. Beide nur an einer freien Funktion der
    obersten Ebene, vor oder nach `pub`. `NumericAttr ";"` ist die Direktive der
    Unit und steht vor der ersten Funktion (nicht nach `pub`). Rangfolge
    (#3649): Funktion vor Unit vor Kommandozeile (--numeric-mode,
@@ -530,7 +531,25 @@ NumericDirective    = NumericAttr ";" ;
    andere Rundung, FTZ oder DAZ eingestellt hat.
    #3654: fixed 32/F: int32 in Einheiten 2^-F; Eingabe, `*` und `/` runden zur
    naechsten, bei Gleichstand gerade; Ueberlauf und Division durch null brechen
-   ab -- auch unter @overflow_check(false). *)
+   ab -- auch unter @overflow_check(false).
+   #3655: precision 24 = binary32 je Grundoperation einmal gerundet (x86-64:
+   addss/subss/mulss/divss; IR-Ziele: binary64-Operation mit sofortigem
+   Verengen, fuer diese vier Operationen dasselbe). Die allgemeine Sprache
+   rechnet f32-Ketten in binary64 und verengt erst beim Speichern; num nicht.
+   #3656/#3657: adaptive rechnet den Ausdruck mit 24 Bit, prueft den
+   Kandidaten zur Laufzeit (__lyx_num_pruef) und rechnet bei Ablehnung einmal
+   mit 53 Bit aus denselben Eingaben. Besteht auch der nicht, bricht das
+   Programm mit `panic: num: NUM_ACCURACY_UNPROVEN` ab; es gibt keine
+   ungepruefte Rueckgabe. Die Pruefung bildet ein binary64-Intervall um den
+   exakten Wert (Aufweitung um eine ULP statt Umschalten des Rundungsmodus, auf
+   allen Zielen gleich; exakte Nullen werden nicht aufgeweitet) und akzeptiert
+   E <= A + R*min|y|. Ist der Ausdruck ein Quotient exakter Werte mit einem
+   ganzzahligen Teiler unter 2^29, gilt in der ersten Stufe der exakte Resttest
+   |b*r - a| <= A*|b| + R*|a|. `__lyx_num_zweit` zaehlt die zweiten Versuche
+   (Diagnose). Beim Bau scheitert adaptive (NUM003), wenn fuer eine Eingabe
+   beide Stufen den exakten Wert verfehlen. Unmaskierte Gleitkomma-Ausnahmen
+   und ein verstellter Rundungsmodus (MXCSR, arm64 FPCR; riscv rundet statisch)
+   brechen ab. *)
 
 (* #3652: Nachweis vor der Codeerzeugung. Eine erfolgreiche Rueckgabe erfuellt
    |r - y| <= A + R*|y| (y = exakter Wert). NUM002 Eingabe/Literal passt nicht
@@ -3010,7 +3029,7 @@ Einzelbefunde sind dort verlinkt.
 
 | Konstrukt | Abschnitt | Verhalten |
 |---|---|---|
-| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Umgesetzt nur `precision bits=53` und `fixed width=32` auf dem x86-64-Programmweg; `precision 24`, `adaptive`, IR-Ziele und importierte Units mit `num` sind NUM005. Ein importierter Typ namens `num` wird nicht vom kontextabhaengigen `num` unterschieden. (#3653, #3654, Epic #3646) |
+| `num`, `@accuracy`, `@numeric` | 2.2, 4 | Umgesetzt fuer Programme auf x86-64, arm64, riscv64 und lyxos; importierte Units mit `num`, andere Ziele und unvertraegliche Attribute sind NUM005. Ein importierter Typ namens `num` wird nicht vom kontextabhaengigen `num` unterschieden. (#3653-#3659, Epic #3646) |
 | `;` nach `UnitDecl`, `ExternFnDecl` | 3, 6 | **Erledigt** mit #3575: Das `;` ist optional (#3514). Der Unitname und der Linkstring beenden die Deklaration; der Parser liest danach keinen Code mehr ueber. Vor #3575 schluckte der Scan alles bis zum naechsten `;` -- eine `con` nach `unit m1` ohne `;` verschwand still. Gemessen in tests/unit_extern_semikolon_test.sh. |
 | `Set<T>` | 7 | Seit #2825 benutzbar (§7). `T` nur ganzzahlig, `bool`, `char`, Enum; keine Iteration, keine Mengenoperationen. |
 | `in {…}` mit pchar / in ConstExpr | 15, 17 | **Erledigt** mit T1 (#2811): Ein Mengenliteral mit Zeichenketten wurde beim ANLEGEN ueber den Inhalt gehasht, bei der ABFRAGE aber ueber die Adresse verglichen -- `land in {"DE","AT"}` war fuer `land = "DE"` falsch, ohne Meldung. Und in einem `con`-Anfangswert fiel `in` durch den Catch-all der Konstantenfaltung und wurde still 0, also immer `false`. Beides ist jetzt auf x86 UND auf dem IR-Weg gemessen; der binaere Catch-all meldet seitdem, statt 0 zu liefern. |
