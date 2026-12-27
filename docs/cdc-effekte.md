@@ -167,7 +167,7 @@ Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc`
 
 ## Laufzeit unter `strict` (#3678)
 
-Das Programm bricht vor `main` mit 126 ab, wenn die Installation der Sandbox scheitert:
+Scheitert die Installation der Sandbox, endet das Programm vor `main` mit 126. Das gilt bei:
 Landlock-ABI unter 3, `landlock_add_rule`, `landlock_restrict_self`, `prctl` (seccomp) oder ein
 deklarierter `path:`, den es nicht gibt. Fehlt ein Gerät eines Hardwarerechts, entfällt nur dessen Regel.
 

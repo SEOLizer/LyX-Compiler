@@ -852,7 +852,7 @@ Für andere Ziele gibt `lyxc` keine Freigabe.
 | Profil | Wirkung |
 |---|---|
 | `legacy` (Vorgabe) | Verhalten wie ohne Profil. `@forbid` gilt trotzdem. |
-| `audit` | `lyxc` meldet Verstöße und baut das Programm. |
+| `audit` | `lyxc` meldet Effekte ohne Recht und baut das Programm. Ein Verstoß gegen `@forbid` bricht ab. |
 | `strict` | `lyxc` bricht bei einem Verstoß oder einem offenen Ziel ab. |
 
 So bauen und prüfen Sie ein Programm:
@@ -865,7 +865,7 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 
 ### 14.2 Annahmen
 
-- Der Linux-Kernel setzt seccomp und Landlock richtig durch. Landlock braucht die Schnittstellenversion (ABI) 3.
+- Der Linux-Kernel setzt seccomp und Landlock richtig durch. Landlock braucht mindestens die Schnittstellenversion (ABI) 3.
 - Funktionen in `std/` und `src/` mit `extern fn` tun, was sie angeben. Der Bericht nennt sie.
 - Die Deskriptoren 0, 1 und 2 gehören zur Umgebung.
 - Der Prüfer liest eine Richtlinie aus einer Quelle, der Sie vertrauen.
