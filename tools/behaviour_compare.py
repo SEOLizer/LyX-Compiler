@@ -88,9 +88,11 @@ def baum(seite):
     wurzel = Knoten("", None)
     stapel = [wurzel]
     for z in text.split("=== PARSER AST ===\n", 1)[1].split("\n"):
-        m = KNOTEN.match(z)
-        if not m:
+        if z == "=== END AST ===":
             break
+        m = KNOTEN.match(z)
+        if not m:     # z. B. Zeilenumbruch in einem Namen: nie still abschneiden
+            raise Offen("Syntaxbaum nicht lesbar: " + z[:200])
         tiefe = len(m.group(1)) // 2
         if tiefe + 1 > len(stapel):
             raise Offen("Syntaxbaum nicht lesbar: " + z)
@@ -98,6 +100,8 @@ def baum(seite):
         del stapel[tiefe + 1:]
         stapel[tiefe].kinder.append(k)
         stapel.append(k)
+    else:
+        raise Offen("Syntaxbaum unvollstaendig")
     seite.ast = wurzel
     return wurzel
 
