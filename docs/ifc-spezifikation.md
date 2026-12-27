@@ -267,12 +267,23 @@ Verglichen wird nur linux-x86_64, weil `--flow` andere Ziele abweist (`LYX-IFC-0
 | Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
 | Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur ohne Befund und ohne Hinweis, nie in `report` |
 
-Nicht erfasst:
+Modul- und Feldspeicher über Funktionsgrenzen (#4131):
 
-- Schreibt eine andere Funktion über eine Modulvariable oder ein Feld in einen Puffer, folgt der Zeiger des Aufrufers nicht.
-  Betroffen sind Puffer aus Literalen, festen Feldern, eigenen Funktionen und eingebauten Zeichenkettenfunktionen, gelesen als `pchar`.
-  Füllt dort ein `sys_read` den Puffer, meldet `lyxc` nichts. Dieser Stand galt auch ohne Zusammenfassung der `std`.
-- Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
+- `lyxc` führt den Speicher, den ein Modul, ein Feld oder ein Behälter erreicht, als eine gemeinsame Klasse.
+- Schreibt eine Funktion einen unbekannten oder gekennzeichneten Wert in diesen Speicher, gilt jeder Zeiger darauf an einer Senke zusätzlich als unbekannt.
+- Die Meldung ist dann `LYX-FLOW-004`, nicht `001`. Unter `explicit` baut das Programm.
+- Die Klasse ist grob: Auch ein Puffer, in den niemand schreibt, kann gemeldet werden.
+
+Senkenregister (#4131): `tests/ifc_senken_std.txt` führt jede öffentliche Funktion der `std`, die schreibt oder sendet.
+`tests/ifc_senken_register_4131_test.sh` meldet eine neue ungeführte Funktion.
+Die Liste enthält keine Klassenmethoden und keine reine Konsolenausgabe.
+Sie ist eine Bestandsliste, kein Messnachweis: Nur ein Teil der Funktionen ist mit einer Sonde geprüft.
+Mit gekennzeichneten `pchar`-Argumenten sind 790 von 1545 Argumentstellen geprüft.
+Fünf Funktionen blieben still und stehen jetzt im Register.
+Die übrigen Argumentstellen und alle Funktionen ohne `pchar`-Parameter sind nicht geprüft.
+
+`std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
+Sie folgen derselben Regel wie Modul- und Feldspeicher.
 
 Verbleibende Meldungen ohne Geheimnis: Speicherinhalte und Daten von außen bleiben unbekannt.
 Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
@@ -286,6 +297,17 @@ Messung an `examples/` (207 Programme), gegen den Stand ohne Zusammenfassung der
 Die gemeldeten Zeilen steigen dabei von 871 auf 1066 (`explicit`) und von 2210 auf 2811 (`strict`).
 Gemessen wurde mit einem ungenutzten gekennzeichneten Typ.
 Ohne gekennzeichneten Typ prüft `lyxc` nichts und meldet das.
+
+Messung zu #4131 an allen 354 Programmen mit `main` unter `examples/`, gegen lyxc 1.3.16A, mit einem ungenutzten gekennzeichneten Typ:
+
+| Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Meldezeilen, vorher | jetzt |
+|---|---:|---:|---:|---:|
+| `explicit` | 257 | 256 | 1552 | 1598 |
+| `strict` | 271 | 270 | 5250 | 5261 |
+
+Die Befunde `001` bis `003` bleiben bei 0. Die zusätzlichen Zeilen sind der Preis für die geschlossenen stillen Fälle.
+Die Lockerung für `std`-Ergebnisse allein entfernt unter `explicit` 5 Meldungen in 4 Programmen.
+Insgesamt ist die Zahl der Meldezeilen gestiegen. Die Messungen liefen auf einer ausgelasteten Maschine mit 120 s Zeitgrenze je Programm.
 
 `LYX-FLOW-004` entfällt nicht, wenn kein gekennzeichneter Wert entstehen kann.
 Grund: Das Konzept, Abschnitt 6.1, sagt: „Ein Typ allein genügt nicht, wenn ein Wert aus einer unmodellierten Quelle kommt.“
