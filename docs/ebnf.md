@@ -742,7 +742,10 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 
 `@energy`, `@cpu`, `@io_check`, `@overflow_check`, `@bounds_check`,
 `@debug_info` und `@optimization_level` als erstes Attribut auf oberster Ebene
-sind eigene Anweisungen und gelten fuer das Folgende. In einer Attributkette
+sind eigene Anweisungen und gelten fuer das Folgende. Ausnahme (#4135):
+`@energy(N)` ohne `;` unmittelbar vor einer Funktion (auch vor weiteren
+Attributen) gilt nur fuer diese Funktion; die Bereichsvorgabe heisst
+`@energy(N);`. In einer Attributkette
 ist von ihnen nur `@energy` an einer Funktion zulaessig.
 
 In einem `@if`-Block auf oberster Ebene gelten die Attribute wie ausserhalb
