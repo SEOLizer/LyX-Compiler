@@ -154,6 +154,7 @@
 // gelesen (LYU_MAX_BYTES). Darunter liest jeder Leser sie am Stueck.
 
 import src.sema;
+import src.frontend.ifc;   // #3715: Datenfluss-Angaben
 import src.lyu_reader;  // #1971/#2142: LYU_MAX_BYTES, LYU_ANH_* (eine Quelle)
 import src.ir;          // #1974: IR_MOD_OFF_* fuer den IR-Abschnitt
 import src.dec_pruefung;  // #3701: Formeln fuer @decision
@@ -161,6 +162,7 @@ import src.parser;      // #1971: NODE_OFF_* / PARSER_NODE_SIZE fuer den AST-Lau
 import src.std.alloc;
 import src.codegen_x86; // #2014: Layouts aus dem x86-Codegen (CgLyuTyp/CgLyuFeld)
 import src.ir_lower;    // #2014: Layouts vom IR-Weg (IrLyuTyp/IrLyuFeld)
+import src.frontend.vertraege;   // #3745: VtPerfName
 
 // #2014 Stufen 2–4: Flagbit des Deklarationsabschnitts (siehe Kopf oben).
 pub con LYU_FLAG_DEKL: int64 := 16;
@@ -168,6 +170,7 @@ con LYU_DK_FN:     int64 := 2;
 con LYU_DK_STRUCT: int64 := 3;
 con LYU_DK_KLASSE: int64 := 4;
 con LYU_DK_IMPORT: int64 := 7;
+con LYU_DK_FORBID: int64 := 22;  // #3667: @forbid der Unit, Name = `[...]`
 // #2488: Zwei Symbolarten standen in der Symboltabelle, ohne von einer
 // Deklaration beschrieben zu werden — der Codegen zaehlte sie als verloren
 // und verlangte die Quelle ("Nicht beschrieben: ListInt64"). 23 von 500
@@ -520,6 +523,7 @@ pub type LyuWriter = class {
   dkSrc:    pchar;
   dkMuTab:   int64;   // #3436: @must_use-Knoten des Parsers (Parser.muTab)
   dkMuCount: int64;
+  pub dkVtAnz: int64;   // #3745: in die .lyu geschriebene Vertraege
   dkGtBuf:  int64;   // generische Typdeklarationen des Parsers (#2134)
   dkGtN:    int64;
   dkCg:     Codegen;   // Layoutquelle x86 (dkHatCg != 0)
@@ -561,6 +565,7 @@ pub type LyuWriter = class {
     self.dkNodes      := 0;
     self.dkMuTab      := 0;   // #3436
     self.dkMuCount    := 0;
+    self.dkVtAnz      := 0;
     self.dkGtBuf      := 0;
     self.dkGtN        := 0;
     self.dkHatCg      := 0;
@@ -1422,7 +1427,9 @@ pub type LyuWriter = class {
     var cur: int64 := astRoot;
     while (cur >= 0) {
       var k: int64 := self._nk(cur);
-      if (k == NK_IMPORT) {
+      if (k == NK_FORBID_ATTR) {
+        self._dkAdd(LYU_DK_FORBID, cur);
+      } else if (k == NK_IMPORT) {
         self._dkAdd(LYU_DK_IMPORT, cur);
       } else if (k == NK_FUNC_DECL && self._npub(cur) != 0) {
         // Generisch (c3 = Typparameter): nicht beschrieben.
@@ -1865,9 +1872,67 @@ pub type LyuWriter = class {
     var wb: int64 := (self._niv(fnN) >> ANNO_WCET_SHIFT) & ANNO_WCET_MAX;
     if (wb > 0) { sgFl := sgFl | 2; }
     if ((self._niv(fnN) & 2048) != 0) { sgFl := sgFl | 4; }   // #4086: @flight_crit, additiv
+    // bit3 (#3745): @performance-Vertrag folgt als Attributtext.
+    var vt: pchar := self._vertragText(fnN);
+    if (StrLen(vt) > 0) { sgFl := sgFl | 8; }
     self._e8(sgFl);
     if (wb > 0) { self._e32le(wb); }
+    if ((sgFl & 8) != 0) { self._eStr(vt, StrLen(vt)); }
     return 1;
+  }
+
+  // #3745: der Vertrag als Quelltext, alle Schluessel.
+  fn _vertragText(fnN: int64): pchar {
+    var rumpf: int64 := self._nc(fnN, 2);
+    if (rumpf < 0 || self._nk(rumpf) != NK_BLOCK) { return ""c; }
+    var p: int64 := self._nc(rumpf, 3);
+    if (p < 0 || self._nk(p) != NK_PERFORMANCE) { return ""c; }
+    var frei: pchar := ""c;   // @no_heap/@no_network
+    var liste: pchar := ""c;
+    var ports: pchar := ""c;
+    var a: int64 := self._nc(p, 0);
+    while (a >= 0) {
+      var k: int64 := self._niv(a);
+      // #3761/#3762: auch diese reisen mit, sonst faellt die Zusage still weg.
+      if (k == VT_PERF_PORTABLE || k == VT_PERF_PRESERVE) {
+        var lit: int64 := self._nc(a, 0);
+        var s: pchar := StrSub(self._nsp(lit), 0, self._nsl(lit));
+        if (k == VT_PERF_PRESERVE) { frei := StrConcat(StrConcat(StrConcat(frei, "@preserve_behaviour(\""c), s), "\") "c); }
+        else if (StrLen(ports) == 0) { ports := StrConcat(StrConcat("\""c, s), "\""c); }
+        else { ports := StrConcat(StrConcat(StrConcat(ports, ", \""c), s), "\""c); }
+      } else       if (k == VT_PERF_NO_HEAP || k == VT_PERF_NO_NETWORK) {
+        frei := StrConcat(StrConcat(StrConcat(frei, "@"c), VtPerfName(k)), " "c);
+      } else {
+        var w: int64 := self._niv(self._nc(a, 0));
+        var art: int64 := VtPerfArt(k);
+        var t: pchar := IntToStr(w);
+        if (art == 1) { t := "\"closure\""c; if (w == 1) { t := "\"local\""c; } }
+        if (art == 2) { t := "\"estimate\""c; if (w == 1) { t := "\"measured\""c; } }
+        if (art == 4) { t := "\"scalar\""c; if (w == 1) { t := "\"unroll2\""c; } if (w == 2) { t := "\"unroll4\""c; } if (w == 3) { t := "\"vector\""c; } }
+        if (art == 3) {   // Nibbles wie _perfMetrik im Parser
+          t := "["c;
+          while (w != 0) {
+            var m: int64 := w & 15;
+            var nm: pchar := "\"static\""c;
+            if (m == 1) { nm := "\"cycles\""c; }
+            if (m == 2) { nm := "\"code_size\""c; }
+            if (m == 3) { nm := "\"stack\""c; }
+            if (m == 4) { nm := "\"heap\""c; }
+            if (m == 5) { nm := "\"rodata\""c; }
+            t := StrConcat(t, nm);
+            w := w >> 4;
+            if (w != 0) { t := StrConcat(t, ", "c); }
+          }
+          t := StrConcat(t, "]"c);
+        }
+        if (StrLen(liste) > 0) { liste := StrConcat(liste, ", "c); }
+        liste := StrConcat(StrConcat(StrConcat(liste, VtPerfName(k)), ": "c), t);
+      }
+      a := self._nnx(a);
+    }
+    if (StrLen(liste) > 0) { frei := StrConcat(StrConcat(StrConcat(frei, "@performance("c), liste), ") "c); }
+    if (StrLen(ports) > 0) { frei := StrConcat(StrConcat(StrConcat(frei, "@portable(["c), ports), "]) "c); }
+    return frei;
   }
 
   // Layout eines Typs vom Backend: Groesse in dkBox[0], VMT-Flag in dkBox[1].
@@ -2091,6 +2156,7 @@ pub type LyuWriter = class {
       }
     } else if (art == LYU_DK_FN) {
       if (self._eSignatur(n) == 0) { return 0; }
+      if (StrLen(self._vertragText(n)) > 0) { self.dkVtAnz := self.dkVtAnz + 1; }   // #3745
     } else if (art == LYU_DK_EXTERNFN) {
       // #2502: Signatur und link-Bibliothek. Die Bibliothek steht im Knoten
       // als gepackte Spanne in den Quelltext ((Laenge << 32) | Offset) --
@@ -2293,6 +2359,112 @@ pub type LyuWriter = class {
   // Alle Deklarationen in einen eigenen Puffer schreiben (vor dem Kopf, damit
   // das Flagbit feststeht). Rueckgabe: Anzahl geschriebener Eintraege; Puffer
   // und Laenge in dkBox[2]/dkBox[3].
+  fn _eIfcKopf(art: int64, nm: int64, nl: int64): int64 {
+    self._e8(art);
+    var lenPos: int64 := self.len;
+    self._e32le(0);
+    self._eStr(nm as pchar, nl);
+    return lenPos;
+  }
+  fn _eIfcEnde(lenPos: int64) { self._p32le(lenPos, self.len - lenPos - 4); }
+  fn _eIfcU64(v: int64) {
+    var i: int64 := 0;
+    while (i < 8) { self._e8((v >> (i * 8)) & 255); i := i + 1; }
+  }
+
+  // #3715: Kopf, Typkennzeichnungen, @flow_sink und die Zusammenfassungen der
+  // Funktionen dieser Unit (je Profil eine). Liefert die Zahl der Eintraege.
+  fn _eIfc(): int64 {
+    if (ifcExport == 0) { return 0; }
+    var lp: int64 := self._eIfcKopf(LYU_DK_IFC_KOPF, ""c as int64, 0);
+    self._e32le(IFC_POLITIK);
+    self._eIfcEnde(lp);
+    var n: int64 := 1;
+    var i: int64 := 0;
+    // Erst die Typbits berechnen: dabei entstehen die Label (#3723).
+    while (i < IfcEintraege()) {
+      var q: int64 := IfcEintrag(i);
+      if (peek64(q) == 1 || peek64(q) == 2) { IfcTypBits(peek64(q + 8), peek64(q + 16)); }
+      i := i + 1;
+    }
+    // Vor allen Masken: die Bedeutung der Infrastrukturbits.
+    i := 0;
+    while (i < ifcLabN) {
+      var key: pchar := IfcLabelKey(i);
+      lp := self._eIfcKopf(LYU_DK_IFC_LABEL, key as int64, StrLen(key));
+      self._e8(i);
+      self._eIfcEnde(lp);
+      n := n + 1;
+      i := i + 1;
+    }
+    i := 0;
+    while (i < IfcEintraege()) {
+      var p: int64 := IfcEintrag(i);
+      var art: int64 := peek64(p);
+      if (art == 3) {
+        lp := self._eIfcKopf(LYU_DK_IFC_SENKE, peek64(p + 8), peek64(p + 16));
+        self._e8(peek64(p + 24));
+        self._eIfcU64(peek64(p + 32));
+        self._eIfcEnde(lp);
+        n := n + 1;
+      } else if ((art == 1 || art == 2) && IfcTypBits(peek64(p + 8), peek64(p + 16)) != 0) {
+        lp := self._eIfcKopf(LYU_DK_IFC_TYP, peek64(p + 8), peek64(p + 16));
+        self._e8(0);
+        self._eIfcU64(IfcTypBits(peek64(p + 8), peek64(p + 16)));
+        self._eIfcEnde(lp);
+        n := n + 1;
+      }
+      i := i + 1;
+    }
+    // Modulvariablen (1), Felder (2), Typen mit gekennzeichneten Feldern (0).
+    i := 0;
+    while (i < ifcWertN) {
+      var w: int64 := IfcWert(i);
+      lp := self._eIfcKopf(LYU_DK_IFC_TYP, peek64(w + 8), peek64(w + 16));
+      self._e8(peek64(w));
+      self._eIfcU64(peek64(w + 24));
+      self._eIfcEnde(lp);
+      n := n + 1;
+      i := i + 1;
+    }
+    i := 0;
+    while (i < ifcZfN) {
+      var s: int64 := IfcZfSatz(i);
+      if (peek64(s + ZF_WURZEL * 8) != 0) {
+        lp := self._eIfcKopf(LYU_DK_IFC_ZF, IfcZfName(i), IfcZfLen(i));
+        self._e8(IfcZfImplizit(i));
+        var f: int64 := 0;
+        var z: int64 := 0;
+        while (f < ZF_N) { if (peek64(s + f * 8) != 0) { z := z + 1; } f := f + 1; }
+        self._e8(z);
+        f := 0;
+        while (f < ZF_N) {
+          if (peek64(s + f * 8) != 0) { self._e8(f); self._eIfcU64(peek64(s + f * 8)); }
+          f := f + 1;
+        }
+        self._eStr(peek64(s + ZF_SL * 8) as pchar, peek64(s + ZF_SL * 8 + 8));
+        self._eStr(peek64(s + ZF_SN * 8) as pchar, peek64(s + ZF_SN * 8 + 8));
+        var g: int64 := 0;
+        var m: int64 := 0;
+        while (g < ifcZgN) { if (IfcZgZf(g) == i) { m := m + 1; } g := g + 1; }
+        self._e16le(m);
+        g := 0;
+        while (g < ifcZgN) {
+          if (IfcZgZf(g) == i) {
+            self._e8(IfcZgArt(g));
+            self._eStr(IfcZgName(g) as pchar, IfcZgLen(g));
+            self._eIfcU64(IfcZgMaske(g));
+          }
+          g := g + 1;
+        }
+        self._eIfcEnde(lp);
+        n := n + 1;
+      }
+      i := i + 1;
+    }
+    return n;
+  }
+
   fn _dkSerialisieren(): int64 {
     var sBuf: int64 := self.buf; var sLen: int64 := self.len; var sCap: int64 := self.cap;
     self.cap := 4096;
@@ -2353,6 +2525,7 @@ pub type LyuWriter = class {
       n := n + 1;
       vi := vi + 1;
     }
+    n := n + self._eIfc();   // #3715
     // #4105: Vermerk je num-Funktion (Art 19), Satz wie in num_pruefung.
     var ni: int64 := 0;
     while (ni < numSatzN) {
@@ -2709,7 +2882,7 @@ pub type LyuWriter = class {
     // #2783: `|| self.erzLen > 0` -- sonst truege eine Unit ohne Deklarationen
     // und ohne Konstanten den Erzeugerstand NICHT, und genau bei so einer
     // Datei faengt die Suche nach einem veralteten Artefakt wieder bei null an.
-    if (self.dkCount > 0 || self.konCount > 0 || self.erzLen > 0 || self.vlN > 0) { dkN := self._dkSerialisieren(); dkAbschnitt := 1; }
+    if (self.dkCount > 0 || self.konCount > 0 || self.erzLen > 0 || self.vlN > 0 || ifcExport != 0) { dkN := self._dkSerialisieren(); dkAbschnitt := 1; }
     var flags: int64 := self.includeDebug & 1;
     if (self.resCount > 0) { flags := flags | 2; }
     // Auch mit NULL Eintraegen, wenn es Konstanten gibt: der Leser bildet

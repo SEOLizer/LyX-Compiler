@@ -1,0 +1,194 @@
+// #3773 (FDC-07): Timeout-Automat. Breitensuche ueber den ECHTEN Rumpf der
+// Schrittfunktion (Maschinenauswerter aus fdc_pruefer) gegen den Sollautomaten
+// aus Konzept 4.3. Verglichen wird nur, was die Funktion liefert.
+//
+//   fn step(start, reply, limit, tick): alarmierte ID oder 0
+//
+// Ein Aufruf ist ein logischer Zeitpunkt: entweder ein Start, oder Antwort,
+// Grenzwechsel und Takt zugleich -- in genau dieser Reihenfolge.
+
+unit src.frontend.fdc_zeit;
+
+import src.std.alloc;
+import src.frontend.pflichten;
+import src.frontend.fdc_pruefer;
+
+con FZ_IDS: int64 := 3;          // Vorgangs-IDs 1..3
+con FZ_FREI: int64 := 0; con FZ_WARTET: int64 := 1; con FZ_GEMELDET: int64 := 2;
+
+pub var fzStatus: int64 := 0;
+pub var fzArt:    int64 := 0;
+pub var fzText:   pchar := 0 as pchar;   // Gegenbeispiel bzw. Grund
+pub var fzZustaende: int64 := 0;
+
+var fzTab:   int64 := 0;   // Zustaende: je fzW Worte {globale.., st, id, alter, grenze}
+var fzEltern: int64 := 0;  // je Zustand: {vorgaenger, start, reply, limit, tick} = 40 B
+var fzHash:  int64 := 0;   // Index+1, 0 frei
+var fzHashN: int64 := 0;
+var fzW:     int64 := 0;
+var fzN:     int64 := 0;
+
+fn _fzEnde(st: int64, art: int64, text: pchar) { fzStatus := st; fzArt := art; fzText := text; fzZustaende := fzN; }
+
+// Zustand in z suchen oder anhaengen; false, wenn neu und kein Platz mehr.
+fn _fzMerke(z: int64, max: int64, eltern: int64, s: int64, r: int64, l: int64, t: int64): bool {
+  var h: int64 := 1469598103934665603;
+  var i: int64 := 0;
+  while (i < fzW) { h := (h ^ peek64(z + i * 8)) * 1099511628211; i := i + 1; }
+  var p: int64 := (h & 9223372036854775807) % fzHashN;
+  while (peek64(fzHash + p * 8) != 0) {
+    var k: int64 := fzTab + (peek64(fzHash + p * 8) - 1) * fzW * 8;
+    var gleich: bool := true;
+    i := 0;
+    while (i < fzW) { if (peek64(k + i * 8) != peek64(z + i * 8)) { gleich := false; } i := i + 1; }
+    if (gleich) { return true; }
+    p := (p + 1) % fzHashN;
+  }
+  if (fzN >= max) { return false; }
+  memcpy(fzTab + fzN * fzW * 8, z, fzW * 8);
+  var e: int64 := fzEltern + fzN * 40;
+  poke64(e, eltern); poke64(e + 8, s); poke64(e + 16, r); poke64(e + 24, l); poke64(e + 32, t);
+  fzN := fzN + 1;
+  poke64(fzHash + p * 8, fzN);
+  return true;
+}
+
+fn _fzTeil(t: pchar, was: pchar, w: int64): pchar {
+  if (StrLen(t) > 0) { t := StrConcat(t, " + "c); }
+  return StrConcat(t, StrConcat(was, IntToStr(w)));
+}
+
+fn _fzEreignis(s: int64, r: int64, l: int64, t: int64): pchar {
+  if (s != 0) { return StrConcat("start "c, IntToStr(s)); }
+  var x: pchar := ""c;
+  if (r != 0) { x := _fzTeil(x, "antwort "c, r); }
+  if (l != 0) { x := _fzTeil(x, "grenze "c, l); }
+  if (t != 0) {
+    if (StrLen(x) > 0) { x := StrConcat(x, " + "c); }
+    x := StrConcat(x, "takt"c);
+  }
+  if (StrLen(x) == 0) { return "nichts"c; }
+  return x;
+}
+
+// Ereignisfolge bis zum Zustand n, beginnend beim Anfangszustand.
+fn _fzSpur(n: int64, grenzPlatz: int64): pchar {
+  var folge: pchar := ""c;
+  var k: int64 := n;
+  while (peek64(fzEltern + k * 40) >= 0) {
+    var e: int64 := fzEltern + k * 40;
+    folge := StrConcat(StrConcat(_fzEreignis(peek64(e + 8), peek64(e + 16), peek64(e + 24), peek64(e + 32)), "; "c), folge);
+    k := peek64(e);
+  }
+  var start: int64 := peek64(fzTab + k * fzW * 8 + grenzPlatz * 8);
+  return StrConcat(StrConcat("Grenze "c, IntToStr(start)), StrConcat(": "c, folge));
+}
+
+// ein: Eingabeplaetze von start, reply, limit, tick. glob: Plaetze der
+// Modulvariablen, grenze: Index darin. lo/hi: Bereich je Eingabeplatz.
+// grenzen: die versuchten Werte des limit-Parameters, der erste ist 0 (keiner).
+pub fn FzPruefen(nEin: int64, ein: int64, nGlob: int64, glob: int64, grenze: int64, lo: int64, hi: int64, max: int64, grenzen: int64, nL: int64) {
+  fzW := nGlob + 4;
+  fzN := 0;
+  fzHashN := max * 2 + 1;
+  fzTab := alloc(max * fzW * 8); fzEltern := alloc(max * 40);
+  fzHash := alloc(fzHashN * 8); memset(fzHash, 0, fzHashN * 8);
+  var werte: int64 := alloc(nEin * 8);
+  var nach: int64 := alloc(nEin * 8);
+  var z: int64 := alloc(fzW * 8);
+  var gp: int64 := peek64(glob + grenze * 8);
+  var gLo: int64 := peek64(lo + gp * 8);
+  var gHi: int64 := peek64(hi + gp * 8);
+
+  // Alle Anfangszustaende: Frei, jede gueltige Grenze.
+  var l: int64 := gLo;
+  while (l <= gHi) {
+    var i: int64 := 0;
+    while (i < nGlob) {
+      var v: int64 := peek64(lo + peek64(glob + i * 8) * 8);
+      if (i == grenze) { v := l; }
+      poke64(z + i * 8, v);
+      i := i + 1;
+    }
+    poke64(z + nGlob * 8, FZ_FREI); poke64(z + (nGlob + 1) * 8, 0);
+    poke64(z + (nGlob + 2) * 8, 0); poke64(z + (nGlob + 3) * 8, l);
+    if (!_fzMerke(z, max, 0 - 1, 0, 0, 0, 0)) { _fzEnde(PF_UNPROVEN, PF_KEINE_ART, "Zustandsbudget erschoepft"c); return; }
+    l := l + 1;
+  }
+
+  var voll: bool := false;
+  var kopf: int64 := 0;
+  while (kopf < fzN) {
+    var alt: int64 := fzTab + kopf * fzW * 8;
+    var st: int64 := peek64(alt + nGlob * 8);
+    var id: int64 := peek64(alt + (nGlob + 1) * 8);
+    var alter: int64 := peek64(alt + (nGlob + 2) * 8);
+    var gr: int64 := peek64(alt + (nGlob + 3) * 8);
+    // Ereignisse: erst die Starts, dann Antwort (0..IDs) x Grenze x Takt (0/1).
+    var anz: int64 := FZ_IDS + (FZ_IDS + 1) * nL * 2;
+    var ev: int64 := 0;
+    while (ev < anz) {
+      var s: int64 := 0; var r: int64 := 0; var lim: int64 := 0; var t: int64 := 0;
+      if (ev < FZ_IDS) {
+        s := ev + 1;
+        // Neue ID je Vorgang: nach dem Ende nie dieselbe noch einmal.
+        if (st == FZ_FREI && s == id) { ev := ev + 1; continue; }
+      } else {
+        var k: int64 := ev - FZ_IDS;
+        t := k % 2; k := k / 2;
+        var lk: int64 := k % nL;
+        r := k / nL;
+        lim := peek64(grenzen + lk * 8);
+      }
+      // Sollautomat.
+      var nst: int64 := st; var nid: int64 := id; var na: int64 := alter; var ng: int64 := gr;
+      var soll: int64 := 0;
+      if (s != 0) {
+        if (st == FZ_FREI) { nst := FZ_WARTET; nid := s; na := 0; }
+      } else {
+        if (nst != FZ_FREI && r == nid) { nst := FZ_FREI; na := 0; }
+        if (lim >= gLo && lim <= gHi) { ng := lim; }
+        if (t != 0 && nst == FZ_WARTET) {
+          if (na < gHi) { na := na + 1; }
+          if (na >= ng) { soll := nid; nst := FZ_GEMELDET; }
+        }
+      }
+      // Rumpf.
+      var j: int64 := 0;
+      while (j < nEin) { poke64(werte + j * 8, 0); j := j + 1; }
+      j := 0;
+      while (j < nGlob) { poke64(werte + peek64(glob + j * 8) * 8, peek64(alt + j * 8)); j := j + 1; }
+      poke64(werte + peek64(ein) * 8, s); poke64(werte + peek64(ein + 8) * 8, r);
+      poke64(werte + peek64(ein + 16) * 8, lim); poke64(werte + peek64(ein + 24) * 8, t);
+      var lief: bool := FpSchritt(werte, nach);
+      var ist: int64 := FpErgebnisWert();
+      if (!lief || ist != soll) {
+        var was: pchar := StrConcat(StrConcat("erwartet "c, IntToStr(soll)), StrConcat(", beobachtet "c, IntToStr(ist)));
+        if (!lief) { was := "Abbruch (Division ohne Ergebnis oder Ende ohne return)"c; }
+        var txt: pchar := StrConcat("kuerzeste Folge: "c, _fzSpur(kopf, grenze));
+        txt := StrConcat(txt, StrConcat("Ausloeser "c, _fzEreignis(s, r, lim, t)));
+        _fzEnde(PF_FAIL, PF_TESTED, StrConcat(txt, StrConcat(" -> "c, was)));
+        return;
+      }
+      j := 0;
+      while (j < nGlob) {
+        var p: int64 := peek64(glob + j * 8);
+        var v2: int64 := peek64(nach + p * 8);
+        if (v2 < peek64(lo + p * 8) || v2 > peek64(hi + p * 8)) {
+          _fzEnde(PF_UNPROVEN, PF_KEINE_ART, StrConcat(StrConcat("Zustand verlaesst den deklarierten Bereich: Wert "c, IntToStr(v2)), StrConcat(" nach "c, _fzSpur(kopf, grenze))));
+          return;
+        }
+        poke64(z + j * 8, v2);
+        j := j + 1;
+      }
+      poke64(z + nGlob * 8, nst); poke64(z + (nGlob + 1) * 8, nid);
+      poke64(z + (nGlob + 2) * 8, na); poke64(z + (nGlob + 3) * 8, ng);
+      // Nach erschoepftem Budget weiter suchen: ein gueltiger Zeuge bleibt gueltig.
+      if (!_fzMerke(z, max, kopf, s, r, lim, t)) { voll := true; }
+      ev := ev + 1;
+    }
+    kopf := kopf + 1;
+  }
+  if (voll) { _fzEnde(PF_UNPROVEN, PF_KEINE_ART, StrConcat("Zustandsbudget erschoepft: "c, IntToStr(max))); return; }
+  _fzEnde(PF_PASS, PF_EXHAUSTIVE, ""c);
+}

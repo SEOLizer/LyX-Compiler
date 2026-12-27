@@ -1,0 +1,228 @@
+// src/frontend/cdc_artefakt.lyx -- #3674 (CDC AP4b): Effektpruefung am fertigen
+// x86-64-Code, nach Optimierung und Codeerzeugung.
+//
+// Gelaufen wird der Kontrollfluss ab _start, main und jeder laut Quelltext-
+// analyse erreichbaren Funktion (PcSchritt, derselbe Befehlsschritt wie PC).
+// Die Installationsbloecke der Sandbox bleiben aus. Nummer -> Recht wird nicht
+// ein zweites Mal notiert: gefragt wird der Filterbauer (seccomp_gen).
+
+unit src.frontend.cdc_artefakt;
+
+import src.std.alloc;
+import src.tools.disasm.x86;
+import src.frontend.pc_maschine;
+import src.security.capabilities;
+import src.security.seccomp_gen;
+
+// Ergebnis des letzten Laufs.
+// #3686: std.worker im Programm -- sendmsg/recvmsg zum Proxy (fd 1019).
+pub var cdaWorkerIpc: int64 := 0;
+pub var cdaUnklar: int64 := 0;    // nicht lesbare Stellen
+pub var cdaFest:   int64 := 0;    // {nr, funktionsoffset} = 16 B, je Paar einmal
+pub var cdaFestN:  int64 := 0;
+var cdaFestC: int64 := 0;
+var cdaUnklarAdr: int64 := 0;     // {codeoffset, funktionsoffset}
+var cdaUnklarC:   int64 := 0;
+
+var cdaCode: int64 := 0;
+var cdaLen:  int64 := 0;
+var cdaGes:  int64 := 0;          // je Offset: 0 neu, sonst rax+2 (1 = uneinheitlich)
+var cdaSkip: int64 := 0;          // {von, bis}
+var cdaSkipN: int64 := 0;
+var cdaArb:  int64 := 0;          // Arbeitsliste {off, funktion}
+var cdaArbN: int64 := 0;
+var cdaArbC: int64 := 0;
+
+fn _cdaListe(p: int64, n: int64, cap: int64, a: int64, b: int64): int64 {
+  if (n >= cap) {
+    var nb: int64 := alloc((cap * 2 + 64) * 16);
+    if (n > 0) { memcpy(nb, p, n * 16); }
+    p := nb;
+  }
+  poke64(p + n * 16, a);
+  poke64(p + n * 16 + 8, b);
+  return p;
+}
+
+fn _cdaKap(n: int64, cap: int64): int64 {
+  if (n >= cap) { return cap * 2 + 64; }
+  return cap;
+}
+
+pub fn CdaBeginn() {
+  cdaSkip := alloc(16 * 16);
+  cdaSkipN := 0;
+  cdaArbN := 0;
+  cdaFestN := 0;
+  cdaUnklar := 0;
+}
+
+// Installationsblock der Sandbox: seine Aufrufe entstehen WEIL Rechte erklaert sind.
+pub fn CdaAusnehmen(von: int64, bis: int64) {
+  if (bis <= von || cdaSkipN >= 16) { return; }
+  poke64(cdaSkip + cdaSkipN * 16, von);
+  poke64(cdaSkip + cdaSkipN * 16 + 8, bis);
+  cdaSkipN := cdaSkipN + 1;
+}
+
+pub fn CdaWurzel(off: int64) {
+  cdaArb := _cdaListe(cdaArb, cdaArbN, cdaArbC, off, off);
+  cdaArbC := _cdaKap(cdaArbN, cdaArbC);
+  cdaArbN := cdaArbN + 1;
+}
+
+fn _cdaZiel(off: int64, fnOff: int64) {
+  if (off < 0 || off >= cdaLen) { _cdaOffen(off, fnOff); return; }
+  cdaArb := _cdaListe(cdaArb, cdaArbN, cdaArbC, off, fnOff);
+  cdaArbC := _cdaKap(cdaArbN, cdaArbC);
+  cdaArbN := cdaArbN + 1;
+}
+
+fn _cdaOffen(off: int64, fnOff: int64) {
+  var i: int64 := 0;
+  while (i < cdaUnklar) {
+    if (peek64(cdaUnklarAdr + i * 16) == off) { return; }
+    i := i + 1;
+  }
+  cdaUnklarAdr := _cdaListe(cdaUnklarAdr, cdaUnklar, cdaUnklarC, off, fnOff);
+  cdaUnklarC := _cdaKap(cdaUnklar, cdaUnklarC);
+  cdaUnklar := cdaUnklar + 1;
+}
+
+fn _cdaNummer(nr: int64, fnOff: int64) {
+  var i: int64 := 0;
+  while (i < cdaFestN) {
+    if (peek64(cdaFest + i * 16) == nr && peek64(cdaFest + i * 16 + 8) == fnOff) { return; }
+    i := i + 1;
+  }
+  cdaFest := _cdaListe(cdaFest, cdaFestN, cdaFestC, nr, fnOff);
+  cdaFestC := _cdaKap(cdaFestN, cdaFestC);
+  cdaFestN := cdaFestN + 1;
+}
+
+pub fn CdaUnklarOff(i: int64): int64 { return peek64(cdaUnklarAdr + i * 16); }
+pub fn CdaUnklarFn(i: int64): int64 { return peek64(cdaUnklarAdr + i * 16 + 8); }
+
+pub fn CdaLauf(code: int64, len: int64) {
+  cdaCode := code;
+  cdaLen := len;
+  cdaGes := alloc(len * 8 + 8);
+  memset(cdaGes, 0, len * 8 + 8);
+  var aus: DisAus := new DisAus();
+  var st: int64 := alloc(PC_ST_GROSS);
+  while (cdaArbN > 0) {
+    cdaArbN := cdaArbN - 1;
+    var off: int64 := peek64(cdaArb + cdaArbN * 16);
+    var fnOff: int64 := peek64(cdaArb + cdaArbN * 16 + 8);
+    var rax: int64 := 0 - 1;
+    while (off < len) {
+      var i: int64 := 0;
+      while (i < cdaSkipN) {
+        if (off >= peek64(cdaSkip + i * 16) && off < peek64(cdaSkip + i * 16 + 8)) {
+          off := peek64(cdaSkip + i * 16 + 8);
+          rax := 0 - 1;
+        }
+        i := i + 1;
+      }
+      if (off >= len) { break; }
+      // Treffen sich Wege mit verschiedenem rax, gilt es als unbekannt.
+      var alt: int64 := peek64(cdaGes + off * 8);
+      if (alt != 0) {
+        if (alt == 1 || alt == rax + 2) { break; }
+        rax := 0 - 1;
+      }
+      poke64(cdaGes + off * 8, rax + 2);
+      var b0: int64 := peek8(code + off) & 255;
+      var b1: int64 := 0;
+      if (off + 1 < len) { b1 := peek8(code + off + 1) & 255; }
+      // int 0x80 und sysenter haben eine andere Nummerntabelle: nie lesbar.
+      if ((b0 == 0xCD && b1 == 0x80) || (b0 == 0x0F && b1 == 0x34)) { _cdaOffen(off, fnOff); }
+      if (b0 == 0x0F && b1 == 0x05) {
+        if (rax < 0) { _cdaOffen(off, fnOff); } else { _cdaNummer(rax, fnOff); }
+      }
+      poke64(st + PC_ST_D, 0);
+      poke64(st + PC_ST_GES, 0);
+      poke64(st + PC_ST_RAX, rax);
+      var lg: int64 := PcSchritt(code, off, len, aus, st);
+      // PcSchritt lehnt fuer die Stapelrechnung ab (hier ist d immer 0): die
+      // Laenge liefert dann der Disassembler. aus.len ist die TEXTlaenge.
+      if (lg <= 0) {
+        var vorher: int64 := aus.unbekannt;
+        lg := dis_befehl(aus, code, off, len, off);
+        if (aus.unbekannt != vorher || lg <= 0) { _cdaOffen(off, fnOff); break; }
+        off := off + lg;
+        rax := 0 - 1;
+        continue;
+      }
+      rax := peek64(st + PC_ST_RAX);
+      if (peek64(st + PC_ST_ART) == 1) { _cdaZiel(peek64(st + PC_ST_RUF), peek64(st + PC_ST_RUF)); rax := 0 - 1; }
+      var z: int64 := peek64(st + PC_ST_ZIEL);
+      if (z >= 0) { _cdaZiel(z, fnOff); }
+      if (peek64(st + PC_ST_HALT) != 0) { break; }
+      off := off + lg;
+    }
+  }
+}
+
+// ── Nummer -> Recht: der Filterbauer wird gefragt ─────────────────────────
+
+con BPF_ALLOW: int64 := 2147418112;   // SECCOMP_RET_ALLOW 0x7fff0000
+
+// 1 = mindestens ein Weg durch den Filter erlaubt `nr`. Argumente sind
+// unbekannt: ein Vergleich darauf verzweigt in beide Richtungen.
+fn _bpfErlaubt(bpf: int64, n: int64, pc: int64, acc: int64, bekannt: int64, nr: int64, tiefe: int64): int64 {
+  while (pc < n && tiefe < 64) {
+    var q: int64 := bpf + pc * 8;
+    var op: int64 := peek16(q) & 65535;
+    var jt: int64 := peek8(q + 2) & 255;
+    var jf: int64 := peek8(q + 3) & 255;
+    var k: int64 := peek32(q + 4) & 0xFFFFFFFF;
+    pc := pc + 1;
+    if (op == 0x20) {                                  // LD W ABS
+      bekannt := 1;
+      if (k == 0) { acc := nr; }
+      else if (k == 4) { acc := 0xC000003E; }          // Architektur x86-64
+      else { bekannt := 0; }
+    } else if (op == 0x06) {                           // RET K
+      return k == BPF_ALLOW;
+    } else if (op == 0x05) {
+      pc := pc + k;
+    } else if (op == 0x54) {
+      acc := acc & k;
+    } else {                                           // JEQ, JGT, JGE, JSET
+      if (bekannt == 0) {
+        if (_bpfErlaubt(bpf, n, pc + jt, acc, 0, nr, tiefe + 1) != 0) { return 1; }
+        pc := pc + jf;
+        tiefe := tiefe + 1;
+      } else {
+        var wahr: bool := acc == k;
+        if (op == 0x25) { wahr := acc > k; }
+        if (op == 0x35) { wahr := acc >= k; }
+        if (op == 0x45) { wahr := (acc & k) != 0; }
+        if (wahr) { pc := pc + jt; } else { pc := pc + jf; }
+      }
+    }
+  }
+  return 1;   // nicht auswertbar: nie als "verboten" lesen
+}
+
+// Erlaubt der Filter, den lyxc fuer die Rechte `bits` baut, die Nummer `nr`?
+pub fn CdaErlaubt(bits: int64, nr: int64): int64 {
+  if (cdaWorkerIpc != 0 && (nr == 46 || nr == 47) && (bits & (1 << CAP_PROCESS_EXEC)) != 0) { return 1; }
+  var caps: int64 := alloc(CAP_COUNT * 8);
+  var m: int64 := 0;
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((bits & (1 << b)) != 0) { poke64(caps + m * 8, b); m := m + 1; }
+    b := b + 1;
+  }
+  var bpf: int64 := alloc(4096 * 8);
+  // Im Proxy-Modus sperrt der Hauptfilter, was der Proxy ausfuehrt; gefragt
+  // ist hier, welches Recht die Nummer begruendet.
+  seccomp_set_proxy(0);
+  var n: int64 := seccomp_build_filter(caps, m, bpf);
+  var r: int64 := _bpfErlaubt(bpf, n, 0, 0, 0, nr, 0);
+  free(bpf, 4096 * 8);
+  free(caps, CAP_COUNT * 8);
+  return r;
+}

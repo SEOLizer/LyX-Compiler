@@ -1,0 +1,256 @@
+// #3740 (PC-13): Zielprofil und Zyklenschaetzung am fertigen Code.
+//
+// Modell: Summe der Befehlskosten (nach Klasse aus dem Profil) mal
+// Schleifendurchlaeufe, Aufrufe mit den Kosten der Gerufenen. Beide Zweige
+// eines `if` zaehlen. Ein Lauf, keine Durchsatzrechnung. Unbekannt bleibt
+// alles, was das Modell nicht kennt: Schleife ohne feste Durchlaufzahl,
+// Laufzeithelfer, indirekter Aufruf, Systemaufruf, rep-Befehl. Eine
+// Schaetzung ist nie eine Schranke (max_cycles verwendet sie nicht).
+
+unit src.frontend.pc_zeit;
+
+import src.std.alloc;
+import src.std.io;
+import src.tools.disasm.x86;
+import src.frontend.pc_maschine;
+
+con PZ_KLASSEN: int64 := 7;   // default mem mul div branch call simd
+
+var pzDa: bool := false;
+var pzKosten: int64 := 0;
+var pzArch: pchar := ""c;    // #3761: x86_64, arm64 oder riscv64
+var pzId: pchar := ""c;
+var pzVersion: pchar := ""c;
+var pzSzene: pchar := "single-call-warm"c;
+var pzCpu: pchar := "unbekannt"c;
+var pzBlock: bool := false;
+var pzKand: int64 := 0 - 1;
+var pzLink: int64 := 0 - 1;
+var pzText: pchar := ""c;     // Dateiinhalt (Cache-Schluessel)
+
+pub fn PzDa(): bool { return pzDa; }
+pub fn PzId(): pchar { return pzId; }
+pub fn PzArch(): pchar { return pzArch; }
+pub fn PzBeschreibung(): pchar {
+  var t: pchar := StrConcat(StrConcat(StrConcat(pzId, " v"c), pzVersion), " cpu="c);
+  t := StrConcat(StrConcat(StrConcat(t, pzCpu), " szenario="c), pzSzene);
+  return t;
+}
+pub fn PzBlockiert(): bool { return pzBlock; }
+pub fn PzKandidaten(): int64 { return pzKand; }
+pub fn PzLinks(): int64 { return pzLink; }
+pub fn PzInhalt(): pchar { return pzText; }
+
+fn _pzFehler(text: pchar) {
+  EPrintStr("error: LYX-PERF-001: --target-profile: "c); EPrintStrLn(text);
+  exit(1);
+}
+
+fn _pzKlasse(k: pchar): int64 {
+  if (StrEquals(k, "cost.default"c)) { return 0; }
+  if (StrEquals(k, "cost.mem"c)) { return 1; }
+  if (StrEquals(k, "cost.mul"c)) { return 2; }
+  if (StrEquals(k, "cost.div"c)) { return 3; }
+  if (StrEquals(k, "cost.branch"c)) { return 4; }
+  if (StrEquals(k, "cost.call"c)) { return 5; }
+  if (StrEquals(k, "cost.simd"c)) { return 6; }
+  return 0 - 1;
+}
+
+fn _pzTeil(p: int64, a: int64, b: int64): pchar {
+  while (a < b && (peek8(p + a) == 32 || peek8(p + a) == 9)) { a := a + 1; }
+  while (b > a && (peek8(p + b - 1) == 32 || peek8(p + b - 1) == 9 || peek8(p + b - 1) == 13)) { b := b - 1; }
+  var r: int64 := alloc(b - a + 1);
+  if (b > a) { memcpy(r, p + a, b - a); }
+  poke8(r + b - a, 0);
+  return r as pchar;
+}
+
+fn _pzZahl(s: pchar, schluessel: pchar): int64 {
+  var i: int64 := 0;
+  var v: int64 := 0;
+  while (peek8(s as int64 + i) != 0) {
+    var c: int64 := peek8(s as int64 + i);
+    if (c < 48 || c > 57 || v > 1000000) { _pzFehler(StrConcat("Zahl 0 bis 1000000 erwartet: "c, schluessel)); }
+    v := v * 10 + c - 48;
+    i := i + 1;
+  }
+  if (i == 0) { _pzFehler(StrConcat("leerer Wert: "c, schluessel)); }
+  return v;
+}
+
+// Zeilen `schluessel = wert`, `#` Kommentar. Unbekannter Schluessel = Fehler.
+pub fn PzLaden(pfad: pchar) {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { _pzFehler(StrConcat("Datei nicht lesbar: "c, pfad)); }
+  var cap: int64 := 65536;
+  var p: int64 := alloc(cap);
+  var n: int64 := 0;
+  while (n < cap - 1) {
+    var r: int64 := read(fd, (p + n) as pchar, cap - 1 - n);
+    if (r <= 0) { break; }
+    n := n + r;
+  }
+  close(fd);
+  if (n >= cap - 1) { _pzFehler("Datei zu gross"c); }
+  poke8(p + n, 0);
+  pzText := p as pchar;
+  pzKosten := alloc(PZ_KLASSEN * 8);
+  var gesehen: int64 := 0;
+  var arch: bool := false;
+  var a: int64 := 0;
+  while (a < n) {
+    var e: int64 := a;
+    while (e < n && peek8(p + e) != 10) { e := e + 1; }
+    var z: pchar := _pzTeil(p, a, e);
+    a := e + 1;
+    var zl: int64 := StrLen(z);
+    if (zl == 0 || peek8(z as int64) == 35) { continue; }
+    var g: int64 := 0;
+    while (g < zl && peek8(z as int64 + g) != 61) { g := g + 1; }
+    if (g >= zl) { _pzFehler(StrConcat("Zeile ohne `=`: "c, z)); }
+    var k: pchar := _pzTeil(z as int64, 0, g);
+    var w: pchar := _pzTeil(z as int64, g + 1, zl);
+    var kl: int64 := _pzKlasse(k);
+    if (kl >= 0) { poke64(pzKosten + kl * 8, _pzZahl(w, k)); gesehen := gesehen | (1 << kl); }
+    else if (StrEquals(k, "id"c)) { pzId := w; }
+    else if (StrEquals(k, "version"c)) { pzVersion := w; }
+    else if (StrEquals(k, "arch"c)) {
+      if (!StrEquals(w, "x86_64"c) && !StrEquals(w, "arm64"c) && !StrEquals(w, "riscv64"c)) { _pzFehler("arch ist x86_64, arm64 oder riscv64"c); }
+      pzArch := w;
+      arch := true;
+    }
+    else if (StrEquals(k, "cpu_model"c)) { pzCpu := w; }
+    // #3761: Profilangaben fuer @portable; das Kostenmodell liest sie nicht.
+    else if (StrEquals(k, "isa"c) || StrEquals(k, "abi"c) || StrEquals(k, "datalayout"c) || StrEquals(k, "runtime"c) || StrEquals(k, "extensions"c)) {}
+    else if (StrEquals(k, "scenario"c)) { pzSzene := w; }
+    else if (StrEquals(k, "timing_kind"c)) {
+      if (!StrEquals(w, "estimate"c)) { _pzFehler("timing_kind ist \"estimate\""c); }
+    }
+    else if (StrEquals(k, "candidate_limit"c)) { pzKand := _pzZahl(w, k); }
+    else if (StrEquals(k, "link_limit"c)) { pzLink := _pzZahl(w, k); }
+    else if (StrEquals(k, "block_missed"c)) {
+      if (StrEquals(w, "true"c)) { pzBlock := true; }
+      else if (!StrEquals(w, "false"c)) { _pzFehler("block_missed ist true oder false"c); }
+    }
+    else { _pzFehler(StrConcat("unbekannter Schluessel "c, k)); }
+  }
+  if (StrLen(pzId) == 0 || StrLen(pzVersion) == 0 || !arch
+      || (StrEquals(pzArch, "x86_64"c) && gesehen != (1 << PZ_KLASSEN) - 1)) {
+    _pzFehler("id, version, arch und alle cost.* sind Pflicht"c);
+  }
+  if ((pzKand >= 0 && pzKand < 1) || (pzLink >= 0 && pzLink < 1) || pzKand > 8 || pzLink > 64) {
+    _pzFehler("candidate_limit 1..8, link_limit 1..64"c);
+  }
+  pzDa := true;
+}
+
+// ── Schaetzung ────────────────────────────────────────────────────────────
+var pzSt: int64 := 0;
+var pzWarum: pchar := ""c;
+
+pub fn PzGrund(): pchar { return pzWarum; }
+
+fn _pzHat(t: pchar, c: int64): bool {
+  var i: int64 := 0;
+  while (peek8(t as int64 + i) != 0) { if (peek8(t as int64 + i) == c) { return true; } i := i + 1; }
+  return false;
+}
+
+// "xmm"/"ymm": vektorisierter Befehl.
+fn _pzVektor(t: pchar): bool {
+  var i: int64 := 0;
+  while (peek8(t as int64 + i) != 0) {
+    var c: int64 := peek8(t as int64 + i);
+    if ((c == 120 || c == 121) && peek8(t as int64 + i + 1) == 109 && peek8(t as int64 + i + 2) == 109) { return true; }
+    i := i + 1;
+  }
+  return false;
+}
+
+fn _pzKostenVon(t: pchar): int64 {
+  var k: int64 := 0;
+  if (StrStartsWith(t, "j"c)) { k := 4; }
+  else if (StrStartsWith(t, "call"c) || StrStartsWith(t, "ret"c)) { k := 5; }
+  else if (StrStartsWith(t, "imul"c) || StrStartsWith(t, "mul"c)) { k := 2; }
+  else if (StrStartsWith(t, "idiv"c) || StrStartsWith(t, "div"c)) { k := 3; }
+  else if (_pzVektor(t)) { k := 6; }
+  else if (_pzHat(t, 91) && !StrStartsWith(t, "lea"c)) { k := 1; }
+  else if (StrStartsWith(t, "push"c) || StrStartsWith(t, "pop"c)) { k := 1; }
+  return peek64(pzKosten + k * 8);
+}
+
+// Durchlaeufe, mit denen der Befehl bei `off` zaehlt; -1 = unbekannt.
+fn _pzMal(off: int64): int64 {
+  var m: int64 := 1;
+  var i: int64 := 0;
+  while (i < PcSchleifeAnz()) {
+    if (off >= PcSchleifeKopf(i) && off < PcSchleifeEnde(i)) {
+      var n: int64 := PcSchleifeZahl(i);
+      if (n < 0) { return 0 - 1; }
+      // die letzte Pruefung am Kopf zaehlt als ein weiterer Durchlauf
+      n := n + 1;
+      if (m > 1000000000000 / n) { return 0 - 1; }
+      m := m * n;
+    }
+    i := i + 1;
+  }
+  return m;
+}
+
+fn _pzIstRuecksprung(ziel: int64, ende: int64): bool {
+  var i: int64 := 0;
+  while (i < PcSchleifeAnz()) {
+    if (PcSchleifeKopf(i) == ziel && PcSchleifeEnde(i) == ende) { return true; }
+    i := i + 1;
+  }
+  return false;
+}
+
+fn _pzFn(code: int64, f: int64, tiefe: int64): int64 {
+  if (tiefe > 32) { pzWarum := "Rekursion oder zu tiefe Aufrufkette"c; return 0 - 1; }
+  var off: int64 := PcFnStart(f);
+  var ende: int64 := PcFnEndeVon(f);
+  var sum: int64 := 0;
+  var aus: DisAus := new DisAus();
+  aus.cap := 4096; aus.puf := alloc(4096); aus.unbekannt := 0;
+  var st: int64 := alloc(PC_ST_GROSS);
+  var k: int64 := 0;
+  while (k < PC_ST_GROSS) { poke64(st + k, 0); k := k + 8; }
+  poke64(st + PC_ST_D, 0);
+  while (off < ende) {
+    var lg: int64 := PcSchritt(code, off, ende, aus, st);
+    if (lg <= 0) { pzWarum := "nicht deutbarer Befehl"c; return 0 - 1; }
+    poke8(aus.puf + aus.len, 0);
+    var t: pchar := aus.puf as pchar;
+    if (StrStartsWith(t, "rep"c) || StrStartsWith(t, "syscall"c)) { pzWarum := "rep-Befehl oder Systemaufruf"c; return 0 - 1; }
+    var mal: int64 := _pzMal(off);
+    if (mal < 0) { pzWarum := "Schleife ohne feste Durchlaufzahl"c; return 0 - 1; }
+    var art: int64 := peek64(st + PC_ST_ART);
+    if (art == 2) { pzWarum := "indirekter Aufruf oder Sprung"c; return 0 - 1; }
+    var ziel: int64 := peek64(st + PC_ST_ZIEL);
+    if (ziel >= 0 && ziel <= off && !_pzIstRuecksprung(ziel, off + lg)) { pzWarum := "Ruecksprung ohne bekannte Schleife"c; return 0 - 1; }
+    var kosten: int64 := _pzKostenVon(t);
+    if (art == 1) {
+      var ruf: int64 := peek64(st + PC_ST_RUF);
+      var g: int64 := 0;
+      var gef: int64 := 0 - 1;
+      while (g < PcFnAnz()) { if (PcFnMarke(g) == ruf) { gef := g; } g := g + 1; }
+      if (gef < 0) { pzWarum := "Aufruf eines Laufzeithelfers"c; return 0 - 1; }
+      var u: int64 := _pzFn(code, gef, tiefe + 1);
+      if (u < 0) { return 0 - 1; }
+      kosten := kosten + u;
+    }
+    if (kosten > 0 && mal > 1000000000000000 / (kosten + 1)) { pzWarum := "Schaetzung laeuft ueber"c; return 0 - 1; }
+    sum := sum + kosten * mal;
+    off := off + lg;
+  }
+  return sum;
+}
+
+// Geschaetzte Zyklen eines Aufrufs der Funktion f, -1 = unbekannt (PzGrund).
+pub fn PzSchaetze(code: int64, f: int64): int64 {
+  pzWarum := ""c;
+  if (!pzDa) { pzWarum := "kein --target-profile"c; return 0 - 1; }
+  return _pzFn(code, f, 0);
+}

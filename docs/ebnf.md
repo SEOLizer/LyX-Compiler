@@ -1,6 +1,6 @@
-# Lyx 1.3.15B — Canonical EBNF Grammar
+# Lyx 1.3.16A — Canonical EBNF Grammar
 
-> Stand 2026-12-26, gegen lyxc 1.3.15B geprueft. Die Keyword-Liste in
+> Stand 2026-12-27, gegen lyxc 1.3.16A geprueft. Die Keyword-Liste in
 > Abschnitt 2.1 wurde Wort fuer Wort gegen den Compiler verifiziert; die
 > Typgrammatik in Abschnitt 7 ist um Funktions- und Methodenzeiger ergaenzt,
 > und die match-Produktion in Abschnitt 12 entspricht jetzt dem Parser.
@@ -283,7 +283,9 @@ eine DeferStmt, und `defer;` ist ein Lesezugriff auf die Variable.
 # 3. Program Structure
 
 ```ebnf
-Program             = { ModuleDocAttr } [ UnitDecl ] { TopDecl } EOF ;
+Program             = { ModuleDocAttr } [ UnitDecl ] [ ForbidAttr ] { TopDecl } EOF ;
+(* #3667: ForbidAttr (Abschnitt 22) steht nach UnitDecl, vor dem ersten
+   ImportDecl und der ersten anderen TopDecl, hoechstens einmal je Datei. *)
 
 UnitDecl            = [ IntegrityAttr ] "unit" [ DotPath ] [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Der Name endet mit dem letzten
@@ -413,6 +415,7 @@ FuncAttr            = EnergyAttr
                     | CriticalAttr
                     | WcetAttr
                     | StackLimitAttr
+                    | PerformanceAttr
                     | IntegrityAttr
                     | FlightCritAttr
                     | CapabilityAttr
@@ -421,7 +424,13 @@ FuncAttr            = EnergyAttr
                     | MustUseAttr
                     | AccuracyAttr
                     | NumericAttr
-                    | FpAttr ;
+                    | FpAttr
+                    | EffectAttr
+                    | FlowSinkAttr
+                    | VerifiedAttr
+                    | PortableAttr
+                    | PreserveAttr
+                    | FlowReleaseAttr ;
 
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
    strikt IEEE 754. Funktionsannotation OHNE ';', nur an freien Funktionen
@@ -481,6 +490,72 @@ WcetAttr            = "@wcet" "(" IntLiteral ")" ;   (* Iterationen, 1..16777215
    Funktionstyp (in irgendeiner Unit des Laufs) und `tab[i]()`. *)
 
 StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..16777215 *)
+
+(* #3708/#3711: Informationsfluss (docs/ifc-spezifikation.md). Die drei
+   Kennzeichnungen stehen vor `type`-Alias oder `struct`; ein gekennzeichneter
+   Alias ist ein eigener Typ (#3709). @flow_sink steht vor einer Funktion,
+   Methode oder extern-Deklaration; `data` nennt Parameterindizes ab 0. Ohne
+   `--flow` aendert keines der vier das Erzeugnis. *)
+FlowLabelAttr       = "@confidential" | "@no_log" | "@local_only" ;
+FlowSinkAttr        = "@flow_sink" "(" "kind" ":" ( '"log"' | '"network"' )
+                      "," "data" ":" "[" IntLiteral { "," IntLiteral } [ "," ] "]" ")" ;
+
+(* #3721/#3723: Freigabe an einer freien Funktion und Infrastrukturkennzeichen
+   an `type`-Alias oder `struct`. Policy, Zwecke und Regionen stehen nicht im
+   Quelltext, sondern in --flow-trust (docs/ifc-spezifikation.md). *)
+FlowReleaseAttr     = "@declassify" "(" "policy" ":" StringLiteral ")" ;
+FlowInfraAttr       = "@personal_data"
+                    | "@purpose" "(" StringLiteral ")"
+                    | "@storage" "(" ( Ident | StringLiteral ) ")"
+                    | "@retention" "(" "days" ":" IntLiteral [ "," "anchor" ":" StringLiteral ] ")" ;
+
+(* #3730: Vertrag an einer freien, geschachtelten Funktion oder Methode mit
+   Rumpf. Grenzen sind Ganzzahlliterale von 0 bis 2^63-1. `max_cycles` und
+   `target_cycles` schliessen sich aus; `target_cycles` verlangt `evidence`;
+   `cycles` in `prefer` verlangt eines der beiden Zeitfelder. `max_stack`,
+   `max_heap: 0`, `max_code_size` und `scope` werden am fertigen Code geprueft
+   (LYX-PERF-002 verletzt, LYX-PERF-003 Effekt unbekannt; #3731-#3734).
+   `max_cycles` endet mit LYX-PERF-004, jeder andere Schluessel mit
+   LYX-PERF-001 und dem freischaltenden Issue; jedes Ziel ausser x86-64 Linux
+   mit LYX-PERF-001. `variant` waehlt die Uebersetzung der Schleifen (#3738);
+   ohne zulaessige Schleife LYX-PERF-005. *)
+PerformanceAttr     = "@performance" "(" PerfArg { "," PerfArg } [ "," ] ")" ;
+PerfArg             = PerfBound ":" IntLiteral
+                    | "scope" ":" ( '"closure"' | '"local"' )
+                    | "evidence" ":" ( '"estimate"' | '"measured"' )
+                    | "variant" ":" ( '"scalar"' | '"unroll2"' | '"unroll4"' | '"vector"' )
+                    | "prefer" ":" "[" PerfMetric { "," PerfMetric } [ "," ] "]" ;
+PerfBound           = "max_stack" | "max_heap" | "max_code_size" | "max_rodata"
+                    | "max_static" | "target_cycles" | "max_cycles" ;
+PerfMetric          = '"cycles"' | '"code_size"' | '"stack"' | '"heap"'
+                    | '"rodata"' | '"static"' ;
+
+(* #3755: Effektvertraege, ueber die ganze Aufrufhuelle, am fertigen Code wie
+   @performance geprueft. @no_heap ist dieselbe Pruefung wie max_heap: 0.
+   @no_network verbietet Socket-Systemaufrufe (network@1); FAIL nur mit einem
+   solchen Aufruf im erzeugten Code, sonst UNPROVEN, wenn die Huelle offen ist
+   (extern, Funktionszeiger, virtuell, asm, Rekursion, execve, unbekannte
+   Systemaufrufnummer) oder nur die Effekttabelle Netz nennt. *)
+EffectAttr          = "@no_heap" | "@no_network" ;
+
+(* #3758: Sammelauftrag ueber ein versioniertes Pruefprofil, an Funktionen und
+   Methoden. "lyx.effekte@1" stellt @no_heap und @no_network. Ohne benanntes,
+   bekanntes Profil LYX-EVID-003. Der Belegbericht fuehrt je ausgeloester
+   Pruefung eine Verpflichtung und dazu `verified` (Information, nie PASS). *)
+VerifiedAttr        = "@verified" "(" '"lyx.effekte@1"' ")" ;
+
+(* #3761: an Funktionen und Methoden. Jeder Eintrag ist ein ZIELPROFIL
+   ("linux-x86_64-sysv-v1", "linux-arm64-aapcs64-v1",
+   "linux-riscv64-lp64d-v1" oder die id aus --target-profile); ein blosser
+   Architekturname ist LYX-EVID-011. Der Belegbericht fuehrt je Profil eine
+   Verpflichtung `portable:<profil>`; Uebersetzen allein ergibt nie PASS,
+   unbekannte Profile sind UNSUPPORTED. *)
+PortableAttr        = "@portable" "(" "[" StringLiteral { "," StringLiteral } [ "," ] "]" ")" ;
+
+(* #3762: Referenzname fuer den Verhaltensvergleich
+   (docs/edp-preserve-behaviour.md). Der Belegbericht fuehrt die Verpflichtung
+   `preserve_behaviour`; belegen kann sie nur tools/behaviour_compare.py. *)
+PreserveAttr        = "@preserve_behaviour" "(" StringLiteral ")" ;
 
 FlightCritAttr      = "@flight_crit" ;
 
@@ -630,6 +705,15 @@ fehlendes, ueberzaehliges oder falsch getipptes Argument (#1099). Welche
 Attribute eine Wirkung haben und welche nur vermerkt werden, steht in
 Abschnitt 20.1.
 
+Doppelung (#3753): `@performance`, `@stack_limit`, `@wcet`, `@dal`, `@integrity`,
+`@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`,
+`@operation`, `@confidential`, `@no_log`, `@local_only`, `@flow_sink`,
+`@declassify`, `@personal_data`, `@purpose`, `@storage`, `@retention`,
+`@no_heap` und `@no_network` stehen
+je Deklaration hoechstens einmal (Codes CDC005, LYX-PERF-001, LYX-IFC-001,
+sonst LYX-EVID-001). Alle Attribute stehen im Register
+`src/frontend/vertraege.lyx`.
+
 Zielpruefung (#3706): Ein Attribut an einer Deklaration, an der es nicht wirkt,
 ist ein Fehler (Meldung mit Attribut, Ziel und Zeile). Die Produktionen oben
 sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
@@ -640,9 +724,13 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@critical` | freie Funktion, Methode |
 | `@fp_reassoc` `@fp_contract` | freie Funktion |
 | `@energy` `@stack_limit` | freie und geschachtelte Funktion |
-| `@wcet` `@flight_crit` | freie und geschachtelte Funktion, Methode |
+| `@wcet` `@flight_crit` `@performance` `@no_heap` `@no_network` | freie und geschachtelte Funktion, Methode |
 | `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
+| `@confidential` `@no_log` `@local_only` | `type`-Alias, `struct` |
+| `@flow_sink` | Funktion, geschachtelte Funktion, Methode, extern |
+| `@declassify` | freie Funktion |
+| `@personal_data` `@purpose` `@storage` `@retention` | `type`-Alias, `struct` |
 | `@uses_caller_cap` | Funktion, Methode |
 | `@cap` | extern |
 | `@packed` | `struct` |
@@ -793,7 +881,8 @@ NestedFnDecl        = "fn"
                       [ ":" ReturnType ]
                       Block ;
 
-ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
+ExternFnDecl        = [ FlowSinkAttr ]
+                      [ "@cap" "(" CapabilityPath ")"
                       | CapabilityAttr ]
                       "extern"
                       "fn"
@@ -802,11 +891,13 @@ ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
                       [ ":" Type ]
                       "link"
                       StringLiteral
-                      [ "grant" ( CapabilityList | CapabilityPath ) ]
-                      [ "restrict" ( CapabilityList | CapabilityPath ) ]
+                      [ "grant" ( "[" CapabilityList "]" | CapabilityPath ) ]
+                      [ "restrict" ( "[" CapabilityList "]" | CapabilityPath ) ]
                       [ ";" ] ;
 (* #3575: Das `;` ist optional (#3514). Die Deklaration endet mit dem
-   Linkstring; danach liest der Parser keinen Code mehr ueber. *)
+   Linkstring; danach liest der Parser keinen Code mehr ueber.
+   `grant` und `restrict` an `extern fn` werden geprueft gelesen und wirken
+   nicht; der Uebersetzer warnt. *)
 
 (* WSP-07: externes Daten-Symbol. Der Linkage-String steht DIREKT nach `extern`
    (Unterscheidung von ExternFnDecl, wo `fn` folgt). Der Bezeichner liefert an
@@ -896,7 +987,7 @@ ReturnType          = Type | TupleType ;
 # 7. Type Grammar
 
 ```ebnf
-TypeDecl            = [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
+TypeDecl            = { FlowLabelAttr | FlowInfraAttr } [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
 
 (* #2134: generische Typen. Mit TypeParamClause ist TypeDef nur StructDef,
    FlatStructDef, PackedStructDef oder ClassDef -- kein Interface, kein
@@ -3151,7 +3242,7 @@ Einzelbefunde sind dort verlinkt.
 | Interfaces, Dispatch | 9 | Ein Aufruf ueber eine Variable vom Interface-Typ laeuft ueber die VMT und trifft die Methode der WIRKLICHEN Klasse; die implementierende Methode braucht kein `virtual`. Umgesetzt ueber Selektoren: die Namen aller in Interfaces deklarierten Methoden bekommen je einen festen Slot, den JEDE Klasse an derselben Stelle fuehrt -- nur so trifft der Aufruf, der bloss das Interface kennt, dieselbe Stelle. Mehrere Interfaces an einer Klasse, Vererbung und die Mischung mit `virtual`/`override` sind damit abgedeckt. Bis 1.0.14C wurde das Interface als gewoehnliche Klasse registriert und fuer jede seiner Methoden ein LEERER Rumpf erzeugt, der 0 zurueckgab -- genau den rief der Aufruf ueber die Schnittstelle (#1133). Default-Methoden (#2834): Eine Klasse mit `implements I`, die eine Methode mit Rumpf weder selbst noch ueber eine Elternklasse hat, bekommt eine Kopie des Rumpfs als eigene Methode; `self` ist die konkrete Klasse, Aufruf, `override` und `@wcet` wirken wie bei einer selbst geschriebenen Methode (an einer Default-Methode ist `@wcet(N)` erlaubt, jede Kopie traegt und erfuellt die Schranke; an einer Signatur ohne Rumpf ist es ein Fehler). `@wcet` (FA-8): ein Methodenaufruf -- auch ueber ein Interface -- zaehlt die GROESSTE Schranke aller gleichnamigen Methoden der Unit; traegt eine keine, oder deklariert eine importierte Unit eine Methode des Namens, ist er nicht nachweisbar. `x is I` enthaelt keine Schleife und kostet 0. Default-Methoden eines `pub`-Interface einer direkt importierten oder per `pub import` weitergereichten Unit werden genauso geerbt (Wurzel- und importierte Unit); liegen Basisklasse und Interface in verschiedenen importierten Units oder ist die Kette sonst nicht lesbar, wird abgewiesen; ihr Rumpf bindet in der Unit der Klasse, deshalb abgewiesen: er nennt eine nicht-`pub` Deklaration seiner Unit, oder einen Namen, den die Unit der Klasse selbst deklariert. Abgewiesen ausserdem: zwei Interfaces mit gleichnamiger Default-Methode ohne eigene; Default-Methode eines eigenen Interface in einer Klasse mit importierter Elternklasse (und umgekehrt); ein Interface, das nur ueber einen nicht-`pub` Import einer importierten Unit, `import x.*` oder eine `.lyu` ankommt, wenn die Klasse die Methode nicht selbst definiert. Eine fehlende abstrakte Methode eines importierten oder eigenen Interface ist ein Fehler, wenn sie in der ganzen Elternkette fehlt (lokale Eltern am Knoten, importierte ueber die abgeschriebene Methodenliste); liefert ein Vorfahr sie, genuegt das. Ist die Kette nicht aufloesbar, bleibt es fuer das importierte Interface still, fuer das eigene bei der Meldung. `@wcet` ueber Unit-Grenzen (#3858): jede Unit aus Quelltext wird geprueft (auch als Import und bei `--compile-unit`), gegen alle Units des Laufs; ein Aufruf zaehlt die groesste Schranke aller fremden Fassungen (freie `pub fn` bzw. gleichnamige Methoden), traegt eine keine, ist er nicht nachweisbar. Eine `.lyu` traegt nur GESCHLOSSENE Schranken: der Rumpf und die gerufenen freien Funktionen derselben Unit enthalten keinen Methodenaufruf und keinen fremden Aufruf ausser den schrittfreien Builtins; sonst steht dort keine. Ein Rumpf ohne implementierende Klasse wird nicht geprueft. `x is I` (#2834) ist wahr, wenn die Klasse des Objekts oder eine Vorfahrin `implements I` zusagt (wie `as I`); `null` ist nie ein I; eine Quelle ohne Klassen- oder Interface-Typ ist ein Fehler. Felder in Interfaces gibt es nicht. Bindung (#2834, auf allen Zielen gleich): ohne `virtual` bindet ein Aufruf ueber einen KLASSEN-Ausdruck (auch `self.M()`) statisch an die Fassung der statischen Klasse; nur der Aufruf ueber den Interface-Typ trifft die wirkliche Klasse. Ueberschreibt `F extends A` die Methode `Basis` ohne `virtual`, so liefert `i.Basis()` die Fassung von F, die von A geerbte Methode `Doppelt` mit `self.Basis()` aber die von A. Wer in der geerbten Methode die Ueberschreibung will, schreibt `virtual`/`override`. Bis 1.3.9C band x86-64 jeden Namen, den irgendein Interface fuehrt, spaet. |
 | Statische Pruefungen, Reichweite | 20 | Geprueft werden Namen, Stelligkeit und -- seit 1.0.14F/G -- Typen bei Initialisierung, Zuweisung, `return` und Argumenten, dazu die fehlende Rueckgabe, der doppelt vergebene Name im selben Block und die doppelt deklarierte Funktion im selben Modul. Die Typableitung kennt Literale, Variablen mit deklariertem Typ, den `as`-Cast und den Rueckgabetyp einer im selben Lauf deklarierten Funktion; alles andere (Builtins, Importiertes, Feld- und Indexzugriffe, Methodenaufrufe) gilt als unbestimmt und wird NICHT gemeldet. Zwei Muster bleiben ausdruecklich zugelassen: der `as`-Cast (er IST die Umwandlung) und die Null in einem `pchar`-Ziel (Nullzeiger). Eine Zeichenkette in einem GANZZAHL-Ziel war bis 1.0.14H ebenfalls zugelassen, weil `int64` in der stdlib durchgehend als Zeigertyp diente; das ist mit #1221 aufgeraeumt (470 Stellen in 16 Dateien tragen jetzt `pchar`), und seit 1.0.14I wird auch diese Richtung gemeldet. Arithmetik auf `pchar` bleibt ebenfalls zulaessig: `pchar` IST ein Zeiger, `peek8(src + i)` ist die uebliche zeichenweise Iteration. Die return-Pruefung ist KEINE Flussanalyse -- sie meldet nur, wenn im Rumpf gar kein Ausgang (`return`, `throw`, `panic`, `exit`) vorkommt. (#1135) |
 | `@stack_limit`, Nachweis | 4 | Die Schranke wird in BYTES angegeben und in zwei Teilen geprueft: der Codegen haelt die RAHMENGROESSE der Funktion dagegen (er kennt sie, wenn er `sub rsp, imm32` patcht), und eine Funktion mit dem Attribut darf nicht rekursiv sein -- ohne nachweisbare Aufruftiefe ist der Gesamtverbrauch unbeschraenkt. Der Aufrufgraph erkennt auch INDIREKTE Zyklen. Beides sind harte Fehler. Die Summe entlang der laengsten Aufrufkette wird seit #2919 gebildet und mit der Schranke verglichen; je Aufruf zaehlen `sub rsp`, Ruecksprungadresse, gesichertes `rbp` (#3820) und die groesste `push`-Tiefe des Rumpfs (Zwischenwerte, Argumente ab dem siebten; #3893), gemessen am fertigen Code ueber den Kontrollfluss; ist sie nicht bestimmbar, wird abgewiesen. Die Summe braucht jedes Ziel der Kette in DIESER Unit: ein Aufruf in eine andere Unit (auch `alias.f()`), ueber einen Funktionszeiger oder auf eine Methode ist nicht nachweisbar und wird abgewiesen (#3768; bis 1.3.14B zaehlten die ersten drei still 0 Byte). **Ziele** (#4087): x86-64 samt macOS/Windows, arm64 (auch macOS, Windows, Android), riscv64 und lyxos. Auf den IR-Zielen wird der Rahmen aus dem fertigen Code gelesen (Prolog, `sub sp`, Stapelargumente, Zwischenablagen) und dieselbe Summe gebildet; die Zahlen sind je Ziel verschieden. Jedes andere Ziel, der IR-Weg fuer x86-64 und `--emit=lbf` weisen das Attribut ab. Nicht erfasst: Stapel der Laufzeithelfer, dynamisch angeforderter Speicher sowie Signal- und Interrupt-Rahmen. Zu beachten: ein lokales `[N]T` mit Skalar-Elementen und hoechstens 2048 Byte Nutzlast, das die Funktion nicht verlassen kann (nur `v[i]`, `len(v)`, `dispose v`; kein Argument, keine Rueckgabe, keine Zuweisung, kein `@`, kein Lambda), liegt nach 1.3.5G (#3202) im Rahmen und zaehlt hier mit. Jedes andere Array (gross, `array<T>`, entkommend, mehrdimensional, Struct-Elemente) bekommt weiterhin einen Heap-Block; der Slot haelt den Zeiger, der Rahmen waechst nur um 8 Byte je Variable. Der Heap-Block geht mit `dispose v;` zurueck (munmap, nicht auf win64) und seit #3387 auch OHNE `dispose` am Ende des Blocks, wenn das Array den Rahmen nicht verlaesst (zusaetzlich zu den obigen Formen sind `push(v, x)` und `pop(v)` erlaubt). Auf arm64/riscv64 darf dabei seit #4106 auch `@v[i]` (Skalar-Elemente) direkt an eine freie, nicht generische Funktion desselben Moduls gehen, deren Parameter nur als Adresse in `peek*`/`poke*` steht oder ebenso gepruefte Parameter erreicht. Bis 1.0.14J war das Attribut ein blosser Vermerk (#1099, #1138). |
-| `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, jede Schleife mit `limit(N)` (§12; gezaehlt N * (1 + I) + E, E = Iterationen im `exhausted`-Block, #3201) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: ohne `limit`: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`; ausserdem Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. **Erzeugte Allokationen** zaehlen wie `alloc`/`free` von Hand (#4089): `new`, `dispose`, Map-/Set-Literal, Closure, `pchar + pchar` und jedes Feld ausserhalb des Rahmens sind abgewiesen; im Rahmen liegt allein ein `[N]T` mit Skalar-Elementen und N <= 256 (der Codegen rechnet je Element 8 Byte), das nur als `v[i]`, `len(v)` und `dispose v` vorkommt. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
+| `@wcet`, Nachweis | 4 | Die Schranke zaehlt ITERATIONEN, nicht Zyklen: eine Zyklenzahl braeuchte ein Mikroarchitekturmodell, jede Zahl in einer Kostentabelle waere erfunden und damit ein Beweisanschein. Gezaehlt wird kumulativ -- eine Schleife mit Schranke B, in deren Rumpf I Iterationen stecken, traegt B * (1 + I) bei; zwei geschachtelte Zehnerschleifen ergeben 110. Abzaehlbar sind `for ... to`/`downto` und `for i in a..b` mit literalen Grenzen, `for i in range(A, B)`, jede Schleife mit `limit(N)` (§12; gezaehlt N * (1 + I) + E, E = Iterationen im `exhausted`-Block, #3201) und `while (i < C)` mit literalem Startwert des Zaehlers, konstanter Grenze und GENAU EINER Fortschaltung `i := i + K`, K > 0. Alles andere ist in einer `@wcet`-Funktion ein harter FEHLER, kein stiller Durchlass: `asm`-Bloecke (#3731), ohne `limit`: berechnete Schleifengrenzen, `repeat/until`, das C-artige `for`; ausserdem Rekursion (auch indirekt, ueber den Aufrufgraphen) und der Aufruf einer Funktion ohne eigene Schranke. Traegt der Gerufene selbst ein `@wcet`, geht dessen N in die Summe ein. Kostenfrei sind allein die Speicher-Builtins `peek8/16/32/64`, `poke8/16/32/64` und `exit` -- sie erzeugen geradlinigen Code; die Liste steht in `src/frontend/wcet.lyx`. Importierte Funktionen liegen nicht vor und sind damit nicht nachweisbar, `PrintLn` eingeschlossen. **Erzeugte Allokationen** zaehlen wie `alloc`/`free` von Hand (#4089): `new`, `dispose`, Map-/Set-Literal, Closure, `pchar + pchar` und jedes Feld ausserhalb des Rahmens sind abgewiesen; im Rahmen liegt allein ein `[N]T` mit Skalar-Elementen und N <= 256 (der Codegen rechnet je Element 8 Byte), das nur als `v[i]`, `len(v)` und `dispose v` vorkommt. Gilt auch fuer METHODEN. Bis 1.0.14K war das Attribut ein blosser Vermerk (#1099, #1139). |
 | `@flight_crit`, Wirkung | 4 | Schaltet die SSE-Ausnahmen fuer *invalid* (MXCSR-Bit 7) und *divide-by-zero* (Bit 9) frei: der Prolog der annotierten Funktion sichert MXCSR und loescht die beiden Masken, der Epilog schreibt den alten Wert zurueck. Eine entstehende NaN und eine Division durch Null loesen damit SIGFPE aus statt still weiterzulaufen; eine Inf aus einem UEBERLAUF dagegen NICHT -- sie setzt Bit 10, und das bleibt maskiert (#2929: bis 1.3.3B sagte dieser Satz "NaN oder Inf" zu und widersprach damit dem Nachsatz im selben Absatz; gemessen gab `1.0e300 * 1.0e300` unter dem Attribut `inf` und Exit 0, waehrend `1.0 / 0.0` mit 134 endete); der Compiler gibt den passenden Handler mit (`__lyx_fc_handler`, eingehaengt in `main`), der `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0) unter @flight_crit in \`NAME\`` meldet und mit 134 endet. Steht beim Eintritt KEINE `@flight_crit`-Funktion auf dem Stapel (der Handler haengt an `main` und faengt jeden SIGFPE des Programms), lautet die Meldung ohne Attributnennung `panic: FPU-Ausnahme (NaN/Inf oder Division durch 0)` -- bis 1.3.3B nannte sie `@flight_crit` mit leerem Namen (#2929). **Reichweite: dynamisch.** MXCSR ist THREAD-Zustand -- ab dem Eintritt gilt der Trap auch fuer alles, was die Funktion RUFT, bis sie zurueckkehrt; ein Maskieren vor jedem Aufruf wuerde die Zusage an der ersten Funktionsgrenze enden lassen. Gilt auch fuer METHODEN. Nicht erfasst: Ueberlauf (Bit 10), Unterlauf (Bit 11) und Ungenauigkeit (Bit 12) bleiben maskiert -- zugesagt sind NaN und Inf, nicht jede IEEE-Ausnahme. Ganzzahlige Division durch 0 (#DE) loest denselben SIGFPE aus und wird vom Handler mitgemeldet; deshalb nennt der Text beide Anlaesse. Bis 1.0.14L war das Attribut ein blosser Vermerk (#1099, #1140). |
 | `@redundant`, Reichweite und Pruefung | 4 | Die Variable wird DREIFACH abgelegt (TMR): drei Zellen hintereinander, Lesen ueber die Mehrheitsentscheidung, Schreiben in alle drei. Der Voter HEILT dabei die Minderheit -- eine verfaelschte Kopie wird ueberstimmt und korrigiert. Gilt seit 1.0.15A auch fuer GLOBALE Variablen (auf arm64/riscv64 seit #4042; drei Datenzellen im Abstand 4096 Byte, Anfangswert in allen dreien; #2916); bis dahin wirkte das Attribut auf Modulebene gar nicht: acht Byte, kein Voter, kein Hinweis (#1141). Die Adresse-von-Form `@x` liefert die Adresse EINER Kopie und umgeht damit den Voter; ein Schreibzugriff darueber geht beim naechsten Mehrheitsentscheid verloren. Das wird gemeldet -- unter `--verify-tmr` als Fehler, sonst als Warnung. `--verify-tmr` druckt ausserdem die Bilanz (Variablen, gevotete Lesezugriffe, dreifache Schreibzugriffe, Umgehungen) und schlaegt mit Exit 1 fehl, sobald ein Zugriff am Voter vorbeigeht; eine Bilanz ohne Fehlschlag waere nur ein Bericht. Ausdruecklich NICHT zugesagt (#2916): Lokale Kopien liegen im Rahmen weiterhin direkt hintereinander (rbp-16, rbp-8, rbp+0); ein Speicherdefekt, der zwei benachbarte Bytes trifft, kann dort zwei Kopien zugleich verfaelschen. Eine Trennung wuerde die Rahmengroesse aendern, die `@stack_limit` zusagt. `is_tmr(x)` (#2909): eine Konstante zur Uebersetzungszeit, 1 fuer eine @redundant-Variable, sonst 0; x muss ein Bezeichner sein, ein Ausdruck wird laut abgelehnt. `tmr_upgrade(x);` (#2909) macht eine lokale skalare Variable nachtraeglich zu @redundant: eine Anweisung auf Oberebene des Funktionsrumpfs, nur x86-64, nicht in Schleife oder Zweig, nicht bei `@x` auf die Variable. Ab dieser Stelle liegen drei Kopien im Rahmen, der alte Platz ist durch den Namen nicht mehr erreichbar. Sprachregel (#3487): `tmr_upgrade` wirkt nur auf lokale Variablen. Eine globale Variable ist fuer alle Funktionen von Anfang an sichtbar; sie wird deshalb mit `@redundant` deklariert, sonst wird der Aufruf abgelehnt. Die Pruefung ungeschuetzter Weitergabe ist unter `--verify-tmr` umgesetzt (#2909 Abnahme 3, ohne Typattribut): `return k;` und jeder Aufruf mit dem blossen Namen als Argument sind ein Fehler mit Quellzeile (Exit 1); `is_tmr` und `tmr_upgrade` sind ausgenommen. Ohne den Schalter wird nichts davon geprueft. `TmrGekippt()` (#2911): Anzahl der globalen @redundant-Variablen mit abweichenden Kopien, nur lesend (keine Heilung, kein Zaehler); nur x86, auf arm64/riscv laut abgelehnt. |
 | Binaere Operatoren, Typen | 15 | Die Operanden von `+ - * / %` und `^ & \| << >>` werden auf ihre Typen geprueft: `bool` ist dort keine Ganzzahl (`true + 1` ergab 2) und `pchar` kein Rechenwert (`"abc" * 2`). Die Meldung nennt den Operator und beide Typen. ZUGELASSEN bleibt, was die Sprache umgesetzt hat: die VERKETTUNG `pchar + pchar` (der Codegen emittiert dafuer StrConcat), die ZEIGERARITHMETIK `pchar + int64` und `pchar - int64` (auch `int64 + pchar`; `peek8(src + i)` steht im Bestand an 807 Stellen) und die BOOLESCHE ALGEBRA `^`, `&`, `\|` auf zwei Wahrheitswerten. Geurteilt wird nur, wenn BEIDE Typen bestimmt sind. Vergleiche bleiben unberuehrt. (#1143) |
@@ -3365,7 +3456,14 @@ End of canonical grammar.
 (* Capability annotation for functions, modules and classes *)
 CapabilityAttr    = "@capabilities" "(" ( "[" CapabilityList "]" | "dynamic" ) ")" ;
 
+(* #3667: Verbote gelten programmweit; alle Dateien und Units zusammen.
+   Keine Argumente, kein "@fastpath", leere Liste und unbekannter Name: CDC005. *)
+ForbidAttr        = "@forbid" "(" "[" CapabilityList "]" ")" ;
+
 UsesCallerCap     = "@uses_caller_cap" "(" "[" CapabilityList "]" ")" ;
+
+(* Je Deklaration hoechstens eine CapabilityAttr, eine UsesCallerCap und ein
+   "@cap"; eine zweite Angabe ist der Fehler CDC005. *)
 
 CapabilityList    = CapabilityDecl { "," CapabilityDecl } ;
 
@@ -3374,6 +3472,10 @@ CapabilityDecl    = CapabilityPath
                     [ "@fastpath" ] ;
 
 CapabilityPath    = CapSegment { "." CapSegment } ;
+
+(* Gruppen: die Pfade "network" und "fs.mutate" stehen fuer feste Listen von
+   Rechten (docs/capabilities.md). Sie nehmen weder CapabilityArgList noch
+   "@fastpath" (CDC005). *)
 
 (* Ein Segment ist ein NAME, keine Ausdrucksform: auch reservierte Woerter
    sind zulaessig. `process.signal` ist der gaengige Fall — `signal` ist ein

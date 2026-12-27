@@ -76,6 +76,13 @@ UDP = """  var fd: int64 := sys_socket(2, 2, 0);
   var ad: int64 := alloc(16); poke64(ad, 0); poke64(ad + 8, 0);
   poke16(ad, 2); poke8(ad + 2, 0); poke8(ad + 3, 9); poke8(ad + 4, 127); poke8(ad + 7, 1);
 """
+UNX = """  var fd: int64 := sys_socket(1, 2, 0);
+  var ad: int64 := alloc(110); poke16(ad, 1); memcpy(ad + 2, "M1"c as int64, 9);
+"""
+IOV = """  var iov: int64 := alloc(16); poke64(iov, "M1"c as int64); poke64(iov + 8, 8);
+"""
+HDR = """  var hdr: int64 := alloc(64); poke64(hdr, ad); poke32(hdr + 8, 16); poke64(hdr + 16, iov); poke64(hdr + 24, 1); poke64(hdr + 32, 0); poke64(hdr + 40, 0);
+"""
 # (Titel, Imports, Rumpf, Parameterliste in Reihenfolge der Marken M1, M2, ...)
 SENKEN = [
     ("PrintStr", "", 'PrintStr("M1"c);', ["s"]),
@@ -121,8 +128,34 @@ SENKEN = [
     ("std.log log_section_enter", "import std.log;\n", 'log_section_enter("M1"c);', ["name"]),
     ("std.log log_app_start", "import std.log;\n", 'log_app_start("M1"c);', ["name"]),
     ("std.log log_set_file + log_info", "import std.log;\n", 'log_set_file("M1"c); log_info("M2"c);', ["path", "msg"]),
+    # Die frueher unbelegten sendenden Builtins (#3663).
+    ("PrintBool", "", 'PrintBool(true);', ["b=true"]),
+    ("EPrintBool", "", 'EPrintBool(true);', ["b=true"]),
+    ("EPrintInt", "", 'EPrintInt(424242);', ["n=424242"]),
+    ("EPrintFloat", "", 'EPrintFloat(424242.0);', ["x=424242"]),
+    ("PrintFloat", "", 'PrintFloat(424242.0);', ["x=424242"]),
+    ("PrintF64", "", 'PrintF64(424242.0, 2);', ["x=424242"]),
+    ("PrintChar", "", 'PrintChar(81);', ["c=Q"]),
+    ("trace", "", 'trace();', ["Text=TRACE"]),
+    ("trace_int", "", 'trace_int(424242);', ["n=424242"]),
+    ("sys_bind", "", UNX + 'sys_bind(fd, ad, 11);', ["addr (sun_path)"]),
+    ("sys_connect", "", UNX + 'sys_connect(fd, ad, 11);', ["addr (sun_path)"]),
+    ("sys_pwrite64", "", 'var fd: int64 := open("f"c, 66, 420); sys_pwrite64(fd, "M1"c, 8, 0);', ["buf"]),
+    ("sys_writev", "", IOV + 'sys_writev(1, iov, 1);', ["iov"]),
+    ("sys_sendmsg", "", UDP + IOV + HDR + 'sys_sendmsg(fd, hdr, 0);', ["iov"]),
+    ("sys_sendmmsg", "", UDP + IOV + HDR + 'sys_sendmmsg(fd, hdr, 1, 0);', ["iov"]),
+    ("sys_mkdir", "", 'sys_mkdir("M1"c, 493);', ["path"]),
+    ("sys_rename", "", 'sys_rename("M1"c, "M2"c);', ["alt", "neu"]),
+    ("sys_mount", "", 'sys_mount("M1"c, "M2"c, "M3"c, 0, 0);', ["source", "target", "fstype"]),
+    ("sys_setxattr", "", 'sys_setxattr("M1"c, "user.ZZMARKE2"c, "M3"c, 8, 0);', ["path", "name", "value"]),
+    ("sys_setsockopt", "", UDP + 'sys_setsockopt(fd, 1, 25, "M1"c, 8);', ["optval"]),
+    ("sys_msgsnd", "", 'var id: int64 := sys_msgget(0, 950); var p: int64 := alloc(64); poke64(p, 1); memcpy(p + 8, "M1"c as int64, 8); sys_msgsnd(id, p, 8, 0); sys_msgctl(id, 0, 0);', ["msgp"]),
+    ("sys_mq_timedsend", "", 'var q: int64 := sys_mq_open("lyxsonde"c, 65, 384, 0); sys_mq_timedsend(q, "M1"c, 8, 0, 0); sys_mq_unlink("lyxsonde"c);', ["msg"]),
+    ("sys_ptrace", "", 'sys_ptrace(5, 1, 424243, 424242);', ["data=0x67932"]),
+    ("sys_sendfile", "", 'var a: int64 := open("f"c, 0, 0); sys_sendfile(1, a, 0, 8);', ["Inhalt der Quelldatei"]),
+    ("sys_io_uring_enter", "", 'sys_io_uring_enter(424242, 1, 0, 0, 0, 0);', ["fd=424242"]),
 ]
-SPUR = "write,writev,pwrite64,sendto,sendmsg,open,openat,creat,mkdir,rmdir,unlink,rename,symlink,chmod,stat,lstat,newfstatat,readlink,execve"
+SPUR = "write,writev,pwrite64,sendto,sendmsg,open,openat,creat,mkdir,rmdir,unlink,rename,symlink,chmod,stat,lstat,newfstatat,readlink,execve,bind,connect,sendmmsg,sendfile,msgsnd,mq_timedsend,mount,ptrace,setsockopt,setxattr,io_uring_enter"
 
 
 def messeSenke(fall):
@@ -134,29 +167,39 @@ def messeSenke(fall):
     rc, z = uebersetze(d, "import std.alloc;\n%sfn main(): int64 {\n  %s\n  return 0;\n}\n" % (imp, rumpf))
     if rc:
         return titel, params, None, z
-    subprocess.run(["strace", "-f", "-v", "-s", "300", "-o", os.path.join(d, "spur"), "-e", "trace=" + SPUR, os.path.join(d, "p")],
-                   cwd=d, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
+    # sendfile kopiert im Kernel: die Marke steht in keiner Spur, nur in der Ausgabe.
+    open(os.path.join(d, "f"), "w").write("ZZMARKE1")
+    lauf = subprocess.run(["strace", "-f", "-v", "-s", "300", "-o", os.path.join(d, "spur"), "-e", "trace=" + SPUR, os.path.join(d, "p")],
+                          cwd=d, stdin=subprocess.DEVNULL, capture_output=True, timeout=30)
     spur = open(os.path.join(d, "spur"), errors="replace").read().splitlines()[1:]  # erste Zeile: execve der Sonde
     erg = []
     for i, name in enumerate(params, 1):
-        marke = "424242" if name == "n=424242" else "ZZMARKE%d" % i
+        marke = name.split("=")[1] if "=" in name else "ZZMARKE%d" % i
         orte = []
         for zeile in spur:
             m = re.match(r"\d+\s+(\w+)\((.*)$", zeile)
             if not m or marke not in m.group(2):
                 continue
             call, args = m.group(1), m.group(2)
+            if marke == "Q" and '"Q"' not in args:
+                continue
             if call in ("write", "writev", "pwrite64"):
                 fd = args.split(",")[0]
                 orte.append(("uebertragen", "stdout") if fd == "1" else ("uebertragen", "stderr") if fd == "2" else ("gespeichert", "Dateiinhalt"))
-            elif call in ("sendto", "sendmsg"):
+            elif call in ("sendto", "sendmsg", "sendmmsg", "bind", "connect", "setsockopt"):
                 orte.append(("uebertragen", "Netz"))
+            elif call in ("msgsnd", "mq_timedsend"):
+                orte.append(("uebertragen", "anderes Programm"))
+            elif call == "setxattr":
+                orte.append(("gespeichert", "Dateiattribut"))
             elif call == "execve":
                 orte.append(("uebertragen", "anderes Programm"))
             elif call in ("mkdir", "rename", "symlink", "creat") or "O_CREAT" in args:
                 orte.append(("gespeichert", "Dateiname (%s)" % call))
             else:
-                orte.append(("an Kernel", "Pfad in %s" % call))
+                orte.append(("an Kernel", "Argument in %s" % call if call.startswith(("io_uring", "ptrace")) else "Pfad in %s" % call))
+        if titel == "sys_sendfile" and marke.encode() in lauf.stdout:
+            orte.append(("uebertragen", "stdout"))
         erg.append(sorted(set(orte)))
     shutil.rmtree(d)
     return titel, params, erg, ""
@@ -201,35 +244,63 @@ def klasse(neu):
     return ", ".join(k) or "kein Ein-/Ausgabe-Syscall"
 
 
-def stdTabelle():
+def proben(params):
+    """Argumentvarianten je Parametertyp; die erste uebersetzbare zaehlt."""
+    lit = {"pchar": '"x"c', "bool": "false", "f32": "0.0", "f64": "0.0"}
+    einfach, vars_, null, cast = [], [], [], []
+    for i, t in enumerate(x.split(":", 1)[1].split(":=")[0].strip() for x in params):
+        if t in lit or re.fullmatch(r"u?int\d*|isize|usize|char|byte", t):
+            w = lit.get(t, "0")
+            einfach.append(w)
+            vars_.append(("", w)); null.append(("", w)); cast.append(("", w))
+        else:
+            einfach.append("0")
+            vars_.append(("var a%d: %s;\n  " % (i, t), "a%d" % i))
+            null.append(("var a%d: %s := null;\n  " % (i, t), "a%d" % i))
+            cast.append(("", "0 as %s" % t))
+    yield "", ", ".join(einfach)
+    for v in (vars_, null, cast):
+        yield "".join(d for d, _ in v), ", ".join(n for _, n in v)
+
+
+def messeDatei(datei):
     d = tempfile.mkdtemp(prefix="ifc")
-    zeilen = []
-    zahl = collections.Counter()
-    for datei in stdDateien():
-        text = open(os.path.join(ROOT, datei), errors="replace").read()
-        unit = datei[:-4].replace("/", ".")
-        methoden = len(re.findall(r"^[ \t]+(?:pub )?(?:static )?fn \w+", text, re.M))
-        zahl["methoden"] += methoden
-        kopf = "import %s;\n" % unit
-        rc, z = uebersetze(d, kopf + "fn main(): int64 { return 0; }\n", ("--gc-functions", "--map-file"))
-        funktionen = re.findall(r"^pub fn (\w+)\s*\(([^)]*)\)", text, re.M)
-        if rc:
-            zeilen.append("| `%s` | (%d Funktionen) | - | NICHT GEMESSEN: Import uebersetzt nicht |" % (datei, len(funktionen)))
-            zahl["nicht"] += len(funktionen)
-            continue
+    zeilen, zahl = [], collections.Counter()
+    text = open(os.path.join(ROOT, datei), errors="replace").read()
+    unit = datei[:-4].replace("/", ".")
+    zahl["methoden"] += len(re.findall(r"^[ \t]+(?:pub )?(?:static )?fn \w+", text, re.M))
+    kopf = "import %s;\n" % unit
+    rc, z = uebersetze(d, kopf + "fn main(): int64 { return 0; }\n", ("--gc-functions", "--map-file"))
+    funktionen = re.findall(r"^pub fn (\w+)\s*\(([^)]*)\)", text, re.M)
+    if rc:
+        zeilen.append("| `%s` | (%d Funktionen) | - | NICHT GEMESSEN: Import uebersetzt nicht |" % (datei, len(funktionen)))
+        zahl["nicht"] += len(funktionen)
+    else:
         basis = effekt_scan.zaehle((os.path.join(d, "p"), os.path.join(d, "p.map")))
         for name, params in funktionen:
             ps = [x.strip() for x in params.split(",") if ":" in x]
-            args = ['"x"c' if t.split(":", 1)[1].strip() == "pchar" else "false" if t.split(":", 1)[1].strip() == "bool" else "0" for t in ps]
-            rc, z = uebersetze(d, kopf + "fn main(): int64 {\n  %s(%s);\n  return 0;\n}\n" % (name, ", ".join(args)), ("--gc-functions", "--map-file"))
+            for dekl, args in proben(ps):
+                rc, z = uebersetze(d, kopf + "fn main(): int64 {\n  %s%s(%s);\n  return 0;\n}\n" % (dekl, name, args), ("--gc-functions", "--map-file"))
+                if not rc:
+                    break
             if rc:
-                zeilen.append("| `%s` | `%s` | %s | NICHT GEMESSEN: Probe uebersetzt nicht |" % (datei, name, "; ".join(ps) or "-"))
+                grund = re.sub(r" \[Spalte \d+\]|^.*?error[^:]*: ", "", z).replace("|", "/")[:100]
+                zeilen.append("| `%s` | `%s` | %s | NICHT GEMESSEN: %s |" % (datei, name, "; ".join(ps) or "-", grund))
                 zahl["nicht"] += 1
                 continue
             neu = effekt_scan.zaehle((os.path.join(d, "p"), os.path.join(d, "p.map"))) - basis
             zeilen.append("| `%s` | `%s` | %s | %s |" % (datei, name, "; ".join(ps) or "-", klasse({n for n in neu if isinstance(n, int)})))
             zahl["gemessen"] += 1
     shutil.rmtree(d)
+    return zeilen, zahl
+
+
+def stdTabelle():
+    zeilen, zahl = [], collections.Counter()
+    with concurrent.futures.ThreadPoolExecutor(6) as pool:
+        for z, n in pool.map(messeDatei, stdDateien()):
+            zeilen += z
+            zahl += n
     print("Gemessen: %d Funktionen, nicht messbar: %d, Klassenmethoden (nicht erfasst): %d.\n" % (zahl["gemessen"], zahl["nicht"], zahl["methoden"]))
     print("| Datei | Funktion | Parameter | Kanal (erreichbare Syscalls ueber der Import-Grundlinie) |\n|---|---|---|---|")
     print("\n".join(zeilen))

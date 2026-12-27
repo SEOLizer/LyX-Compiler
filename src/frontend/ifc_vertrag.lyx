@@ -1,0 +1,496 @@
+// #3720/#3721/#3723 (IFC): die EINE Vertrags- und Policy-Datei
+// `--flow-trust=<Datei>` (docs/ifc-spezifikation.md §10). Sie kommt vom Build,
+// nie aus dem Quelltext. Eine Zeile je Eintrag, `#` leitet Kommentare ein:
+//
+//   contract <fn> link=<soname> lib=<Datei> sha256=<hex> abi=sysv64 params=<n> owner=<wer>
+//            [log=0,1] [net=0] [write=1] [ret=args|unknown]
+//            [effects=none|fs.read,...]   (#3686: Effektbeschreibung fuer CDC)
+//   trust <Unit-Pfad> sha256=<hex> owner=<wer>
+//   exception <Datei>[:<fn>] code=LYX-FLOW-004 owner=<wer> until=JJJJ-MM-TT reason=<Text_ohne_Leerzeichen>
+//   release <policy> fn=<name> returns=<Typ> lifts=confidential,... sinks=log,network
+//           purpose=<p> owner=<wer> [sha256=<hex der Unit>]
+//   purpose <name>
+//   region <name>
+//   sink <fn> [purpose=<p>] [region=<r>]
+//   worker <absoluter Pfad> sha256=<hex> report=<Datei> owner=<wer>   (#3686: std.worker
+//          unter strict; report = --capability-report des Workers)
+//
+// Unbekannte Woerter und Schluessel sind Fehler. Relative `lib=`-Pfade gelten
+// ab dem Verzeichnis der Datei.
+
+unit src.frontend.ifc_vertrag;
+
+import src.std.alloc;
+import src.std.io;
+import src.crypto.lic_hmac;
+import src.security.capabilities;
+
+// #3686: ohne --flow (nur CDC/--effects) bricht ein falscher Bibliothekshash
+// nicht ab: der Vertrag gilt nicht, die extern fn bleibt unbekannt.
+pub var ivNachsichtig: int64 := 0;
+
+pub con IV_CONTRACT: int64 := 1;
+pub con IV_TRUST:    int64 := 2;
+pub con IV_AUSNAHME: int64 := 3;
+pub con IV_RELEASE:  int64 := 4;
+pub con IV_PURPOSE:  int64 := 5;
+pub con IV_REGION:   int64 := 6;
+pub con IV_SINK:     int64 := 7;
+pub con IV_WORKER:   int64 := 8;
+
+// {art, name, kv-Zahl, kv-Tabelle {key, value}, benutzt}
+con IVE_SZ: int64 := 40;
+var ivTab: int64 := 0;
+pub var ivN: int64 := 0;
+var ivC: int64 := 0;
+pub var ivGeladen: int64 := 0;
+var ivDir: pchar := 0 as pchar;
+
+pub fn IvArt(i: int64): int64 { return peek64(ivTab + i * IVE_SZ); }
+pub fn IvName(i: int64): pchar { return peek64(ivTab + i * IVE_SZ + 8) as pchar; }
+pub fn IvBenutzt(i: int64): int64 { return peek64(ivTab + i * IVE_SZ + 32); }
+pub fn IvBenutze(i: int64) { poke64(ivTab + i * IVE_SZ + 32, 1); }
+
+// Wert des Schluessels, "" = nicht angegeben.
+pub fn IvKv(i: int64, key: pchar): pchar {
+  var e: int64 := ivTab + i * IVE_SZ;
+  var t: int64 := peek64(e + 24);
+  var k: int64 := 0;
+  while (k < peek64(e + 16)) {
+    if (StrEquals(peek64(t + k * 16) as pchar, key)) { return peek64(t + k * 16 + 8) as pchar; }
+    k := k + 1;
+  }
+  return ""c;
+}
+
+// Erster Eintrag der Art mit diesem Namen, -1 = keiner.
+pub fn IvSuche(art: int64, nm: int64, nl: int64): int64 {
+  var i: int64 := 0;
+  while (i < ivN) {
+    if (IvArt(i) == art) {
+      var s: pchar := IvName(i);
+      if (StrLen(s) == nl) {
+        var k: int64 := 0;
+        while (k < nl && peek8(s as int64 + k) == peek8(nm + k)) { k := k + 1; }
+        if (k == nl) { return i; }
+      }
+    }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+// Kommt `wort` in der Kommaliste vor?
+pub fn IvInListe(liste: pchar, wort: pchar): bool {
+  var p: int64 := liste as int64;
+  var wl: int64 := StrLen(wort);
+  while (peek8(p) != 0) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    if (n == wl) {
+      var k: int64 := 0;
+      while (k < n && peek8(p + k) == peek8(wort as int64 + k)) { k := k + 1; }
+      if (k == n) { return true; }
+    }
+    p := p + n;
+    if (peek8(p) == 44) { p := p + 1; }
+  }
+  return false;
+}
+
+// SHA-256 als 64 Hexzeichen.
+pub fn IvSha(data: int64, len: int64): pchar {
+  var h: int64 := alloc(32);
+  lic_sha256(data, len, h);
+  var z: int64 := alloc(65);
+  var ziffern: pchar := "0123456789abcdef"c;
+  var i: int64 := 0;
+  while (i < 32) {
+    var b: int64 := peek8(h + i) & 255;
+    poke8(z + i * 2, peek8(ziffern as int64 + (b >> 4)));
+    poke8(z + i * 2 + 1, peek8(ziffern as int64 + (b & 15)));
+    i := i + 1;
+  }
+  poke8(z + 64, 0);
+  return z as pchar;
+}
+
+// Ganze Datei lesen, nullterminiert; 0 = nicht lesbar. ivLen = Laenge.
+var ivLen: int64 := 0;
+fn _ivLesen(pfad: pchar): int64 {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return 0; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n < 0) { close(fd); return 0; }
+  lseek(fd, 0, 0);
+  var b: int64 := alloc(n + 1);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return 0; }
+    da := da + r;
+  }
+  close(fd);
+  poke8(b + n, 0);
+  ivLen := n;
+  return b;
+}
+
+fn _ivFehler(code: pchar, zeile: int64, msg: pchar, wort: pchar) {
+  EPrintStr("error: "c); EPrintStr(code);
+  EPrintStr(": --flow-trust Zeile "c); EPrintInt(zeile);
+  EPrintStr(": "c); EPrintStr(msg);
+  if (StrLen(wort) > 0) { EPrintStr(" "c); EPrintStr(wort); }
+  EPrintStr("\n"c);
+  exit(1);
+}
+
+fn _ivZahl2(p: int64): int64 { return (peek8(p) - 48) * 10 + peek8(p + 1) - 48; }
+
+// Tage seit 1970-01-01 (gregorianisch); -1 = kein gueltiges JJJJ-MM-TT.
+pub fn IvTag(s: pchar): int64 {
+  if (StrLen(s) != 10) { return 0 - 1; }
+  var p: int64 := s as int64;
+  var i: int64 := 0;
+  while (i < 10) {
+    var c: int64 := peek8(p + i);
+    if (i == 4 || i == 7) { if (c != 45) { return 0 - 1; } }
+    else if (c < 48 || c > 57) { return 0 - 1; }
+    i := i + 1;
+  }
+  var y: int64 := _ivZahl2(p) * 100 + _ivZahl2(p + 2);
+  var m: int64 := _ivZahl2(p + 5);
+  var d: int64 := _ivZahl2(p + 8);
+  if (y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) { return 0 - 1; }
+  if (m <= 2) { y := y - 1; m := m + 12; }
+  return 365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + d - 1 - 719468;
+}
+
+fn _ivHeute(): int64 {
+  var ts: int64 := alloc(16);
+  poke64(ts, 0);
+  clock_gettime(0, ts);
+  var sek: int64 := peek64(ts);
+  // Ohne Uhr gilt jede Ausnahme als abgelaufen.
+  if (sek <= 0) { return 1000000000; }
+  return sek / 86400;
+}
+
+fn _ivSchluessel(art: int64): pchar {
+  if (art == IV_CONTRACT) { return "link,lib,sha256,abi,params,owner,log,net,write,ret,effects"c; }
+  if (art == IV_TRUST) { return "sha256,owner"c; }
+  if (art == IV_AUSNAHME) { return "code,owner,until,reason"c; }
+  if (art == IV_RELEASE) { return "fn,returns,lifts,sinks,purpose,owner,sha256"c; }
+  if (art == IV_SINK) { return "purpose,region"c; }
+  if (art == IV_WORKER) { return "sha256,owner,report"c; }
+  return ""c;
+}
+
+fn _ivPflicht(art: int64): pchar {
+  if (art == IV_WORKER) { return "sha256,owner,report"c; }
+  if (art == IV_CONTRACT) { return "link,lib,sha256,abi,params,owner"c; }
+  if (art == IV_TRUST) { return "sha256,owner"c; }
+  if (art == IV_AUSNAHME) { return "code,owner,until,reason"c; }
+  if (art == IV_RELEASE) { return "fn,returns,lifts,sinks,purpose,owner"c; }
+  return ""c;
+}
+
+fn _ivArtVon(w: pchar): int64 {
+  if (StrEquals(w, "contract"c)) { return IV_CONTRACT; }
+  if (StrEquals(w, "trust"c)) { return IV_TRUST; }
+  if (StrEquals(w, "exception"c)) { return IV_AUSNAHME; }
+  if (StrEquals(w, "release"c)) { return IV_RELEASE; }
+  if (StrEquals(w, "purpose"c)) { return IV_PURPOSE; }
+  if (StrEquals(w, "region"c)) { return IV_REGION; }
+  if (StrEquals(w, "sink"c)) { return IV_SINK; }
+  if (StrEquals(w, "worker"c)) { return IV_WORKER; }
+  return 0;
+}
+
+// Liste aus Ziffern und Kommas als Bitmaske, -1 = Form falsch.
+pub fn IvBits(s: pchar): int64 {
+  var m: int64 := 0;
+  var v: int64 := 0 - 1;
+  var p: int64 := s as int64;
+  while (true) {
+    var c: int64 := peek8(p);
+    if (c >= 48 && c <= 57) {
+      if (v < 0) { v := 0; }
+      v := v * 10 + c - 48;
+      if (v > 61) { return 0 - 1; }
+    } else if (c == 44 || c == 0) {
+      if (v < 0) { return 0 - 1; }
+      m := m | (1 << v);
+      v := 0 - 1;
+      if (c == 0) { return m; }
+    } else { return 0 - 1; }
+    p := p + 1;
+  }
+  return m;
+}
+
+fn _ivAbsolut(pfad: pchar): pchar {
+  if (peek8(pfad as int64) == 47 || StrLen(ivDir) == 0) { return pfad; }
+  return StrConcat(ivDir, pfad);
+}
+
+// Rechte aus effects= als Bitmaske; "none" = 0, -1 = nicht angegeben oder
+// unbekannter Name (beim Laden abgewiesen).
+pub fn IvEffekte(i: int64): int64 {
+  var s: pchar := IvKv(i, "effects"c);
+  if (StrLen(s) == 0) { return 0 - 1; }
+  if (StrEquals(s, "none"c)) { return 0; }
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var bits: int64 := 0;
+  var p: int64 := s as int64;
+  while (true) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    var id: int64 := reg.LookupId(p as pchar, n);
+    if (id < 0) { return 0 - 1; }
+    bits := bits | (1 << id);
+    if (peek8(p + n) == 0) { return bits; }
+    p := p + n + 1;
+  }
+  return bits;
+}
+
+// Parameterzahl aus dem Quelltext ab dem Namen: eine extern fn traegt keine
+// Parameterknoten. Gemeinsam fuer ifc_fluss und cg_effekte.
+pub fn IvParamZahl(p: int64): int64 {
+  while (peek8(p) != 40 && peek8(p) != 0) { p := p + 1; }
+  if (peek8(p) == 0) { return 0 - 1; }
+  p := p + 1;
+  var t: int64 := 0;
+  var kommas: int64 := 0;
+  var inhalt: int64 := 0;
+  while (peek8(p) != 0) {
+    var c: int64 := peek8(p);
+    if (c == 47 && peek8(p + 1) == 47) { while (peek8(p) != 10 && peek8(p) != 0) { p := p + 1; } continue; }
+    if (c == 40 || c == 91 || c == 60) { t := t + 1; }
+    else if (c == 41 && t == 0) { if (inhalt == 0) { return 0; } return kommas + 1; }
+    else if (c == 41 || c == 93 || c == 62) { t := t - 1; }
+    else if (c == 44 && t == 0) { kommas := kommas + 1; }
+    if (c > 32) { inhalt := 1; }
+    p := p + 1;
+  }
+  return 0 - 1;
+}
+
+fn _ivListePruefen(zeile: int64, liste: pchar, erlaubt: pchar) {
+  var p: int64 := liste as int64;
+  while (peek8(p) != 0) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    var w: int64 := alloc(n + 1);
+    memcpy(w, p, n); poke8(w + n, 0);
+    if (!IvInListe(erlaubt, w as pchar)) { _ivFehler("LYX-IFC-015"c, zeile, "unbekannter Wert"c, w as pchar); }
+    p := p + n;
+    if (peek8(p) == 44) { p := p + 1; }
+  }
+}
+
+// Weicht die Datei vom sha256= ab: unter --flow Abbruch, sonst verfaellt der Eintrag.
+fn _ivHashPruefen(i: int64, zeile: int64, pfad: pchar, was: pchar) {
+  var b: int64 := _ivLesen(_ivAbsolut(pfad));
+  if (b != 0 && StrEquals(IvSha(b, ivLen), IvKv(i, "sha256"c))) { return; }
+  var msg: pchar := StrConcat(was, " nicht lesbar oder SHA-256 weicht ab, Eintrag ungueltig:"c);
+  if (ivNachsichtig == 0) { _ivFehler("LYX-IFC-016"c, zeile, msg, pfad); }
+  EPrintStr("warning: LYX-IFC-016: --flow-trust Zeile "c); EPrintInt(zeile);
+  EPrintStr(": "c); EPrintStr(msg); EPrintStr(" "c); EPrintStrLn(pfad);
+  poke64(ivTab + i * IVE_SZ, 0);   // keine Art: IvSuche findet ihn nicht
+}
+
+// Steht `nadel` im nullterminierten Text ab p?
+fn _ivEnthaelt(p: int64, nadel: pchar): bool {
+  var l: int64 := StrLen(nadel);
+  while (peek8(p) != 0) {
+    var k: int64 := 0;
+    while (k < l && peek8(p + k) == peek8(nadel as int64 + k)) { k := k + 1; }
+    if (k == l) { return true; }
+    p := p + 1;
+  }
+  return false;
+}
+
+// "Begrenzter Prozess" braucht einen Beleg: der Capability-Bericht genau dieses
+// Erzeugnisses muss einen installierten Filter nennen.
+// shortcut: Textsuche statt JSON-Parser -- die Datei kommt wie die Policy vom Build.
+fn _ivWorkerBericht(i: int64, zeile: int64) {
+  if (IvArt(i) != IV_WORKER) { return; }   // Hash passte nicht
+  var b: int64 := _ivLesen(_ivAbsolut(IvKv(i, "report"c)));
+  var s: pchar := StrConcat(StrConcat("\"artifact_sha256\": \""c, IvKv(i, "sha256"c)), "\""c);
+  if (b != 0 && _ivEnthaelt(b, s) && _ivEnthaelt(b, "\"runtime_policy\": {\"installed\": true"c)) { return; }
+  var msg: pchar := "kein Capability-Bericht dieses Workers mit installiertem Filter:"c;
+  if (ivNachsichtig == 0) { _ivFehler("LYX-IFC-016"c, zeile, msg, IvKv(i, "report"c)); }
+  EPrintStr("warning: LYX-IFC-016: --flow-trust Zeile "c); EPrintInt(zeile);
+  EPrintStr(": "c); EPrintStr(msg); EPrintStr(" "c); EPrintStrLn(IvKv(i, "report"c));
+  poke64(ivTab + i * IVE_SZ, 0);
+}
+
+// Semantik eines fertigen Eintrags.
+fn _ivPruefen(i: int64, zeile: int64) {
+  var art: int64 := IvArt(i);
+  var pf: pchar := _ivPflicht(art);
+  var p: int64 := pf as int64;
+  while (peek8(p) != 0) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    var w: int64 := alloc(n + 1);
+    memcpy(w, p, n); poke8(w + n, 0);
+    if (StrLen(IvKv(i, w as pchar)) == 0) { _ivFehler("LYX-IFC-015"c, zeile, "es fehlt"c, w as pchar); }
+    p := p + n;
+    if (peek8(p) == 44) { p := p + 1; }
+  }
+  if (art == IV_AUSNAHME) {
+    if (!StrEquals(IvKv(i, "code"c), "LYX-FLOW-004"c)) { _ivFehler("LYX-IFC-015"c, zeile, "Ausnahmen gibt es nur fuer LYX-FLOW-004, nicht"c, IvKv(i, "code"c)); }
+    var bis: int64 := IvTag(IvKv(i, "until"c));
+    if (bis < 0) { _ivFehler("LYX-IFC-015"c, zeile, "until=JJJJ-MM-TT erwartet, nicht"c, IvKv(i, "until"c)); }
+    if (bis < _ivHeute()) { _ivFehler("LYX-IFC-017"c, zeile, "Ausnahme ist abgelaufen:"c, IvKv(i, "until"c)); }
+  } else if (art == IV_CONTRACT) {
+    if (!StrEquals(IvKv(i, "abi"c), "sysv64"c)) { _ivFehler("LYX-IFC-015"c, zeile, "unbekannte ABI"c, IvKv(i, "abi"c)); }
+    if (IvBits(IvKv(i, "params"c)) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "params=<n> erwartet"c, ""c); }
+    if (StrLen(IvKv(i, "log"c)) > 0 && IvBits(IvKv(i, "log"c)) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "log=<Indizes> erwartet"c, ""c); }
+    if (StrLen(IvKv(i, "net"c)) > 0 && IvBits(IvKv(i, "net"c)) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "net=<Indizes> erwartet"c, ""c); }
+    if (StrLen(IvKv(i, "write"c)) > 0 && IvBits(IvKv(i, "write"c)) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "write=<Indizes> erwartet"c, ""c); }
+    var ret: pchar := IvKv(i, "ret"c);
+    if (StrLen(ret) > 0 && !StrEquals(ret, "args"c) && !StrEquals(ret, "unknown"c)) { _ivFehler("LYX-IFC-015"c, zeile, "ret=args|unknown erwartet, nicht"c, ret); }
+    if (StrLen(IvKv(i, "effects"c)) > 0 && IvEffekte(i) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "effects=none|<Rechtenamen> erwartet, nicht"c, IvKv(i, "effects"c)); }
+    _ivHashPruefen(i, zeile, IvKv(i, "lib"c), "Bibliothek"c);
+  } else if (art == IV_WORKER) {
+    if (peek8(IvName(i) as int64) != 47) { _ivFehler("LYX-IFC-015"c, zeile, "worker braucht einen absoluten Pfad, nicht"c, IvName(i)); }
+    _ivHashPruefen(i, zeile, IvName(i), "Worker"c);
+    _ivWorkerBericht(i, zeile);
+  } else if (art == IV_RELEASE) {
+    _ivListePruefen(zeile, IvKv(i, "lifts"c), "confidential,no_log,local_only"c);
+    _ivListePruefen(zeile, IvKv(i, "sinks"c), "log,network"c);
+  } else if (art == IV_SINK) {
+    if (StrLen(IvKv(i, "purpose"c)) == 0 && StrLen(IvKv(i, "region"c)) == 0) { _ivFehler("LYX-IFC-015"c, zeile, "sink braucht purpose= oder region="c, ""c); }
+  }
+}
+
+fn _ivNeu(art: int64, name: pchar): int64 {
+  if (ivN >= ivC) {
+    var nc: int64 := ivC * 2 + 16;
+    var nb: int64 := alloc(nc * IVE_SZ);
+    memcpy(nb, ivTab, ivN * IVE_SZ);
+    ivTab := nb; ivC := nc;
+  }
+  var e: int64 := ivTab + ivN * IVE_SZ;
+  poke64(e, art); poke64(e + 8, name as int64); poke64(e + 16, 0);
+  poke64(e + 24, alloc(16 * 16)); poke64(e + 32, 0);
+  ivN := ivN + 1;
+  return ivN - 1;
+}
+
+// Laedt und prueft die Datei; jeder Fehler beendet lyxc. Liefert den Inhalt
+// (fuer den Belegbericht), Laenge ueber IvDateiLen.
+var ivDatei: int64 := 0;
+var ivDateiL: int64 := 0;
+pub fn IvDateiDaten(): int64 { return ivDatei; }
+pub fn IvDateiLen(): int64 { return ivDateiL; }
+
+pub fn IvLaden(pfad: pchar) {
+  if (ivGeladen != 0) { return; }
+  var roh: int64 := _ivLesen(pfad);
+  if (roh == 0) {
+    EPrintStr("error: LYX-IFC-015: --flow-trust nicht lesbar: "c); EPrintStrLn(pfad);
+    exit(1);
+  }
+  ivGeladen := 1;
+  ivDateiL := ivLen;
+  ivDatei := alloc(ivLen + 1);
+  memcpy(ivDatei, roh, ivLen + 1);
+  var k: int64 := StrLen(pfad);
+  while (k > 0 && StrCharAt(pfad, k - 1) != 47) { k := k - 1; }
+  ivDir := ""c;
+  if (k > 0) { ivDir := StrSub(pfad, 0, k); }
+  var p: int64 := roh;
+  var zeile: int64 := 0;
+  while (peek8(p) != 0) {
+    zeile := zeile + 1;
+    var ende: int64 := p;
+    while (peek8(ende) != 0 && peek8(ende) != 10) { ende := ende + 1; }
+    var weiter: int64 := ende;
+    if (peek8(ende) == 10) { weiter := ende + 1; }
+    poke8(ende, 0);
+    var nwort: int64 := 0;
+    var art: int64 := 0;
+    var idx: int64 := 0 - 1;
+    var q: int64 := p;
+    while (true) {
+      while (peek8(q) == 32 || peek8(q) == 9 || peek8(q) == 13) { q := q + 1; }
+      if (peek8(q) == 0 || peek8(q) == 35) { break; }
+      var w: int64 := q;
+      while (peek8(q) != 0 && peek8(q) != 32 && peek8(q) != 9 && peek8(q) != 13) { q := q + 1; }
+      var amEnde: bool := peek8(q) == 0;
+      poke8(q, 0);
+      var wort: pchar := w as pchar;
+      if (nwort == 0) {
+        art := _ivArtVon(wort);
+        if (art == 0) { _ivFehler("LYX-IFC-015"c, zeile, "unbekannter Eintrag"c, wort); }
+      } else if (nwort == 1) {
+        if (art != IV_SINK && art != IV_AUSNAHME && IvSuche(art, w, StrLen(wort)) >= 0) { _ivFehler("LYX-IFC-015"c, zeile, "doppelter Eintrag"c, wort); }
+        if (art == IV_SINK && IvSuche(art, w, StrLen(wort)) >= 0) { _ivFehler("LYX-IFC-015"c, zeile, "doppelter Eintrag"c, wort); }
+        idx := _ivNeu(art, wort);
+      } else {
+        var g: int64 := w;
+        while (peek8(g) != 0 && peek8(g) != 61) { g := g + 1; }
+        if (peek8(g) == 0) { _ivFehler("LYX-IFC-015"c, zeile, "schluessel=wert erwartet, nicht"c, wort); }
+        poke8(g, 0);
+        if (!IvInListe(_ivSchluessel(art), wort)) { _ivFehler("LYX-IFC-015"c, zeile, "unbekannter Schluessel"c, wort); }
+        if (StrLen(IvKv(idx, wort)) > 0) { _ivFehler("LYX-IFC-015"c, zeile, "Schluessel doppelt:"c, wort); }
+        var e: int64 := ivTab + idx * IVE_SZ;
+        var kn: int64 := peek64(e + 16);
+        poke64(peek64(e + 24) + kn * 16, w);
+        poke64(peek64(e + 24) + kn * 16 + 8, g + 1);
+        poke64(e + 16, kn + 1);
+      }
+      nwort := nwort + 1;
+      if (amEnde) { break; }
+      q := q + 1;
+    }
+    if (nwort == 1) { _ivFehler("LYX-IFC-015"c, zeile, "Name fehlt"c, ""c); }
+    if (idx >= 0) { _ivPruefen(idx, zeile); }
+    p := weiter;
+  }
+}
+
+// Endet `pfad` auf `ende` an einer Verzeichnisgrenze?
+pub fn IvPfadPasst(pfad: pchar, ende: pchar, endeL: int64): bool {
+  var n: int64 := StrLen(pfad);
+  if (endeL > n || endeL == 0) { return false; }
+  var i: int64 := 0;
+  while (i < endeL) {
+    if (peek8(pfad as int64 + n - endeL + i) != peek8(ende as int64 + i)) { return false; }
+    i := i + 1;
+  }
+  return endeL == n || StrCharAt(pfad, n - endeL - 1) == 47;
+}
+
+// Ausnahme fuer Datei und Funktion, -1 = keine.
+pub fn IvAusnahme(datei: pchar, fnNm: int64, fnL: int64): int64 {
+  var i: int64 := 0;
+  while (i < ivN) {
+    if (IvArt(i) == IV_AUSNAHME) {
+      var s: pchar := IvName(i);
+      var n: int64 := StrLen(s);
+      var c: int64 := n;
+      var k: int64 := 0;
+      while (k < n) { if (StrCharAt(s, k) == 58) { c := k; } k := k + 1; }
+      var passt: bool := IvPfadPasst(datei, s, c);
+      if (passt && c < n) {
+        passt := n - c - 1 == fnL;
+        var j: int64 := 0;
+        while (passt && j < fnL) {
+          if (StrCharAt(s, c + 1 + j) != peek8(fnNm + j)) { passt := false; }
+          j := j + 1;
+        }
+      }
+      if (passt) { return i; }
+    }
+    i := i + 1;
+  }
+  return 0 - 1;
+}

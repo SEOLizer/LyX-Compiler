@@ -1,0 +1,279 @@
+// std.fdc_config -- Konfiguration als versionierter Snapshot (#3772, K01-K04).
+//
+// Zwei Grenzen mit 1 <= warn < fatal <= 8, dazu Revision, Schema, Einheit und
+// Anwendungsbereich. Ein veroeffentlichter Snapshot wird nie mehr beschrieben;
+// Leser behalten ihren Stand, der Wechsel tauscht nur den Zeiger (atomar).
+//
+//   var s: int64 := FdcCfgNeu(4, 8, "takte", "watchdog", FDC_CFG_NAECHSTE_PRUEFUNG);
+//   var e: int64 := FdcCfgAendern(s, "schema=1\nwarn=2\nfatal=3\nunit=takte\nscope=watchdog\n", 1);
+//   var c: int64 := FdcCfgAktuell(s);   // FdcCfgWarn(c), FdcCfgFatal(c), FdcCfgRevision(c)
+//
+// shortcut: alte Snapshots werden nie freigegeben (Leser koennen sie halten);
+// bei sehr haeufigen Wechseln braucht es eine Rueckgewinnung mit Lesezaehler.
+
+unit std.fdc_config;
+
+import std.alloc;
+import std.fs_ext;
+
+pub con FDC_CFG_OK:        int64 := 0;
+pub con FDC_CFG_E_FELD:    int64 := 1;   // unbekannt, doppelt, fehlend, keine key=value-Zeile
+pub con FDC_CFG_E_TYP:     int64 := 2;   // Wert keine Zahl
+pub con FDC_CFG_E_EINHEIT: int64 := 3;
+pub con FDC_CFG_E_SCHEMA:  int64 := 4;
+pub con FDC_CFG_E_BEREICH: int64 := 5;   // 1 <= warn < fatal <= 8 verletzt
+pub con FDC_CFG_E_SCOPE:   int64 := 6;
+pub con FDC_CFG_E_REVISION: int64 := 7;  // erwartete Vorgaengerrevision nicht mehr aktuell
+pub con FDC_CFG_E_AKTIV:   int64 := 8;   // Modus "ablehnen" und Vorgaenge aktiv
+pub con FDC_CFG_E_IO:      int64 := 9;
+pub con FDC_CFG_E_DEFEKT:  int64 := 10;  // gespeicherter Stand unvollstaendig oder veraendert
+
+// Anwendungsfall: wie wirkt eine Aenderung auf laufende Vorgaenge?
+pub con FDC_CFG_NAECHSTE_PRUEFUNG: int64 := 1;
+pub con FDC_CFG_NUR_NEUE:          int64 := 2;
+pub con FDC_CFG_ABLEHNEN_AKTIV:    int64 := 3;
+
+con SCHEMA: int64 := 1;
+
+// Snapshot: revision, warn, fatal, schema, einheit, bereich          = 48 B
+// Speicher: schloss, aktuell, aktive, modus, logKopf, logEnde, pfad, logN = 64 B
+// Protokoll: altRev, altWarn, altFatal, neuRev, warn, fatal, naechster = 56 B
+
+fn _sperren(s: int64) { while (atomic_cas(s, 0, 1) != 0) { cpu_pause(); } }
+fn _frei(s: int64) { var v: int64 := atomic_store(s, 0); }
+
+fn _snap(rev: int64, warn: int64, fatal: int64, einheit: pchar, bereich: pchar): int64 {
+  var p: int64 := alloc(48);
+  poke64(p, rev); poke64(p + 8, warn); poke64(p + 16, fatal); poke64(p + 24, SCHEMA);
+  poke64(p + 32, einheit as int64); poke64(p + 40, bereich as int64);
+  return p;
+}
+
+fn _gueltig(warn: int64, fatal: int64): bool { return warn >= 1 && warn < fatal && fatal <= 8; }
+
+fn _kopie(s: pchar, n: int64): pchar {
+  var p: int64 := alloc(n + 1);
+  memcpy(p, s as int64, n);
+  poke8(p + n, 0);
+  return p as pchar;
+}
+
+// Einheit und Bereich stehen zeilenweise in der Datei.
+fn _nameGueltig(t: pchar): bool {
+  var n: int64 := StrLen(t);
+  if (n < 1 || n > 255) { return false; }
+  var i: int64 := 0;
+  while (i < n) { if (StrCharAt(t, i) == 10) { return false; } i := i + 1; }
+  return true;
+}
+
+// Neuer Speicher mit Revision 1; 0 bei ungueltigem Anfangsstand oder Modus.
+pub fn FdcCfgNeu(warn: int64, fatal: int64, einheit: pchar, bereich: pchar, modus: int64): int64 {
+  if (!_gueltig(warn, fatal) || !_nameGueltig(einheit) || !_nameGueltig(bereich)) { return 0; }
+  if (modus < FDC_CFG_NAECHSTE_PRUEFUNG || modus > FDC_CFG_ABLEHNEN_AKTIV) { return 0; }
+  var s: int64 := alloc(64);
+  memset(s, 0, 64);
+  poke64(s + 8, _snap(1, warn, fatal, _kopie(einheit, StrLen(einheit)), _kopie(bereich, StrLen(bereich))));
+  poke64(s + 24, modus);
+  return s;
+}
+
+pub fn FdcCfgAktuell(s: int64): int64 { return atomic_load(s + 8); }
+pub fn FdcCfgRevision(c: int64): int64 { return peek64(c); }
+pub fn FdcCfgWarn(c: int64): int64 { return peek64(c + 8); }
+pub fn FdcCfgFatal(c: int64): int64 { return peek64(c + 16); }
+
+// Vorgang beginnen: liefert den dabei gueltigen Snapshot.
+pub fn FdcCfgVorgangStart(s: int64): int64 {
+  _sperren(s);
+  poke64(s + 16, peek64(s + 16) + 1);
+  var c: int64 := peek64(s + 8);
+  _frei(s);
+  return c;
+}
+
+pub fn FdcCfgVorgangEnde(s: int64) {
+  _sperren(s);
+  if (peek64(s + 16) > 0) { poke64(s + 16, peek64(s + 16) - 1); }
+  _frei(s);
+}
+
+// Der Snapshot, den ein laufender Vorgang bei der naechsten Pruefung nimmt.
+pub fn FdcCfgFuerPruefung(s: int64, beimStart: int64): int64 {
+  if (peek64(s + 24) == FDC_CFG_NUR_NEUE) { return beimStart; }
+  return FdcCfgAktuell(s);
+}
+
+// ── Kandidat einlesen ─────────────────────────────────────────────────────
+// Werte: 0 schema, 1 warn, 2 fatal, 3 revision, 4 sum; 5 unit, 6 scope (pchar).
+fn _zahl(t: pchar, aus: int64): bool {
+  var n: int64 := StrLen(t);
+  if (n < 1 || n > 18) { return false; }
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var z: int64 := StrCharAt(t, i) - 48;
+    if (z < 0 || z > 9) { return false; }
+    v := v * 10 + z;
+    i := i + 1;
+  }
+  poke64(aus, v);
+  return true;
+}
+
+fn _schluessel(k: pchar): int64 {
+  if (StrEquals(k, "schema")) { return 0; }
+  if (StrEquals(k, "warn")) { return 1; }
+  if (StrEquals(k, "fatal")) { return 2; }
+  if (StrEquals(k, "revision")) { return 3; }
+  if (StrEquals(k, "sum")) { return 4; }
+  if (StrEquals(k, "unit")) { return 5; }
+  if (StrEquals(k, "scope")) { return 6; }
+  return 0 - 1;
+}
+
+// Genau die Schluessel aus `pflicht` (Bitmaske), jeder einmal, jede Zeile endet.
+fn _lesen(text: pchar, pflicht: int64, w: int64): int64 {
+  var n: int64 := StrLen(text);
+  var gesehen: int64 := 0;
+  var a: int64 := 0;
+  while (a < n) {
+    var e: int64 := a;
+    while (e < n && StrCharAt(text, e) != 10) { e := e + 1; }
+    if (e >= n) { return FDC_CFG_E_FELD; }    // letzte Zeile ohne Ende: abgeschnitten
+    var g: int64 := a;
+    while (g < e && StrCharAt(text, g) != 61) { g := g + 1; }
+    if (g >= e) { return FDC_CFG_E_FELD; }
+    var k: int64 := _schluessel(StrSub(text, a, g - a));
+    if (k < 0 || (pflicht & (1 << k)) == 0 || (gesehen & (1 << k)) != 0) { return FDC_CFG_E_FELD; }
+    gesehen := gesehen | (1 << k);
+    var v: pchar := StrSub(text, g + 1, e - g - 1);
+    if (k >= 5) { poke64(w + k * 8, v as int64); }
+    else if (!_zahl(v, w + k * 8)) { return FDC_CFG_E_TYP; }
+    a := e + 1;
+  }
+  if (gesehen != pflicht) { return FDC_CFG_E_FELD; }
+  return FDC_CFG_OK;
+}
+
+// ── Persistenz ────────────────────────────────────────────────────────────
+fn _summe(t: pchar, n: int64): int64 {
+  var h: int64 := 1469598103934665603;
+  var i: int64 := 0;
+  while (i < n) { h := (h ^ StrCharAt(t, i)) * 1099511628211; i := i + 1; }
+  return h & 1152921504606846975;
+}
+
+fn _feld(t: pchar, name: pchar, wert: pchar): pchar {
+  return StrConcat(t, StrConcat(name, StrConcat(wert, "\n")));
+}
+
+fn _speichern(pfad: pchar, c: int64): int64 {
+  var t: pchar := _feld("", "schema=", IntToStr(SCHEMA));
+  t := _feld(t, "revision=", IntToStr(peek64(c)));
+  t := _feld(t, "warn=", IntToStr(peek64(c + 8)));
+  t := _feld(t, "fatal=", IntToStr(peek64(c + 16)));
+  t := _feld(t, "unit=", peek64(c + 32) as pchar);
+  t := _feld(t, "scope=", peek64(c + 40) as pchar);
+  t := _feld(t, "sum=", IntToStr(_summe(t, StrLen(t))));
+  var neu: pchar := StrConcat(pfad, ".neu");
+  var fd: int64 := open(neu, 577, 384);        // O_WRONLY|O_CREAT|O_TRUNC, 0600
+  if (fd < 0) { return FDC_CFG_E_IO; }
+  var ok: bool := write(fd, t, StrLen(t)) == StrLen(t) && Fsync(fd) == 0;
+  close(fd);
+  if (!ok || rename(neu, pfad) != 0) { return FDC_CFG_E_IO; }
+  return FDC_CFG_OK;
+}
+
+// Ab jetzt wird jede Aenderung vor ihrer Veroeffentlichung gespeichert.
+pub fn FdcCfgPersistent(s: int64, pfad: pchar): int64 {
+  _sperren(s);
+  var e: int64 := _speichern(pfad, peek64(s + 8));
+  if (e == FDC_CFG_OK) { poke64(s + 48, _kopie(pfad, StrLen(pfad)) as int64); }
+  _frei(s);
+  return e;
+}
+
+// Neustart: letzter vollstaendig gespeicherter Stand oder definierter Fehler.
+// `aus` erhaelt den Speicher (0 bei Fehler).
+pub fn FdcCfgLaden(pfad: pchar, modus: int64, aus: int64): int64 {
+  poke64(aus, 0);
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return FDC_CFG_E_IO; }
+  var b: int64 := alloc(4097);
+  var n: int64 := 0;
+  while (n < 4096) {
+    var r: int64 := read(fd, (b + n) as pchar, 4096 - n);
+    if (r <= 0) { break; }
+    n := n + r;
+  }
+  close(fd);
+  poke8(b + n, 0);
+  var t: pchar := b as pchar;
+  if (n >= 4096 || StrLen(t) != n) { return FDC_CFG_E_DEFEKT; }
+  var w: int64 := alloc(56);
+  if (_lesen(t, 127, w) != FDC_CFG_OK) { return FDC_CFG_E_DEFEKT; }
+  // sum steht als letzte Zeile und deckt alles davor.
+  var z: int64 := n - 1;
+  while (z > 0 && StrCharAt(t, z - 1) != 10) { z := z - 1; }
+  if (!StrStartsWith(StrSub(t, z, n - z), "sum=") || _summe(t, z) != peek64(w + 32)) { return FDC_CFG_E_DEFEKT; }
+  if (peek64(w) != SCHEMA) { return FDC_CFG_E_SCHEMA; }
+  var s: int64 := FdcCfgNeu(peek64(w + 8), peek64(w + 16), peek64(w + 40) as pchar, peek64(w + 48) as pchar, modus);
+  if (s == 0 || peek64(w + 24) < 1) { return FDC_CFG_E_DEFEKT; }
+  poke64(peek64(s + 8), peek64(w + 24));
+  poke64(s + 48, _kopie(pfad, StrLen(pfad)) as int64);
+  poke64(aus, s);
+  return FDC_CFG_OK;
+}
+
+// ── Wechsel ───────────────────────────────────────────────────────────────
+fn _protokoll(s: int64, alt: int64, neu: int64) {
+  var e: int64 := alloc(56);
+  poke64(e, peek64(alt)); poke64(e + 8, peek64(alt + 8)); poke64(e + 16, peek64(alt + 16));
+  poke64(e + 24, peek64(neu)); poke64(e + 32, peek64(neu + 8)); poke64(e + 40, peek64(neu + 16));
+  poke64(e + 48, 0);
+  if (peek64(s + 32) == 0) { poke64(s + 32, e); } else { poke64(peek64(s + 40) + 48, e); }
+  poke64(s + 40, e);
+  poke64(s + 56, peek64(s + 56) + 1);
+}
+
+// Kandidat vollstaendig lesen, pruefen, gegen die erwartete Vorgaengerrevision
+// veroeffentlichen, protokollieren. Bei jedem Fehler bleibt der alte Stand.
+// Ein Rueckwechsel ist eine neue Aenderung mit neuer Revision.
+pub fn FdcCfgAendern(s: int64, kandidat: pchar, erwartet: int64): int64 {
+  var w: int64 := alloc(56);
+  // schema, warn, fatal, unit, scope
+  var e: int64 := _lesen(kandidat, 103, w);
+  if (e != FDC_CFG_OK) { return e; }
+  if (peek64(w) != SCHEMA) { return FDC_CFG_E_SCHEMA; }
+  var warn: int64 := peek64(w + 8);
+  var fatal: int64 := peek64(w + 16);
+  if (!_gueltig(warn, fatal)) { return FDC_CFG_E_BEREICH; }
+  _sperren(s);
+  var alt: int64 := peek64(s + 8);
+  if (!StrEquals(peek64(w + 40) as pchar, peek64(alt + 32) as pchar)) { e := FDC_CFG_E_EINHEIT; }
+  else if (!StrEquals(peek64(w + 48) as pchar, peek64(alt + 40) as pchar)) { e := FDC_CFG_E_SCOPE; }
+  else if (peek64(alt) != erwartet) { e := FDC_CFG_E_REVISION; }
+  else if (peek64(s + 24) == FDC_CFG_ABLEHNEN_AKTIV && peek64(s + 16) > 0) { e := FDC_CFG_E_AKTIV; }
+  else {
+    var neu: int64 := _snap(erwartet + 1, warn, fatal, peek64(alt + 32) as pchar, peek64(alt + 40) as pchar);
+    if (peek64(s + 48) != 0) { e := _speichern(peek64(s + 48) as pchar, neu); }
+    if (e == FDC_CFG_OK) {
+      _protokoll(s, alt, neu);
+      var vorher: int64 := atomic_store(s + 8, neu);
+    }
+  }
+  _frei(s);
+  return e;
+}
+
+// Protokoll: feld 0 alte Revision, 1 altes warn, 2 altes fatal, 3 neue
+// Revision, 4 neues warn, 5 neues fatal. -1 ausserhalb.
+pub fn FdcCfgProtokollAnzahl(s: int64): int64 { return peek64(s + 56); }
+pub fn FdcCfgProtokoll(s: int64, i: int64, feld: int64): int64 {
+  if (i < 0 || feld < 0 || feld > 5) { return 0 - 1; }
+  var e: int64 := peek64(s + 32);
+  while (e != 0 && i > 0) { e := peek64(e + 48); i := i - 1; }
+  if (e == 0) { return 0 - 1; }
+  return peek64(e + feld * 8);
+}

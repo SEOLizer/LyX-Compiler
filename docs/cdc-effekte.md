@@ -6,9 +6,8 @@ Ziel ist Linux x86-64. Status: Entwurf, Fachprüfung offen.
 ## Aufruf
 
 `lyxc prog.lyx --effects -o prog` gibt je Effekt einen Aufrufpfad aus, dazu
-die Effektmenge E und `Effektergebnis: PASS` oder `UNPROVEN`. Der Schalter ändert das
-Erzeugnis und den Exit-Code nicht. Die Freigaberegel (E ⊆ A∪R, E ∩ F = ∅) und die
-Profile sind nicht Teil davon (#3669, #3672).
+die Effektmenge E und `Effektergebnis: PASS`, `PASS (ASSUMED)` oder `UNPROVEN`. Der Schalter
+ändert das Erzeugnis und den Exit-Code nicht. Auf anderen Zielen bricht er ab (Exit-Code 1). Die Freigaberegel steht unten.
 
 ## Effekttabelle (#3670)
 
@@ -22,8 +21,8 @@ den seccomp-Filter (`seccomp_gen.lyx`, gemessen über `tools/cap_inventur.py`).
 |---|---|
 | `open`, `sys_open` | Flags konstant (Literal, `con`, `\|`, parameterlose Funktion mit konstanten Rückgaben): `fs.read`/`fs.write`/`fs.create` nach Zugriffsart, `O_CREAT`, `O_TRUNC`. Sonst alle drei. |
 | `mmap` | `memory.mmap`; `fs.write` bei beschreibbarer `MAP_SHARED`-Dateiabbildung; `unbekannt` bei `PROT_EXEC` oder unbekanntem `prot`. |
-| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`. |
-| `read` & Co. | Deskriptor konstant 0: kein Effekt. Sonst `fs.read`. |
+| `write` & Co. | Deskriptor konstant 1 oder 2: `konsole`. Sonst `fs.write`; erzeugt das Programm Sockets (oder empfängt Deskriptoren) und stammt der Deskriptor nicht nachweislich aus `open`, zusätzlich `unbekannt`. Ohne Socket: `ASSUMED`, geerbte Deskriptoren sind keine Sockets. |
+| `read` & Co. | `fs.read`, auch auf Deskriptor 0: der seccomp-Filter gibt `read` ohne dieses Recht nicht frei. |
 | `sys_socket` | Netzrechte nach Domäne und Art; unbekannt: alle `network.*`. |
 | `ioctl`, `prctl`, `io_uring`, `seccomp` | `unbekannt` |
 
@@ -59,20 +58,42 @@ Callback) macht die Funktion erreichbar.
 
 **Konservativ, mit Folgen:**
 
-- Jede Methode wird erzeugt, also zählen die Effekte aller Methoden aller
+- Ohne `--gc-functions` wird jede Methode erzeugt, also zählen die Effekte aller Methoden aller
   importierten Units zu E.
 - Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
   macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
+
+## Hülle je Vertragsfunktion (#3731)
+
+Trägt eine Funktion oder Methode `@performance`, `@stack_limit`, `@wcet` oder einen anderen
+Funktionsvertrag, berechnet `src/cg_effekte.lyx` zusätzlich ihre Hülle: alle von ihr aus
+erreichbaren Funktionen und Methoden, deren Effekte und die erste offene Kante.
+Die Einordnung ist dieselbe wie für die Effektmenge; ein zweiter Graph ist nicht entstanden.
+
+- Offen ist alles aus dem Abschnitt „Offene Ziele“, dazu der Aufruf einer geschachtelten Funktion
+  und jede `extern fn`, auch eine angenommene aus dem vertrauten Baum: eine Annahme trägt keine Schranke.
+- Rekursion, auch indirekte, macht die Hülle unbekannt.
+- Methodenaufrufe und `new`/`dispose` zählen zu jeder Methode des Namens (`Create`, `Destroy`).
+  Das kann eine Rekursion oder offene Kante melden, die der Lauf nie nimmt.
+- Von `@performance`-Funktionen mit unbekannter Hülle meldet `lyxc` `LYX-PERF-003`
+  mit der ersten offenen Kante.
+- Nicht erfasst: die Laufzeithelfer, die der Codegen als Maschinencode einsetzt.
+
+## Speicheranforderungen (erst nach dem Codegen)
+
+Lokale Felder, `pchar + pchar`, Laufzeithelfer und Anfangswerte fordern Speicher an,
+ohne dass ein Builtin im Quelltext steht. Der Codegen merkt sich je Funktion, dass er
+eine Anforderung erzeugt hat; daraus wird `system.memory.heap`. Eine Anforderung
+außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` und
+`PASS` erst nach dem Codegen; bricht er ab, gibt es kein `PASS`.
 
 ## Offene Ziele: UNPROVEN (#3676)
 
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
-- Aufruf einer `extern fn` (ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
-- Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
-- virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
-  Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
-  Methodenaufruf dieses Namens als offen)
+- Aufruf einer fremden `extern fn` (vertraute siehe unten; ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
+- Aufruf über einen berechneten Zeiger (`tabelle[i](x)`), `method`-Zeiger oder `_indirect_call_N`
+- Aufruf über Funktionszeiger oder virtueller Aufruf, dessen Zielmenge nicht abgeschlossen ist (nächster Abschnitt)
 - Inline-Assembler
 - unbekanntes Ziel, etwa eine Funktion nur aus einer `.lyu`
 - `mmap` mit `PROT_EXEC` (JIT, nachgeladener Code)
@@ -80,11 +101,247 @@ E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
 
+## Abgeschlossene Zielmengen (#3684)
+
+`src/frontend/cdc_ziele.lyx` prüft, ob in Funktionszeiger nur Funktionsnamen gelangen. Erlaubt sind
+ein Funktionsname, ein anderer Zeigerplatz, das Ergebnis einer Funktion mit Zeigerrückgabe und `null`.
+Ein Verstoß an einer Stelle lässt alle Zeigeraufrufe offen. Der Bericht nennt die Stelle.
+
+| Aufruf | abgeschlossen, wenn |
+|---|---|
+| Funktionszeiger, Callback, Funktionsfeld | die Regel oben hält; Zielmenge sind alle Funktionen, deren Name als Wert vorkommt |
+| virtuell, Interface | jede Methode des Namens hat einen Rumpf im Quelltext oder ist abstrakt |
+| Einstieg von `ThreadCreate`, `ThreadCreateMitStack` | jeder Aufruf übergibt einen Funktionsnamen |
+
+Die Effekte aller Ziele stehen schon in E. Der Bericht führt je Aufruf eine Zeile `Ziele abgeschlossen`.
+Bei `--compile-unit`, `--shared` und `--emit=obj` bleibt alles offen: Fremde Aufrufer reichen beliebige Werte.
+Generische Funktionen werden einmal über alle Typargumente bewertet, nicht je Spezialisierung.
+
+Grenzen:
+
+- Annahme: `poke` und `memcpy` überschreiben keinen Funktionszeiger.
+- Die Hülle je Vertragsfunktion (`@wcet`, `@stack_limit`, `@performance`) bleibt bei solchen Aufrufen offen.
+- `std.result` und `std.rt` rufen über `_indirect_call_N` und bleiben offen.
+- `lyxc-capcheck` lehnt jeden indirekten Aufruf im Erzeugnis ab, auch einen abgeschlossenen.
+
+## `extern fn` aus dem vertrauten Baum
+
+Vertraut ist eine Unit `std.*` oder `src.*`, deren Datei im maßgeblichen Baum liegt
+(`--std-path`, sonst die Installation; `cdc-spezifikation.md` Abschnitt 9).
+Der Aufruf ist dann nicht `unbekannt`, sondern eine Annahme. Als Effekt zählt die
+Angabe an der Deklaration, sonst die Angabe der Unit. Der Bericht nennt jede
+Annahme mit einer Zeile `ASSUMED` und Pfad.
+
+| Lage | Ergebnis, wenn sonst nichts `unbekannt` ist |
+|---|---|
+| jede Annahme mit Angabe, auch die Deskriptor-Annahme | `PASS (ASSUMED)` |
+| mindestens eine ohne Angabe | `UNPROVEN` |
+
+Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
+
+## Fremde `extern fn` mit Vertrag (#3686)
+
+Eine fremde Bibliothek zählt erst mit einem Vertrag als beschrieben.
+Der Vertrag steht in der Datei `--flow-trust=<Datei>` (`ifc-spezifikation.md` Abschnitt 10):
+
+```
+contract foo_add link=libfoo.so lib=libfoo.so sha256=<hex> abi=sysv64 params=2 owner=team-a effects=none
+```
+
+`effects=` nennt die Rechte, die der Aufruf braucht, als Liste genauer Rechtenamen.
+`effects=none` heißt: kein Effekt. Ohne `effects=` bleibt der Aufruf `unbekannt`.
+
+Der Vertrag gilt nur, wenn alles zutrifft:
+
+- `link` und `params` passen zur Deklaration.
+- Der Dateiname von `lib` beginnt mit `link`.
+- Der SHA-256-Wert der Datei `lib` stimmt mit `sha256` überein.
+
+Sonst bleibt der Aufruf `unbekannt`. Bei falschem Hash warnt `lyxc` mit `LYX-IFC-016`.
+Unter `--flow` bricht ein falscher Hash weiterhin ab.
+
+Die Rechte aus `effects=` zählen wie eigene Effekte: `@capabilities` muss sie nennen, `@forbid` gilt.
+Das beste Ergebnis ist `PASS (ASSUMED)`. Der Bericht nennt Eigentümer und Hash.
+`@no_heap` und `@no_network` gelten mit Vertrag nicht als bewiesen.
+
+Ungeprüfte Annahmen:
+
+- Die Bibliothek tut nur, was `effects=` nennt. Das gilt auch für ihre Konstruktoren und ihre eigenen Abhängigkeiten.
+- Die Laufzeit lädt dieselbe Datei. `lyxc` prüft den Hash nur beim Übersetzen.
+- Konstruktoren laufen beim Laden, also vor dem seccomp-Filter.
+
+## Fremder Code im Worker-Prozess (#3686)
+
+Ohne Vertrag läuft die fremde Bibliothek in einem eigenen Programm, dem Worker.
+`strict` weist den Worker dann mit `CDC004` ab. Übersetzen Sie ihn mit `@capabilities`, `--capability-profile=audit` und `--capability-report=<Datei>`.
+Ein `audit`-Programm bricht nicht ab, wenn der Kern den Filter ablehnt.
+Der Elternprozess bindet die Bibliothek nicht. Beide reden über `std.worker`:
+
+- Elternprozess: `WorkerStart`, `WorkerCall` mit Frist, `WorkerStop`.
+- Worker: `WorkerRecv`, `WorkerSend`.
+- Ein Rahmen trägt höchstens `WK_MAX` Byte (1 MiB).
+
+Antwortet der Worker nicht, falsch oder gar nicht mehr, beendet `std.worker` ihn.
+Der Elternprozess bekommt einen Fehlerwert.
+
+Der Elternprozess braucht diese Rechte:
+
+```
+@capabilities([process.exec(path: "/opt/app/worker"), io.fd, io.wait, process.signal, system.time, fs.read, fs.write])
+```
+
+`strict` lässt `process.exec` sonst nicht zu. Die Ausnahme gilt, wenn alles zutrifft:
+
+- Jede Angabe `process.exec` hat nur `path:`.
+- Zu jedem Pfad steht in `--flow-trust` ein Eintrag `worker <Pfad> sha256=<hex> report=<Datei> owner=<wer>`.
+- Der Hash passt zur Datei.
+- `report` ist der Capability-Bericht dieses Erzeugnisses und nennt einen installierten Filter.
+- `fs.exec` ist nicht angegeben.
+
+Das Ergebnis ist höchstens `PASS (ASSUMED)`.
+
+Ungeprüfte Annahmen und Grenzen:
+
+- Den Worker begrenzt nur sein eigener Filter. Beleg ist der Bericht; `lyxc` prüft den Filter im Erzeugnis nicht selbst.
+- Konstruktoren der Bibliothek laufen vor dem Filter des Workers. Der Filter begrenzt sie nicht.
+- Der Hash wird beim Übersetzen geprüft, nicht beim Start.
+- Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.
+- `lyxc-capcheck` kennt die Ausnahme nicht.
+- Nur Linux x86-64.
+
+## LyxOS: Abbildung der Rechte (#3685)
+
+`--target=lyxos` nimmt weder ein Profil noch `@forbid` an (`CDC006`). Für kein Recht ist die
+Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je deklariertem Recht.
+
+| Recht | CAPS-Bit | Kernrecht | Befund |
+|---|---|---|---|
+| `fs.read`, `fs.write` | 1, 2 | VFS | ein Bit erlaubt Lesen und Schreiben |
+| andere `fs.*` | keines | keines | nicht durchgesetzt |
+| `network.*` | 4 | NET | ein Bit für alle Netzrechte |
+| `process.exec`, `process.fork` | 8 | EXEC, PROC | grob |
+| andere `process.*` | keines | keines | nicht durchgesetzt |
+| `ki.embed`, `ki.graph` | 16, 32 | keines | `lbf_map_caps` bildet die Bits nicht ab |
+| `system.config` | 128 | CONFIG | Vollständigkeit nicht nachgewiesen |
+| `hardware.block` | 64 | BLOCK | Vollständigkeit nicht nachgewiesen |
+| `hardware.gpio`, `.i2c`, `.spi`, `.usb` | 256 | DEVICE | ein Bit für vier Rechte |
+| `audio.mic` | 512 (`0x200`) | TOAST | falsch abgebildet |
+| `audio.play` | 1024 | AUDIO | Vollständigkeit nicht nachgewiesen |
+| `ui.notify` | 2048 | TOAST | Vollständigkeit nicht nachgewiesen |
+| alle anderen | keines | keines | nicht durchgesetzt |
+
+`syscall_capability_class` in `kernel/ring3.lyx` (LyxOS) verlangt für diese Aufrufe kein Recht:
+unlink 97, rename 96, mkdir 139, spawn 91, UDP 321 und 322. Unlink, rename und mkdir begrenzt
+nur `unveil`, und das muss der Prozess selbst einschalten.
+
+Messung im Gast (QEMU ohne KVM): Ein Programm mit `@capabilities([system.exit])` bekam für `open`
+eine `cap-violation` (Nr. 2). `mkdir` lieferte 0 und `unlink` erzeugte keine Meldung.
+Spawn, rename und UDP sind nur am Kernquelltext belegt, nicht gemessen.
+
+Für ein strenges Profil muss LyxOS:
+
+1. jeder Nummer mit Wirkung ein Recht zuordnen,
+2. VFS nach Lesen, Schreiben, Anlegen und Löschen teilen,
+3. das CAPS-Bit `0x200` und `audio.mic` in Übereinstimmung bringen.
+
+`--target=lyxos-kernel` nimmt ebenfalls weder Profil noch `@forbid` an: Ein Kernel hat keinen Filter.
+
+## Freigaberegel und Profile (#3669, #3672, #3677)
+
+`--capability-profile=legacy|strict|audit`, Vorgabe `legacy`. Nur linux-x86_64, sonst `CDC006`.
+Die Prüfung läuft, sobald ein Profil ungleich `legacy` oder ein `@forbid` vorliegt.
+Sie läuft nach der Codeerzeugung und vor dem Schreiben: Ein Verstoß hinterlässt kein Erzeugnis.
+
+| Befund | `legacy` | `strict` | `audit` |
+|---|---|---|---|
+| `CDC001` verbotener Effekt, mit Aufrufkette | Fehler | Fehler | Fehler |
+| `CDC002` Erlaubnis gegen Verbot | Fehler | Fehler | Fehler |
+| `CDC003` Effekt ohne Recht | keine Prüfung | Fehler | Bericht |
+| `CDC004` Effekt unbekannt | Warnung, nur mit `@forbid` | Fehler | Bericht |
+
+A ist die Vereinigung aller `@capabilities` der Wurzeldatei.
+Immer erlaubt sind Konsole, `system.exit`, `system.memory.heap` und `system.memory.stack`.
+Das anonyme `mmap` von `std.alloc` und `src.std.alloc` zählt als `system.memory.heap`.
+
+`strict` zusätzlich:
+
+- Die Sandbox wird auch ohne `@capabilities` installiert. Unter Landlock-ABI 3 bricht das Programm mit 126 ab.
+- Nicht durchsetzbare Angaben sind Fehler (`CDC005`), ebenso `@capabilities(dynamic)` und `--capabilities=compat`.
+- An `extern fn` bleiben `system.ffi` und `system.unsafe.ffi` eine Warnung.
+- `grant` darf enger sein als die Deklaration der Unit. Geprüft werden die erreichbaren Effekte der Unit
+  und ihrer Importe; bei `restrict` gilt `restrict` ∩ A.
+- Erreichbare fremde `extern fn` und erreichbarer Assembler sind `CDC004` mit Aufrufpfad. `extern fn` aus dem
+  vertrauten Baum bleiben Annahmen und stehen im Bericht.
+
+Grenzen: `--compile-unit`, `--emit=obj` und `--shared` werden statisch geprüft, installieren aber keine
+Sandbox für den Aufrufer. Bei `--compile-unit` fehlen die Speicheranforderungen des Codegens.
+Alle Methoden importierter Units gelten als erreichbar.
+
+## Prüfung am fertigen Code (#3674)
+
+Nach der Codeerzeugung liest `src/frontend/cdc_artefakt.lyx` die Systemaufrufe des Erzeugnisses.
+Der Lauf folgt Aufrufen und Sprüngen ab dem Programmstart und ab jeder erreichbaren Funktion.
+Die Installationsblöcke der Sandbox bleiben aus.
+Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
+
+| Stelle | Ergebnis |
+|---|---|
+| Nummer steht in der Grundlinie oder ist durch A oder E gedeckt | kein Befund |
+| nur ein Recht aus `@forbid` deckt sie | `CDC001` |
+| sonst | `CDC003` (`strict` Fehler, `audit` Bericht) |
+| Nummer nicht lesbar, `int 0x80`, `sysenter` | `CDC004`, `UNPROVEN` |
+
+`std.alloc` ruft für große Blöcke `madvise(MADV_HUGEPAGE)`. Diesen einen Hinweis erlaubt jeder Filter.
+Unter `strict` und `audit` erlaubt er `madvise` mit jedem Hinweis.
+
+## Laufzeit unter `strict` (#3678)
+
+Scheitert die Installation der Sandbox, endet das Programm vor `main` mit 126. Das gilt bei:
+Landlock-ABI unter 3, `landlock_add_rule`, `landlock_restrict_self`, `prctl` (seccomp) oder ein
+deklarierter `path:`, den es nicht gibt. Fehlt ein Gerät eines Hardwarerechts, entfällt nur dessen Regel.
+
+`strict` lehnt ab, was der Kern nicht durchsetzt (`CDC005`):
+
+- `process.exec`: gestartete Programme sind nicht begrenzt.
+- `host:` und `port:`: Diese Grenzen prüft ein Hilfsprozess ohne Filter.
+
+Der Bericht nennt die deklarierten, die benötigten und die durchgesetzten Rechte getrennt.
+Der Filter trägt die deklarierten Rechte; ein engerer Filter aus den benötigten entsteht nicht.
+Threads erben Filter und Landlock-Regeln.
+
+## Pfade und geerbte Deskriptoren (#3679)
+
+Jedes `path:` wird eine eigene Landlock-Regel. Gibt ein Recht ohne Pfad dieselben Zugriffe frei,
+ist das unter `strict` ein Fehler.
+
+Der Compiler prüft nur wörtliche Pfade (`src/frontend/cdc_pfad.lyx`, #3682): absolut, ohne `..` und ohne
+Escape, direkt oder über Parameter an den Systemaufruf gereicht. Liegt ein solcher Pfad außerhalb jedes
+`path:` des Rechts, meldet `strict` den Fehler `CDC003` und `audit` eine Zeile. Verglichen wird je
+Pfadkomponente: `/etc/myapp2` liegt nicht in `/etc/myapp`. Alle anderen Pfade nennt der Bericht
+„statisch ungeklärt“. Die Grenze setzt der Kern.
+
+Liegt ein `path:` unter einem anderen `path:` desselben Rechts, ist er wirkungslos (#3686).
+Landlock vereinigt die Regeln, die breite Regel gilt also auch dort.
+`strict` meldet dafür `CDC005`, `audit` eine Zeile und das Ergebnis `FAIL`.
+
+Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
+
+| Fall | Stand |
+|---|---|
+| Symlink aus dem erlaubten Pfad hinaus | verweigert (Landlock prüft das Ziel), getestet |
+| geerbter Deskriptor ab 3 | geschlossen, getestet |
+| Deskriptor 0, 1, 2 | Annahme: Die Umgebung legt fest, worauf sie zeigen |
+| Mount unterhalb eines erlaubten Pfads | gehört zum erlaubten Baum, nicht getestet |
+| harter Verweis im erlaubten Pfad | gehört zum erlaubten Baum, nicht getestet |
+
 ## Entfernen (#3673)
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
 Erzeugnis unverändert. Entfernt werden freie Funktionen samt ihren
-Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Eine Modulvariable
+Zeichenkettenliteralen, dazu Methoden, deren Name nirgends genannt wird (#3684).
+Der VMT-Platz einer entfernten Methode zeigt auf einen Rumpf, der meldet und abbricht.
+Immer behalten: `Create`, `Destroy`, die Operatormethoden, `Get`, `Set`, Zugriffsmethoden von
+Eigenschaften, annotierte Methoden und beim Bibliotheksbau `pub`-Methoden. Eine Modulvariable
 fällt weg, wenn ihr Anlegen ohne Wirkung ist und kein erreichbarer Rumpf sie
 nennt; beim Bibliotheks- und Objektbau bleibt sie. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
 Rumpf doch, bricht der Build mit `undefined function` ab.
@@ -94,3 +351,30 @@ Rumpf doch, bricht der Build mit `undefined function` ab.
 `tools/effekt_artefakt.py` vergleicht die erreichbare Menge mit den Symbolen aus
 `--map-file` und mit den Syscall-Stellen im Code. Ein fehlender Symbolname allein
 beweist nichts, weil Inlining Code verlegt.
+
+## Unabhängiger Prüfer `lyxc-capcheck` (#3681)
+
+`make capcheck` baut den Prüfer. Das mit `make deb` gebaute Debian-Paket liefert ihn mit, `make package` nicht.
+
+```
+lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
+```
+
+Die Richtlinie legt fest, was erlaubt ist. Je Zeile steht ein Recht, wahlweise mit Pfad:
+
+```
+fs.read /etc
+system.time
+```
+
+Exit-Code 0 heißt angenommen, 1 abgelehnt, 2 Aufruf- oder Lesefehler. Ohne Richtlinie prüft er nicht.
+
+Er prüft am Erzeugnis: Hash gegen den Bericht, Systemaufrufe im Code, den installierten seccomp-Filter gegen die Richtlinie und die Landlock-Pfade.
+Er verlangt außerdem, dass ein Installationsfehler den Start abbricht. Ein Build mit `audit` besteht darum nicht.
+Er benutzt keine Analyse des Compilers. Gemeinsam ist nur der Befehlsdekodierer in `src/tools/disasm`.
+
+Grenzen:
+
+- Er kennt die Rechte `system.exit`, `system.memory.heap`, `system.memory.stack`, `system.time` und `fs.read|write|create|delete|meta`. Jedes andere Recht lehnt er ab.
+- Er verfolgt Sprünge und direkte Aufrufe. Bei einem indirekten Aufruf lehnt er ab, auch wenn der Compiler ihn auflösen konnte.
+- Er prüft keine Signatur.

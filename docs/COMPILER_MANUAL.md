@@ -179,7 +179,7 @@ Annotations modify the compiler's behavior for the decorated declaration. They a
 | `@jni(class="...", method="...")` | `fn` | ✅ | Android JNI name mangling (`Java_<class>_<method>`) |
 | `@packed` | `struct` type | ✅ | Compact field layout — natural type sizes instead of 8-byte alignment |
 | `@big_endian` | struct field | ✅ | Byte-swap (BSWAP) on load and store |
-| `@redundant` | `var` (local) | ✅ | Triple Modular Redundancy (TMR): 3 copies, majority-vote read |
+| `@redundant` | `var` (local or module) | ✅ | Triple Modular Redundancy (TMR): 3 copies, majority-vote read |
 | `@capabilities([...])` | `fn` | ✅ | LCBS: declare required runtime capabilities |
 | `@uses_caller_cap([...])` | `fn` | ✅ | LCBS: inherit capabilities from caller |
 | `@cap(path)` | `extern fn` | ✅ | LCBS: map FFI call to capability path |
@@ -248,15 +248,15 @@ Emits a `BSWAP` instruction after every load and before every store of the annot
 };
 ```
 
-#### `@redundant` (local var)
+#### `@redundant` (variable)
 
-Implements Triple Modular Redundancy for the annotated local variable:
+Triple Modular Redundancy (TMR) for a local or module-level scalar variable:
 
-- **Storage**: 3 consecutive stack slots (A, B, C)
-- **Write**: all 3 copies are updated on every assignment
-- **Read**: majority vote — returns the value present in at least 2 of 3 copies
-
-Designed for safety-critical code where a single-event upset (SEU) or stack corruption must not cause silent wrong results. Only effective on **local** `var` declarations; global variables are not eligible.
+- **Storage**: a local variable uses 3 adjacent stack slots. A module variable uses 3 data cells 4096 bytes apart.
+- **Write**: every assignment updates all 3 copies.
+- **Read**: majority vote; the minority copy is repaired. Without a majority the program aborts.
+- **Limits**: two equally corrupted copies win the vote. Adjacent local slots can be hit by one defect.
+  Per-target support and evidence: `docs/fdc.md`.
 
 ```lyx
 fn criticalCounter(): int64 {

@@ -28,6 +28,10 @@ import src.backend.sha_ni;   // #2438: die SHA-NI-Folge, EINMAL beschrieben
 import src.parse_cache;
 import src.magie;   // #2893: Magiekonstante, EINMAL fuer alle Ziele
 import src.tools.disasm.x86;   // #3820: Befehlslaengen fuer die Stapeltiefe
+import src.frontend.pc_variante;   // #3738
+import src.frontend.wcet;          // #3740: Durchlaufzahl je Schleife
+import src.frontend.vertraege;     // #3738: VT_PERF_VARIANT
+import src.frontend.pc_maschine;   // #3731: Befehlsschritt, Funktionsbereiche, Speicherstellen
 import src.cg_erreichbar;   // #2551   // #2176: Unit einmal lesen und parsen
 //
 // Design:
@@ -87,6 +91,7 @@ con CGN_CON_DECL:    int64 := 5;
 con CGN_STRUCT_DECL: int64 := 6;
 con CGN_ENUM_DECL:   int64 := 8;
 con CGN_BLOCK:       int64 := 20;
+con CGN_PERFORMANCE: int64 := 146;   // parser NK_PERFORMANCE
 con CGN_IF:          int64 := 21;
 con CGN_WHILE:       int64 := 22;
 con CGN_RETURN:      int64 := 23;
@@ -1365,6 +1370,8 @@ pub type Codegen = class {
   localFrameArr:   int64;  // #3202: 1 = das Array `[N]T` liegt im RAHMEN (nicht per mmap)
   arrNeuObjekte: int64;   // #3527: das anzumeldende Local kommt aus `new K[n]`
   arrPushOk:       int64;  // #3387: 1 = cg_arrFlucht lasse `push(a, x)`/`pop(a)` auf dem Array zu (Freigabe am Blockende)
+  efxRumpfAdr:     int64;  // --effects: Rumpf der laufenden Funktion (0 = keiner)
+  efxImHelfer:     int64;  // --effects: fester Helferblock, zaehlt nicht
   curBodyNode:     int64;  // #3202: Rumpf der Funktion, die gerade uebersetzt wird (Fluchtanalyse)
   localElemU64: int64;   // #2889: 1 = Elementtyp des lokalen Arrays ist uint64
   conIsBool: int64;    // #3208: 1 = Konstante vom Typ bool
@@ -2039,6 +2046,16 @@ pub type Codegen = class {
   scopeCpuBmi:  int64;   // #2863: BMI-Zusage aus @cpu im Rumpf/auf oberster Ebene
   fnCpuStufe:   int64;   // wirksame Stufe der laufenden Funktion
   fnEnergyLevel:     int64;  // effective for current function
+  // #3738: Schalter @performance(variant) der laufenden Funktion (0 = keiner,
+  // sonst PvName) und was er bisher bewirkt hat.
+  fnVariante:        int64;
+  fnVarSuche:        int64;   // #3739: die Variante stammt aus --perf-search
+  pcZyklen:          int64;   // #3740: 1 = Schleifen fuer das Kostenmodell merken
+  fnVarName:         pchar;
+  fnVarWirkt:        int64;  // Schleifen in der verlangten Form
+  varCpAktiv:        int64;
+  varCpN:            int64;
+  varCodeLen:        int64;
   // #1162: `@energy(N);` als Direktive vor/zwischen den Deklarationen. Auf
   // oberster Ebene nimmt der Parser diese Schreibweise als eigenen Knoten,
   // nicht als Annotation der folgenden fn — der Wert ging deshalb verloren,
@@ -2174,6 +2191,9 @@ pub type Codegen = class {
   scrubStride:      int64;   // Abstand der drei Kopien, Vielfaches von 4096
   integrityIntervalMs: int64;
   lockstepActive:   int64;
+  // #3779: je Rueckgabevergleich {Ende 1. Rechnung, Anfang 2., Ende 2.} 24 B
+  lsPaare:          int64;
+  lsPaarN:          int64;
   numTmr:           int64;   // #4104: Kopie-Offsets der laufenden num-Funktion
   lockstepSeen:     int64;   // irgendwo im Programm: Abbruchpfad wird gebraucht
   lockstepFailEmitted: int64;
@@ -2282,6 +2302,7 @@ pub type Codegen = class {
 
   // WP-T14: --capabilities=compat: kein seccomp/landlock/proxy trotz @capabilities
   lcbsCompatMode:     int64;  // 1 = Compat-Modus aktiv (gesetzt von lyxc.lyx)
+  lcbsStreng:         int64;  // #3669: --capability-profile=strict (gesetzt von lyxc.lyx)
   lcbsSeccompTrap:    int64;  // #1348: 1 = SECCOMP_RET_TRAP statt KILL_PROCESS
   lcbsUsesTls:        int64;  // #1348: Programm importiert std.net.tls/https
   // WP-25: Runtime-Warnung im generierten Binary
@@ -2980,6 +3001,7 @@ pub type Codegen = class {
     self.cg_e8(0xE9); jDone4 := self.codeLen; self.cg_e32(0);  // jmp done
     poke32(self.code + jPan, self.codeLen - jPan - 4);
     var mRg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var mRgOff: int64 := self.dataLen;
     var rgM: int64 := 0;
     while (peek8(mRg + rgM) != 0) { self.cg_edata(peek8(mRg + rgM)); rgM := rgM + 1; }
@@ -2999,6 +3021,7 @@ pub type Codegen = class {
   fn cg_mcdcInit() {
     if (self.mcdcInited != 0) { return; }
     self.mcdcInited := 1;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.mcdcBlock := self.dataLen;
     var mbI: int64 := 0;
     while (mbI < 8192 * 16) { self.cg_edata(0); mbI += 1; }
@@ -3264,6 +3287,7 @@ pub type Codegen = class {
     if (lsPer == 0) { lsPer := CG_TMR_SWEEP_PERIOD; }
     if (self.tmrSweepCntOn == 0) {
       self.tmrSweepCntOn := 1;
+      PcDatenMarke(self.dataLen, 0);   // #3735
       self.tmrSweepCnt := self.dataLen;
       var lsK: int64 := 0;
       while (lsK < 8) { self.cg_edata((lsPer >> (lsK * 8)) & 255); lsK += 1; }
@@ -3327,6 +3351,7 @@ pub type Codegen = class {
     var p3: int64 := self.cg_tmrJcc32(0x84);                    // je ok
     if (isG != 0) { self.cg_emitTmrStabil(base, stride, top); }
     var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var i: int64 := 0;
     while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i := i + 1; }
@@ -3467,6 +3492,21 @@ pub type Codegen = class {
       EPrintStrLn("error: --verify-tmr: die Redundanz ist nicht durchgehend -- siehe die Meldungen oben"c);
       exit(1);
     }
+  }
+
+  // #3778 (D1): liegt keine andere Modulvariable in den drei Zellen einer
+  // @redundant-Globalen? 1 = ja, 0 = Ueberlappung, -1 = keine solche Variable.
+  fn cg_tmrPlaetzeFrei(name: pchar, nlen: int64): int64 {
+    var idx: int64 := self.cg_findGlobalIdx(name, nlen);
+    if (idx < 0 || self.cg_isGlobalRedundant(idx) == 0) { return 0 - 1; }
+    var d: int64 := peek64(self.globalVars + idx * 24 + CG_GLOBAL_OFF_DOFF);
+    var i: int64 := 0;
+    while (i < self.globalVarCount) {
+      var o: int64 := peek64(self.globalVars + i * 24 + CG_GLOBAL_OFF_DOFF);
+      if (i != idx && o + 8 > d && o < d + 2 * CG_TMR_STRIDE + 8) { return 0; }
+      i := i + 1;
+    }
+    return 1;
   }
 
   fn cg_isGlobalRedundant(idx: int64): int64 {
@@ -3819,6 +3859,7 @@ pub type Codegen = class {
       self.cg_tmrPatch32(self.cg_tmrJcc32(0x85), top);
     }
     var msg: pchar := "lyxc: TMR ohne Mehrheit, alle drei Kopien verschieden\n"c;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var mi: int64 := 0;
     while (peek8(msg + mi) != 0) { self.cg_edata(peek8(msg + mi)); mi := mi + 1; }
@@ -3941,6 +3982,7 @@ pub type Codegen = class {
     // #3620: auf 8 ausrichten. Ein `lock` auf einem Global ueber der Cachezeilengrenze
     // ist ein Split Lock; Intel-VMs bremsen ihn um Groessenordnungen.
     while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+    PcDatenMarke(self.dataLen, 1);   // #3735
     var doff: int64 := self.dataLen;
     // Reserve 8 zero bytes in data section (mmap is zero-initialized)
     var j: int64 := 0;
@@ -3967,6 +4009,7 @@ pub type Codegen = class {
     poke64(self.globalTypeNames + self.globalVarCount * 16, 0);
     poke64(self.globalTypeNames + self.globalVarCount * 16 + 8, 0);
     self.globalVarCount += 1;
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return doff;
   }
 
@@ -3975,10 +4018,12 @@ pub type Codegen = class {
   // Quelltext; hier liegt der Name als Zeiger vor (Klassenname aus der
   // Layouttabelle), deshalb byteweise.
   fn cg_addNameData(nm: pchar, nlen: int64): int64 {
+    PcDatenMarke(self.dataLen, 2);   // #3735
     var off: int64 := self.dataLen;
     var i: int64 := 0;
     while (i < nlen) { self.cg_edata(StrCharAt(nm, i) & 255); i := i + 1; }
     self.cg_edata(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return off;
   }
 
@@ -4067,6 +4112,7 @@ pub type Codegen = class {
     var sz: int64 := lseek(fd, 0, 2);
     lseek(fd, 0, 0);
     if (sz < 0) { close(fd); self.cg_embedFehlt(pfad, "@embed"c); }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     if (sz > 0) {
       var tmp: int64 := alloc(sz);
@@ -4232,6 +4278,7 @@ pub type Codegen = class {
         // #1971: aus einer .lyu — die Bytes direkt, mit derselben
         // abschliessenden Null wie cg_embedBytes (zaehlt nicht mit).
         gr := peek64(rb + 40);
+        PcDatenMarke(self.dataLen, 0);   // #3735
         dOff := self.dataLen;
         var bi: int64 := 0;
         while (bi < gr) { self.cg_edata(peek8(rDaten + bi)); bi := bi + 1; }
@@ -4253,6 +4300,7 @@ pub type Codegen = class {
     }
     // Auf 8 ausrichten, damit peek64 auf der Tabelle definiert ist.
     while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var tab: int64 := self.dataLen;
     self.cg_edata8Zahl(self.resCount);
     i := 0;
@@ -4295,9 +4343,11 @@ pub type Codegen = class {
 
   // #1256: n genullte Bytes im Datenbereich belegen, Offset zurueckgeben.
   fn cg_reserveData(nbytes: int64): int64 {
+    PcDatenMarke(self.dataLen, 1);   // #3735
     var off: int64 := self.dataLen;
     var i: int64 := 0;
     while (i < nbytes) { self.cg_edata(0); i := i + 1; }
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return off;
   }
 
@@ -4567,6 +4617,7 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xC8);                       // cmp rax, rcx
         var jOk: int64 := self.cg_tmrJcc32(0x84);
         var msg: pchar := "lyxc: base=: Adresse nicht belegbar (mmap)\n"c;
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var msgOff: int64 := self.dataLen;
         var i: int64 := 0;
         while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i += 1; }
@@ -4634,6 +4685,7 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                  // test rax,rax
         var jOk: int64 := self.cg_tmrJcc32(0x84);
         var msg: pchar := "lyxc: ro-Region: mprotect fehlgeschlagen\n"c;
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var msgOff: int64 := self.dataLen;
         var i: int64 := 0;
         while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i += 1; }
@@ -5908,6 +5960,7 @@ pub type Codegen = class {
     self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
     self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
     self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+    self.cg_efxHeap();
     self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
     self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = Satz
     self.cg_popRcx();
@@ -6465,6 +6518,54 @@ pub type Codegen = class {
     }
     poke64(lenBox, 0);
     return 0;
+  }
+
+  // #3779: steht vor dem Vergleich bei p im fertigen Code eine zweite, zur
+  // ersten byte-gleiche Rechnung? Zusammengelegt, leer oder verschoben = nein
+  // (auch RIP-relative Zugriffe unterscheiden sich und bleiben unbelegt).
+  fn cg_lockstepZweiteRechnung(p: int64): bool {
+    var k: int64 := 0;
+    while (k < self.lsPaarN) {
+      var q: int64 := self.lsPaare + k * 24;
+      var b2: int64 := peek64(q + 16);
+      if (b2 + 1 == p) {
+        var a2: int64 := peek64(q + 8);
+        var e1: int64 := peek64(q);
+        var n: int64 := b2 - a2;
+        if (n <= 0 || e1 < n || peek8(self.code + b2) != 0x59) { return false; }
+        var j: int64 := 0;
+        while (j < n) {
+          if (peek8(self.code + e1 - n + j) != peek8(self.code + a2 + j)) { return false; }
+          j += 1;
+        }
+        return true;
+      }
+      k += 1;
+    }
+    return false;
+  }
+
+  // #3779: Zahl der Lockstep-Vergleiche (cmp rax,rcx; je; call) im fertigen
+  // Code der Funktion -- gelesen am Erzeugnis, nicht aus einem Merker.
+  fn cg_lockstepImCode(name: pchar, nlen: int64): int64 {
+    var ab: int64 := self.cg_findLabel(name, nlen);
+    if (ab < 0) { return 0; }
+    var bis: int64 := self.codeLen;
+    var i: int64 := 0;
+    while (i < self.labelCount) {
+      var o: int64 := peek64(self.labels + i * CG_LABEL_SZ + CG_LABEL_OFF_CODEOFF);
+      if (peek8(self.labelIsFn + i) != 0 && o > ab && o < bis) { bis := o; }
+      i += 1;
+    }
+    var z: int64 := 0;
+    var p: int64 := ab;
+    while (p + 6 <= bis) {
+      if (peek8(self.code + p) == 0x48 && peek8(self.code + p + 1) == 0x39 && peek8(self.code + p + 2) == 0xC8
+          && peek8(self.code + p + 3) == 0x74 && peek8(self.code + p + 4) == 0x05 && peek8(self.code + p + 5) == 0xE8
+          && self.cg_lockstepZweiteRechnung(p)) { z += 1; }
+      p += 1;
+    }
+    return z;
   }
 
   fn cg_findLabel(name: pchar, nlen: int64): int64 {
@@ -7233,6 +7334,33 @@ pub type Codegen = class {
     return 0;
   }
 
+  // #3735: Datenverweise des fertigen Programms an die Bilanz (pc_maschine).
+  pub fn cg_pcDaten() {
+    var i: int64 := 0;
+    while (i < self.patchCount) {
+      var b: int64 := self.patches + i * CG_PATCH_SZ;
+      var art: int64 := peek64(b + CG_PATCH_OFF_KIND) % CG_PATCH_VORLAGE;
+      var wo: int64 := peek64(b);
+      var was: int64 := peek64(b + CG_PATCH_OFF_NAMEPTR);
+      if (art == CG_PATCH_STR) { PcDatenRef(wo, was); }
+      else if (art == CG_PATCH_DATA_PTR) { PcDatenZeiger(wo, was); }
+      i := i + 1;
+    }
+    var j: int64 := 0;   // VMT-Adressen (new K) stehen in einer eigenen Liste
+    while (j < self.vmtPatchCount) {
+      var v: int64 := self.vmtPatches + j * CG_VMT_PATCH_SZ;
+      var ci: int64 := self.cg_findClass(peek64(v + CG_PATCH_OFF_NAMEPTR) as pchar, peek64(v + CG_PATCH_OFF_NAMELEN));
+      if (ci >= 0) {
+        var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+        var vd: int64 := peek64(cb + CG_CLASS_OFF_VMTOFF);
+        if (vd == -1) { vd := peek64(cb + CG_CLASS_OFF_TAG) - 1; }   // wie in cg_patchAll
+        if (vd >= 0) { PcDatenRef(peek64(v), vd); } else { PcDatenLauf(peek64(v)); }
+      } else { PcDatenLauf(peek64(v)); }   // Klasse unbekannt: offen statt still
+      j := j + 1;
+    }
+    PcDatenEnde(self.dataLen);
+  }
+
   fn cg_addPatch(codeOff: int64, namePtr: int64, nlen: int64, kind: int64) {
     // #4010: bei FFI-Stellen sagt nlen, ob sie in einer _lyxNurDyn-Funktion liegt.
     if (kind == CG_PATCH_EXTERN) { nlen := self.inNurDyn; }
@@ -7338,6 +7466,7 @@ pub type Codegen = class {
   }
 
   fn cg_helferRel32(pp: int64, hOff: int64) {
+    if (hOff == CG_H_MAP_NEW || hOff == CG_H_BUMP) { self.cg_efxHeap(); }
     poke32(self.code + pp, hOff - pp - 4);
     self.cg_addPatch(pp, hOff, 0, CG_PATCH_HELFER);
   }
@@ -8141,6 +8270,7 @@ pub type Codegen = class {
   // ("unbekannte Escape-Sequenz '\d'") und aus `r"a\nb"` einen Zeilenumbruch.
   // Uebersprungen werden nur die beiden Anfuehrungszeichen.
   fn cg_addStrRaw(sOff: int64, sLen: int64): int64 {
+    PcDatenMarke(self.dataLen, 2);   // #3735
     var doff: int64 := self.dataLen;
     var i: int64 := sOff + 1;
     var eend: int64 := sOff + sLen - 1;
@@ -8149,6 +8279,7 @@ pub type Codegen = class {
       i := i + 1;
     }
     self.cg_edata(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return doff;
   }
 
@@ -8157,14 +8288,17 @@ pub type Codegen = class {
   // Anfuehrungszeichen und Escapes auf; ein Konstantenwert aus einer `.lyu`
   // ist bereits aufgeloest und liegt woanders.
   fn cg_addStrRoh(ptr: int64, len: int64): int64 {
+    PcDatenMarke(self.dataLen, 2);   // #3735
     var doff: int64 := self.dataLen;
     var i: int64 := 0;
     while (i < len) { self.cg_edata(peek8(ptr + i)); i += 1; }
     self.cg_edata(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return doff;
   }
 
   fn cg_addStr(sOff: int64, sLen: int64): int64 {
+    PcDatenMarke(self.dataLen, 2);   // #3735
     var doff: int64 := self.dataLen;
     var i: int64 := sOff + 1;          // skip opening '"'
     var eend: int64 := sOff + sLen - 1; // stop before closing '"'
@@ -8216,6 +8350,7 @@ pub type Codegen = class {
       }
     }
     self.cg_edata(0);  // null terminator
+    PcDatenMarke(self.dataLen, 0);   // #3735: Ende des Objekts
     return doff;
   }
 
@@ -8515,6 +8650,7 @@ pub type Codegen = class {
     var pSkip: int64 := self.codeLen;
     self.cg_e8(0);
     if (self.ioCheckMsgOff < 0) {
+      PcDatenMarke(self.dataLen, 0);   // #3735
       self.ioCheckMsgOff := self.dataLen;
       // "lyxc: I/O error (use @io_check(false) to suppress)\n\0"
       self.cg_edata(108); self.cg_edata(121); self.cg_edata(120); self.cg_edata(99);   // lyxc
@@ -8560,6 +8696,7 @@ pub type Codegen = class {
     var pSkip: int64 := self.codeLen;
     self.cg_e8(0);
     if (self.overflowMsgOff < 0) {
+      PcDatenMarke(self.dataLen, 0);   // #3735
       self.overflowMsgOff := self.dataLen;
       // "lyxc: integer overflow detected\n\0"
       self.cg_edata(108); self.cg_edata(121); self.cg_edata(120); self.cg_edata(99);   // lyxc
@@ -9038,6 +9175,7 @@ pub type Codegen = class {
       self.profEntryCap := nc;
     }
     // Allocate runtime slots: tsc_start(8) + call_count(8) + total_cycles(8) + depth(8) = 32 bytes (#2249)
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var dOff: int64 := self.dataLen;
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);  // tsc_start
@@ -9049,6 +9187,7 @@ pub type Codegen = class {
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);  // depth (+24)
     // Store name string in data section for profile_report output
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var nDOff: int64 := self.dataLen;
     var k: int64 := 0;
     while (k < nlen) { self.cg_edata(StrCharAt(name, k)); k := k + 1; }
@@ -12898,6 +13037,7 @@ pub type Codegen = class {
   // Erzeugnis, nicht beim Lesen des Codes.
   fn cg_shaKTabelle(): int64 {
     if (self.shaKOff >= 0) { return self.shaKOff; }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     self.shaKOff := off;
     // #2438: Die 64 Rundenkonstanten und die Byteumkehrmaske stehen in
@@ -14843,6 +14983,7 @@ pub type Codegen = class {
   // Offset -- dieselbe Ablage, die die Panikmeldungen von Hand mit cg_edata
   // schreiben, nur ohne Bytezaehlerei.
   fn cg_textNachData(t: pchar): int64 {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var i: int64 := 0;
     var n: int64 := StrLen(t);
@@ -14966,6 +15107,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x39); self.cg_e8(0xD3);                      // cmp rbx, rdx
     self.cg_e8(0x75); p2 := self.codeLen; self.cg_e8(0);                       // jne ok
     var msg: pchar := "lyxc: division overflow\n"c;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var i: int64 := 0;
     while (peek8(msg + i) != 0) { self.cg_edata(peek8(msg + i)); i := i + 1; }
@@ -15003,6 +15145,7 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);  // test rax, rax
         self.cg_e8(0x75);                                         // jnz short +rel8
         var pSkipD: int64 := self.codeLen; self.cg_e8(0);
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var msgOffD: int64 := self.dataLen;
         self.cg_edata(100); self.cg_edata(105); self.cg_edata(118); // div
         self.cg_edata(105); self.cg_edata(115); self.cg_edata(105); // isi
@@ -15035,6 +15178,7 @@ pub type Codegen = class {
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);  // test rax, rax
         self.cg_e8(0x75);                                         // jnz short +rel8
         var pSkipM: int64 := self.codeLen; self.cg_e8(0);
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var msgOffM: int64 := self.dataLen;
         self.cg_edata(109); self.cg_edata(111); self.cg_edata(100); // mod
         self.cg_edata(117); self.cg_edata(108); self.cg_edata(111); // ulo
@@ -16088,6 +16232,7 @@ pub type Codegen = class {
   // Ohne Nullen: rax = Puffer, Inhalt unbestimmt (nur wo der Aufrufer ihn ganz
   // schreibt, etwa Kopf und Kapazitaet eines leeren Arrays).
   fn cg_emitPoolAllocRoh(groesse: int64) {
+    self.cg_efxHeap();
     self.cg_e8(0xBF); self.cg_e32(groesse);                                   // mov edi, groesse
     var paPp: int64 := self.cg_emitCall();
     self.cg_addPatch(paPp, "alloc"c as int64, 5, CG_PATCH_CALL);
@@ -16235,6 +16380,7 @@ pub type Codegen = class {
                   self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC0);   // xor r8, r8
                   self.cg_e8(0x49); self.cg_e8(0xFF); self.cg_e8(0xC8);   // dec r8 → -1
                   self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);   // xor r9, r9
+                  self.cg_efxHeap();
                   self.cg_movRaxImm(9);
                   self.cg_e8(0x0F); self.cg_e8(0x05);                     // syscall
                   if (self.cg_hatKennung(eci) != 0) { self.cg_emitKennung(eci); }   // #3475
@@ -17114,8 +17260,21 @@ pub type Codegen = class {
     self.cg_emitBumpAtomarIn(groesse, block, CG_HEAP_PTR, CG_HEAP_END, 65536);
   }
 
+  // --effects: die laufende Funktion fordert Speicher an. Jede Emission, die
+  // zur Laufzeit belegt, geht durch einen der Rufer dieser Stelle
+  // (Arena-Folge, geprueftes mmap, Laufzeithelfer, `alloc`).
+  // Ausgenommen ist nur der feste Helferblock: seine Aufrufer melden selbst
+  // (cg_helferRel32). Ohne laufende Funktion (Anfangswerte) wird 0 gemerkt,
+  // das zaehlt immer.
+  fn cg_efxHeap() {
+    if (self.efxImHelfer != 0) { return; }
+    PcHeapStelle(self.codeLen);   // #3733
+    if (erHeapAn != 0) { ErHeapMerke(self.efxRumpfAdr); }
+  }
+
   fn cg_emitBumpAtomarIn(groesse: int64, block: int64,
                          ptrOff: int64, endOff: int64, minBlock: int64) {
+    self.cg_efxHeap();
     var oben: int64 := self.codeLen;
     self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x05); self.cg_bumpRip(ptrOff);   // mov rax, [PTR]
     if (groesse > 0) {
@@ -17804,6 +17963,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(modrm);
     self.cg_e8(0x75);                                  // jnz short .ok
     var pSkip: int64 := self.codeLen; self.cg_e8(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "null pointer\n"c;
     var mi: int64 := 0;
@@ -17846,6 +18006,7 @@ pub type Codegen = class {
     }
     self.cg_e8(0x72);                                  // jb short .ok
     var pSkip: int64 := self.codeLen; self.cg_e8(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "index out of bounds\n"c;
     var mi: int64 := 0;
@@ -17891,6 +18052,7 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x00);  // cmp rax, 0
     self.cg_e8(0x7F);                                   // jg short .ok
     var pSkip: int64 := self.codeLen; self.cg_e8(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "new T[n]: Laenge muss > 0 sein\n"c;
     var mi: int64 := 0;
@@ -18474,6 +18636,7 @@ pub type Codegen = class {
     self.cg_addPatch(nameCell, nameStrOff, 0, CG_PATCH_DATA_PTR);
 
     // Emit VMT data: totalSlots * 8 bytes (each slot = one method pointer)
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var vmtDataOff: int64 := self.dataLen;
     var di: int64 := 0;
     while (di < totalSlots * 8) { self.cg_edata(0); di := di + 1; }
@@ -20109,6 +20272,7 @@ pub type Codegen = class {
     self.cg_e8(0x76); var pOk: int64 := self.codeLen; self.cg_e8(0);            // jbe -> ok
     cg_patchRel8(self.code, pLo, self.codeLen);
     self.cg_pushRax();
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "unit value out of range\n"c;
     var mi: int64 := 0;
@@ -20802,6 +20966,7 @@ pub type Codegen = class {
 
   // Zeichenkette als NUL-terminierte Datenkonstante ablegen; liefert den Offset.
   fn cg_emitCStrData(s: pchar): int64 {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var n: int64 := StrLen(s);
     var i: int64 := 0;
@@ -21345,6 +21510,7 @@ pub type Codegen = class {
       poke32(self.code + okJ, self.codeLen - okJ - 4);
       return;
     }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "invalid cast\n"c;
     var mi: int64 := 0;
@@ -21447,6 +21613,7 @@ pub type Codegen = class {
       poke32(self.code + okJ, self.codeLen - okJ - 4);
       return;
     }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "invalid cast\n"c;
     var mi: int64 := 0;
@@ -22186,6 +22353,7 @@ pub type Codegen = class {
     // bounds"; vorher lieferte pop still 0. Wie lowerDynArrayPop (IR).
     poke32(self.code + jz1Pos, self.codeLen - jz1Pos - 4);
     poke32(self.code + jz2Pos, self.codeLen - jz2Pos - 4);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var msg: pchar := "pop from empty array\n"c;
     var mi: int64 := 0;
@@ -22547,7 +22715,7 @@ pub type Codegen = class {
   //
   // Der Slot bekommt jetzt einen Rumpf, der genau das sagt und definiert
   // abbricht — dieselbe Bauart wie die lauten Defaults aus #1339.
-  fn cg_genAbstractStub(ni: int64, className: pchar, classNameLen: int64) {
+  fn cg_genAbstractStub(ni: int64, className: pchar, classNameLen: int64, vorspann: pchar) {
     var mname: pchar := self.cg_nsval(ni);
     var mlen:  int64 := self.cg_nslen(ni);
     var methodCodeStart: int64 := self.codeLen;
@@ -22568,8 +22736,9 @@ pub type Codegen = class {
     // Meldung: "lyxc: abstrakte Methode Klasse.Methode ohne Implementierung
     // aufgerufen\n" — mit den Namen, sonst waere der Abbruch so wortkarg wie
     // der Segfault davor.
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
-    var vorspann: pchar := "lyxc: abstrakte Methode "c;
+    // vorspann: 24 Zeichen, "abstrakte" oder (#3684) "entfernte".
     var vI: int64 := 0;
     while (vI < 24) { self.cg_edata(StrCharAt(vorspann, vI)); vI := vI + 1; }
     var cI: int64 := 0;
@@ -22729,6 +22898,7 @@ pub type Codegen = class {
     var mname: pchar := self.cg_nsval(ni);
     var mlen:  int64 := self.cg_nslen(ni);
     var methodCodeStart: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var vorspann: pchar := "lyxc: Methode "c;
     var vl: int64 := StrLen(vorspann);
@@ -22824,6 +22994,23 @@ pub type Codegen = class {
   }
 
   fn cg_genMethodDecl(ni: int64, className: pchar, classNameLen: int64) {
+    var alt: int64 := self.efxRumpfAdr;
+    self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
+    var pcFn: int64 := PcFnBeginn(self.efxRumpfAdr, self.codeLen, self.codeLen);   // Marke = Methodenanfang
+    var sv: int64 := self.fnVariante;   // #3738
+    var sn: pchar := self.fnVarName;
+    var sw: int64 := self.fnVarWirkt;
+    self.cg_varianteEin(ni);
+    self.cg_genMethodDeclEine(ni, className, classNameLen);
+    self.cg_varianteEnde();
+    self.fnVariante := sv;
+    self.fnVarName  := sn;
+    self.fnVarWirkt := sw;
+    PcFnEnde(pcFn, self.codeLen);
+    self.efxRumpfAdr := alt;
+  }
+
+  fn cg_genMethodDeclEine(ni: int64, className: pchar, classNameLen: int64) {
     var mname: pchar := self.cg_nsval(ni);
     var mlen:  int64 := self.cg_nslen(ni);
     self.genCurFd := 0 - 1;   // #2134: Methode, kein generischer Rumpf
@@ -23109,6 +23296,7 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x85);                         // jnz rel32
     var skip: int64 := self.codeLen;
     self.cg_e8(0); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var i: int64 := 0;
     while (i <= StrLen(text)) { self.cg_edata(peek8(text + i)); i := i + 1; }
@@ -25051,6 +25239,7 @@ pub type Codegen = class {
         self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
         self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
         self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+        self.cg_efxHeap();
         self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
         self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = env ptr
 
@@ -25110,6 +25299,7 @@ pub type Codegen = class {
       self.cg_e8(0x41); self.cg_e8(0xBA); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov r10d,34
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);  // mov r8d,-1
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d,r9d
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);  // mov eax,9
       self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax = closure ptr
 
@@ -25503,8 +25693,10 @@ pub type Codegen = class {
         var ppFs: int64 := self.cg_emitCall();
         self.cg_helferRel32(ppFs, hStr);
       } else if (pt == 3) {
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var pbTOff: int64 := self.dataLen;
         self.cg_edata(116); self.cg_edata(114); self.cg_edata(117); self.cg_edata(101); self.cg_edata(0);
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var pbFOff: int64 := self.dataLen;
         self.cg_edata(102); self.cg_edata(97); self.cg_edata(108); self.cg_edata(115); self.cg_edata(101); self.cg_edata(0);
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xFF);  // test rdi, rdi
@@ -25527,6 +25719,7 @@ pub type Codegen = class {
       cur := self.cg_nnext(cur);
     }
     if (addNewline == 1) {
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var nlOff: int64 := self.dataLen;
       self.cg_edata(10); self.cg_edata(0);
       self.cg_emitLeaRdiData(nlOff);
@@ -25539,6 +25732,7 @@ pub type Codegen = class {
   // #3127: Text fester Laenge auf stderr -- ueber denselben Helfer wie EPrint
   // (CG_H_EPRINTSTR), also auch unter win64 ohne rohen Syscall.
   fn cg_inspText(t: pchar, n: int64) {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var i: int64 := 0;
     while (i < n) { self.cg_edata(StrCharAt(t, i)); i := i + 1; }
@@ -25983,6 +26177,7 @@ pub type Codegen = class {
 
       if (c != 37) {
         // Literalabschnitt bis zum naechsten '%' als Datenkonstante ausgeben
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var dOff: int64 := self.dataLen;
         var wrote: int64 := 0;
         var stop: int64 := 0;
@@ -26023,6 +26218,7 @@ pub type Codegen = class {
 
         if (spec == 37) {
           // %% → ein Prozentzeichen
+          PcDatenMarke(self.dataLen, 0);   // #3735
           var pcOff: int64 := self.dataLen;
           self.cg_edata(37); self.cg_edata(0);
           self.cg_emitLeaRdiData(pcOff);
@@ -27385,6 +27581,9 @@ pub type Codegen = class {
 
   fn cg_einbettbarKern(fni: int64): int64 {
     if (self.cg_nestHatRumpf(fni) == 0) { return 0; }
+    var pcB: int64 := self.cg_nc2(fni);   // #3734: Vertragsfunktion bleibt eigene Grenze
+    if (pcB >= 0 && self.cg_nkind(pcB) == CGN_BLOCK && self.cg_nc3(pcB) >= 0
+        && self.cg_nkind(self.cg_nc3(pcB)) == CGN_PERFORMANCE) { return 0; }
     if (self.cg_nc3(fni) >= 0) { return 0; }          // generisch oder extern
     if (self.cg_hatClosureParam(fni) != 0) { return 0; }   // #3171: Umwandlung an der Aufrufstelle
     // Keine Funktion mit Annotation. iVal traegt sie alle (ANNO_FLIGHTCRIT,
@@ -29141,6 +29340,7 @@ pub type Codegen = class {
       // EPrintStrLn(s): EPrintStr(s) then "\n" to stderr
       var pp: int64 := self.cg_emitCall();
       self.cg_helferRel32(pp, CG_H_EPRINTSTR);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var enlOff: int64 := self.dataLen;
       self.cg_edata(10); self.cg_edata(0);
       self.cg_emitLeaRdiData(enlOff);
@@ -29159,8 +29359,10 @@ pub type Codegen = class {
 
     } else if (self.cg_seq(fname, fnlen, "EPrintBool", 10)) {
       // EPrintBool(b): print "true\n" or "false\n" to stderr, wie PrintBool
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var epbTOff: int64 := self.dataLen;
       self.cg_edata(116); self.cg_edata(114); self.cg_edata(117); self.cg_edata(101); self.cg_edata(10); self.cg_edata(0);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var epbFOff: int64 := self.dataLen;
       self.cg_edata(102); self.cg_edata(97); self.cg_edata(108); self.cg_edata(115); self.cg_edata(101); self.cg_edata(10); self.cg_edata(0);
       self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xFF);  // test rdi, rdi
@@ -29196,6 +29398,9 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x37); // movzx rax, byte [rdi+rsi]
 
     } else if (self.cg_seq(fname, fnlen, mmapn, 4)) {
+      PcHeapErklaerend(true);   // #3749: Groesse kennt pc_heap aus dem Aufruf
+      PcHeapStelle(self.codeLen);   // #3733: nur fuer den Pfad, nicht fuer --effects
+      PcHeapErklaerend(false);
       // mmap(addr,len,prot,flags,fd,offset): Linux syscall 9
       // After generic pop: rdi=addr, rsi=len, rdx=prot, rcx=flags, r8=fd, r9=offset
       // Linux mmap syscall needs r10=flags (not rcx)
@@ -29864,6 +30069,8 @@ pub type Codegen = class {
       self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x7F); self.cg_e8(0x07);    // movdqu [rdi], xmm0
       self.cg_zeroRax();
 
+    } else if (self.cg_seq(fname, fnlen, "cap_drop", 8)) {
+      self.cg_emitCapDrop(self.cg_nc0(ni));   // #3687
     } else if (self.cg_seq(fname, fnlen, "ghash_blocks", 12)) {
       // #2390: GHASH mit PCLMULQDQ. rdi = Z (16 Byte, GCM-Ordnung),
       // rsi = H (16 Byte, GCM-Ordnung), rdx = Datenbloecke (roh),
@@ -30150,6 +30357,7 @@ pub type Codegen = class {
       // dieselbe Zusicherung wie der Panikzweig in ir_lower auf
       // riscv/arm-cm/xtensa.
       if (self.nurArm64MsgOff < 0) {
+        PcDatenMarke(self.dataLen, 0);   // #3735
         self.nurArm64MsgOff := self.dataLen;
         var naT: pchar := "lyxc: dieses Builtin gibt es nur auf AArch64 (x86: #2862/#2866/#2876/#2878)\n"c;
         var naI: int64 := 0;
@@ -30173,6 +30381,7 @@ pub type Codegen = class {
       // er dort nie, weil CpuRiscvHwprobe() vorher TARGET_IS_RISCV64 fragt.
       // Ein Aufruf endet laut, nicht mit einem Ersatzwert.
       if (self.nurRiscvMsgOff < 0) {
+        PcDatenMarke(self.dataLen, 0);   // #3735
         self.nurRiscvMsgOff := self.dataLen;
         var nrT: pchar := "lyxc: dieses Builtin gibt es nur auf RISC-V (#2880, #2884, #2886)\n"c;
         var nrI: int64 := 0;
@@ -30783,6 +30992,7 @@ pub type Codegen = class {
 
     // WP-9: erweiterte Memory-Operationen
     } else if (self.cg_seq(fname, fnlen, "sys_mremap", 10)) {
+      PcHeapStelle(self.codeLen);
       // mremap(old_addr, old_size, new_size, flags, new_addr): int64 -- syscall 25; flags in r10
       self.cg_e8(0x49); self.cg_e8(0x89); self.cg_e8(0xCA);  // mov r10, rcx
       self.cg_movRaxImm(25); self.cg_e8(0x0F); self.cg_e8(0x05);
@@ -31186,6 +31396,7 @@ pub type Codegen = class {
       var pSkip: int64 := self.codeLen;
       self.cg_e8(0);                                            // placeholder for jnz offset
       // Write "assertion failed\n\0" into data section
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var msgOff: int64 := self.dataLen;
       self.cg_edata(97);  self.cg_edata(115); self.cg_edata(115); // ass
       self.cg_edata(101); self.cg_edata(114); self.cg_edata(116); // ert
@@ -31204,6 +31415,7 @@ pub type Codegen = class {
       self.cg_e8(0x75);                                         // jnz short +rel8 (skip panic)
       var pSkipT: int64 := self.codeLen;
       self.cg_e8(0);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var msgOffT: int64 := self.dataLen;
       self.cg_edata(97);  self.cg_edata(115); self.cg_edata(115); // ass
       self.cg_edata(101); self.cg_edata(114); self.cg_edata(116); // ert
@@ -31222,6 +31434,7 @@ pub type Codegen = class {
       self.cg_e8(0x75);                                         // jnz short +rel8 (skip panic)
       var pSkipNN: int64 := self.codeLen;
       self.cg_e8(0);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var msgOffNN: int64 := self.dataLen;
       self.cg_edata(110); self.cg_edata(117); self.cg_edata(108); // nul
       self.cg_edata(108); self.cg_edata(32);  self.cg_edata(112); // l p
@@ -31239,6 +31452,7 @@ pub type Codegen = class {
       self.cg_e8(0x75);                                         // jnz short +rel8 (skip panic)
       var pSkipNZ: int64 := self.codeLen;
       self.cg_e8(0);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var msgOffNZ: int64 := self.dataLen;
       self.cg_edata(122); self.cg_edata(101); self.cg_edata(114); // zer
       self.cg_edata(111); self.cg_edata(32);  self.cg_edata(118); // o v
@@ -31256,6 +31470,7 @@ pub type Codegen = class {
       self.cg_e8(0x72);                                         // jb short +rel8 (skip panic if value < bound, unsigned)
       var pSkipB: int64 := self.codeLen;
       self.cg_e8(0);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var msgOffB: int64 := self.dataLen;
       self.cg_edata(98);  self.cg_edata(111); self.cg_edata(117); // bou
       self.cg_edata(110); self.cg_edata(100); self.cg_edata(115); // nds
@@ -31277,6 +31492,7 @@ pub type Codegen = class {
 
     } else if (self.cg_seq(fname, fnlen, "trace", 5)) {
       // WP-BC-43: trace() — write "[TRACE]\n" to stderr
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var trOff: int64 := self.dataLen;
       self.cg_edata(91); self.cg_edata(84); self.cg_edata(82);  // [TR
       self.cg_edata(65); self.cg_edata(67); self.cg_edata(69);  // ACE
@@ -31294,6 +31510,7 @@ pub type Codegen = class {
       // WP-BC-43: trace_int(v: int64) — write "[TRACE] <decimal>\n" to stderr
       // rdi = value (first arg)
       self.cg_e8(0x57);  // push rdi (save value)
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var triOff: int64 := self.dataLen;
       self.cg_edata(91); self.cg_edata(84); self.cg_edata(82);  // [TR
       self.cg_edata(65); self.cg_edata(67); self.cg_edata(69);  // ACE
@@ -31313,6 +31530,7 @@ pub type Codegen = class {
       // WP-BC-43: trace_str(s: pchar) — write "[TRACE] <string>\n" to stderr
       // rdi = string pointer (first arg)
       self.cg_e8(0x57);  // push rdi (save string ptr)
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var trsOff: int64 := self.dataLen;
       self.cg_edata(91); self.cg_edata(84); self.cg_edata(82);  // [TR
       self.cg_edata(65); self.cg_edata(67); self.cg_edata(69);  // ACE
@@ -31334,6 +31552,7 @@ pub type Codegen = class {
       self.cg_e8(0xBF); self.cg_e8(2); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov edi, 2
       self.cg_e8(0xB8); self.cg_e8(1); self.cg_e8(0); self.cg_e8(0); self.cg_e8(0);  // mov eax, 1
       self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall (write string)
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var trsNLOff: int64 := self.dataLen;
       self.cg_edata(10);  // '\n'
       self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);
@@ -31582,6 +31801,7 @@ pub type Codegen = class {
       var dvPanic: int64 := self.codeLen;
       poke32(self.code + dvJ1, dvPanic - dvJ1 - 4);
       poke32(self.code + dvJ2, dvPanic - dvJ2 - 4);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var dvMsgOff: int64 := self.dataLen;
       var dvMsg: pchar := "divrem128: Divisor 0 oder Quotient passt nicht in 64 Bit\n"c;
       var dvI: int64 := 0;
@@ -31998,6 +32218,7 @@ pub type Codegen = class {
       self.cg_e8(0x0F); self.cg_e8(0x82);                           // jb ok (rel32)
       var pmOk: int64 := self.codeLen; self.cg_e32(0);
       var mbMsg: pchar := "lyxc: McdcAuswertungen/McdcWahr: Nummer ausserhalb der Tabelle\n"c;
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var mbMsgOff: int64 := self.dataLen;
       var mbM: int64 := 0;
       while (peek8(mbMsg + mbM) != 0) { self.cg_edata(peek8(mbMsg + mbM)); mbM := mbM + 1; }
@@ -32064,6 +32285,7 @@ pub type Codegen = class {
       // PrintLn/Println(s): PrintStr(s) then print "\n"
       var ppPLN: int64 := self.cg_emitCall();
       self.cg_helferRel32(ppPLN, CG_H_PRINTSTR);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var nlDataOff: int64 := self.dataLen;
       self.cg_edata(10); self.cg_edata(0);  // "\n\0"
       self.cg_emitLeaRdiData(nlDataOff);
@@ -32073,9 +32295,11 @@ pub type Codegen = class {
 
     } else if (self.cg_seq(fname, fnlen, "PrintBool", 9)) {
       // PrintBool(b): print "true\n" or "false\n", rdi=b
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var pbTrueOff: int64 := self.dataLen;
       self.cg_edata(116); self.cg_edata(114); self.cg_edata(117); self.cg_edata(101);
       self.cg_edata(10); self.cg_edata(0);  // "true\n\0"
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var pbFalseOff: int64 := self.dataLen;
       self.cg_edata(102); self.cg_edata(97); self.cg_edata(108); self.cg_edata(115);
       self.cg_edata(101); self.cg_edata(10); self.cg_edata(0);  // "false\n\0"
@@ -32121,6 +32345,7 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xC7);  // mov rdi, rax
       var ppF64s: int64 := self.cg_emitCall();
       self.cg_helferRel32(ppF64s, CG_H_PRINTSTR);
+      PcDatenMarke(self.dataLen, 0);   // #3735
       var nlOff: int64 := self.dataLen;
       self.cg_edata(10); self.cg_edata(0);
       self.cg_emitLeaRdiData(nlOff);
@@ -32313,6 +32538,7 @@ pub type Codegen = class {
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC2); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x0F); self.cg_e8(0x05);  // syscall → rax=buf
       self.cg_e8(0x50);  // push rax (buf)
@@ -32560,6 +32786,7 @@ pub type Codegen = class {
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC2); self.cg_e8(0x22); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x49); self.cg_e8(0xC7); self.cg_e8(0xC0); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF); self.cg_e8(0xFF);
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);
+      self.cg_efxHeap();
       self.cg_e8(0xB8); self.cg_e8(0x09); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
       self.cg_e8(0x0F); self.cg_e8(0x05);  // → rax=buf
       self.cg_e8(0x50);  // push rax (buf)
@@ -33949,7 +34176,14 @@ pub type Codegen = class {
           self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9, r9
           self.cg_movRaxImm(9);
           self.cg_e8(0x0F); self.cg_e8(0x05);
+          // #3749: in eingezogenen Kopien fehlt der Knoten -- dann bleibt die
+          // Stelle unerklaert.
+          if (ni < CG_INL_BASIS) {
+            PcDeklSetzen(self.pNodes + ni * 88, fixedB);
+            PcHeapErklaerend(true);
+          }
           self.cg_emitMmapGeprueft();   // #2144
+          PcHeapErklaerend(false);
           // #1109: {cap,len}-Kopf fuellen. `len(arr)` nimmt bei fester Groesse
           // zwar den Wert aus der Uebersetzungszeit, aber jede Stelle, die den
           // Kopf liest — etwa die Bereichspruefung aus #1156 — findet ihn nun
@@ -35561,6 +35795,7 @@ pub type Codegen = class {
         var pSkip: int64 := self.codeLen;
         self.cg_e8(0);                                            // placeholder
         // Inline panic: lea rsi, [rip+msgOff]; mov edx, 17; mov edi, 2; mov eax, 1; syscall; exit(1)
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var msgOff: int64 := self.dataLen;
         self.cg_edata(97);  self.cg_edata(115); self.cg_edata(115); // ass
         self.cg_edata(101); self.cg_edata(114); self.cg_edata(116); // ert
@@ -35707,6 +35942,7 @@ pub type Codegen = class {
       self.scopeCpuBmi   := (self.cg_nival(ni) >> 8) & 2097392;   // #2863, #2862 (ADX = 64), #2895 (FMA = 128), #2887 (F16C = Bit 21)
       self.fnCpuBmi      := self.cgCpuBmi | self.scopeCpuBmi;
     } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: @energy(N); statement override
+      if (self.fnVariante != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "und @energy an derselben Funktion widersprechen sich"c); }
       self.fnEnergyLevel := self.cg_nival(ni);
 
     } else if (k == CGN_DEFER) {
@@ -36391,8 +36627,10 @@ pub type Codegen = class {
   fn cg_mcdcArenaInit() {
     if (self.mcdcArenaOn != 0) { return; }
     self.mcdcArenaOn := 1;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.mcdcUsedCell := self.dataLen;
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.mcdcArena := self.dataLen;
     var ai: int64 := 0;
     while (ai < CG_MCDC_ARENA) { self.cg_edata(0); ai += 1; }
@@ -36401,12 +36639,14 @@ pub type Codegen = class {
     while (mi < 8) { poke8(self.data + self.mcdcArena + mi, peek8(mg + mi)); mi += 1; }
     self.mcdcArenaUsed := 8;
     poke32(self.data + self.mcdcUsedCell, 8);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.mcdcCrcCell := self.dataLen;
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
   }
 
   // Dateiname <-o>.mcdc als NUL-terminierte Zeichenkette in den Daten (ohne -o: lyx.mcdc).
   fn cg_mcdcPathInit() {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.mcdcPathOff := self.dataLen;
     var base: pchar := "lyx"c;
     if (self.mcdcOutPath != 0) { base := self.mcdcOutPath as pchar; }
@@ -38510,7 +38750,7 @@ pub type Codegen = class {
       // ---- #4029: c[i] := a[i] OP b[i] auf Ganzzahl-Arrays gleicher Breite ----
       // Gepackte Addition usw. rechnet modulo der Elementbreite wie die skalare
       // Fassung (rechnen in 64 Bit, Ablegen kuerzt). Mit Pruefungen skalar.
-      if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return 0; }
+      if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OVERFLOW_CHECK"c); }
       cOff := self.cg_vfArrayBasis(self.cg_nc0(s1), iOff, 1);
       breite := self.vfW;
       var gw: int64 := self.cg_nc1(s1);
@@ -38638,7 +38878,7 @@ pub type Codegen = class {
       if (self.cg_vmIdentOff(self.cg_nc0(summe)) != sOff) { return self._vmNein("VF_SUM_LEFT_NOT_ACC"c); }
       if (ganz != 0) {
         // ---- #4029: s := s + a[i], s 64 Bit, Elemente jeder Ganzzahlbreite ----
-        if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OP_NOT_VECTORIZABLE"c); }
+        if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OVERFLOW_CHECK"c); }
         var si: int64 := self.cg_findLocalIdx(self.cg_nsval(self.cg_nc0(s1)), self.cg_nslen(self.cg_nc0(s1)));
         if (si < 0) { return self._vmNein("VF_ACC_NOT_LOCAL"c); }
         var st2: int64 := self.localTypes + si * CG_LOCTYPE_SZ;
@@ -39758,6 +39998,8 @@ pub type Codegen = class {
     // cg_vmErkennen; _vrNein bekommt ihn nicht als Argument).
     self.cpVmNi := ni;
     if (self.debugMode != 0 || self.debugInfoEnabled != 0) { return self._vrNein("VR_DEBUG_MODE"c); }
+    // #3738: der Sammler addiert ungeprueft -- dieselbe Sperre wie cg_vfErkennen.
+    if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vrNein("VR_OVERFLOW_CHECK"c); }
     var bed: int64 := self.cg_nc0(ni);
     if (bed < 0 || self.cg_nkind(bed) != CGN_BINOP) { return self._vrNein("VR_COND_NOT_BINOP"c); }
     // Der Zaehler ist ein Bezeichner und traegt eine Quellzeile, der while-Knoten
@@ -39813,6 +40055,15 @@ pub type Codegen = class {
     // Ziel des Sammlers
     var sOff: int64 := self.cg_vmIdentOff(self.cg_nc0(s1));
     if (sOff == 0) { return self._vrNein("VR_ACC_NOT_LOCAL"c); }
+    // #3738: nur ein 64-Bit-Sammler -- Bereichstyp und Verschmaelerung wirken je
+    // Zuweisung und entfielen sonst (dieselbe Pruefung wie in cg_vfErkennen).
+    var si: int64 := self.cg_findLocalIdx(self.cg_nsval(self.cg_nc0(s1)), self.cg_nslen(self.cg_nc0(s1)));
+    if (si < 0) { return self._vrNein("VR_ACC_UNTYPED"c); }
+    var stp: pchar := peek64(self.localTypes + si * CG_LOCTYPE_SZ) as pchar;
+    var stl: int64 := peek64(self.localTypes + si * CG_LOCTYPE_SZ + CG_LOCTYPE_OFF_LEN);
+    if (stp == 0 as pchar || (self.cg_seq(stp, stl, "int64"c, 5) == 0 && self.cg_seq(stp, stl, "uint64"c, 6) == 0)) {
+      return self._vrNein("VR_ACC_NOT_INT64"c);
+    }
     if (sOff == iOff) { return self._vrNein("VR_ACC_IS_COUNTER"c); }
     if (sOff == nOff) { return self._vrNein("VR_ACC_IS_BOUND"c); }
     // rechte Seite: s + peekW(...), und der linke Summand muss derselbe
@@ -40403,7 +40654,12 @@ pub type Codegen = class {
   // Zaehler fort, die skalare Schleife dahinter bleibt unveraendert).
   fn cg_vfSchleife(ni: int64) {
     var k: int64 := alloc(168);
-    if (self.cg_vfErkennen(ni, k) != 0) { self.cg_tmrLoopSweep(); self.cg_vfEmit(k); }
+    var vSperre: int64 := self.cg_varianteVor();   // #3738
+    if (vSperre == 0 && self.cg_vfErkennen(ni, k) != 0) { self.cg_tmrLoopSweep(); self.cg_vfEmit(k); }
+    var art: int64 := self.cg_nkind(ni);
+    var z: int64 := ni;
+    if (art == CGN_FOR_C && self.cg_nc1(ni) >= 0) { z := self.cg_nc0(self.cg_nc1(ni)); }
+    self.cg_varianteNach(z, (art != CGN_FOR_RANGE) as int64);
   }
 
   fn cg_genWhile(ni: int64) {
@@ -40424,7 +40680,10 @@ pub type Codegen = class {
     if (bed0 >= 0 && self.cg_nkind(bed0) == CGN_BINOP) {
       f64Bed := self.cg_isF64Expr(self.cg_nc0(bed0)) | self.cg_isF64Expr(self.cg_nc1(bed0));
     }
-    if (f64Bed != 0) { }
+    var vSperre: int64 := self.cg_varianteVor();   // #3738
+    if (f64Bed != 0 || vSperre != 0) { }
+    // `limit(N)` zaehlt Durchlaeufe; die Vektorfassungen zaehlen nicht mit (#3738).
+    else if (self.cg_nc2(ni) >= 0) { if (self.cpDecAktiv != 0) { self._cpDecAdd("LIMIT_LOOP"c, 0); } }
     else if (self.cg_vmErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); vmUeber := self.cg_vmEmit(vmKasten); }
     // #2335: sonst vielleicht eine Reduktion. Die beiden Formen schliessen
     // sich aus — die eine schreibt in ein Feld, die andere in ein Local —,
@@ -40438,6 +40697,9 @@ pub type Codegen = class {
     // KEINEN Sprung ueber die skalare Fassung — das Vorspulen steht davor
     // und die skalare Schleife laeuft danach mit dem vorgespulten `i`.
     else if (self.cg_vsErkennen(ni, vsKasten) != 0) { self.cg_tmrLoopSweep(); self.cg_vsEmit(vsKasten); }   // #3447 Punkt 3
+    var vz: int64 := self.cg_nc0(ni);
+    if (vz >= 0 && self.cg_nc0(vz) >= 0) { vz := self.cg_nc0(vz); }
+    self.cg_varianteNach(vz, 1);
     var U:              int64 := self.cg_unrollFactor();
     var savedBreakHead: int64 := self.curBreakHead;
     var savedContHead:  int64 := self.curContHead;
@@ -40515,6 +40777,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit: patch all condition exits and break jumps
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -40531,6 +40794,7 @@ pub type Codegen = class {
   // WP-BC-04: repeat { body } until (cond)
   // body executes first; loop back while cond == 0 (false)
   fn cg_genRepeatUntil(ni: int64) {
+    if (self.fnVariante != 0) { self.cg_varianteNotiz(self.cg_nc1(ni), "Schleifenform repeat: ohne Variante"c); }   // #3738
     // #2206: Marke der Vektorarena — `repeat ... until`, Rumpf in c0.
     var vecMarke: int64 := 1;   // 1 = keine Marke (Rahmenabstaende sind negativ)
     if (self.cg_vecRumpfLegtAnRumpf(self.cg_nc0(ni)) != 0
@@ -40819,6 +41083,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -40910,6 +41175,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, 1);
 
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -41001,6 +41267,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -42155,10 +42422,136 @@ pub type Codegen = class {
   // WP-EN-04: unroll factor for current function's energy level
   // Level 1→1, 2→2, 3→4, 4→4, 5→8
   fn cg_unrollFactor(): int64 {
+    // #3738: der Schalter schlaegt die Stufe (Bereichs- und CLI-Vorgabe).
+    if (self.fnVariante == 2) { return 2; }
+    if (self.fnVariante == 3) { return 4; }
+    if (self.fnVariante != 0) { return 1; }
     if (self.fnEnergyLevel <= 1) { return 1; }
     if (self.fnEnergyLevel == 2) { return 2; }
     if (self.fnEnergyLevel == 5) { return 8; }
     return 4;  // levels 3 and 4
+  }
+
+  // #3740: Ruecksprung [top, codeLen) der Schleife `ni` mit U Kopien vermerken.
+  fn cg_pcSchleife(ni: int64, top: int64, U: int64) {
+    if (self.pcZyklen == 0) { return; }
+    var n: int64 := 0 - 1;
+    if (ni < CG_INL_BASIS) { n := WcetSchleife(self.pNodes, self.pSrc, ni, self.curBodyNode); }
+    if (n >= 0) { n := (n + U - 1) / U; }
+    PcSchleife(top, self.codeLen, n);
+  }
+
+  // ── #3738: Variantenschalter ─────────────────────────────────────────────
+  // Wert von @performance(variant: ...) am Rumpfblock + 1, 0 = keiner.
+  fn cg_varianteVon(body: int64): int64 {
+    if (body < 0 || self.cg_nkind(body) != CGN_BLOCK) { return 0; }
+    var p: int64 := self.cg_nc3(body);
+    if (p < 0 || self.cg_nkind(p) != NK_PERFORMANCE) { return 0; }
+    var a: int64 := self.cg_nc0(p);
+    while (a >= 0) {
+      if (self.cg_nival(a) == VT_PERF_VARIANT) { return self.cg_nival(self.cg_nc0(a)) + 1; }
+      a := self.cg_nnext(a);
+    }
+    return 0;
+  }
+
+  fn cg_varianteFehler(code: pchar, text: pchar) {
+    EPrintStr("error: "c); EPrintStr(code); EPrintStr(": "c); EPrintStr(self.fnVarName);
+    EPrintStr(": variant \""c); EPrintStr(PvName(self.fnVariante)); EPrintStr("\" "c); EPrintStrLn(text);
+    exit(1);
+  }
+
+  // Schalter fuer die Funktion `ni` setzen; die Sicherung haelt der Aufrufer.
+  fn cg_varianteEin(ni: int64) {
+    self.fnVariante := self.cg_varianteVon(self.cg_nc2(ni));
+    self.fnVarWirkt := 0;
+    self.fnVarSuche := 0;
+    if (self.fnVariante == 0) {   // #3739: Plan der Suche
+      self.fnVariante := PvPlanVon(self.pNodes + self.cg_nc2(ni) * 88);
+      if (self.fnVariante != 0) { self.fnVarSuche := 1; }
+    }
+    if (self.fnVariante == 0) { return; }
+    var l: int64 := self.cg_nslen(ni);
+    var nm: int64 := alloc(l + 1);
+    memcpy(nm, self.cg_nsval(ni), l);
+    poke8(nm + l, 0);
+    self.fnVarName := nm as pchar;
+    // Das Bit liegt bei Funktionen und Methoden an derselben Stelle.
+    if ((self.cg_nival(ni) & ANNO_FLIGHTCRIT) != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "ist bei @flight_crit nicht erlaubt"c); }
+  }
+
+  fn cg_zeileOder0(ni: int64): int64 {
+    if (ni < 0 || self.cg_nsoff(ni) <= 0) { return 0; }
+    return self.cg_lineOf(ni);
+  }
+
+  fn cg_varianteNotiz(ni: int64, was: pchar) {
+    var t: pchar := StrConcat(StrConcat(self.fnVarName, " Zeile "c), IntToStr(self.cg_zeileOder0(ni)));
+    var herkunft: pchar := " [Herkunft @performance(variant)] "c;
+    if (self.fnVarSuche != 0) { herkunft := " [Herkunft --perf-search] "c; }
+    t := StrConcat(StrConcat(StrConcat(t, ": variant "c), PvName(self.fnVariante)), herkunft);
+    PvNotiz(self.efxRumpfAdr, StrConcat(t, was));
+  }
+
+  // Vor den Erkennern einer Schleife. Ergebnis: 1 = Vektorwege sperren.
+  fn cg_varianteVor(): int64 {
+    if (self.fnVariante == 0) { return 0; }
+    if (self.fnVariante != 4) { return 1; }
+    // Die Ablehnungsgruende sammelt dieselbe Senke wie --compile-profile.
+    self.varCpAktiv := self.cpDecAktiv;
+    self.varCpN := self.cpDecN;
+    if (self.cpDecAktiv == 0) { self.cpDecAktiv := 1; self.cpDecMax := self.cpDecN + 64; }
+    self.varCodeLen := self.codeLen;
+    return 0;
+  }
+
+  // ni = Knoten mit Quellzeile; entrollt = 1, wenn die Form U Kopien bekommt.
+  fn cg_varianteNach(ni: int64, entrollt: int64) {
+    if (self.fnVariante == 0) { return; }
+    if (self.fnVariante != 4) {
+      var t: pchar := "SIMD nicht erwogen, eine Kopie"c;
+      if (self.fnVariante > 1) {
+        if (entrollt != 0) {
+          self.fnVarWirkt := self.fnVarWirkt + 1;
+          t := StrConcat("SIMD nicht erwogen, Kopien: "c, IntToStr(self.cg_unrollFactor()));
+        } else {
+          t := "nicht entrollt (Schleifenform ohne Entrollung)"c;
+        }
+      }
+      self.cg_varianteNotiz(ni, t);
+      return;
+    }
+    var gruende: pchar := ""c;
+    var i: int64 := self.varCpN;
+    while (i < self.cpDecN) {
+      var e: int64 := self.cpDec + i * 56;
+      if (StrLen(gruende) > 0) { gruende := StrConcat(gruende, ", "c); }
+      gruende := StrConcat(gruende, peek64(e) as pchar);
+      i := i + 1;
+    }
+    if (self.varCpAktiv == 0) { self.cpDecAktiv := 0; self.cpDecN := self.varCpN; }
+    var was: pchar := "SIMD abgelehnt: "c;
+    if (self.codeLen != self.varCodeLen) {
+      self.fnVarWirkt := self.fnVarWirkt + 1;
+      was := "SIMD angewendet: "c;
+    } else if (StrLen(gruende) == 0) {
+      gruende := "keine Vektorform erkannt"c;
+    }
+    self.cg_varianteNotiz(ni, StrConcat(was, gruende));
+  }
+
+  // Funktionsende: eine verlangte Variante ohne eine einzige Schleife in dieser
+  // Form ist ein Fehler, kein stiller Rueckfall.
+  fn cg_varianteEnde() {
+    // Aus der Suche ist eine wirkungslose Variante kein Fehler: sie ergibt
+    // dasselbe Image wie "normal" und verliert dort den Gleichstand.
+    if (self.fnVariante < 2 || self.fnVarWirkt > 0 || self.fnVarSuche != 0) { return; }
+    var i: int64 := 0;
+    while (i < PvZahl()) {
+      if (PvRumpf(i) == self.efxRumpfAdr) { EPrintStrLn(PvText(i)); }
+      i := i + 1;
+    }
+    self.cg_varianteFehler("LYX-PERF-005"c, "ist fuer keine Schleife dieser Funktion zulaessig"c);
   }
 
   // Verschachtelte fn-Deklaration für spätere Emission vormerken.
@@ -42592,6 +42985,7 @@ pub type Codegen = class {
 
   // Zeichenkette in den Datenbereich legen, NUL-terminiert. Liefert den Offset.
   fn cg_fcDataStr(sptr: pchar, slen: int64): int64 {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var doff: int64 := self.dataLen;
     var i: int64 := 0;
     while (i < slen) { self.cg_edata(peek8(sptr + i)); i := i + 1; }
@@ -42714,8 +43108,16 @@ pub type Codegen = class {
       EPrintStrLn("  Zwischenergebnis in eine Variable legen und diese zurueckgeben."c);
       exit(1);
     }
+    var e1: int64 := self.codeLen;
     self.cg_pushRax();
+    var a2: int64 := self.codeLen;
     self.cg_genExpr(expr);
+    if (self.lsPaare == 0) { self.lsPaare := alloc(4096 * 24); }
+    if (self.lsPaarN < 4096) {   // voll: nicht belegt, also UNPROVEN
+      var q: int64 := self.lsPaare + self.lsPaarN * 24;
+      poke64(q, e1); poke64(q + 8, a2); poke64(q + 16, self.codeLen);
+      self.lsPaarN += 1;
+    }
     self.cg_e8(0x59);   // pop rcx
     self.cg_lockstepVergleich();
   }
@@ -42974,6 +43376,7 @@ pub type Codegen = class {
     if (stride < 4096) { stride := 4096; }
     // Auf 8 ausrichten, damit die 64-Bit-Felder im Kopf gerade liegen.
     while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var gesamt: int64 := CG_SCRUB_HDR + 3 * stride;
     var i: int64 := 0;
@@ -43256,6 +43659,7 @@ pub type Codegen = class {
     var i: int64 := 0;
     while (i < n) { poke64(best + i * 8, 0); poke64(deck + i * 8, 0); i := i + 1; }
     var aus: DisAus := new DisAus();
+    var zs: int64 := alloc(PC_ST_GROSS);
     var max: int64 := 0;
     var schritte: int64 := 0;
     var frei: int64 := 0;
@@ -43275,46 +43679,16 @@ pub type Codegen = class {
         poke64(best + off * 8, d + 1);
         schritte := schritte + 1;
         if (schritte > n * 8 || d > 16777215) { return -1; }
-        aus.len := 0;
-        var vorher: int64 := aus.unbekannt;
-        var lg: int64 := dis_befehl(aus, self.code, start + off, ende, start + off);
-        if (aus.unbekannt != vorher || lg <= 0) { return -1; }
+        // Befehlsschritt: dieselbe Rechnung wie die Huelle in pc_maschine.lyx.
+        poke64(zs + PC_ST_D, d); poke64(zs + PC_ST_GES, gesichert); poke64(zs + PC_ST_RAX, 0 - 1);
+        var lg: int64 := PcSchritt(self.code, start + off, ende, aus, zs);
+        if (lg < 0) { return -1; }
         i := off;
         while (i < off + lg && i < n) { poke64(deck + i * 8, 1); i := i + 1; }
-        var q: int64 := self.code + start + off;
-        var b: int64 := peek8(q) & 255;
-        var rex: int64 := 0;
-        while (b == 0x66 || b == 0xF2 || b == 0xF3 || (b >= 0x40 && b <= 0x4F)) {
-          if (b >= 0x40 && b <= 0x4F) { rex := b; }
-          q := q + 1; b := peek8(q) & 255;
-        }
-        var b1: int64 := peek8(q + 1) & 255;
-        var b2: int64 := peek8(q + 2) & 255;
-        var ziel: int64 := -1;
-        var halt: int64 := 0;
-        if (b >= 0x50 && b <= 0x57) { d := d + 8; }
-        else if (b == 0x5C && (rex & 1) == 0) { d := gesichert; }              // pop rsp
-        else if (b >= 0x58 && b <= 0x5F) { d := d - 8; }
-        else if (b == 0x68 || b == 0x6A || b == 0x9C) { d := d + 8; }
-        else if (b == 0x9D || b == 0x8F) { d := d - 8; }
-        else if (b == 0xFF && (b1 >> 3 & 7) == 6) { d := d + 8; }
-        else if (b == 0xFF && ((b1 >> 3 & 7) == 4 || (b1 >> 3 & 7) == 5)) { halt := 1; }
-        else if (rex == 0x48 && (b == 0x81 || b == 0x83) && (b1 == 0xEC || b1 == 0xC4)) {
-          var w: int64 := b2;
-          if (b == 0x81) { w := peek32(q + 2) & 0xFFFFFFFF; }
-          else if (w >= 128) { w := w - 256; }
-          if (b1 == 0xEC) { d := d + w; } else { d := d - w; }
-        }
-        else if (rex == 0x48 && b == 0x83 && b1 == 0xE4) { gesichert := d; d := d + 8; }   // and rsp, -16
-        else if (rex == 0x48 && b == 0x89 && b1 == 0xDC) { d := gesichert; }   // mov rsp, rbx
-        else if (rex == 0x48 && b == 0x89 && b1 == 0xEC) { d := 8; }           // mov rsp, rbp
-        else if (rex == 0x48 && b == 0x29 && b1 == 0xC4) { return -1; }        // sub rsp, rax
-        else if (b == 0xC9) { d := 0; }
-        else if (b == 0xC3 || b == 0xC2 || (b == 0x0F && b1 == 0x0B)) { halt := 1; }
-        else if (b == 0xEB) { var r8: int64 := b1; if (r8 >= 128) { r8 := r8 - 256; } ziel := off + lg + r8; halt := 1; }
-        else if (b == 0xE9) { ziel := off + lg + peek32(q + 1); halt := 1; }
-        else if ((b >= 0x70 && b <= 0x7F) || (b >= 0xE0 && b <= 0xE3)) { var j8: int64 := b1; if (j8 >= 128) { j8 := j8 - 256; } ziel := off + lg + j8; }
-        else if (b == 0x0F && b1 >= 0x80 && b1 <= 0x8F) { ziel := off + lg + peek32(q + 2); }
+        d := peek64(zs + PC_ST_D); gesichert := peek64(zs + PC_ST_GES);
+        var ziel: int64 := peek64(zs + PC_ST_ZIEL);
+        if (ziel >= 0) { ziel := ziel - start; }
+        var halt: int64 := peek64(zs + PC_ST_HALT);
         if (d > max) { max := d; }
         if (ziel >= 0 && ziel < n) {
           if (sp >= cap) { return -1; }
@@ -43325,7 +43699,7 @@ pub type Codegen = class {
         off := off + lg;
       }
     }
-    free(best, n * 8); free(deck, n * 8); free(st, cap * 24);
+    free(best, n * 8); free(deck, n * 8); free(st, cap * 24); free(zs, PC_ST_GROSS);
     return max;
   }
 
@@ -43451,6 +43825,7 @@ pub type Codegen = class {
     if (self.fnTabUsed == 0) { return; }
     while ((self.dataLen & 7) != 0) { self.cg_edata(0); }
     var n: int64 := self.fnStartN;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var zi: int64 := 0;
     while (zi < 8 + 24 * n) { self.cg_edata(0); zi += 1; }
@@ -43788,6 +44163,7 @@ pub type Codegen = class {
   // Tabelle fuer __lyx_num_pruef (lyxc.lyx, numLaufzeitQuelle): Kopf n, erg,
   // stufe, rest, abs, rel; je Operation art, a, b, klo, khi.
   fn cg_numTabelle(f: int64, stufe: int64) {
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var off: int64 := self.dataLen;
     var sprung: int64 := 0;
     if (self.scrubSeen != 0) {
@@ -43955,6 +44331,7 @@ pub type Codegen = class {
     var savedMaske: int64 := self.scopeCpuMaske;
     var savedFest:  int64 := self.cpuFestStufe;
     self.scopeCpuMaske := 0;
+    var pcRumpf: int64 := self.pNodes + self.cg_nc2(ni) * 88;
 
     // Fassungen von oben nach unten. Die Reihenfolge ist fuer die
     // Richtigkeit gleichgueltig; sie haelt nur den Verteiler lesbar.
@@ -43974,6 +44351,7 @@ pub type Codegen = class {
     }
     self.cpuFestStufe  := savedFest;
     self.scopeCpuMaske := savedMaske;
+    PcFnMehrfach(pcRumpf);
 
     self.cg_emitCpuVerteiler(fname, fnlen, maske, self.cg_lineOf(ni));
   }
@@ -44122,6 +44500,26 @@ pub type Codegen = class {
   }
 
   fn cg_genFuncDeclEine(ni: int64) {
+    var alt: int64 := self.efxRumpfAdr;
+    self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
+    var sv: int64 := self.fnVariante;   // #3738
+    var sn: pchar := self.fnVarName;
+    var sw: int64 := self.fnVarWirkt;
+    self.cg_varianteEin(ni);
+    if (self.fnVariante != 0) {
+      var iv: int64 := self.cg_nival(ni);
+      if (((iv >> ANNO_ENERGY_SHIFT) & 7) != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "und @energy an derselben Funktion widersprechen sich"c); }
+    }
+    self.cg_genFuncDeclInnen(ni);
+    self.cg_varianteEnde();
+    self.fnVariante := sv;
+    self.fnVarName  := sn;
+    self.fnVarWirkt := sw;
+    self.efxRumpfAdr := alt;
+  }
+
+  fn cg_genFuncDeclInnen(ni: int64) {
+    var pcVon: int64 := self.codeLen;   // #3731
     self.mcdcFnNi := ni;   // #2943 Teil 2: Name fuer die Arena-Bloecke
     self.cg_fnRecord(self.codeLen);   // #2911 LF-05: Funktionsbeginn fuer die Integritaetstabelle
     // Register label for this function
@@ -44155,7 +44553,9 @@ pub type Codegen = class {
       fnlen := peek64(tlc);
       free(tlc, 8);
     }
+    var pcMarke: int64 := self.codeLen;
     self.cg_addLabelFunc(fname, fnlen, self.cg_lineOf(ni));   // #2146: exportierbar
+    var pcFn: int64 := PcFnBeginn(self.efxRumpfAdr, pcVon, pcMarke);
     self.cg_cfi(CFI_FN, 0);   // #2135: Abwickelbereich beginnt an der Marke
     self.cfiInFn := 1;
 
@@ -44657,6 +45057,7 @@ pub type Codegen = class {
     self.cg_cfi(CFI_ENDE, 0);
     self.cfiInFn := 0;
     // Vorgemerkte verschachtelte Funktionen jetzt emittieren (cg_flushNested).
+    PcFnEnde(pcFn, self.codeLen);
     self.cg_flushNested();
   }
 
@@ -44667,6 +45068,12 @@ pub type Codegen = class {
   // ------------------------------------------------------------------
 
   fn cg_emitHelpers() {
+    self.efxImHelfer := 1;
+    self.cg_emitHelpersInnen();
+    self.efxImHelfer := 0;
+  }
+
+  fn cg_emitHelpersInnen() {
     var sStart: int64 := self.codeLen;   // #1389
     if self.kernelMode != 0 {
       // #1389/#1410: freistehendes _start.
@@ -45512,6 +45919,7 @@ pub type Codegen = class {
     self.cg_addLabel("__lyx_h_oom"c, 11, 0);   // #4108
     // #2150: Der Text liegt im DATENbereich, nicht im Code — Text zwischen
     // Befehlen disassembliert jeder Werkzeug anders (tests/disasm_test.sh).
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var oomText: int64 := self.dataLen;
     var oomI: int64 := 0;
     var oomT: pchar := "Speicheranforderung fehlgeschlagen (mmap)\n"c;
@@ -45704,6 +46112,7 @@ pub type Codegen = class {
     self.cg_helferRel32(pTail, CG_H_F64STR);
     // .nan:
     poke32(self.code + pNan, self.codeLen - pNan - 4);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var offNan: int64 := self.dataLen;
     self.cg_edata(110); self.cg_edata(97); self.cg_edata(110); self.cg_edata(0);      // "nan"
     self.cg_emitLeaRaxData(offNan);
@@ -45714,17 +46123,20 @@ pub type Codegen = class {
     self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xFF);
     self.cg_e8(0x0F); self.cg_e8(0x88);
     var pNeg: int64 := self.codeLen; self.cg_e32(0);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var offInf: int64 := self.dataLen;
     self.cg_edata(105); self.cg_edata(110); self.cg_edata(102); self.cg_edata(0);     // "inf"
     self.cg_emitLeaRaxData(offInf);
     self.cg_e8(0xC3);
     poke32(self.code + pNeg, self.codeLen - pNeg - 4);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var offNegInf: int64 := self.dataLen;
     self.cg_edata(45); self.cg_edata(105); self.cg_edata(110); self.cg_edata(102); self.cg_edata(0);  // "-inf"
     self.cg_emitLeaRaxData(offNegInf);
     self.cg_e8(0xC3);
     // .big:
     poke32(self.code + pBig, self.codeLen - pBig - 4);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var offBig: int64 := self.dataLen;
     self.cg_edata(111); self.cg_edata(118); self.cg_edata(101); self.cg_edata(114);
     self.cg_edata(102); self.cg_edata(108); self.cg_edata(111); self.cg_edata(119); self.cg_edata(0);  // "overflow"
@@ -47544,6 +47956,7 @@ pub type Codegen = class {
       EPrintStrLn(")"c);
       exit(1);
     }
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     var t1: pchar := "lyxc: generische Funktion ohne Typargumente aufgerufen, Feld "c;
     var i: int64 := 0;
@@ -48302,6 +48715,8 @@ pub type Codegen = class {
     var cur: int64 := head;
     while (cur != -1) {
       var k: int64 := self.cg_nkind(cur);
+      // #3735: Aggregatbloecke von con/let zaehlen als rodata, von var als static.
+      PcDatenKonstant(k == CGN_VAR_DECL && (self.cg_nival(cur) & 8) != 0);   // VAR_FLAG_READONLY
       if (k == CGN_FUNC_DECL) {
         // extern fn NAME(...) link "lib.so": no body (c2 == -1) and a packed
         // library span in c3 ((len<<32)|off). Register it as an FFI import
@@ -48427,11 +48842,20 @@ pub type Codegen = class {
               if (((self.cg_nival(method) >> 1) & 1) != 0) {
                 self.cg_genLyuStub(method, clsName, clsLen);
               }
+            } else if (isAbstM == 0 && ErMethodeWeg(self.cg_nsval(method), self.cg_nslen(method)) != 0) {
+              // #3684: nirgends genannt. Marke und VMT-Platz bleiben, der Rumpf
+              // bricht ab statt Effekte mitzubringen.
+              if (erBericht != 0) {
+                EPrintStr("  gc: Methode weggelassen "c);
+                sys_write(2, self.cg_nsval(method) as int64, self.cg_nslen(method));
+                EPrintStrLn(""c);
+              }
+              self.cg_genAbstractStub(method, clsName, clsLen, "lyxc: entfernte Methode "c);
             } else if (isAbstM == 0) {
               self.cg_genMethodDecl(method, clsName, clsLen);
             } else {
               // #1643: statt zu ueberspringen einen Rumpf, der sich meldet.
-              self.cg_genAbstractStub(method, clsName, clsLen);
+              self.cg_genAbstractStub(method, clsName, clsLen, "lyxc: abstrakte Methode "c);
             }
             method := nextM;
           }
@@ -48745,6 +49169,7 @@ pub type Codegen = class {
             if (self.cg_miUnitWurzel() != 0 && gRedundant == 0) {
               self.cg_miVormerkenBlk(cur, aggBlock);
             } else if (aLauf != 0) { self.cg_miVormerken(cur); }
+            if (aLauf != 0) { PcDatenLauf(aggBlock); }   // #3735
           } else if (ik == CGN_LIT_STR) {
             // #1164: Der Startwert ist die ADRESSE der Zeichenkette. Sie steht
             // erst fest, wenn die Codelaenge feststeht (der Datenbereich folgt
@@ -48881,6 +49306,7 @@ pub type Codegen = class {
       }
       cur := self.cg_nnext(cur);
     }
+    PcDatenKonstant(false);   // #3735: nur die Deklarationen oben
     // #2134: Hier standen die Sprungmarken der typgeloeschten Instanzen
     // (WP-BC-24). Die Spezialisierungen entstehen jetzt in Generate
     // (cg_genEmitPending), nachdem alle Units durchlaufen sind.
@@ -49572,11 +49998,9 @@ pub type Codegen = class {
                 var valNode: int64 := self.cg_nc0(argNode);
                 if valNode >= 0 && self.cg_nkind(valNode) == 40 {  // NK_LIT_INT = 40
                   var argVal: int64 := self.cg_nival(valNode);
-                  // "pin" [p=112,i=105,n=110] oder "bus" [b=98,u=117,s=115] → arg0
-                  if keyLen == 3 && (StrCharAt(keyPtr, 0) & 255) == 112 &&
-                     (StrCharAt(keyPtr, 1) & 255) == 105 && (StrCharAt(keyPtr, 2) & 255) == 110 {
-                    hwArg0 := argVal;  // pin
-                  }
+                  // "chip" → arg0 (/dev/gpiochipN)
+                  if self.cg_pathIst(keyPtr, keyLen, "chip"c, 4) != 0 { hwArg0 := argVal; }
+                  // "bus" [b=98,u=117,s=115] → arg0 (`pin:` weist sema ab, #4116)
                   if keyLen == 3 && (StrCharAt(keyPtr, 0) & 255) == 98 &&
                      (StrCharAt(keyPtr, 1) & 255) == 117 && (StrCharAt(keyPtr, 2) & 255) == 115 {
                     hwArg0 := argVal;  // bus
@@ -49719,6 +50143,7 @@ pub type Codegen = class {
     if self.lcbsCompatMode == 0 { return; }
     var msg: pchar := "WARNUNG: Compat-Modus aktiv -- kein seccomp, kein landlock, kein Proxy!\n"c;
     var msglen: int64 := StrLen(msg);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsCompatWarnOff := self.dataLen;
     self.lcbsCompatWarnLen := msglen;
     var i: int64 := 0;
@@ -49749,14 +50174,114 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x05);
   }
 
+  // #3687: cap_drop("recht") -- zweiter, engerer seccomp-Filter fuer alle Faeden
+  // (TSYNC). Filter stapeln sich, ein Rueckweg besteht nicht. Abgewiesen wird,
+  // was der Filter nicht vollstaendig entziehen kann.
+  fn cg_capDropFehler(msg: pchar) {
+    EPrintStr("error: CDC005: cap_drop: "c); EPrintStrLn(msg);
+    exit(1);
+  }
+
+  fn cg_emitCapDrop(arg: int64): void {
+    if (self.lcbsEnabled == 0 || self.lcbsCompatMode != 0 || self.lcbsBpfDataOff < 0) {
+      self.cg_capDropFehler("ohne @capabilities gibt es keinen Filter zum Verengen"c);
+    }
+    if (self.lcbsProxyEnabled != 0) {
+      self.cg_capDropFehler("der Netzwerk-/Exec-Proxy behielte die Rechte"c);
+    }
+    if (arg < 0 || self.cg_nkind(arg) != CGN_LIT_STR || self.cg_nnext(arg) >= 0) {
+      self.cg_capDropFehler("erwartet genau ein Zeichenkettenliteral"c);
+    }
+    var p: int64 := self.cg_nsval(arg) as int64;
+    var l: int64 := self.cg_nslen(arg);
+    if (l >= 3 && peek8(p + l - 1) == 99 && peek8(p + l - 2) == 34) { l := l - 1; }
+    if (l >= 2 && peek8(p) == 34) { p := p + 1; l := l - 2; }
+    var id: int64 := seccomp_cap_id_from_path(p as pchar, l);
+    var rest: int64 := alloc(64 * 8);
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while (i < self.lcbsCapCount) {
+      if (peek64(self.lcbsCapBuf + i * 8) != id) { poke64(rest + m * 8, peek64(self.lcbsCapBuf + i * 8)); m := m + 1; }
+      i := i + 1;
+    }
+    if (id < 0 || m == self.lcbsCapCount) { self.cg_capDropFehler("das Recht ist nicht in @capabilities erklaert"c); }
+
+    // Jede Nummer, die allein dieses Recht oeffnet, muss im neuen Filter fehlen.
+    var nur: int64 := alloc(8);
+    poke64(nur, id);
+    var bpf: int64 := alloc(1024 * 8);
+    var setR: int64 := alloc(1024 * 8);
+    var setBasis: int64 := alloc(1024 * 8);
+    var setNeu: int64 := alloc(1024 * 8);
+    var n: int64 := seccomp_build_filter(nur, 1, bpf);
+    var aR: int64 := self.cg_capFilterNummern(bpf, n, setR, 1024);
+    n := seccomp_build_filter(nur, 0, bpf);
+    var aB: int64 := self.cg_capFilterNummern(bpf, n, setBasis, 1024);
+    n := seccomp_build_filter(rest, m, bpf);
+    var aN: int64 := self.cg_capFilterNummern(bpf, n, setNeu, 1024);
+    var eigene: int64 := 0;
+    i := 0;
+    while (i < aR) {
+      var nr: int64 := peek64(setR + i * 8);
+      var j: int64 := 0;
+      var basis: int64 := 0;
+      while (j < aB) { if (peek64(setBasis + j * 8) == nr) { basis := 1; } j := j + 1; }
+      if (basis == 0) {
+        eigene := eigene + 1;
+        j := 0;
+        while (j < aN) {
+          if (peek64(setNeu + j * 8) == nr) {
+            self.cg_capDropFehler("ein anderes erklaertes Recht oeffnet dieselben Aufrufe"c);
+          }
+          j := j + 1;
+        }
+      }
+      i := i + 1;
+    }
+    if (eigene == 0) { self.cg_capDropFehler("seccomp trennt dieses Recht nicht (Pfade regelt Landlock)"c); }
+
+    var off: int64 := self.dataLen;
+    i := 0;
+    while (i < n * 8) { self.cg_edata(peek8(bpf + i)); i := i + 1; }
+
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x10);  // sub rsp, 16
+    self.cg_e8(0x66); self.cg_e8(0xC7); self.cg_e8(0x04); self.cg_e8(0x24);  // mov word [rsp], n
+    self.cg_e8(n & 0xFF); self.cg_e8((n >> 8) & 0xFF);
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);                    // lea rax, [rip+filter]
+    var pp: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(pp, off, 0, CG_PATCH_STR);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);  // mov [rsp+8], rax
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE2);                    // mov rdx, rsp
+    self.cg_e8(0xBE); self.cg_e32(1);    // mov esi, SECCOMP_FILTER_FLAG_TSYNC
+    self.cg_e8(0xBF); self.cg_e32(1);    // mov edi, SECCOMP_SET_MODE_FILTER
+    self.cg_e8(0xB8); self.cg_e32(317);  // mov eax, SYS_seccomp
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
+    self.cg_e8(0x74); self.cg_e8(0x0C);                                      // jz ok
+    // ungleich 0 (Fehler oder TID eines Fadens ohne Gleichlauf): Abbruch
+    self.cg_e8(0xBF); self.cg_e32(126);  // mov edi, 126
+    self.cg_e8(0xB8); self.cg_e32(231);  // mov eax, SYS_exit_group
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);  // add rsp, 16
+    self.cg_zeroRax();
+  }
+
   // WP-R9: BPF-Programm in Datensektion schreiben; setzt lcbsBpfDataOff + lcbsBpfCount
   // Nur aufgerufen wenn lcbsEnabled == 1.
   fn cg_genBpfSection(): void {
     if self.lcbsEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14: Compat-Modus überspringt seccomp
+    var pi: int64 := 0;   // #3687: der Startfilter muss seccomp() zulassen
+    while (pi < self.pNodeCount) {
+      if (self.cg_nkind(pi) == CGN_CALL && self.cg_nslen(pi) == 8
+          && self.cg_seq(self.cg_nsval(pi), 8, "cap_drop"c, 8) != 0) { seccomp_set_phase(1); }
+      pi := pi + 1;
+    }
     seccomp_set_trap_mode(self.lcbsSeccompTrap);   // #1348
     var bpfBuf: int64 := alloc(1024 * 8);   // #1276: siehe SC_BPF_CAP
     var bpfCount: int64 := seccomp_build_filter(self.lcbsCapBuf, self.lcbsCapCount, bpfBuf);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsBpfDataOff := self.dataLen;
     self.lcbsBpfCount   := bpfCount;
     var i: int64 := 0;
@@ -50139,7 +50664,7 @@ pub type Codegen = class {
       var uid: int64 := peek64(self.lcbsCapBuf + ui * 8);
       if (bits & 8) != 0 && (uid == 17 || uid == 19 || uid == 20) {
         bits := bits & 7;
-        EPrintStrLn("warning: port:/host: an network.udp.connect wird NICHT durchgesetzt -- network.udp.bind, network.unix oder network.raw erlauben Senden an jede Adresse (#4023)"c);
+        EPrintStrLn("warning: port:/host: an network.udp.connect wird NICHT durchgesetzt -- network.udp.bind, network.unix oder network.raw erlauben Senden an jede Adresse (#4023)"c); self.cg_capMangel();
       }
       ui += 1;
     }
@@ -50150,7 +50675,7 @@ pub type Codegen = class {
     var ci: int64 := 0;
     while ci < self.lcbsCapCount {
       if execEng != 0 && peek64(self.lcbsCapBuf + ci * 8) == 12 {
-        EPrintStrLn("warning: process.exec(path:) wird NICHT durchgesetzt -- fs.exec erlaubt execveat am Proxy vorbei (#3890)"c);
+        EPrintStrLn("warning: process.exec(path:) wird NICHT durchgesetzt -- fs.exec erlaubt execveat am Proxy vorbei (#3890)"c); self.cg_capMangel();
       }
       ci += 1;
     }
@@ -50168,6 +50693,7 @@ pub type Codegen = class {
     if (self.lcbsProxyMask & 32) != 0 { return; }
     var bpfBuf: int64 := alloc(128 * 8);
     var bpfCount: int64 := proxy_build_filter(bpfBuf);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsProxyBpfDataOff := self.dataLen;
     self.lcbsProxyBpfCount   := bpfCount;
     var i: int64 := 0;
@@ -50177,6 +50703,7 @@ pub type Codegen = class {
     }
     free(bpfBuf, 128 * 8);
     // 4 Bytes für proxy_fd-Speicher (int32, initial 0)
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsProxyFdDataOff := self.dataLen;
     self.cg_edata(0); self.cg_edata(0); self.cg_edata(0); self.cg_edata(0);
   }
@@ -50243,6 +50770,16 @@ pub type Codegen = class {
   //   Elter: speichert proxy_fd (sv[1]) in Datensektion
   fn cg_emitProxyStart(): void {
     self.capSkipVon := self.codeLen;   // #2945
+    // #3679 (strict): geerbte Deskriptoren ueber 2 schliessen, VOR dem
+    // Proxy -- dessen Socket entsteht erst danach.
+    if self.lcbsStreng != 0 {
+      self.cg_e8(0xBF); self.cg_e32(3);                  // mov edi, 3
+      self.cg_e8(0xBE); self.cg_e32(0xFFFFFFFF);         // mov esi, ~0
+      self.cg_e8(0x31); self.cg_e8(0xD2);                // xor edx, edx
+      self.cg_e8(0xB8); self.cg_e32(436);                // mov eax, close_range
+      self.cg_e8(0x0F); self.cg_e8(0x05);
+      self.cg_emitStrengPruefe();
+    }
     if self.lcbsProxyEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14
 
@@ -50324,11 +50861,11 @@ pub type Codegen = class {
       var offen: int64 := self.lcbsFsRootMask & landlock_allowed_for_cap(peek64(self.lcbsFsArgBuf + i * 24));
       // Bit 3 = LANDLOCK_ACCESS_FS_READ_DIR, das fast jede fs-Capability mitbringt
       if offen == 8 {
-        EPrintStrLn("warning: fs path: beschraenkt das Auflisten von Verzeichnissen NICHT -- eine fs-Capability ohne path: erlaubt es ueberall (#4023)"c);
+        EPrintStrLn("warning: fs path: beschraenkt das Auflisten von Verzeichnissen NICHT -- eine fs-Capability ohne path: erlaubt es ueberall (#4023)"c); self.cg_capMangel();
         return;
       }
       if offen != 0 {
-        EPrintStrLn("warning: fs path: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: (z. B. fs.exec) gibt dieselben Rechte ueberall frei (#4023)"c);
+        EPrintStrLn("warning: fs path: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: (z. B. fs.exec) gibt dieselben Rechte ueberall frei (#4023)"c); self.cg_capMangel();
         return;
       }
       i += 1;
@@ -50355,14 +50892,14 @@ pub type Codegen = class {
   fn cg_warnUsbUeberdeckt(): void {
     if self.lcbsCompatMode != 0 || self.lcbsUsbCount == 0 { return; }
     if self.lcbsUsbOffen != 0 {
-      EPrintStrLn("warning: vendor:/product: wird NICHT durchgesetzt -- ein hardware.usb ohne Angabe oeffnet ganz /dev/bus/usb (#4023)"c);
+      EPrintStrLn("warning: vendor:/product: wird NICHT durchgesetzt -- ein hardware.usb ohne Angabe oeffnet ganz /dev/bus/usb (#4023)"c); self.cg_capMangel();
       return;
     }
     var wurzel: int64 := self.lcbsLandlockAllowed;
     if self.lcbsFsArgCount > 0 { wurzel := self.lcbsFsRootMask; }
     // Bit 1 = WRITE_FILE, Bit 2 = READ_FILE
     if (wurzel & 6) != 0 {
-      EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: gibt USB-Geraeteknoten frei (#4023)"c);
+      EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- eine fs-Capability ohne path: gibt USB-Geraeteknoten frei (#4023)"c); self.cg_capMangel();
       return;
     }
     // fs.read(path:)/fs.write(path:) ueber "/" oder /dev oeffnet die Knoten mit
@@ -50374,10 +50911,33 @@ pub type Codegen = class {
       if (landlock_allowed_for_cap(peek64(h)) & 6) != 0
           && ((pl == 1 && StrCharAt(pn, 0) == 47)
               || (pl >= 4 && self.cg_seq(pn, 4, "/dev"c, 4) && (pl == 4 || StrCharAt(pn, 4) == 47))) {
-        EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- ein fs-path: ueber / oder /dev gibt USB-Geraeteknoten frei (#4023)"c);
+        EPrintStrLn("warning: vendor:/product: wird NICHT vollstaendig durchgesetzt -- ein fs-path: ueber / oder /dev gibt USB-Geraeteknoten frei (#4023)"c); self.cg_capMangel();
         return;
       }
       i += 1;
+    }
+  }
+
+  // #3669: eine Angabe, die nicht (ganz) wirkt, bricht strict ab.
+  fn cg_capMangel() {
+    if self.lcbsStreng == 0 { return; }
+    EPrintStrLn("error: CDC005: im strengen Profil ist eine nicht durchsetzbare Angabe ein Fehler"c);
+    exit(1);
+  }
+
+  // #3669: strict verlangt Durchsetzung auch ohne @capabilities; Programmende
+  // gehoert zu den Startrechten.
+  fn cg_strengRechte() {
+    if self.lcbsStreng == 0 { return; }
+    self.lcbsEnabled := 1;
+    var ci: int64 := 0;
+    while ci < self.lcbsCapCount {
+      if peek64(self.lcbsCapBuf + ci * 8) == CAP_SYSTEM_EXIT { return; }
+      ci += 1;
+    }
+    if self.lcbsCapCount < 64 {
+      poke64(self.lcbsCapBuf + self.lcbsCapCount * 8, CAP_SYSTEM_EXIT);
+      self.lcbsCapCount += 1;
     }
   }
 
@@ -50419,6 +50979,7 @@ pub type Codegen = class {
     free(pathBuf, 32);
     if self.cg_usbGefiltert() == 0 { return; }
     // #4023: je Eintrag {vendor, product} als die 4 Hexzeichen aus sysfs, 0 = beliebig
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsUsbTabOff := self.dataLen;
     var u: int64 := 0;
     while u < self.lcbsUsbCount * 2 {
@@ -50439,14 +51000,36 @@ pub type Codegen = class {
   // genannt ist. Nur dann liegt sie in der Datensektion.
   fn cg_genLlFailSection(): void {
     // #4023: auch Geraeterechte geben open frei -- nur mit Landlock.
-    if self.lcbsFsArgCount == 0 && self.lcbsHwArgCount == 0 { return; }
+    if self.lcbsFsArgCount == 0 && self.lcbsHwArgCount == 0 && self.lcbsStreng == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }
     var msg: pchar := "FEHLER: Landlock nicht verfuegbar, @capabilities(path:/hardware.*) waere nicht durchgesetzt -- Abbruch (--capabilities=compat hebt die Sandbox ganz auf)\n"c;
+    if self.lcbsStreng != 0 { msg := "FEHLER: Landlock-ABI 3 nicht verfuegbar oder Sandbox abgewiesen, --capability-profile=strict verlangt Durchsetzung -- Abbruch\n"c; }
     var ml: int64 := StrLen(msg);
+    PcDatenMarke(self.dataLen, 0);   // #3735
     self.lcbsLlFailOff := self.dataLen;
     self.lcbsLlFailLen := ml;
     var mi: int64 := 0;
     while mi < ml { self.cg_edata(StrCharAt(msg, mi) & 255); mi += 1; }
+  }
+
+  // #3678 (strict): schlug der letzte Syscall der Installation fehl (rax < 0),
+  // endet das Programm vor main. Ausserhalb von strict entsteht nichts.
+  fn cg_emitStrengPruefe() {
+    if self.lcbsStreng == 0 || self.lcbsLlFailOff < 0 { return; }
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);      // test rax, rax
+    self.cg_e8(0x0F); self.cg_e8(0x89);                         // jns rel32 -> weiter
+    var jOk: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_e8(0xBF); self.cg_e32(2);                           // mov edi, 2
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);       // lea rsi, [rip+msg]
+    var pp: int64 := self.codeLen; self.cg_e32(0);
+    self.cg_addPatch(pp, self.lcbsLlFailOff, 0, CG_PATCH_STR);
+    self.cg_e8(0xBA); self.cg_e32(self.lcbsLlFailLen);          // mov edx, len
+    self.cg_e8(0xB8); self.cg_e32(1);                           // mov eax, write
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0xBF); self.cg_e32(126);                         // mov edi, 126
+    self.cg_e8(0xB8); self.cg_e32(231);                         // mov eax, exit_group
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    poke32(self.code + jOk, self.codeLen - jOk - 4);
   }
 
   // #1173: Die `path:`-Zeichenketten in die Datensektion legen. Muss wie
@@ -50515,12 +51098,23 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x88);
     var jSkip1: int64 := self.codeLen; self.cg_e32(0);  // Placeholder jump 1
 
+    // #3669: strict verlangt ABI >= 3 (erst dort beschraenkt Landlock truncate).
+    var jSkip3: int64 := 0 - 1;
+    if self.lcbsStreng != 0 {
+      self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x03);  // cmp rax, 3
+      self.cg_e8(0x0F); self.cg_e8(0x8C);                                      // jl rel32 → LL_FAIL
+      jSkip3 := self.codeLen; self.cg_e32(0);
+    }
+
     // handled_access_fs → [rsp+0]
+    // rax = Landlock-ABI der Versionsprobe. Unter ABI 3 gibt es TRUNCATE
+    // (Bit 14) nicht; die Regeln unten werden mit [rsp+0] geschnitten.
     var hfs: int64 := self.lcbsLandlockHandled;
-    self.cg_e8(0xB8);
-    self.cg_e8(hfs & 0xFF); self.cg_e8((hfs >> 8) & 0xFF);
-    self.cg_e8((hfs >> 16) & 0xFF); self.cg_e8((hfs >> 24) & 0xFF);            // mov eax, hfs
-    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x04); self.cg_e8(0x24);    // mov [rsp+0], rax
+    self.cg_e8(0xB9); self.cg_e32(hfs);                                        // mov ecx, hfs
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xF8); self.cg_e8(0x03);    // cmp rax, 3
+    self.cg_e8(0x7D); self.cg_e8(0x06);                                        // jge +6
+    self.cg_e8(0x81); self.cg_e8(0xE1); self.cg_e32(0xFFFFBFFF);               // and ecx, ~TRUNCATE
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x0C); self.cg_e8(0x24);    // mov [rsp+0], rcx
 
     // landlock_create_ruleset([rsp], 8, 0) → ruleset_fd
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE7);                       // mov rdi, rsp
@@ -50567,6 +51161,7 @@ pub type Codegen = class {
       self.cg_e8(0xB8);
       self.cg_e8(afs & 0xFF); self.cg_e8((afs >> 8) & 0xFF);
       self.cg_e8((afs >> 16) & 0xFF); self.cg_e8((afs >> 24) & 0xFF);          // mov eax, allowed_access
+      self.cg_e8(0x23); self.cg_e8(0x04); self.cg_e8(0x24);                    // and eax, [rsp+0]
       self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08); // mov [rsp+8], rax
       self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x28);  // mov eax, [rsp+40]
       self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x10);  // mov [rsp+16], eax (parent_fd)
@@ -50576,7 +51171,8 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x54); self.cg_e8(0x24); self.cg_e8(0x08); // lea rdx, [rsp+8]
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);                    // xor r10d, r10d
       self.cg_e8(0xB8); self.cg_e8(0xBD); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 445
-      self.cg_e8(0x0F); self.cg_e8(0x05);                                        // syscall (Fehler ignorieren)
+      self.cg_e8(0x0F); self.cg_e8(0x05);                                        // syscall
+      self.cg_emitStrengPruefe();   // #3678 (sonst Fehler ignorieren)
     }
 
     // close dir_fd (root)
@@ -50627,6 +51223,7 @@ pub type Codegen = class {
       self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);                       // xor r10d, r10d
       self.cg_e8(0xB8); self.cg_e8(0xBD); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 445
       self.cg_e8(0x0F); self.cg_e8(0x05);                                           // syscall
+      self.cg_emitStrengPruefe();   // #3678
       // close dev_fd
       self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x28);     // mov edi, [rsp+40]
       self.cg_e8(0xB8); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 3
@@ -50674,6 +51271,7 @@ pub type Codegen = class {
         self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);                       // xor r10d, r10d
         self.cg_e8(0xB8); self.cg_e8(0x01); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 257
         self.cg_e8(0x0F); self.cg_e8(0x05);                                          // syscall
+        self.cg_emitStrengPruefe();   // #3678: deklarierter Pfad fehlt
         // test rax,rax; js rel32 → fs_skip (Pfad nicht vorhanden → keine Regel)
         self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);
         self.cg_e8(0x0F); self.cg_e8(0x88);
@@ -50684,6 +51282,7 @@ pub type Codegen = class {
         self.cg_e8(0xB8);
         self.cg_e8(fsAllow & 0xFF); self.cg_e8((fsAllow >> 8) & 0xFF);
         self.cg_e8((fsAllow >> 16) & 0xFF); self.cg_e8((fsAllow >> 24) & 0xFF);
+        self.cg_e8(0x23); self.cg_e8(0x04); self.cg_e8(0x24);                  // and eax, [rsp+0]
         self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);
         // mov eax, [rsp+40]; mov [rsp+16], eax (parent_fd = path_fd)
         self.cg_e8(0x8B); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x28);
@@ -50695,6 +51294,7 @@ pub type Codegen = class {
         self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xD2);                       // xor r10d, r10d
         self.cg_e8(0xB8); self.cg_e8(0xBD); self.cg_e8(0x01); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 445
         self.cg_e8(0x0F); self.cg_e8(0x05);                                          // syscall
+        self.cg_emitStrengPruefe();   // #3678
         // close path_fd
         self.cg_e8(0x8B); self.cg_e8(0x7C); self.cg_e8(0x24); self.cg_e8(0x28);     // mov edi, [rsp+40]
         self.cg_e8(0xB8); self.cg_e8(0x03); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00); // mov eax, 3
@@ -50740,6 +51340,7 @@ pub type Codegen = class {
       poke32(self.code + jSkip1, self.codeLen - jSkip1 - 4);
       poke32(self.code + jSkip2, self.codeLen - jSkip2 - 4);
       poke32(self.code + jFail3, self.codeLen - jFail3 - 4);
+      if jSkip3 >= 0 { poke32(self.code + jSkip3, self.codeLen - jSkip3 - 4); }
       self.cg_e8(0xBF); self.cg_e32(2);                                       // mov edi, 2
       self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);                   // lea rsi, [rip+msg]
       var ppLl: int64 := self.codeLen; self.cg_e32(0);
@@ -50792,6 +51393,7 @@ pub type Codegen = class {
     self.cg_e8(0xBF); self.cg_e8(0x26); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0xB8); self.cg_e8(0x9D); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_emitStrengPruefe();   // #3678
     // prctl(PR_SET_SECCOMP=22, SECCOMP_MODE_FILTER=2, rsp)
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE2);  // mov rdx, rsp
     self.cg_e8(0x45); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9d, r9d
@@ -50800,6 +51402,7 @@ pub type Codegen = class {
     self.cg_e8(0xBF); self.cg_e8(0x16); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0xB8); self.cg_e8(0x9D); self.cg_e8(0x00); self.cg_e8(0x00); self.cg_e8(0x00);
     self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_emitStrengPruefe();   // #3678
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);  // add rsp, 16
   }
 
@@ -50854,6 +51457,8 @@ pub type Codegen = class {
     EPrintStrLn(""c);
 
     // Explizite Capabilities
+    if ((parserCapGruppen & 1) != 0) { EPrintStrLn("Gruppe: network@1"c); }
+    if ((parserCapGruppen & 2) != 0) { EPrintStrLn("Gruppe: fs.mutate@1"c); }
     if self.lcbsEnabled != 0 && self.lcbsCapCount > 0 {
       EPrintStrLn("Explizite Capabilities:"c);
       var ci: int64 := 0;
@@ -51002,6 +51607,7 @@ pub type Codegen = class {
     // WP-R9/R10/R11: collect capabilities, compute masks, generate BPF + proxy data sections
     // cg_emitProxyStart/LandlockInit/SeccompInit() are called later from cg_genFuncDecl
     self.cg_collectCaps(head);
+    self.cg_strengRechte();   // #3669
     self.cg_computeProxy();        // WP-R11: Proxy-Bedarf bestimmen
     self.cg_computeRestrict(head); // #3890: port/host/process.exec(path:)
     self.cg_computeLandlock();     // WP-R10: Landlock-Bitmasks
@@ -51009,7 +51615,7 @@ pub type Codegen = class {
     self.cg_warnUsbUeberdeckt();
     // #4023: hardware.block nennt keinen Geraetepfad, also auch kein open
     if self.lcbsCompatMode == 0 && (self.lcbsLandlockAllowed & 6) == 0 && self.cg_hatCap(31) != 0 {
-      EPrintStrLn("warning: hardware.block erlaubt open NICHT (kein bekannter Geraetepfad) -- dafuer fs.read/fs.write mit path: deklarieren (#4023)"c);
+      EPrintStrLn("warning: hardware.block erlaubt open NICHT (kein bekannter Geraetepfad) -- dafuer fs.read/fs.write mit path: deklarieren (#4023)"c); self.cg_capMangel();
     }
     self.cg_genCompatWarnSection(); // WP-25.2: Compat-Warnung in Datensektion
     self.cg_genProxyBpfSection();  // WP-R11: Proxy-BPF + proxy_fd-Slot in Datensektion
@@ -51130,6 +51736,7 @@ pub type Codegen = class {
   // PT_LYXRELOC (PT_LOOS-Bereich) → läuft unverändert (delta=0 bei Basis CG_ELF_BASE).
   fn cg_writeELFReloc(path: pchar) {
     var totalCode: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var totalData: int64 := self.dataLen;
     var relCount:  int64 := self.baseRelocCount;
     var relBuf:    int64 := self.baseRelocBuf;
@@ -51290,6 +51897,7 @@ pub type Codegen = class {
   // verworfen). Das Abbild liegt also schon im Speicher.
   pub fn cg_buildELFObj(lenBox: int64, nurEigene: int64): int64 {
     var codeSz: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var dataSz: int64 := self.dataLen;
     var ltextSize: int64 := codeSz + dataSz;
 
@@ -53955,6 +54563,7 @@ pub type Codegen = class {
       exit(EMIT_EX_IOERR);
     }
     var codeLen: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var dataLen: int64 := self.dataLen;
     var seite: int64 := 16384;
     if (((CG_CODE_OFF + codeLen) & (seite - 1)) != 0) {
@@ -54375,6 +54984,7 @@ pub type Codegen = class {
       return;
     }
     var totalCode: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var totalData: int64 := self.dataLen;
     var baseSize:  int64 := CG_CODE_OFF + totalCode + totalData;
 
@@ -54676,6 +55286,7 @@ pub type Codegen = class {
   // ------------------------------------------------------------------
   fn cg_writeELFDynamic(path: pchar) {
     var totalCode: int64 := self.codeLen;
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var totalData: int64 := self.dataLen;
     var nExt: int64 := self.externCount;
 
@@ -54766,6 +55377,7 @@ pub type Codegen = class {
         var gotVA:  int64 := CG_ELF_BASE + gotOff + exIdx * 8;
         var ripVA:  int64 := CG_ELF_BASE + codeOff + cOff + 4;
         poke32(self.code + cOff, gotVA - ripVA);
+        PcSpaeterPatch(cOff, gotVA - ripVA);   // #3736
       }
       pi += 1;
     }
@@ -54981,20 +55593,24 @@ pub type Codegen = class {
       // Compile-time unroll: emit print code for each entry known at this point.
       if (self.profEntryCount > 0) {
         // Pre-allocate label strings in data section once
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prHdrOff: int64 := self.dataLen;
         // "[PROFILE] " (10 bytes)
         self.cg_edata(91);  self.cg_edata(80);  self.cg_edata(82);  // "[PR"
         self.cg_edata(79);  self.cg_edata(70);  self.cg_edata(73);  // "OFI"
         self.cg_edata(76);  self.cg_edata(69);  self.cg_edata(93);  // "LE]"
         self.cg_edata(32);                                           // " "
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prColOff: int64 := self.dataLen;
         // ": " (2 bytes)
         self.cg_edata(58); self.cg_edata(32);
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prCallsOff: int64 := self.dataLen;
         // " calls, " (8 bytes)
         self.cg_edata(32);  self.cg_edata(99);  self.cg_edata(97);  // " ca"
         self.cg_edata(108); self.cg_edata(108); self.cg_edata(115); // "lls"
         self.cg_edata(44);  self.cg_edata(32);                      // ", "
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prTotalOff: int64 := self.dataLen;
         // " cycles total, " (15 bytes)
         self.cg_edata(32);  self.cg_edata(99);  self.cg_edata(121); // " cy"
@@ -55002,6 +55618,7 @@ pub type Codegen = class {
         self.cg_edata(115); self.cg_edata(32);  self.cg_edata(116); // "s t"
         self.cg_edata(111); self.cg_edata(116); self.cg_edata(97);  // "ota"
         self.cg_edata(108); self.cg_edata(44);  self.cg_edata(32);  // "l, "
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prAvgOff: int64 := self.dataLen;
         // " cycles avg\n" (12 bytes)
         self.cg_edata(32);  self.cg_edata(99);  self.cg_edata(121); // " cy"
@@ -55033,8 +55650,10 @@ pub type Codegen = class {
         // den Abstand ab dem Ende des disp32-Feldes (cg_applyPatches:
         // `codeLen - codeOff - 4 + dataOff`), ein nachfolgendes imm32 wuerde
         // das Ziel um vier Byte verschieben.
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prCurOff: int64 := self.dataLen;     // Index des Siegers, -1 = keiner
         var prC2: int64 := 0; while prC2 < 8 { self.cg_edata(0); prC2 += 1; }
+        PcDatenMarke(self.dataLen, 0);   // #3735
         var prBestOff: int64 := self.dataLen;    // groesste Taktzahl der Runde
         var prB2: int64 := 0; while prB2 < 8 { self.cg_edata(0); prB2 += 1; }
 
@@ -55230,6 +55849,7 @@ pub type Codegen = class {
   // Der Sprung ist ein LANGER (rel32): der uebersprungene Block traegt die
   // Meldung und den Panic-Rumpf und liegt weit ueber 127 Byte (#1915).
   fn cg_emitMmapGeprueft() {
+    self.cg_efxHeap();
     // NUR auf dem SysV-Pfad. Der Meldeweg unten benutzt rohe Linux-Syscalls
     // (write, exit_group); in einer PE-Datei riefe derselbe Befehl einen
     // NT-Dienst mit ganz anderer Bedeutung auf, und die Argumente stuenden in
@@ -55268,6 +55888,7 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x82);
     var pOk: int64 := self.codeLen; self.cg_e32(0);
 
+    PcDatenMarke(self.dataLen, 0);   // #3735
     var msgOff: int64 := self.dataLen;
     // "Speicheranforderung fehlgeschlagen (mmap)\n\0"
     self.cg_edata(83);  self.cg_edata(112); self.cg_edata(101); self.cg_edata(105);

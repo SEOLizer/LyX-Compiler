@@ -2,6 +2,46 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.16A — Sammeländerung Verträge und Nachweise (Tanz B und C)
+
+**Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
+
+- `--capability-profile=strict` weist einen wörtlichen Pfad außerhalb von `path:` ab (#3682).
+  Verschachtelte `path:`-Regeln desselben Rechts sind ebenfalls ein Fehler (#3686).
+- `--target=lyxos-kernel` nimmt `@forbid` nicht mehr an; dort gibt es keinen Filter (#3685).
+- `@performance` wird auf `lyxos-kernel` und bei `--format=pe` und `--format=macho` abgewiesen (#3742).
+  Vorher entstand ein Erzeugnis ohne Prüfung.
+- `--flow=strict` meldet jede Grenze ohne Vertrag (#3720).
+
+**Geändertes Verhalten**
+
+- `--gc-functions` entfernt auch ungenannte Methoden (#3684).
+- Ein Belegbericht trägt die Kennung des Compiler-Builds. Ohne Kennung gilt er bei der Freigabe als veraltet (#3774).
+- `tools/evidence_check.py --freigabe` sperrt schwache Nachweisarten bei harten Verpflichtungen (#3756).
+- `strict` schließt geerbte Deskriptoren ab 3 und bricht bei Installationsfehlern mit 126 ab (#3679).
+
+**Neu**
+
+Die Funktionen sind neu und ohne unabhängiges Review. Maßgeblich sind die verlinkten Dokumente
+und die dort genannten Grenzen.
+
+- Rechte und Verbote: `@forbid`, `--capability-profile=legacy|strict|audit`, `cap_drop`,
+  geprüfte FFI, Worker (`std.worker`) und der Prüfer `lyxc-capcheck` (`docs/cdc-effekte.md`).
+- Informationsfluss: `--flow`, `--flow-trust`, Kennzeichnungen und `std.flow.broker`
+  (`docs/ifc-spezifikation.md`, `docs/ifc-broker.md`).
+- Leistungsverträge: `@performance` mit Variantensuche, Zielprofil und Messauftrag (`docs/pc-abnahme.md`).
+- Nachweise: `--evidence-report`, `--explain-contract`, `@no_heap`, `@no_network`, `@verified`,
+  `@portable`, `@preserve_behaviour` und `tools/evidence_check.py` (`docs/edp-rahmen.md`).
+- Fehlerprävention: `--fdc-model` mit Pflichtliste, Nebenläufigkeit, `@redundant` und
+  `@integrity` (`docs/fdc.md`).
+
+**Behoben**
+
+- Unter `legacy` mit `@capabilities` endeten große Speicheranforderungen mit SIGSYS (`madvise`).
+
+**Hinweis:** Vorkompilierte Units (`.lyu`) älterer Stände müssen neu erzeugt werden.
+Die `.lyu` gilt sonst als „ohne Angaben zum Informationsfluss".
+
 ### 1.3.15B — Sammeländerung Tanz A
 
 **Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**

@@ -66,7 +66,11 @@ fn main(): int64 {
 
 ## 3. Capability-Hierarchie
 
-### 3.1 Implizite Capabilities (immer aktiv, nicht deklarierbar)
+### 3.1 Implizite Capabilities (immer aktiv)
+
+Sie brauchen keine Deklaration. Wer sie trotzdem nennt, schaltet wie mit jedem
+Namen die Sandbox ein; der Filter ist derselbe wie mit `system.exit` allein
+(`system.rand` gibt zusätzlich `getrandom` frei).
 
 Diese Capabilities sind in jedem Lyx-Programm automatisch aktiv:
 
@@ -239,11 +243,28 @@ Manifest geregelt.
 
 Jede dieser Capabilities (außer `network.raw`) gibt zusätzlich die Datenübertragung auf bestehenden Sockets frei: `sendto`, `recvfrom`, `sendmsg`, `recvmsg`, `setsockopt`/`getsockopt`, `getsockname`/`getpeername`, `close`. Welche Sockets entstehen dürfen, bestimmen `socket()`, `connect()` und `bind()` der jeweiligen Capability (#2120: `sendto`/`recvfrom` fehlten bis 1.2.14C bei `network.unix` und `network.tcp.bind`).
 
+#### Gruppen (versioniert)
+
+Eine Gruppe steht für eine feste Liste von Rechten. Der Compiler setzt die Liste ein.
+Danach verhält sich das Programm so, als stünden die Namen einzeln da.
+
+| Gruppe | Version | Mitglieder |
+|---|---:|---|
+| `network` | 1 | `network.tcp.bind`, `network.tcp.connect`, `network.udp.bind`, `network.udp.connect`, `network.unix`, `network.raw` |
+| `fs.mutate` | 1 | `fs.write`, `fs.create`, `fs.delete`, `fs.perm`, `fs.xattr` |
+
+- Nur diese zwei Namen sind Gruppen. Es gibt keine Präfixregel.
+- Eine Gruppe nimmt keine Argumente und kein `@fastpath` (`CDC005`).
+- Ein Mitglied mit Argumenten neben seiner Gruppe ist ein Fehler (`CDC005`).
+- `@cap` nimmt keine Gruppe (`CDC005`).
+- Audit und `--effects` nennen die Gruppe mit Version, zum Beispiel `network@1`.
+- Neue Mitglieder bekommen eine neue Gruppenversion.
+
 #### Hardware
 
 | Capability | Argument | Gerät | Beschreibung |
 |-----------|---------|-------|-------------|
-| `hardware.gpio` | *(keine)* | `/dev/gpiochip0` | GPIO |
+| `hardware.gpio` | `chip: N` (0..255, nur Ganzzahlliteral) | `/dev/gpiochipN`, ohne Angabe `gpiochip0` | GPIO |
 | `hardware.i2c` | `bus: N` | `/dev/i2c-N` | I2C-Bus |
 | `hardware.spi` | `bus: N, cs: M` | `/dev/spidevN.M` | SPI-Bus |
 | `hardware.usb` | *(keine)* | `/dev/bus/usb` | USB-Gerät |
@@ -262,6 +283,12 @@ Ohne Landlock bricht das Programm beim Start ab.
 `hardware.block` nennt keinen Gerätepfad und erlaubt deshalb kein `open`.
 Der Compiler meldet das.
 Die Messwerte je Capability stehen in [cdc-registry.md](cdc-registry.md).
+
+##### `path:` und Kürzen (Linux x86-64)
+
+`fs.write(path:)` beschränkt auch `truncate`. Das braucht Landlock-ABI 3.
+Auf einem Kernel mit älterem ABI bleibt das Kürzen außerhalb des Pfads möglich;
+das Programm startet trotzdem (`--capability-profile=strict` gibt es noch nicht).
 
 ##### Was davon im LBF-Ziel ankommt (#1755)
 
@@ -536,6 +563,19 @@ extern fn fwrite(ptr: int64, size: int64, n: int64, f: int64): int64 link "libc.
 
 ## 9. CLI-Werkzeuge
 
+### 9.0 `@forbid` und `--capability-profile`
+
+```lyx
+@capabilities([fs.read(path: "/etc/myapp")])
+@forbid([network, process.exec, fs.write])
+import std.fs;
+```
+
+`@forbid` steht im Dateikopf, einmal je Datei, nur als Liste und ohne Argumente.
+Ein erreichbarer verbotener Effekt bricht die Übersetzung ab (`CDC001`).
+`lyxc --capability-profile=strict` verlangt zusätzlich, dass jeder erreichbare Effekt ein Recht hat.
+Die Regeln stehen in [cdc-effekte.md](cdc-effekte.md).
+
 ### 9.1 `--migrate-capabilities`
 
 Analysiert ein bestehendes Lyx-Programm ohne `@capabilities` und generiert ein minimales Manifest als Ausgangspunkt:
@@ -800,3 +840,89 @@ Der Compiler gibt eine Warnung aus. Pfad-basierte Einschränkungen sind dann nic
 ---
 
 *Lyx LCBS v3.0 — Stand: Juni 2026*
+
+## 14. Freigabeprofile: Zusage und Grenzen
+
+Dieser Abschnitt richtet sich an Entwickler, die ein Programm mit festen Rechten ausliefern.
+Er gilt für das Ziel Linux x86-64 mit statisch gebundenen Lyx-Units.
+Für andere Ziele gibt `lyxc` keine Freigabe.
+
+### 14.1 Profile
+
+| Profil | Wirkung |
+|---|---|
+| `legacy` (Vorgabe) | Verhalten wie ohne Profil. `@forbid` gilt trotzdem. |
+| `audit` | `lyxc` meldet Effekte ohne Recht und baut das Programm. Ein Verstoß gegen `@forbid` bricht ab. |
+| `strict` | `lyxc` bricht bei einem Verstoß oder einem offenen Ziel ab. |
+
+So bauen und prüfen Sie ein Programm:
+
+1. Bauen Sie es mit `lyxc app.lyx --capability-profile=strict -o app`. Danach liegt der Bericht in `app.caps.json`.
+2. Schreiben Sie die Richtlinie in eine Datei, ein Recht je Zeile.
+3. Prüfen Sie mit `lyxc-capcheck --artifact app --report app.caps.json --policy p.txt --require-pass`. Die Ausgabe ist `ANGENOMMEN`.
+
+Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
+
+### 14.2 Annahmen
+
+- Der Linux-Kernel setzt seccomp und Landlock richtig durch. Landlock braucht mindestens die Schnittstellenversion (ABI) 3.
+- Funktionen in `std/` und `src/` mit `extern fn` tun, was sie angeben. Der Bericht nennt sie.
+- Die Deskriptoren 0, 1 und 2 gehören zur Umgebung.
+- Der Prüfer liest eine Richtlinie aus einer Quelle, der Sie vertrauen.
+
+### 14.3 Grenzen
+
+- Es gibt keinen Schutz für den Informationsfluss. Ein erlaubtes Lesen kann erlaubt ausgegeben werden.
+- Es gibt keine Trennung zwischen Units. Alle Rechte gelten für den ganzen Prozess.
+- Mounts und harte Verweise in einem erlaubten Pfad zählen zu diesem Pfad.
+- Unter `strict` ist ein wörtlicher absoluter Pfad außerhalb von `path:` ein Buildfehler (`CDC003`). `audit` meldet ihn.
+- Berechnete Pfade, relative Pfade und Pfade mit `..` prüft erst der Kernel.
+- Die Pfadprüfung folgt nur Parametern, die eine Funktion direkt weiterreicht.
+- `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu. Ausnahme: ein registrierter Worker (`docs/cdc-effekte.md`, #3686).
+- Unter `strict` ist ein `path:` unter einem anderen `path:` desselben Rechts ein Buildfehler (`CDC005`).
+- Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
+
+Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.
+
+### 14.3a Rechte nach der Initialisierung abgeben: `cap_drop`
+
+`cap_drop("fs.delete"c);` entzieht dem Prozess ein Recht aus `@capabilities`. Der Aufruf lädt
+einen engeren seccomp-Filter für alle Fäden (`TSYNC`), auch für bereits gestartete. Ein Rückweg
+besteht nicht. Wer das Recht danach nutzt, wird vom Kernel beendet (`SIGSYS`). Scheitert das Laden,
+endet das Programm mit Code 126.
+
+`lyxc` weist den Aufruf mit `CDC005` ab, wenn:
+
+- `@capabilities` fehlt oder das Recht dort nicht steht,
+- das Argument kein Zeichenkettenliteral ist,
+- ein anderes erklärtes Recht dieselben Systemaufrufe öffnet,
+- seccomp das Recht nicht trennt, etwa weil Landlock die Pfade regelt (`fs.read`),
+- das Programm den Netzwerk- oder Exec-Proxy braucht.
+
+Grenzen:
+
+- Nur linux-x86_64.
+- Bereits geöffnete Deskriptoren bleiben nutzbar.
+- Der Compiler prüft nicht, ob der Code nach dem Aufruf mit den restlichen Rechten auskommt.
+  Die Rechtemenge im Bericht gilt für den ganzen Lauf.
+
+### 14.4 Messwerte
+
+Die Zahlen erzeugt `tools/cdc_bench.sh -n 10`.
+Gemessen wurde am 2026-12-27 mit `lyxc` 1.3.15B, Kernel 7.0.0-56, Intel Core i5-8250U.
+Die Maschine war nicht leer. Zeiten schwanken deshalb.
+Das Programm liest 20000-mal eine Datei mit 4096 Byte.
+
+| Messgröße | `legacy` | `legacy` mit `--gc-functions` | `strict` mit `--gc-functions` |
+|---|---:|---:|---:|
+| Ausführbares Segment (Byte) | 200704 | 12288 | 16384 |
+| Übersetzungszeit (ms) | 85 | 43 | 55 |
+| Spitzen-RAM des Compilers (KiB) | 33320 | 26792 | 30500 |
+| Laufzeit (ms) | 102,5 | 112,8 | 113,5 |
+
+`strict` entfernt nicht von selbst. Die Verkleinerung stammt aus `--gc-functions`.
+Von 300 erfassten Funktionen sind 188 unerreichbar.
+Deklariert ist `fs.read`, benötigt werden `system.exit`, `system.memory.heap` und `fs.read`.
+Der Bericht nennt 0 unbekannte Ziele, 0 angenommene `extern fn` und 0 unlesbare Aufrufstellen.
+
+Aus diesen Werten folgt keine Zusage für die Laufzeit. Ziele werden erst nach dieser Basis festgelegt.

@@ -18,6 +18,7 @@ import src.error_collector;  // WP-KI-02
 import src.parse_cache;   // #2176: Unit einmal lesen und parsen
 import src.num_pruefung;   // #3660
 import src.dec_pruefung;   // #3701
+import src.frontend.ifc;    // #3709, #3715
 import src.security.capabilities;
 import src.security.proxy_gen;
 import src.security.capability_resolver;
@@ -25,6 +26,7 @@ import src.security.cap_graph;
 import src.security.ffi_validator;
 import src.security.cap_stripper;
 import src.lyu_reader;   // #2014: Deklarationen einer .lyu (LyrDeklText/LyrDeklHat)
+import src.frontend.evidence;   // #3754: .lyu-Eingaben vermerken
 import src.backend.lyxos.lyxos_builtins;   // #2549: die erzeugten Kernel-Builtinnamen
 import src.backend.builtin_typen;          // #3574: Breite eingebauter Typen (sizeof, Feldlayout)
 
@@ -224,6 +226,8 @@ con SNK_FOR_RANGE:       int64 := 107; // WP-1.1-A: for i in range([start,] stop
 con SNK_TYPE_TUPLE:      int64 := 109; // WP-04: [T, T] tuple return type node
 
 // WP-L2/L3: LCBS Capability-AST-Knoten (Kopien von NK_* aus parser.lyx)
+pub var semaVerboten: int64 := 0;   // #3667: Vereinigung aller @forbid (Bit je Capability-ID)
+con SNK_FORBID_ATTR:       int64 := 147; // #3667: @forbid([...]) — c0=first CAPABILITY_DECL
 con SNK_CAPABILITY_ATTR:   int64 := 110; // @capabilities([...]) — c0=first CAPABILITY_DECL; iVal=1 → dynamic
 con SNK_CAPABILITY_DECL:   int64 := 111; // capability path — sOff/sLen=path; c0=first CAPABILITY_ARG
 con SNK_CAPABILITY_ARG:    int64 := 112; // argument — sOff/sLen=key; c0=value node
@@ -380,6 +384,7 @@ pub type Sema = class {
   nutzUmbau: int64;   // zaehlt Umschreibungen; eine Unit mit solchen nimmt das Backend aus dem Cache
   kompiliereUnit: int64;   // 1 = --compile-unit (eine .lyu traegt keine Nutzlast)
   nutzN:   int64;
+  ifcSicht: int64;   // #3709: 1 = gekennzeichnete type-Aliase zaehlen als benannte Typen
   nutzCap: int64;
   pMuTab:     int64;   // #3436: Parser.muTab der aktiven Arena (Knotenindizes mit @must_use)
   pMuCount:   int64;
@@ -731,6 +736,7 @@ pub type Sema = class {
   // WP-KM-01: --target=lyxos-kernel: 1 = reject POSIX-dependent imports
   kernelMode: int64;
   capSandbox: int64;   // #3890: 1 = das Erzeugnis traegt eine Sandbox (x86-64 Linux ohne compat)
+  capStreng:  int64;   // #3669: --capability-profile=strict, nicht Durchsetzbares ist Fehler
   capArgTot:  int64;   // #4023: Argumente sammelt kein Codegen: 1 = Methode/@uses_caller_cap, 2 = extern fn
   rootNodes:  int64;   // #3890: Knoten des Hauptmoduls (nur dort sammelt der Codegen Argumente)
 
@@ -4623,6 +4629,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // Pruning-Entscheidung und las damit einen Knoten des importierten
     // Moduls; hatGrant war immer falsch, und das Pruning fiel ganz aus.
     var hatGrant: bool := false;
+    var wurzelImport: bool := self.pNodes == self.rootNodes;
     var grantCaps: CapSet := new CapSet();
     grantCaps.Init();
     var grantZeile: int64 := 0;
@@ -4831,6 +4838,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         var lyuSize: int64 := self.lastReadSize;
         // #1971: dieselbe Schranke wie alle anderen .lyu-Leser.
         if (lyuSize > LYU_MAX_BYTES) { LyuZuGross(self.lastReadPath as pchar, lyuSize); }
+        EvDep(StrConcat("lyu:"c, StrSub(modName as pchar, 0, modLen)), lyuSrc as int64, lyuSize);
         // #2014 Stufen 2–4: Traegt die .lyu Deklarationen, wird aus ihnen ein
         // Text in Lyx-Schreibweise, und der laeuft durch DENSELBEN Weg wie
         // eine Quelle (Pass1 traegt Signaturen, Felder, Methoden ein) — nur
@@ -4842,7 +4850,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         var sdTxt: int64 := 0;
         var sdLB: int64 := alloc(8);
         poke64(sdLB, 0);
-        if (sdR.LyrInit(lyuSrc as int64, lyuSize)) { sdTxt := sdR.LyrDeklText(sdLB); }
+        if (sdR.LyrInit(lyuSrc as int64, lyuSize)) {
+          sdTxt := sdR.LyrDeklText(sdLB);
+          IfcLyuMerke(lyuSrc as int64, lyuSize, modName as int64, modLen);   // #3715
+        }
         else {
           // #2445: Hier wurde der Fehlschlag verworfen und einfach
           // weitergemacht. Die Datei las sich dann als Nullen (LyuReader._u8
@@ -5061,6 +5072,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         self._fillCapSet(self.sn_c0(capScanNi), importedCaps);
       } else if kk == SNK_USES_CALLER_CAP {
         self._fillCapSet(self.sn_c0(capScanNi), ucCaps);
+      } else if kk == SNK_FORBID_ATTR {
+        self._forbidNimm(capScanNi);
       }
       capScanNi := self.sn_next(capScanNi);
     }
@@ -5094,7 +5107,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if lueckeId < 0 && !grantCaps.ContainsId(wantId) { lueckeId := wantId; }
         luecke := luecke + 1;
       }
-      if lueckeId >= 0 {
+      // #3669: strict prueft statt der Deklaration die erreichbaren Effekte.
+      if lueckeId >= 0 && !(self.capStreng != 0 && wurzelImport) {
         var lName: pchar := cap_nameOf(lueckeId);
         var lMsg: int64 := alloc(96);
         var lPre: pchar := "grant fuehrt nicht, was das Modul deklariert: "c;
@@ -14666,7 +14680,13 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if !capReg.IsKnown(capId) && self.capArgTot == 2 {
         // #4023: Namen wie system.ffi sind im Bestand ueblich und bleiben
         // gueltig, gewaehren und beschraenken aber nichts -- samt Argumenten.
-        self._warnNode("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        // #3669: die eingefuehrten FFI-Marken bleiben auch in strict eine Warnung --
+        // ein erreichbarer fremder Aufruf scheitert dort ohnehin (CDC004).
+        if (pathLen == 10 && self._strNEq(path, pathLen, "system.ffi"c, 10)) || (pathLen == 17 && self._strNEq(path, pathLen, "system.unsafe.ffi"c, 17)) {
+          self._warnNode("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        } else {
+          self._capMangel("unbekannte Capability an extern fn -- Name und Argumente werden NICHT durchgesetzt (#4023)"c, capDecl);
+        }
       } else if !capReg.IsKnown(capId) {
         self._errorNode("unbekannte Capability"c, capDecl);
       } else {
@@ -14703,6 +14723,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
   }
 
+  // #3669: im strengen Profil ist eine wirkungslose Angabe ein Fehler.
+  fn _capMangel(msg: pchar, ni: int64): void {
+    if self.capStreng != 0 { self._errorNode(StrConcat("CDC005: "c, msg), ni); }
+    else { self._warnNode(msg, ni); }
+  }
+
   // #4116: Rechnername als `host` und `pin` sind Zusagen, die niemand haelt --
   // weder Kernel noch Proxy sehen den Namen oder die Leitung. Laut abweisen,
   // an der Deklaration wie an der grant-Klausel.
@@ -14736,8 +14762,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var cur: int64 := declHead;
     while cur >= 0 {
       var capId: int64 := reg.LookupId(self.sn_sVal(cur), self.sn_sLen(cur));
+      // #3669: grant/restrict mit unbekanntem Namen fiel still weg.
+      if capId < 0 && self.capStreng != 0 { self._errorNode("CDC005: unbekannte Capability"c, cur); }
       var arg: int64 := self.sn_c0(cur);
       while arg >= 0 {
+        // #3669: in grant/restrict wirkt kein Argument, strict prueft es auch nicht mehr an der Deklaration.
+        if self.capStreng != 0 { self._errorNode("CDC005: ein Argument in grant/restrict ist nicht durchsetzbar"c, arg); }
         self._capArgAbweisen(capId, self.sn_sVal(arg), self.sn_sLen(arg), self.sn_c0(arg), arg);
         arg := self.sn_next(arg);
       }
@@ -14759,26 +14789,31 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // importierten Unit sammelt kein Codegen die Angabe ein.
     // #4023: cg_collectCaps liest nur Listen der obersten Ebene.
     if self.capArgTot != 0 {
-      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur an einer Deklaration der obersten Ebene, nicht an extern fn, Methoden oder @uses_caller_cap (#4023)"c, argNode);
+      self._capMangel("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur an einer Deklaration der obersten Ebene, nicht an extern fn, Methoden oder @uses_caller_cap (#4023)"c, argNode);
       return;
     }
     if self.capSandbox == 0 || self.pNodes != self.rootNodes {
-      self._warnNode("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur im Hauptmodul auf x86-64 Linux ohne compat (#3890)"c, argNode);
+      self._capMangel("Capability-Argument wird NICHT durchgesetzt -- es wirkt nur im Hauptmodul auf x86-64 Linux ohne compat (#3890)"c, argNode);
       return;
     }
     // fs-`path:` wird seit 1.0.15E je Pfad als Landlock-Regel durchgesetzt (#1173).
     // fs.perm traegt keine Landlock-Rechte (kein chmod-Recht in Landlock) und
     // faellt unten in die allgemeine Meldung.
     if self._strNEq(key, klen, "path"c, 4) && self._capIdIsFs(capId) != 0 && capId != CAP_FS_PERM {
+      // Landlock begrenzt bei fs.meta nur das Auflisten, `stat` bleibt ueberall frei.
+      if capId == CAP_FS_META && self.capStreng != 0 {
+        self._errorNode("CDC005: fs.meta(path:) ist nicht durchsetzbar -- stat bleibt ueberall erlaubt"c, argNode);
+        return;
+      }
       if vk != SNK_LIT_STR_CAP {
-        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+        self._capMangel("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
       }
       return;
     }
     var netz: bool := capId == CAP_NETWORK_TCP_CONNECT || capId == CAP_NETWORK_TCP_BIND || capId == CAP_NETWORK_UDP_BIND || capId == CAP_NETWORK_UDP_CONNECT;
     if self._strNEq(key, klen, "path"c, 4) && capId == CAP_PROCESS_EXEC {
       if vk != SNK_LIT_STR_CAP {
-        self._warnNode("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
+        self._capMangel("Capability-Argument wird NICHT durchgesetzt -- path: braucht ein Zeichenkettenliteral"c, argNode);
       } else if self.sn_sLen(val) == 0 || (StrCharAt(self.sn_sVal(val), 0) & 255) != 47 {
         // verglichen wird die Zeichenkette, nicht die Datei -- ein relativer
         // Pfad haette je nach Arbeitsverzeichnis eine andere Bedeutung
@@ -14796,6 +14831,11 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       }
       return;
     }
+    // chip: waehlt /dev/gpiochipN. Ohne Literal bliebe still gpiochip0 offen.
+    if capId == CAP_HARDWARE_GPIO && self._strNEq(key, klen, "chip"c, 4) {
+      if vk != SNK_LIT_INT_CAP { self._errorNode("chip: braucht eine Ganzzahl 0..255"c, argNode); }
+      return;
+    }
     // bus:/cs: waehlen die Geraetedatei der Landlock-Regel (/dev/i2c-N,
     // /dev/spidevN.M).
     if (capId == CAP_HARDWARE_I2C || capId == CAP_HARDWARE_SPI) && vk == SNK_LIT_INT_CAP {
@@ -14807,10 +14847,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if self.sn_iVal(val) < 0 || self.sn_iVal(val) > 65535 { self._errorNode("vendor:/product: liegt ausserhalb 0..65535"c, argNode); }
         return;
       }
-      self._warnNode("vendor:/product: wird NICHT durchgesetzt -- nur Ganzzahlliterale (#4023)"c, argNode);
+      self._capMangel("vendor:/product: wird NICHT durchgesetzt -- nur Ganzzahlliterale (#4023)"c, argNode);
       return;
     }
-    self._warnNode("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
+    self._capMangel("Capability-Argument wird NICHT durchgesetzt -- die Capability wirkt als Ja/Nein (#1108)"c, argNode);
   }
 
   // WP-L3: djb2-Hash eines längengebundenen Strings (für paramFp-Berechnung)
@@ -14872,6 +14912,19 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       argNode := self.sn_next(argNode);
     }
     return h;
+  }
+
+  // #3667: @forbid der Wurzel, jeder Quell-Unit und jeder .lyu-Unit (Vereinigung).
+  fn _forbidNimm(ni: int64): void {
+    var reg: CapabilityRegistry := new CapabilityRegistry();
+    reg.Init();
+    var cur: int64 := self.sn_c0(ni);
+    while cur >= 0 {
+      var id: int64 := reg.LookupId(self.sn_sVal(cur), self.sn_sLen(cur));
+      if id < 0 || id > 59 { self._errorNode("CDC005: unbekannte Capability in @forbid"c, cur); }
+      else { semaVerboten := semaVerboten | (1 << id); }
+      cur := self.sn_next(cur);
+    }
   }
 
   // WP-L3: Füllt ein CapSet aus einer NK_CAPABILITY_DECL-Kette.
@@ -15030,7 +15083,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           }
 
           // Breaking-Change-Prüfung (Kriterium 5)
-          if moduleDecl != 0 as CapSet {
+          if moduleDecl != 0 as CapSet && self.capStreng == 0 {
             var breakId: int64 := resolver.DetectBreakingChange(grantSet, moduleDecl);
             if breakId >= 0 {
               self._errorNode("Breaking Change: grant-Parameter stimmt nicht mit Modul-Deklaration ueberein"c, grantNi);
@@ -15072,7 +15125,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           // etwas ausserhalb der restrict-Menge, ist die Zusage nicht zu halten.
           // Bis dahin wurde die geschnittene Menge berechnet und verworfen.
           var rGap: int64 := resolver.ComputeGrantGap(restrictSet, effectiveCaps);
-          if rGap >= 0 {
+          if rGap >= 0 && self.capStreng == 0 {
             var rName: pchar := cap_nameOf(rGap);
             var rMsg: int64 := alloc(112);
             var rPre: pchar := "restrict schliesst nicht aus, was das Modul deklariert: "c;
@@ -19187,6 +19240,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       self.energyLevel := self.sn_iVal(ni);
     } else if (k == SNK_AT_CPU) {  // #2191: top-level @cpu(stufe)
       // Nur durchlassen — die Stufe liest der Codegen aus dem Knoten.
+    } else if (k == SNK_FORBID_ATTR) {
+      self._forbidNimm(ni);
     } else if (k == SNK_CAPABILITY_ATTR) {  // WP-L2/L7: @capabilities([...])
       self._checkCapabilityAttr(ni);
       self.pendingCapNode := ni;  // WP-L7: für nächste fn-Deklaration merken
@@ -19959,6 +20014,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self._regBuiltin("sys_capget");
     self._regBuiltin("sys_capset");
     self._regBuiltin("sys_prctl");
+    self._regBuiltin("cap_drop");   // #3687: nur linux-x86_64 (codegen_x86)
     self._regBuiltin("sys_arch_prctl");
     // WP-16: Namespaces, pidfd & Prozess-Isolation
     self._regBuiltin("sys_pidfd_open");
@@ -20138,6 +20194,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.unitTiefe  := 0;
     self.nutzTab    := 0;
     self.nutzN      := 0;
+    self.ifcSicht   := 0;
     self.nutzCap    := 0;
     self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0; self.nutzGen := 0;   // #3840
     self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0; self.fmTab := 0; self.fmN := 0; self.fmCap := 0; self.feldLyu := 0;
@@ -21415,6 +21472,11 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     if (si < 0) { return -1; }
     var sk: int64 := self.SymKind(si);
     if (sk == SYM_STRUCT || sk == SYM_ENUM) { return si; }
+    // #3709: nur auf dem Identitaetsweg (_ifcIdentMismatch). SymTypeId bleibt der
+    // Grundtyp: Operatoren und Klassenpruefungen sehen weiter pchar/int64.
+    if (self.ifcSicht != 0 && sk == SYM_TYPE && self.SymTypeId(si) != TY_USER && IfcKanon(nm as int64, nl) != 0) {
+      return self.Lookup(ifcKanonName as pchar, ifcKanonLen);
+    }
     // `type A = struct { ... }` und `type K = class { ... }` kommen als
     // SYM_TYPE herein — SYM_STRUCT vergibt nur die nackte Form `struct X {}`.
     // Ein ALIAS auf einen Grundtyp (`type date = int64`) ist ebenfalls
@@ -22009,7 +22071,24 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // Ein `as`-Cast ist die ausdrueckliche Umwandlung — wie in _typeMismatch.
     if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_CAST) { return 0; }
     if (valueNi >= 0 && self.sn_kind(valueNi) == SNK_NOT_NULL) { return self._userIdentMismatch(wantTypeNi, self.sn_c0(valueNi)); }   // #2830
-    return self._identMismatchSym(self.UserTypeSym(wantTypeNi), valueNi);
+    if (self._identMismatchSym(self.UserTypeSym(wantTypeNi), valueNi) != 0) { return 1; }
+    if (ifcAttrN == 0) { return 0; }
+    return self._ifcIdentMismatch(wantTypeNi, valueNi);
+  }
+
+  // #3709: zwei VERSCHIEDENE gekennzeichnete Aliase sind nicht zuweisbar.
+  // Grundtyp <-> gekennzeichneter Typ bleibt erlaubt (die Kennzeichnung folgt
+  // dem Wert, ifc_fluss). Alle Zuweisungswege laufen ueber _userIdentMismatch.
+  fn _ifcIdentMismatch(wantTypeNi: int64, valueNi: int64): int64 {
+    self.ifcSicht := 1;
+    var w: int64 := self.UserTypeSym(wantTypeNi);
+    var g: int64 := 0 - 1;
+    if (w >= 0) { g := self._exprUserSym(valueNi); }
+    self.ifcSicht := 0;
+    if (w < 0 || g < 0 || w == g) { return 0; }
+    if (IfcTypBits(self.SymName(w) as int64, self.SymNameLen(w)) == 0
+        && IfcTypBits(self.SymName(g) as int64, self.SymNameLen(g)) == 0) { return 0; }
+    return 1;
   }
 
   // #3819: der Rest von _userIdentMismatch, mit bereits bestimmtem Zielsymbol w (-1 = unbestimmt).

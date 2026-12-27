@@ -1,0 +1,319 @@
+// #3754 (EDP-04): Schreiber fuer `lyx.evidence/1.0`. Beschrieben in
+// docs/edp-rahmen.md Abschnitt 8, geprueft von tools/evidence_check.py.
+//
+// Inhalt: die Tabelle aus src/frontend/pflichten.lyx plus Artefakt- und
+// Quellhashes. Keine Zeitstempel: gleicher Eingang, gleiche Bytes. Eine
+// Domaene mit eigenen Angaben ergaenzt Felder der Verpflichtung, nicht ein
+// eigenes Format.
+
+unit src.frontend.evidence;
+
+import src.std.alloc;
+import src.crypto.lic_hmac;
+import src.frontend.pflichten;
+
+// Ohne --evidence-report wird nichts gehasht.
+pub var evAktiv: int64 := 0;
+var evBuf:  int64 := 0;
+var evLen:  int64 := 0;
+var evCap:  int64 := 0;
+var evDep:  int64 := 0;      // {pfad, hex} = 16 B
+var evDepN: int64 := 0;
+var evDepC: int64 := 0;
+var evOpt:  pchar := 0 as pchar;   // fertige JSON-Elemente
+var evFaehig: pchar := 0 as pchar; // #3680: fertiges JSON-Objekt
+var evFluss: pchar := 0 as pchar;  // #3722: fertiges JSON-Objekt (Art `flow`)
+
+// s als JSON-Zeichenkette mit Anfuehrungszeichen.
+pub fn EvJsonStr(s: pchar): pchar {
+  evLen := 0;
+  _evStr(s);
+  return PfStrKopie(evBuf as pchar, evLen);
+}
+
+pub fn EvCapability(json: pchar) { evFaehig := json; }
+pub fn EvFlow(json: pchar) { evFluss := json; }
+
+fn _evByte(c: int64) {
+  if (evLen + 1 >= evCap) {
+    var nc: int64 := evCap * 2 + 4096;
+    var nb: int64 := alloc(nc);
+    if (evLen > 0) { memcpy(nb, evBuf, evLen); }
+    evBuf := nb; evCap := nc;
+  }
+  poke8(evBuf + evLen, c);
+  evLen := evLen + 1;
+}
+
+fn _ev(s: pchar) {
+  var p: int64 := s as int64;
+  while (peek8(p) != 0) { _evByte(peek8(p)); p := p + 1; }
+}
+
+fn _evHex(h: int64) {
+  var ziffern: pchar := "0123456789abcdef"c;
+  if (h < 10) { _evByte(48 + h); } else { _evByte(peek8(ziffern as int64 + h)); }
+}
+
+// JSON-Zeichenkette mit Anfuehrungszeichen.
+fn _evStr(s: pchar) {
+  _evByte(34);
+  var p: int64 := s as int64;
+  while (peek8(p) != 0) {
+    var c: int64 := peek8(p) & 255;
+    if (c == 34 || c == 92) { _evByte(92); _evByte(c); }
+    else if (c < 32) { _ev("\\u00"c); _evHex(c >> 4); _evHex(c & 15); }
+    else { _evByte(c); }
+    p := p + 1;
+  }
+  _evByte(34);
+}
+
+fn _evFeld(name: pchar, wert: pchar) {
+  _evStr(name); _ev(": "c);
+  if (StrLen(wert) == 0) { _ev("null"c); } else { _evStr(wert); }
+}
+
+fn _evZahl(name: pchar, v: int64) {
+  _evStr(name); _ev(": "c);
+  if (v < 0) { _ev("null"c); } else { _ev(IntToStr(v)); }
+}
+
+// SHA-256 als 64 Hexzeichen.
+pub fn EvShaHex(data: int64, len: int64): pchar {
+  var h: int64 := alloc(32);
+  lic_sha256(data, len, h);
+  var z: int64 := alloc(65);
+  var ziffern: pchar := "0123456789abcdef"c;
+  var i: int64 := 0;
+  while (i < 32) {
+    var b: int64 := peek8(h + i) & 255;
+    poke8(z + i * 2, peek8(ziffern as int64 + (b >> 4)));
+    poke8(z + i * 2 + 1, peek8(ziffern as int64 + (b & 15)));
+    i := i + 1;
+  }
+  poke8(z + 64, 0);
+  return z as pchar;
+}
+
+// Datei lesen und hashen; "" wenn nicht lesbar.
+pub fn EvShaDatei(pfad: pchar): pchar {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return ""c; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n < 0) { close(fd); return ""c; }
+  lseek(fd, 0, 0);
+  var b: int64 := alloc(n + 1);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return ""c; }
+    da := da + r;
+  }
+  close(fd);
+  return EvShaHex(b, n);
+}
+
+// #3774: Kennung des laufenden lyxc (FNV-1a ueber 8-Byte-Woerter, Laenge
+// dahinter). Keine Sicherheitspruefsumme: sie trennt nur Builds; Faelschungen
+// faengt der Neubauvergleich. SHA-256 ueber das Abbild kostete 1,4 s je Bericht.
+fn _evSelbst(): pchar {
+  var fd: int64 := open("/proc/self/exe"c, 0, 0);
+  if (fd < 0) { return ""c; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n <= 0) { close(fd); return ""c; }
+  lseek(fd, 0, 0);
+  var b: int64 := alloc(n + 8);
+  memset(b, 0, n + 8);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return ""c; }
+    da := da + r;
+  }
+  close(fd);
+  var h: int64 := 0 - 3750763034362895579;
+  var i: int64 := 0;
+  while (i < n) { h := (h ^ peek64(b + i)) * 1099511628211; i := i + 8; }
+  return StrConcat(StrConcat(IntToStr(h), ":"c), IntToStr(n));
+}
+
+// Eine uebersetzte Eingabe (Quelle oder .lyu) mit ihren Bytes vermerken.
+pub fn EvDep(pfad: pchar, data: int64, len: int64) {
+  if (evAktiv == 0) { return; }
+  var i: int64 := 0;
+  while (i < evDepN) {
+    if (StrEquals(peek64(evDep + i * 16) as pchar, pfad)) { return; }
+    i := i + 1;
+  }
+  if (evDepN >= evDepC) {
+    var nc: int64 := evDepC * 2 + 16;
+    var nb: int64 := alloc(nc * 16);
+    if (evDepN > 0) { memcpy(nb, evDep, evDepN * 16); }
+    evDep := nb; evDepC := nc;
+  }
+  poke64(evDep + evDepN * 16, PfStrKopie(pfad, StrLen(pfad)) as int64);
+  poke64(evDep + evDepN * 16 + 8, EvShaHex(data, len) as int64);
+  evDepN := evDepN + 1;
+}
+
+// #3744: Hashes der eingelesenen .lyu (ihre Quellen kennt der Parser nicht).
+pub fn EvLyuHashes(): pchar {
+  var t: pchar := ""c;
+  var i: int64 := 0;
+  while (i < evDepN) {
+    var p: pchar := peek64(evDep + i * 16) as pchar;
+    if (StrStartsWith(p, "lyu:"c)) { t := StrConcat(StrConcat(t, p), peek64(evDep + i * 16 + 8) as pchar); }
+    i := i + 1;
+  }
+  return t;
+}
+
+// Ein Schalter, mit dem uebersetzt wurde.
+pub fn EvOption(o: pchar) {
+  evLen := 0;
+  _evStr(o);
+  var s: pchar := PfStrKopie(evBuf as pchar, evLen);
+  if (evOpt == 0 as pchar) { evOpt := s; }
+  else { evOpt := StrConcat(StrConcat(evOpt, ", "c), s); }
+}
+
+// #3680: im Bericht kein Verzeichnis. Ein Ursprung mit Pfad wird wie in
+// `sources` zu unit:<name>:<zeile>; die Diagnosen behalten den Pfad.
+fn _evUrsprung(i: int64): pchar {
+  var s: pchar := PfTextVon(i, PF_URSPRUNG);
+  if (s == 0 as pchar) { return s; }
+  var n: int64 := StrLen(s);
+  var dp: int64 := 0 - 1;
+  var pfad: bool := false;
+  var k: int64 := 0;
+  while (k < n) {
+    if (StrCharAt(s, k) == 47) { pfad := true; }
+    if (StrCharAt(s, k) == 58) { dp := k; }
+    k := k + 1;
+  }
+  if (!pfad || dp < 0) { return s; }
+  return StrConcat(StrConcat("unit:"c, PfTextVon(i, PF_UNIT)), PfStrKopie((s as int64 + dp) as pchar, n - dp));
+}
+
+fn _evPflicht(i: int64) {
+  _ev("    {"c);
+  _evFeld("id"c, PfTextVon(i, PF_ID)); _ev(", "c);
+  _evFeld("kind"c, PfTextVon(i, PF_ART)); _ev(", "c);
+  _evFeld("unit"c, PfTextVon(i, PF_UNIT)); _ev(", "c);
+  _evFeld("symbol"c, PfTextVon(i, PF_SYMBOL)); _ev(", "c);
+  _evFeld("origin"c, _evUrsprung(i)); _ev(",\n     "c);
+  _evZahl("model_version"c, PfHole(i, PF_MODELL)); _ev(", "c);
+  _evFeld("domain"c, PfTextVon(i, PF_DOMAENE)); _ev(", "c);
+  _evFeld("events"c, PfTextVon(i, PF_EREIGNISSE)); _ev(", "c);
+  _evFeld("behaviour"c, PfTextVon(i, PF_VERHALTEN)); _ev(", "c);
+  _evFeld("deadline"c, PfTextVon(i, PF_FRIST)); _ev(",\n     "c);
+  _evFeld("required_evidence"c, PfTextVon(i, PF_NACHWEIS_SOLL)); _ev(", "c);
+  _evFeld("enforcement"c, PfDurchsetzungName(PfHole(i, PF_DURCHSETZUNG))); _ev(", "c);
+  _evFeld("target_profile"c, PfTextVon(i, PF_ZIELPROFIL)); _ev(", "c);
+  _evZahl("limit"c, PfHole(i, PF_GRENZE)); _ev(", "c);
+  _evFeld("limit_unit"c, PfTextVon(i, PF_EINHEIT)); _ev(", "c);
+  _evZahl("value"c, PfHole(i, PF_WERT)); _ev(",\n     "c);
+  _evFeld("status"c, PfStatusName(PfHole(i, PF_STATUS))); _ev(", "c);
+  _evFeld("evidence_kind"c, PfArtName(PfHole(i, PF_NACHWEISART))); _ev(", "c);
+  _evFeld("evidence_ref"c, PfTextVon(i, PF_BELEG)); _ev(", "c);
+  _evFeld("open"c, PfTextVon(i, PF_OFFEN)); _ev(", "c);
+  _evFeld("call_closure"c, PfTextVon(i, PF_GRAPH)); _ev(",\n     \"assumptions\": ["c);
+  var a: int64 := PfHole(i, PF_ANNAHMEN);
+  while (a != 0) {
+    _ev("{"c);
+    _evFeld("text"c, peek64(a) as pchar); _ev(", "c);
+    _evFeld("owner"c, peek64(a + 8) as pchar); _ev(", "c);
+    _evFeld("source"c, peek64(a + 16) as pchar); _ev("}"c);
+    a := peek64(a + 24);
+    if (a != 0) { _ev(", "c); }
+  }
+  _ev("]"c);
+  // #3680: nur die Verpflichtung `capability` traegt den Zusatz.
+  if (evFaehig != 0 as pchar && StrEquals(PfTextVon(i, PF_ART), "capability"c)) { _ev(",\n     \"capability\": "c); _ev(evFaehig); }
+  if (evFluss != 0 as pchar && StrEquals(PfTextVon(i, PF_ART), "flow"c)) { _ev(",\n     \"flow\": "c); _ev(evFluss); }
+  if (PfHole(i, PF_ZUSATZ) != 0) { _ev(",\n     \"fdc\": "c); _ev(PfTextVon(i, PF_ZUSATZ)); }
+  if (PfHole(i, PF_ABH) != 0) { _ev(",\n     \"depends\": "c); _ev(PfTextVon(i, PF_ABH)); }
+  _ev("}"c);
+}
+
+// Bericht schreiben. artefakt = 0: kein Erzeugnis (Pruefer, die vor dem Ende
+// abbrechen). 1 = geschrieben, 0 = Fehler (gemeldet).
+pub fn EvSchreiben(ziel: pchar, artefakt: pchar, version: pchar, zielName: pchar): int64 {
+  var artHex: pchar := ""c;
+  var artName: pchar := ""c;
+  if (artefakt != 0 as pchar) {
+    artHex := EvShaDatei(artefakt);
+    if (StrLen(artHex) == 0) {
+      EPrintStr("error: --evidence-report: Erzeugnis nicht lesbar: "c); EPrintStrLn(artefakt);
+      return 0;
+    }
+    var n: int64 := StrLen(artefakt);
+    var k: int64 := n;
+    while (k > 0 && StrCharAt(artefakt, k - 1) != 47) { k := k - 1; }
+    artName := StrSub(artefakt, k, n - k);
+  }
+  var evSelbst: pchar := _evSelbst();
+  evLen := 0;
+  _ev("{\n  \"schema\": \"lyx.evidence/1.0\",\n  \"compiler\": {\"name\": \"lyxc\", "c);
+  _evFeld("version"c, version);
+  // #3774 (B04): ein anderer Build gleicher Version macht den Bericht STALE.
+  _ev(", "c);
+  _evFeld("build_id"c, evSelbst);
+  _ev("},\n  \"checker\": {\"name\": \"lyxc-contracts\", "c);
+  _evFeld("version"c, version);
+  _ev("},\n  \"target_profile\": {"c);
+  _evFeld("name"c, zielName);
+  _ev("},\n  \"options\": ["c);
+  if (evOpt != 0 as pchar) { _ev(evOpt); }
+  _ev("],\n  \"subject\": {"c);
+  _evFeld("artifact"c, artName); _ev(", "c);
+  _evFeld("artifact_sha256"c, artHex);
+  _ev("},\n  \"sources\": [\n"c);
+  var i: int64 := 0;
+  while (i < evDepN) {
+    _ev("    {"c);
+    _evFeld("path"c, peek64(evDep + i * 16) as pchar); _ev(", "c);
+    _evFeld("sha256"c, peek64(evDep + i * 16 + 8) as pchar); _ev("}"c);
+    if (i + 1 < evDepN) { _ev(","c); }
+    _ev("\n"c);
+    i := i + 1;
+  }
+  _ev("  ],\n  \"obligations\": [\n"c);
+  i := 0;
+  while (i < PfAnz()) {
+    _evPflicht(i);
+    if (i + 1 < PfAnz()) { _ev(","c); }
+    _ev("\n"c);
+    i := i + 1;
+  }
+  _ev("  ],\n  \"open_obligations\": ["c);
+  var erst: bool := true;
+  i := 0;
+  while (i < PfAnz()) {
+    if (PfHole(i, PF_STATUS) != PF_PASS) {
+      if (!erst) { _ev(", "c); }
+      erst := false;
+      _evStr(PfTextVon(i, PF_ID));
+    }
+    i := i + 1;
+  }
+  _ev("]\n}\n"c);
+  var fd: int64 := open(ziel, 577, 420);   // O_WRONLY|O_CREAT|O_TRUNC, 0644
+  if (fd < 0) {
+    EPrintStr("error: --evidence-report: nicht schreibbar: "c); EPrintStrLn(ziel);
+    return 0;
+  }
+  var da: int64 := 0;
+  while (da < evLen) {
+    var w: int64 := write(fd, (evBuf + da) as pchar, evLen - da);
+    if (w <= 0) {
+      close(fd);
+      EPrintStr("error: --evidence-report: Schreibfehler: "c); EPrintStrLn(ziel);
+      return 0;
+    }
+    da := da + w;
+  }
+  close(fd);
+  return 1;
+}

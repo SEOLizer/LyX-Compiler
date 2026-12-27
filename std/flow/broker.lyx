@@ -1,0 +1,529 @@
+// std/flow/broker.lyx -- Speicherbroker zu den Information Flow Contracts
+// (#3724, #3725). Eine Laufzeitkomponente, KEINE Zusage des Compilers
+// (docs/ifc-broker.md).
+//
+// Er prueft Policy-ID, Speicherregion (Primaerspeicher, Replikate, Backups),
+// autorisierten Zweck und Frist. Labels sind mit HMAC-SHA256 an den Datensatz
+// gebunden. Ohne Nachweis lehnt er ab. Die Anwendung verantwortet Fristen,
+// Sperren und den Aufruf des Loeschlaufs.
+//
+// Zwei Datenbanken: die Daten (werden gesichert und wiederhergestellt) und das
+// Kontenbuch (Zeitanker, Loeschmarken, Sperren, Herzschlag -- gehoert NICHT in
+// die Sicherung).
+
+unit std.flow.broker;
+
+import std.alloc;
+import std.string;
+import std.db.sqlite;
+import std.crypto.hmac;
+import std.crypto.ct;
+
+pub con BROKER_OK:        int64 := 0;
+pub con BROKER_KONTEXT:   int64 := 101;  // Zweckkontext ungueltig, abgelaufen, falsch
+pub con BROKER_DIENST:    int64 := 102;  // Policy-Dienst nicht erreichbar
+pub con BROKER_REGION:    int64 := 103;  // Speicherort nicht nachgewiesen
+pub con BROKER_LABEL:     int64 := 104;  // Datensatz oder Label nicht echt
+pub con BROKER_ABGELAUFEN: int64 := 105; // Frist abgelaufen oder geloescht
+pub con BROKER_SPEICHER:  int64 := 106;  // Datenbankfehler, Datensatz fehlt
+pub con BROKER_ZEIT:      int64 := 107;  // Uhr laeuft zurueck
+pub con BROKER_LOESCHDIENST: int64 := 108; // Loeschlauf ueberfaellig
+pub con BROKER_GESPERRT:  int64 := 109;  // Satz unter rechtlicher Sperre: keine Aenderung
+
+// Handle: int64-Felder.
+con BH_POLICY: int64 := 0;
+con BH_DB:     int64 := 8;
+con BH_BUCH:   int64 := 16;
+con BH_NAME:   int64 := 24;   // Dateiname der Datenbank (ohne Verzeichnis)
+con BH_KEY:    int64 := 32;
+con BH_KEYL:   int64 := 40;
+con BH_CTX:    int64 := 48;
+con BH_CTXL:   int64 := 56;
+con BH_UHR:    int64 := 64;   // 0 = Systemuhr, sonst vertrauenswuerdige Zeit
+con BH_CODE:   int64 := 72;
+con BH_GROESSE: int64 := 80;
+con BROKER_ZEITTOLERANZ: int64 := 300;
+
+// Verletzung melden: nur Code und Vorgang, nie Nutzdaten oder Kennungen.
+fn _ab(h: int64, op: pchar, code: int64): int64 {
+  poke64(h + BH_CODE, code);
+  EPrintStr("LYX-FLOW-"c); EPrintInt(code); EPrintStr(" op="c); EPrintStr(op); EPrintStr("\n"c);
+  return code;
+}
+
+// Code der letzten Operation.
+pub fn BrokerCode(h: int64): int64 { return peek64(h + BH_CODE); }
+
+fn _kopie(s: int64, n: int64): pchar {
+  var q: int64 := alloc(n + 1);
+  if (n > 0) { memcpy(q, s, n); }
+  poke8(q + n, 0);
+  return q as pchar;
+}
+
+fn _hex(data: int64, n: int64): pchar {
+  var z: int64 := alloc(n * 2 + 1);
+  var ziffern: pchar := "0123456789abcdef"c;
+  var i: int64 := 0;
+  while (i < n) {
+    var b: int64 := peek8(data + i) & 255;
+    poke8(z + i * 2, peek8(ziffern as int64 + (b >> 4)));
+    poke8(z + i * 2 + 1, peek8(ziffern as int64 + (b & 15)));
+    i := i + 1;
+  }
+  poke8(z + n * 2, 0);
+  return z as pchar;
+}
+
+fn _mac(key: int64, keyL: int64, msg: pchar): pchar {
+  var out: int64 := alloc(32);
+  HMAC_SHA256(key, keyL, msg as int64, StrLen(msg), out);
+  return _hex(out, 32);
+}
+
+fn _gleich(a: pchar, b: pchar): bool {
+  var n: int64 := StrLen(a);
+  if (n != StrLen(b)) { return false; }
+  return CTMemEqual(a as int64, b as int64, n) != 0;
+}
+
+// Laengenpraefix: "ab"+"c" und "a"+"bc" ergeben verschiedene Nachrichten.
+fn _feld(msg: pchar, w: pchar): pchar {
+  var m: pchar := StrConcat(msg, IntToStr(StrLen(w)) as pchar) as pchar;
+  m := StrConcat(m, ":"c) as pchar;
+  return StrConcat(m, w) as pchar;
+}
+
+// ── Zweckkontext ──────────────────────────────────────────────────────────
+// Stellt die vertrauenswuerdige Komponente aus: "zweck;bis;mac".
+pub fn BrokerKontext(ctxKey: int64, ctxLen: int64, zweck: pchar, bis: int64): pchar {
+  var k: pchar := StrConcat(StrConcat(zweck, ";"c) as pchar, IntToStr(bis) as pchar) as pchar;
+  var m: pchar := _mac(ctxKey, ctxLen, _feld(_feld("kontext"c, zweck), IntToStr(bis) as pchar));
+  return StrConcat(StrConcat(k, ";"c) as pchar, m) as pchar;
+}
+
+fn _kontextGilt(h: int64, ctx: pchar, zweck: pchar, jetzt: int64): bool {
+  var p: int64 := ctx as int64;
+  var a: int64 := 0;
+  while (peek8(p + a) != 0 && peek8(p + a) != 59) { a := a + 1; }
+  if (peek8(p + a) == 0) { return false; }
+  var b: int64 := a + 1;
+  var bis: int64 := 0;
+  while (peek8(p + b) >= 48 && peek8(p + b) <= 57) { bis := bis * 10 + peek8(p + b) - 48; b := b + 1; }
+  if (peek8(p + b) != 59) { return false; }
+  var soll: pchar := BrokerKontext(peek64(h + BH_CTX), peek64(h + BH_CTXL), _kopie(p, a), bis);
+  return _gleich(soll, ctx) && StrEquals(_kopie(p, a), zweck) && jetzt <= bis;
+}
+
+// ── Policy-Dienst ─────────────────────────────────────────────────────────
+// Bei jedem Vorgang neu gelesen: faellt er aus, wird abgelehnt.
+fn _lies(pfad: pchar): int64 {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return 0; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n < 0) { close(fd); return 0; }
+  lseek(fd, 0, 0);
+  var b: int64 := alloc(n + 1);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return 0; }
+    da := da + r;
+  }
+  close(fd);
+  poke8(b + n, 0);
+  return b;
+}
+
+// Wort ab p (bis Leerzeichen oder Zeilenende) gleich `w`?
+fn _wort(p: int64, w: pchar): bool {
+  var n: int64 := StrLen(w);
+  var i: int64 := 0;
+  while (i < n) { if (peek8(p + i) != peek8(w as int64 + i)) { return false; } i := i + 1; }
+  var c: int64 := peek8(p + n);
+  return c == 0 || c == 32 || c == 10 || c == 13;
+}
+
+// Zeile `art name ...`; name = "" nimmt die erste Zeile der Art. 0 = keine.
+fn _zeile(text: int64, art: pchar, name: pchar): int64 {
+  var p: int64 := text;
+  while (peek8(p) != 0) {
+    if (_wort(p, art)) {
+      if (StrLen(name) == 0) { return p; }
+      if (_wort(p + StrLen(art) + 1, name)) { return p; }
+    }
+    while (peek8(p) != 0 && peek8(p) != 10) { p := p + 1; }
+    if (peek8(p) == 10) { p := p + 1; }
+  }
+  return 0;
+}
+
+// Wert von `key=` in der Zeile, "" = fehlt.
+fn _wert(z: int64, key: pchar): pchar {
+  var n: int64 := StrLen(key);
+  var p: int64 := z;
+  while (peek8(p) != 0 && peek8(p) != 10) {
+    if (peek8(p) == 32) {
+      var i: int64 := 0;
+      while (i < n && peek8(p + 1 + i) == peek8(key as int64 + i)) { i := i + 1; }
+      if (i == n && peek8(p + 1 + n) == 61) {
+        var a: int64 := p + n + 2;
+        var e: int64 := a;
+        while (peek8(e) != 0 && peek8(e) != 10 && peek8(e) != 13 && peek8(e) != 32) { e := e + 1; }
+        return _kopie(a, e - a);
+      }
+    }
+    p := p + 1;
+  }
+  return ""c;
+}
+
+fn _zahl(s: pchar): int64 {
+  var p: int64 := s as int64;
+  if (peek8(p) == 0) { return 0 - 1; }
+  var v: int64 := 0;
+  while (peek8(p) != 0) {
+    var c: int64 := peek8(p);
+    if (c < 48 || c > 57) { return 0 - 1; }
+    v := v * 10 + c - 48;
+    p := p + 1;
+  }
+  return v;
+}
+
+// Liegt jede Region der Kommaliste (oder "none") in `region`?
+fn _alleIn(liste: pchar, region: pchar): bool {
+  if (StrEquals(liste, "none"c)) { return true; }
+  var p: int64 := liste as int64;
+  if (peek8(p) == 0) { return false; }
+  while (peek8(p) != 0) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    if (!StrEquals(_kopie(p, n), region)) { return false; }
+    p := p + n;
+    if (peek8(p) == 44) { p := p + 1; }
+  }
+  return true;
+}
+
+// Nachweis: Primaerspeicher, Replikate und Backups dieser Datenbank in der Region.
+fn _ortBelegt(h: int64, pol: int64, region: pchar): bool {
+  var b: int64 := _zeile(pol, "backend"c, peek64(h + BH_NAME) as pchar);
+  if (b == 0) { return false; }
+  var prim: pchar := _wert(b, "primary"c);
+  return StrEquals(prim, region) && _alleIn(_wert(b, "replicas"c), region) && _alleIn(_wert(b, "backups"c), region);
+}
+
+// ── SQLite ────────────────────────────────────────────────────────────────
+// Anweisung mit bis zu 8 gebundenen Texten; 0 = Fehler.
+fn _stmt(db: int64, sql: pchar, p: int64, n: int64): int64 {
+  var s: int64 := SQLiteStmtPrepare(db, sql);
+  if (s == 0) { return 0; }
+  var i: int64 := 0;
+  while (i < n) {
+    if (!SQLiteBindStr(s, i + 1, peek64(p + i * 8) as pchar)) { SQLiteStmtFinalize(s); return 0; }
+    i := i + 1;
+  }
+  return s;
+}
+
+fn _p(a: pchar, b: pchar, c: pchar, d: pchar): int64 {
+  var p: int64 := alloc(64);
+  poke64(p, a as int64); poke64(p + 8, b as int64); poke64(p + 16, c as int64); poke64(p + 24, d as int64);
+  return p;
+}
+
+fn _tu(db: int64, sql: pchar, p: int64, n: int64): bool {
+  var s: int64 := _stmt(db, sql, p, n);
+  if (s == 0) { return false; }
+  var rc: int64 := SQLiteStmtStep(s);
+  SQLiteStmtFinalize(s);
+  return rc == SQLITE_DONE || rc == SQLITE_ROW;
+}
+
+// Erste Zeile als Feld von `spalten` Texten; 0 = keine Zeile, -1 = Fehler.
+// "Nicht lesbar" darf nie wie "kein Eintrag" aussehen (Sperre, Loeschmarke).
+fn _eine(db: int64, sql: pchar, p: int64, n: int64, spalten: int64): int64 {
+  var s: int64 := _stmt(db, sql, p, n);
+  if (s == 0) { return 0 - 1; }
+  var r: int64 := 0;
+  var rc: int64 := SQLiteStmtStep(s);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE) { r := 0 - 1; }
+  if (rc == SQLITE_ROW) {
+    r := alloc(spalten * 8);
+    var i: int64 := 0;
+    while (i < spalten) {
+      var t: pchar := SQLiteColumnText(s, i);
+      if (t as int64 == 0) { poke64(r + i * 8, ""c as int64); }
+      else { poke64(r + i * 8, _kopie(t as int64, StrLen(t)) as int64); }
+      i := i + 1;
+    }
+  }
+  SQLiteStmtFinalize(s);
+  return r;
+}
+
+fn _f(r: int64, i: int64): pchar { return peek64(r + i * 8) as pchar; }
+
+// ── Kontenbuch ────────────────────────────────────────────────────────────
+// Satz `art, id` mit Wert; der MAC bindet alle drei.
+fn _buchMac(h: int64, art: pchar, id: pchar, v: pchar): pchar {
+  return _mac(peek64(h + BH_KEY), peek64(h + BH_KEYL), _feld(_feld(_feld("buch"c, art), id), v));
+}
+
+// Wert oder 0 (kein Satz); -1 = Satz manipuliert oder nicht lesbar.
+fn _buch(h: int64, art: pchar, id: pchar): int64 {
+  var r: int64 := _eine(peek64(h + BH_BUCH), "SELECT v, mac FROM buch WHERE art=?1 AND id=?2"c, _p(art, id, ""c, ""c), 2, 2);
+  if (r == 0 || r == 0 - 1) { return r; }
+  if (!_gleich(_buchMac(h, art, id, _f(r, 0)), _f(r, 1))) { return 0 - 1; }
+  return _f(r, 0) as int64;
+}
+
+fn _buchSetze(h: int64, art: pchar, id: pchar, v: pchar): bool {
+  return _tu(peek64(h + BH_BUCH), "INSERT OR REPLACE INTO buch (art, id, v, mac) VALUES (?1, ?2, ?3, ?4)"c,
+             _p(art, id, v, _buchMac(h, art, id, v)), 4);
+}
+
+fn _jetzt(h: int64): int64 {
+  if (peek64(h + BH_UHR) != 0) { return peek64(h + BH_UHR); }
+  var ts: int64 := alloc(16);
+  poke64(ts, 0);
+  clock_gettime(0, ts);
+  return peek64(ts);
+}
+
+// Gemeinsame Vorbedingung: Policy lesbar, Uhr plausibel. Liefert den
+// Policy-Text, 0 = abgelehnt (Code im Handle).
+fn _vor(h: int64, op: pchar): int64 {
+  poke64(h + BH_CODE, 0);
+  var pol: int64 := _lies(peek64(h + BH_POLICY) as pchar);
+  if (pol == 0) { _ab(h, op, BROKER_DIENST); return 0; }
+  var t: int64 := _jetzt(h);
+  var hw: int64 := _buch(h, "uhr"c, "-"c);
+  if (hw == 0 - 1) { _ab(h, op, BROKER_LABEL); return 0; }
+  var alt: int64 := 0;
+  if (hw != 0) { alt := _zahl(hw as pchar); }
+  if (t <= 0 || t + BROKER_ZEITTOLERANZ < alt) { _ab(h, op, BROKER_ZEIT); return 0; }
+  if (t > alt && !_buchSetze(h, "uhr"c, "-"c, IntToStr(t) as pchar)) { _ab(h, op, BROKER_SPEICHER); return 0; }
+  return pol;
+}
+
+fn _ueberfaellig(h: int64, pol: int64): bool {
+  var z: int64 := _zeile(pol, "sweep"c, ""c);
+  if (z == 0) { return true; }
+  var max: int64 := _zahl(_wert(z, "interval"c));
+  var l: int64 := _buch(h, "lauf"c, "-"c);
+  if (max < 0 || l == 0 || l == 0 - 1) { return true; }
+  return _jetzt(h) - _zahl(l as pchar) > max;
+}
+
+// dbPfad und buchPfad muessen verschieden sein. 0 = Oeffnen fehlgeschlagen.
+pub fn BrokerOpen(policyPfad: pchar, dbPfad: pchar, buchPfad: pchar, key: int64, keyLen: int64,
+                  ctxKey: int64, ctxLen: int64): int64 {
+  if (StrEquals(dbPfad, buchPfad) || keyLen < 32 || ctxLen < 32) { return 0; }
+  var h: int64 := alloc(BH_GROESSE);
+  var db: int64 := SQLiteOpen(dbPfad);
+  var buch: int64 := SQLiteOpen(buchPfad);
+  if (db == 0 || buch == 0) { return 0; }
+  // Geloeschte Nutzdaten auch in den freien Seiten ueberschreiben.
+  if (!SQLiteExec(db, "PRAGMA secure_delete=ON"c)) { return 0; }
+  if (!SQLiteExec(db, "CREATE TABLE IF NOT EXISTS rec (id TEXT PRIMARY KEY, pol TEXT, region TEXT, purpose TEXT, anchor TEXT, days TEXT, data TEXT, mac TEXT)"c)) { return 0; }
+  if (!SQLiteExec(buch, "CREATE TABLE IF NOT EXISTS buch (art TEXT, id TEXT, v TEXT, mac TEXT, PRIMARY KEY (art, id))"c)) { return 0; }
+  if (!SQLiteExec(buch, "CREATE TABLE IF NOT EXISTS entscheidung (zeit TEXT, id TEXT, aktion TEXT, wer TEXT, grund TEXT)"c)) { return 0; }
+  var n: int64 := StrLen(dbPfad);
+  var k: int64 := n;
+  while (k > 0 && StrCharAt(dbPfad, k - 1) != 47) { k := k - 1; }
+  poke64(h + BH_POLICY, policyPfad as int64);
+  poke64(h + BH_DB, db);
+  poke64(h + BH_BUCH, buch);
+  poke64(h + BH_NAME, _kopie(dbPfad as int64 + k, n - k) as int64);
+  poke64(h + BH_KEY, key); poke64(h + BH_KEYL, keyLen);
+  poke64(h + BH_CTX, ctxKey); poke64(h + BH_CTXL, ctxLen);
+  poke64(h + BH_UHR, 0); poke64(h + BH_CODE, 0);
+  return h;
+}
+
+pub fn BrokerClose(h: int64) {
+  if (h == 0) { return; }
+  SQLiteClose(peek64(h + BH_DB));
+  SQLiteClose(peek64(h + BH_BUCH));
+}
+
+// Vertrauenswuerdige Zeit der Anwendung (Sekunden seit 1970); 0 = Systemuhr.
+// Zurueckdrehen weist der Broker ab (BROKER_ZEIT).
+pub fn BrokerUhr(h: int64, sekunden: int64) { poke64(h + BH_UHR, sekunden); }
+
+fn _recMac(h: int64, id: pchar, r: int64): pchar {
+  var m: pchar := _feld("satz"c, id);
+  var i: int64 := 0;
+  while (i < 6) { m := _feld(m, _f(r, i)); i := i + 1; }
+  return _mac(peek64(h + BH_KEY), peek64(h + BH_KEYL), m);
+}
+
+// Speichert `daten` unter der Policy `polId`. 0 = gespeichert, sonst Code.
+pub fn BrokerStore(h: int64, kontext: pchar, id: pchar, polId: pchar, daten: pchar): int64 {
+  var pol: int64 := _vor(h, "store"c);
+  if (pol == 0) { return BrokerCode(h); }
+  // "" ist in _zeile der Platzhalter, ein Leerzeichen griffe in die Zeile.
+  var i: int64 := 0;
+  while (StrCharAt(polId, i) != 0) {
+    if (StrCharAt(polId, i) <= 32) { return _ab(h, "store"c, BROKER_DIENST); }
+    i := i + 1;
+  }
+  if (i == 0) { return _ab(h, "store"c, BROKER_DIENST); }
+  var z: int64 := _zeile(pol, "policy"c, polId);
+  if (z == 0) { return _ab(h, "store"c, BROKER_DIENST); }
+  var region: pchar := _wert(z, "region"c);
+  var zweck: pchar := _wert(z, "purpose"c);
+  var tage: int64 := _zahl(_wert(z, "days"c));
+  if (StrLen(zweck) == 0 || tage < 0) { return _ab(h, "store"c, BROKER_DIENST); }
+  if (!_kontextGilt(h, kontext, zweck, _jetzt(h))) { return _ab(h, "store"c, BROKER_KONTEXT); }
+  if (StrLen(region) == 0 || !_ortBelegt(h, pol, region)) { return _ab(h, "store"c, BROKER_REGION); }
+  if (_ueberfaellig(h, pol)) { return _ab(h, "store"c, BROKER_LOESCHDIENST); }
+  var tot: int64 := _buch(h, "tot"c, id);
+  if (tot == 0 - 1) { return _ab(h, "store"c, BROKER_LABEL); }
+  if (tot != 0) { return _ab(h, "store"c, BROKER_ABGELAUFEN); }
+  // Ein gesperrter Satz wird auch nicht ueberschrieben.
+  var sp: int64 := _buch(h, "sperre"c, id);
+  if (sp == 0 - 1 || (sp != 0 && StrEquals(sp as pchar, "1"c))) { return _ab(h, "store"c, BROKER_GESPERRT); }
+  // Zeitanker der ersten Erfassung: erneutes Speichern setzt ihn nicht zurueck.
+  var anker: int64 := _buch(h, "anker"c, id);
+  var apol: int64 := _buch(h, "policy"c, id);
+  if (anker == 0 - 1 || apol == 0 - 1) { return _ab(h, "store"c, BROKER_LABEL); }
+  if (anker == 0) {
+    anker := IntToStr(_jetzt(h)) as int64;
+    if (!_buchSetze(h, "anker"c, id, anker as pchar) || !_buchSetze(h, "policy"c, id, polId)) { return _ab(h, "store"c, BROKER_SPEICHER); }
+  } else if (apol == 0 || !StrEquals(apol as pchar, polId)) {
+    return _ab(h, "store"c, BROKER_LABEL);
+  }
+  if (_jetzt(h) >= _zahl(anker as pchar) + tage * 86400) { return _ab(h, "store"c, BROKER_ABGELAUFEN); }
+  // Die Frist steht im Kontenbuch: Loeschlauf und Laden glauben nur diesem.
+  if (!_buchSetze(h, "tage"c, id, IntToStr(tage) as pchar)) { return _ab(h, "store"c, BROKER_SPEICHER); }
+  var r: int64 := alloc(64);
+  poke64(r, polId as int64); poke64(r + 8, region as int64); poke64(r + 16, zweck as int64);
+  poke64(r + 24, anker); poke64(r + 32, IntToStr(tage)); poke64(r + 40, daten as int64);
+  var p: int64 := alloc(64);
+  poke64(p, id as int64);
+  memcpy(p + 8, r, 48);
+  poke64(p + 56, _recMac(h, id, r) as int64);
+  if (!_tu(peek64(h + BH_DB), "INSERT OR REPLACE INTO rec VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)"c, p, 8)) {
+    return _ab(h, "store"c, BROKER_SPEICHER);
+  }
+  return BROKER_OK;
+}
+
+fn _satz(h: int64, id: pchar): int64 {
+  return _eine(peek64(h + BH_DB), "SELECT pol, region, purpose, anchor, days, data, mac FROM rec WHERE id=?1"c, _p(id, ""c, ""c, ""c), 1, 7);
+}
+
+// Laedt den Datensatz. NULL = abgelehnt, Code ueber BrokerCode.
+pub fn BrokerLoad(h: int64, kontext: pchar, id: pchar): pchar {
+  var pol: int64 := _vor(h, "load"c);
+  if (pol == 0) { return 0 as pchar; }
+  var tot: int64 := _buch(h, "tot"c, id);
+  if (tot == 0 - 1) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
+  if (tot != 0) { _ab(h, "load"c, BROKER_ABGELAUFEN); return 0 as pchar; }
+  var r: int64 := _satz(h, id);
+  if (r == 0 || r == 0 - 1) { _ab(h, "load"c, BROKER_SPEICHER); return 0 as pchar; }
+  if (!_gleich(_recMac(h, id, r), _f(r, 6))) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
+  var anker: int64 := _buch(h, "anker"c, id);
+  if (anker == 0 || anker == 0 - 1 || !StrEquals(anker as pchar, _f(r, 3))) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
+  var z: int64 := _zeile(pol, "policy"c, _f(r, 0));
+  if (z == 0) { _ab(h, "load"c, BROKER_DIENST); return 0 as pchar; }
+  if (!StrEquals(_wert(z, "region"c), _f(r, 1)) || !_ortBelegt(h, pol, _f(r, 1))) { _ab(h, "load"c, BROKER_REGION); return 0 as pchar; }
+  if (!_kontextGilt(h, kontext, _f(r, 2), _jetzt(h))) { _ab(h, "load"c, BROKER_KONTEXT); return 0 as pchar; }
+  // Auch ein gesperrter oder wiederhergestellter Satz ist nach Ablauf zu.
+  var tage: int64 := _buch(h, "tage"c, id);
+  if (tage == 0 || tage == 0 - 1) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
+  if (_jetzt(h) >= _zahl(anker as pchar) + _zahl(tage as pchar) * 86400) { _ab(h, "load"c, BROKER_ABGELAUFEN); return 0 as pchar; }
+  return _f(r, 5);
+}
+
+fn _entscheidung(h: int64, id: pchar, aktion: pchar, wer: pchar, grund: pchar): bool {
+  var p: int64 := alloc(64);
+  poke64(p, IntToStr(_jetzt(h))); poke64(p + 8, id as int64); poke64(p + 16, aktion as int64);
+  poke64(p + 24, wer as int64); poke64(p + 32, grund as int64);
+  return _tu(peek64(h + BH_BUCH), "INSERT INTO entscheidung VALUES (?1, ?2, ?3, ?4, ?5)"c, p, 5);
+}
+
+// Rechtliche Sperre (kein Loeschen) als dokumentierte Entscheidung;
+// an = false hebt sie auf. Verantwortliche Person und Grund sind Pflicht.
+pub fn BrokerSperre(h: int64, id: pchar, an: bool, wer: pchar, grund: pchar): int64 {
+  if (_vor(h, "hold"c) == 0) { return BrokerCode(h); }
+  if (StrLen(wer) == 0 || StrLen(grund) == 0) { return _ab(h, "hold"c, BROKER_LABEL); }
+  var v: pchar := "0"c;
+  var a: pchar := "sperre-aus"c;
+  if (an) { v := "1"c; a := "sperre-an"c; }
+  if (!_entscheidung(h, id, a, wer, grund) || !_buchSetze(h, "sperre"c, id, v)) { return _ab(h, "hold"c, BROKER_SPEICHER); }
+  return BROKER_OK;
+}
+
+// Loeschlauf: faellige und bereits geloeschte (wiederhergestellte) Saetze
+// entfernen. Liefert die Zahl geloeschter Saetze, -Code bei Ablehnung.
+// Frist und Anker kommen nur aus dem Kontenbuch. Laesst sich ein Satz nicht
+// beurteilen, bleibt er stehen, und der Lauf gilt nicht als erfolgt (Alarm).
+pub fn BrokerSweep(h: int64): int64 {
+  if (_vor(h, "sweep"c) == 0) { return 0 - BrokerCode(h); }
+  var unklar: bool := false;
+  var s: int64 := _stmt(peek64(h + BH_DB), "SELECT id FROM rec"c, 0, 0);
+  if (s == 0) { return 0 - _ab(h, "sweep"c, BROKER_SPEICHER); }
+  var cap: int64 := 64;
+  var faellig: int64 := alloc(cap * 8);
+  var n: int64 := 0;
+  var rc: int64 := SQLiteStmtStep(s);
+  while (rc == SQLITE_ROW) {
+    var t: pchar := SQLiteColumnText(s, 0);
+    var id: pchar := ""c;
+    if (t as int64 != 0) { id := _kopie(t as int64, StrLen(t)); }
+    var tot: int64 := _buch(h, "tot"c, id);
+    var weil: bool := false;
+    if (t as int64 == 0 || tot == 0 - 1) { unklar := true; }
+    else if (tot != 0) { weil := true; }
+    else {
+      var a: int64 := _buch(h, "anker"c, id);
+      var d: int64 := _buch(h, "tage"c, id);
+      if (a == 0 || a == 0 - 1 || d == 0 || d == 0 - 1) { unklar := true; }
+      else { weil := _jetzt(h) >= _zahl(a as pchar) + _zahl(d as pchar) * 86400; }
+    }
+    if (weil) {
+      if (n >= cap) {
+        var neu: int64 := alloc(cap * 16);
+        memcpy(neu, faellig, n * 8);
+        faellig := neu; cap := cap * 2;
+      }
+      poke64(faellig + n * 8, id as int64);
+      n := n + 1;
+    }
+    rc := SQLiteStmtStep(s);
+  }
+  SQLiteStmtFinalize(s);
+  if (rc != SQLITE_DONE) { return 0 - _ab(h, "sweep"c, BROKER_SPEICHER); }
+  var weg: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var id2: pchar := peek64(faellig + i * 8) as pchar;
+    i := i + 1;
+    var sp: int64 := _buch(h, "sperre"c, id2);
+    // Eine unlesbare Sperre haelt den Satz: Loeschen ist nicht umkehrbar.
+    if (sp == 0 - 1) { unklar := true; continue; }
+    if (sp != 0 && StrEquals(sp as pchar, "1"c)) { continue; }
+    // Erst die Marke, dann loeschen: ein Abbruch dazwischen laesst ihn zu.
+    if (!_buchSetze(h, "tot"c, id2, IntToStr(_jetzt(h)) as pchar)
+        || !_tu(peek64(h + BH_DB), "DELETE FROM rec WHERE id=?1"c, _p(id2, ""c, ""c, ""c), 1)
+        || !_entscheidung(h, id2, "geloescht"c, "loeschlauf"c, "frist"c)) {
+      return 0 - _ab(h, "sweep"c, BROKER_SPEICHER);
+    }
+    weg := weg + 1;
+  }
+  if (unklar) { return 0 - _ab(h, "sweep"c, BROKER_LABEL); }
+  if (!_buchSetze(h, "lauf"c, "-"c, IntToStr(_jetzt(h)) as pchar)) { return 0 - _ab(h, "sweep"c, BROKER_SPEICHER); }
+  return weg;
+}
+
+// Alarm: 0 = in Ordnung, BROKER_LOESCHDIENST = Loeschlauf ueberfaellig.
+pub fn BrokerStatus(h: int64): int64 {
+  var pol: int64 := _vor(h, "status"c);
+  if (pol == 0) { return BrokerCode(h); }
+  if (_ueberfaellig(h, pol)) { return _ab(h, "status"c, BROKER_LOESCHDIENST); }
+  return BROKER_OK;
+}

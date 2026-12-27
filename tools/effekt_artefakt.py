@@ -170,7 +170,7 @@ def programm(seed, verz):
     soll = {eff[i][0] for i in da if eff[i]}
     if da & benutzt_doppelt:
         soll.add(doppelt[0])
-    return soll, zeiger is not None
+    return soll, False   # #3684: die Zielmenge von p ist abgeschlossen
 
 
 def einFall(seed):

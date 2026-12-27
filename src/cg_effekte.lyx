@@ -16,6 +16,9 @@ import src.lexer;
 import src.cg_erreichbar;
 import src.security.capabilities;
 import src.security.effekte;
+import src.herkunft;
+import src.frontend.cdc_ziele;
+import src.frontend.ifc_vertrag;  // #3686: effects= der --flow-trust-Vertraege
 
 con EFX_NF_EXTERN:  int64 := 1;   // Deklaration ohne Rumpf
 con EFX_NF_METHODE: int64 := 2;
@@ -24,11 +27,17 @@ con EFX_NF_FELDFN:  int64 := 8;   // Feld mit Funktionszeigertyp
 con EFX_NF_TYP:     int64 := 16;  // Typ-/Enum-Name (Konstruktor, Umwandlung)
 con EFX_NF_GLOBAL:  int64 := 32;  // Modulvariable
 con EFX_NF_FN:      int64 := 64;  // Funktion mit Rumpf (auch innere)
+con EFX_NF_VTR:     int64 := 128; // extern fn aus dem vertrauten Baum (ASSUMED)
+con EFX_NF_VTR_NA:  int64 := 256; // ... ohne jede Angabe
+con EFX_NF_VTRG:    int64 := 512; // fremde extern fn mit Vertrag (mit EFX_NF_VTR)
 
+// #3755: Marke nur in efxDirekt (nie in E): Lesen oder Schreiben auf einem
+// Deskriptor, der weder 0/1/2 ist noch nachweislich aus `open` stammt.
+pub con EFX_FD_FREMD: int64 := 576460752303423488;  // 1 << 59
 con EFX_W: int64 := 9;            // Wertemenge: [0] = Anzahl (-1 unbekannt), bis 8 Werte
-con EFX_MAXOFFEN: int64 := 200;   // gemeldete UNPROVEN-Stellen
+con EFX_MAXOFFEN: int64 := 200;   // im --effects-Bericht gedruckte UNPROVEN-Stellen
 
-var efxTab:   int64 := 0;         // {name, len, flags, con-Knoten, con-Unit} = 40 B
+var efxTab:   int64 := 0;         // {name, len, flags, con-Knoten, con-Unit, Angabe-Bits} = 48 B
 var efxAnz:   int64 := 0;
 var efxCap:   int64 := 0;
 var efxHash:  int64 := 0;         // 65536 Ketten
@@ -39,10 +48,28 @@ var efxE:      int64 := 0;        // Effektmenge
 var efxOrt:    int64 := 0;        // je Bit {Eintrag, Knoten, Name, Laenge}
 var efxOffen:  int64 := 0;        // {Eintrag, Knoten, Grund, Name, Laenge}
 var efxOffenN: int64 := 0;
+var efxOffenC: int64 := 0;
+// #3731: je Funktion (erTab-Eintrag) die direkten Effekte und ihre Aufrufkanten.
+// Grundlage der Bilanzen: dieselbe Einordnung wie fuer die Effektmenge, keine
+// zweite Aufzaehlung.
+var efxDirekt:  int64 := 0;       // int64 je Eintrag
+var efxKanten:  int64 := 0;       // {von, nach} = 16 B
+var efxKantenN: int64 := 0;
+var efxKantenC: int64 := 0;
 
 var efxLokal:   int64 := 0;       // {name, len} der Parameter/Lokalen des Rumpfs
 var efxLokalN:  int64 := 0;
 var efxLokalC:  int64 := 0;
+
+// Schreibzugriffe auf einen Deskriptor, der nicht nachweislich aus `open` kommt
+// (docs/edp-rahmen.md Abschnitt 3): {Eintrag, Knoten, Name, Laenge}. Ob das
+// zaehlt, steht erst fest, wenn E vollstaendig ist (gibt es einen Socket?).
+var efxFd:      int64 := 0;
+var efxFdN:     int64 := 0;
+var efxFdMehr:  int64 := 0;       // Liste voll: trotzdem nie "bekannt"
+var efxFdGeraet: int64 := 0;      // sys_pidfd_getfd empfaengt Deskriptoren
+var efxDekl:    int64 := 0;       // Deklaration der laufenden Funktion
+var efxAnnahme: int64 := 0;
 
 var efxNodes: int64 := 0;
 var efxSrc:   int64 := 0;
@@ -76,7 +103,7 @@ fn _efxH(nm: int64, nl: int64): int64 {
 fn _efxSuch(nm: int64, nl: int64): int64 {
   var i: int64 := peek64(efxHash + _efxH(nm, nl) * 8) - 1;
   while (i >= 0) {
-    var e: int64 := efxTab + i * 40;
+    var e: int64 := efxTab + i * 48;
     if (peek64(e + 8) == nl && _efxGleich(peek64(e), nm, nl) != 0) { return e; }
     i := peek64(efxKette + i * 8) - 1;
   }
@@ -88,14 +115,14 @@ fn _efxName(nm: int64, nl: int64, fl: int64): int64 {
   if (e == 0) {
     if (efxAnz >= efxCap) {
       var neu: int64 := efxCap * 2;
-      var nt: int64 := alloc(neu * 40);
+      var nt: int64 := alloc(neu * 48);
       var nk: int64 := alloc(neu * 8);
-      memcpy(nt, efxTab, efxAnz * 40);
+      memcpy(nt, efxTab, efxAnz * 48);
       memcpy(nk, efxKette, efxAnz * 8);
       efxTab := nt; efxKette := nk; efxCap := neu;
     }
-    e := efxTab + efxAnz * 40;
-    poke64(e, nm); poke64(e + 8, nl); poke64(e + 16, 0); poke64(e + 24, 0 - 1); poke64(e + 32, 0 - 1);
+    e := efxTab + efxAnz * 48;
+    poke64(e, nm); poke64(e + 8, nl); poke64(e + 16, 0); poke64(e + 24, 0 - 1); poke64(e + 32, 0 - 1); poke64(e + 40, 0);
     var h: int64 := _efxH(nm, nl);
     poke64(efxKette + efxAnz * 8, peek64(efxHash + h * 8));
     poke64(efxHash + h * 8, efxAnz + 1);
@@ -125,11 +152,106 @@ fn _efxHatFnTyp(n: int64, tiefe: int64): int64 {
   return 0;
 }
 
+// ── extern fn aus dem vertrauten Baum (cdc-spezifikation.md Abschnitt 9) ──
+// Vertrauen nach Herkunft der Datei (src/herkunft.lyx), nie nach Namen. Die
+// eigene Angabe zaehlt, sonst die der Unit, sonst "nicht angegeben"; in jedem
+// Fall ASSUMED. Fremde extern fn bleiben unbekannt.
+var efxStdPfad: pchar := 0 as pchar;
+var efxReg: CapabilityRegistry;
+
+fn _efxVertraut(u: int64): int64 {
+  if (u < 0) { return 0; }
+  // Name UND Herkunft, dieselbe Regel wie beim Import in sema.lyx (#2202).
+  var nm: pchar := pcName(u);
+  if (pcNameLen(u) < 4) { return 0; }
+  var std: bool := (StrCharAt(nm, 0) & 255) == 115 && (StrCharAt(nm, 1) & 255) == 116 && (StrCharAt(nm, 2) & 255) == 100;
+  var src: bool := (StrCharAt(nm, 0) & 255) == 115 && (StrCharAt(nm, 1) & 255) == 114 && (StrCharAt(nm, 2) & 255) == 99;
+  if ((!std && !src) || (StrCharAt(nm, 3) & 255) != 46) { return 0; }
+  var fd: int64 := open(pcPfad(u) as pchar, 0, 0);
+  if (fd < 0) { return 0; }
+  var v: int64 := HerkunftImBaum(fd, efxStdPfad);
+  close(fd);
+  return v;
+}
+
+fn _efxIstAllokator(u: int64): int64 {
+  if (u < 0 || _efxVertraut(u) == 0) { return 0; }
+  var l: int64 := pcNameLen(u);
+  var p: int64 := pcName(u) as int64;
+  if (l == 9 && _efxGleich(p, "std.alloc"c as int64, 9) != 0) { return 1; }
+  return l == 13 && _efxGleich(p, "src.std.alloc"c as int64, 13) != 0;
+}
+
+// #3686: std.worker redet mit sendmsg/recvmsg nur mit dem Proxy auf fd 1019,
+// also ist der Effekt process.exec und kein Netz.
+pub var efxWorkerIpc: int64 := 0;
+fn _efxIstWorkerIpc(u: int64, nm: int64, nl: int64): bool {
+  if (nl != 11 || (_efxGleich(nm, "sys_sendmsg"c as int64, 11) == 0 && _efxGleich(nm, "sys_recvmsg"c as int64, 11) == 0)) { return false; }
+  if (u < 0 || _efxVertraut(u) == 0 || pcNameLen(u) != 10) { return false; }
+  return _efxGleich(pcName(u) as int64, "std.worker"c as int64, 10) != 0;
+}
+
+// Rechte einer NK_CAPABILITY_ATTR; ein unbekannter Name ist `unbekannt`.
+fn _efxAttrBits(a: int64): int64 {
+  var bits: int64 := 0;
+  if (a < 0 || a >= efxNc || erNk(efxNodes, a) != NK_CAPABILITY_ATTR) { return 0; }
+  var d: int64 := erNc(efxNodes, a, 0);
+  var z: int64 := 0;
+  while (d >= 0 && d < efxNc && z < 1000) {
+    var id: int64 := efxReg.LookupId(_efxKnotenName(d) as pchar, erNslen(efxNodes, d));
+    if (id < 0) { bits := bits | EFF_UNBEKANNT; } else { bits := bits | (1 << id); }
+    d := erNnext(efxNodes, d);
+    z := z + 1;
+  }
+  return bits;
+}
+
+// Angabe der Unit: die Attribute der obersten Ebene, die nicht an einer
+// Funktion oder einem Typ haengen.
+fn _efxUnitBits(kopf: int64): int64 {
+  var bits: int64 := 0;
+  var cur: int64 := kopf;
+  var z: int64 := 0;
+  while (cur >= 0 && cur < efxNc && z < 100000) {
+    if (erNk(efxNodes, cur) == NK_CAPABILITY_ATTR) {
+      var w: int64 := erNnext(efxNodes, cur);
+      if (w < 0 || w >= efxNc || (erNk(efxNodes, w) != NK_FUNC_DECL && erNk(efxNodes, w) != NK_TYPE_DECL && erNk(efxNodes, w) != NK_CLASS_DECL)) {
+        bits := bits | _efxAttrBits(cur);
+      }
+    }
+    cur := erNnext(efxNodes, cur);
+    z := z + 1;
+  }
+  return bits;
+}
+
+// #3686: Vertrag mit effects= fuer die fremde extern fn am Knoten n, -1 = keiner.
+// link und params wie ifc_fluss._ifVertrag; zusaetzlich muss die gehashte Datei
+// so heissen wie die gebundene Bibliothek.
+fn _efxVertrag(n: int64, nm: int64, nl: int64): int64 {
+  if (ivGeladen == 0) { return 0 - 1; }
+  var v: int64 := IvSuche(IV_CONTRACT, nm, nl);
+  if (v < 0 || IvEffekte(v) < 0) { return 0 - 1; }
+  var lk: int64 := erNc(efxNodes, n, 3);
+  var link: pchar := _efxStrKopie(efxSrc + (lk & 0xFFFFFFFF), lk >> 32);
+  var lib: pchar := IvKv(v, "lib"c);
+  var k: int64 := StrLen(lib);
+  while (k > 0 && StrCharAt(lib, k - 1) != 47) { k := k - 1; }
+  var s: int64 := StrLen(link);   // link darf ein Pfad sein
+  while (s > 0 && StrCharAt(link, s - 1) != 47) { s := s - 1; }
+  if (!StrEquals(IvKv(v, "link"c), link) || !StrStartsWith(StrSub(lib, k, StrLen(lib) - k), StrSub(link, s, StrLen(link) - s))
+      || !StrEquals(IvKv(v, "params"c), IntToStr(IvParamZahl(nm)))) { return 0 - 1; }
+  return v;
+}
+
 // Namen einer Unit einsammeln. Die Knotentabelle wird FLACH durchlaufen: so
 // faellt keine Deklaration heraus, egal wie tief sie steht.
 fn _efxSammeln(u: int64) {
   _efxBaum(u);
   if (efxNodes == 0 || efxSrc == 0) { return; }
+  var vertraut: int64 := _efxVertraut(u);
+  var unitBits: int64 := 0;
+  if (vertraut != 0) { unitBits := _efxUnitBits(pcHead(u)); }
   var n: int64 := 0;
   while (n < efxNc) {
     var k: int64 := erNk(efxNodes, n);
@@ -139,7 +261,22 @@ fn _efxSammeln(u: int64) {
       if (r >= 0 && r < efxNc && erNk(efxNodes, r) == NK_BLOCK) {
         _efxName(_efxKnotenName(n), nl, EFX_NF_FN);
       } else if (erNc(efxNodes, n, 3) != 0 - 1) {
-        _efxName(_efxKnotenName(n), nl, EFX_NF_EXTERN);
+        if (vertraut == 0) {
+          var v: int64 := _efxVertrag(n, _efxKnotenName(n), nl);
+          if (v < 0) { _efxName(_efxKnotenName(n), nl, EFX_NF_EXTERN); }
+          else {
+            var y: int64 := _efxName(_efxKnotenName(n), nl, EFX_NF_VTR | EFX_NF_VTRG);
+            poke64(y + 40, peek64(y + 40) | IvEffekte(v));
+          }
+        }
+        else {
+          var bits: int64 := _efxAttrBits(erNc(efxNodes, n, 2)) | 0;
+          if (bits == 0) { bits := unitBits; }
+          var fl: int64 := EFX_NF_VTR;
+          if (bits == 0) { fl := fl | EFX_NF_VTR_NA; }
+          var x: int64 := _efxName(_efxKnotenName(n), nl, fl);
+          poke64(x + 40, peek64(x + 40) | bits);
+        }
       }
     } else if (k == NK_FIELD_DECL && nl > 0) {
       if (_efxHatFnTyp(erNc(efxNodes, n, 0), 0) != 0) { _efxName(_efxKnotenName(n), nl, EFX_NF_FELDFN); }
@@ -359,13 +496,11 @@ fn _efxArgEffekt(art: int64, arg: int64): int64 {
     _efxArg(arg, nr, a);
     if (peek64(a) < 0) {
       if (art == EFA_WRITE) { e := EffektWrite(0, 0); }
-      else if (art == EFA_READ) { e := EffektRead(0, 0); }
       else { e := EffektFcntl(0, 0); }
     }
     while (i < peek64(a)) {
       var v: int64 := peek64(a + 8 + i * 8);
       if (art == EFA_WRITE) { e := e | EffektWrite(v, 1); }
-      else if (art == EFA_READ) { e := e | EffektRead(v, 1); }
       else { e := e | EffektFcntl(v, 1); }
       i := i + 1;
     }
@@ -376,7 +511,15 @@ fn _efxArgEffekt(art: int64, arg: int64): int64 {
 
 // ── Effekte sammeln ───────────────────────────────────────────────────────
 
-fn _efxNimm(e: int64, n: int64, nm: int64, nl: int64) {
+fn _efxNimm(eIn: int64, n: int64, nm: int64, nl: int64) {
+  var e: int64 := eIn;
+  // Das anonyme mmap des Allokators ist der Heap, nicht ein eigenes Recht.
+  var mm: int64 := 1 << CAP_MEMORY_MMAP;
+  if ((e & mm) != 0 && _efxIstAllokator(peek64(erTab + efxEintrag * ER_SZ + ER_OFF_UNIT)) != 0) {
+    e := (e & (~mm)) | (1 << CAP_SYSTEM_MEMORY_HEAP);
+  }
+  var d: int64 := efxDirekt + efxEintrag * 8;
+  poke64(d, peek64(d) | e);
   var neu: int64 := e & (~efxE);
   if (neu == 0) { return; }
   var b: int64 := 0;
@@ -391,13 +534,101 @@ fn _efxNimm(e: int64, n: int64, nm: int64, nl: int64) {
 }
 
 // Grund: 1 extern, 2 Funktionszeiger, 3 virtuell/Interface, 4 berechneter
-// Zeiger, 5 Assembler, 6 unbekanntes Ziel, 7 Builtin ohne bestimmten Effekt.
+// Zeiger, 5 Assembler, 6 unbekanntes Ziel, 7 Builtin ohne bestimmten Effekt,
+// 8 Ziel ohne Zusammenfassung, 9 Schreibziel unbekannt.
+// #3684: ein geschlossener Aufruf steht mit Grund 100 + Grund in derselben
+// Liste wie die offenen. Er oeffnet E nicht: wer als Wert oder Methodenname
+// genannt wird, ist erreichbar, seine Effekte stehen also schon darin. Die
+// Huelle je Funktion (#3731) bleibt dagegen offen -- eine Schranke (wcet,
+// stack_limit) ueber eine Zielmenge rechnet niemand.
+con EFX_ZU: int64 := 100;
+
+// Laeuft der Rumpf in der vertrauten Thread-Unit? Ihre Zeigeraufrufe rufen den
+// Einstieg, den der Rufer uebergibt; geprueft wird er dort (cdc_ziele).
+fn _efxIstFaden(u: int64): int64 {
+  if (u < 0 || _efxVertraut(u) == 0) { return 0; }
+  var l: int64 := pcNameLen(u);
+  var p: int64 := pcName(u) as int64;
+  if (l == 10 && _efxGleich(p, "std.thread"c as int64, 10) != 0) { return 1; }
+  return l == 14 && _efxGleich(p, "src.std.thread"c as int64, 14) != 0;
+}
+
 fn _efxUnbewiesen(grund: int64, n: int64, nm: int64, nl: int64) {
-  efxE := efxE | EFF_UNBEKANNT;
-  if (efxOffenN >= EFX_MAXOFFEN) { return; }
+  if (grund < EFX_ZU) { efxE := efxE | EFF_UNBEKANNT; }
+  // #3731: nie verwerfen -- eine fehlende Stelle machte aus UNKNOWN "bekannt".
+  if (efxOffenN >= efxOffenC) {
+    var nb: int64 := alloc(efxOffenC * 2 * 40);
+    memcpy(nb, efxOffen, efxOffenN * 40);
+    efxOffen := nb;
+    efxOffenC := efxOffenC * 2;
+  }
   var o: int64 := efxOffen + efxOffenN * 40;
   poke64(o, efxEintrag); poke64(o + 8, n); poke64(o + 16, grund); poke64(o + 24, nm); poke64(o + 32, nl);
   efxOffenN := efxOffenN + 1;
+}
+
+fn _efxIstOpenRuf(n: int64): int64 {
+  while (n >= 0 && n < efxNc && erNk(efxNodes, n) == NK_CAST) { n := erNc(efxNodes, n, 0); }
+  if (n < 0 || n >= efxNc || erNk(efxNodes, n) != NK_CALL || (erNival(efxNodes, n) & 255) != 0) { return 0; }
+  var nl: int64 := erNslen(efxNodes, n);
+  var nm: int64 := _efxKnotenName(n);
+  if (nl > 0 && (_efxFlags(nm, nl) & (EFX_NF_FN | EFX_NF_EXTERN | EFX_NF_VTR)) != 0) { return 0; }
+  return EffektArgArt(nm, nl) == EFA_OPEN;
+}
+
+// Zaehlt unter n: aus[0] Deklarationen des Namens, aus[8] davon mit `open`
+// als Startwert, aus[16] Zuweisungen an ihn.
+fn _efxFdLauf(ni: int64, tiefe: int64, nm: int64, nl: int64, aus: int64) {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < efxNc) {
+    if (tiefe >= 1024) { poke64(aus + 16, 1); return; }
+    var k: int64 := erNk(efxNodes, cur);
+    if ((k == NK_PARAM || k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_PATTERN_BIND || k == NK_FOR || k == NK_FOR_RANGE)
+        && erNslen(efxNodes, cur) == nl && _efxGleich(_efxKnotenName(cur), nm, nl) != 0) {
+      poke64(aus, peek64(aus) + 1);
+      if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+        if (_efxIstOpenRuf(erNc(efxNodes, cur, 1)) != 0) { poke64(aus + 8, peek64(aus + 8) + 1); }
+      }
+    }
+    if (k == NK_ASSIGN) {
+      var z: int64 := erNc(efxNodes, cur, 0);
+      if (z >= 0 && z < efxNc && erNk(efxNodes, z) == NK_IDENT && erNslen(efxNodes, z) == nl
+          && _efxGleich(_efxKnotenName(z), nm, nl) != 0) { poke64(aus + 16, 1); }
+    }
+    var c: int64 := 0;
+    while (c < 4) { _efxFdLauf(erNc(efxNodes, cur, c), tiefe + 1, nm, nl, aus); c := c + 1; }
+    if (tiefe == 0) { return; }
+    cur := erNnext(efxNodes, cur);
+  }
+}
+
+// Kommt das Argument nachweislich aus `open`? Nur ein Aufruf selbst oder ein
+// einmal deklariertes, nie neu zugewiesenes Local mit `open` als Startwert.
+fn _efxFdAusOpen(a: int64): int64 {
+  while (a >= 0 && a < efxNc && erNk(efxNodes, a) == NK_CAST) { a := erNc(efxNodes, a, 0); }
+  if (_efxIstOpenRuf(a) != 0) { return 1; }
+  if (a < 0 || a >= efxNc || erNk(efxNodes, a) != NK_IDENT || erNslen(efxNodes, a) <= 0) { return 0; }
+  var aus: int64 := alloc(24);
+  _efxFdLauf(efxDekl, 0, _efxKnotenName(a), erNslen(efxNodes, a), aus);
+  var ok: int64 := peek64(aus) == 1 && peek64(aus + 8) == 1 && peek64(aus + 16) == 0;
+  free(aus, 24);
+  return ok;
+}
+
+// Ist der Deskriptor konstant 0/1/2 oder aus `open`?
+fn _efxFdBekannt(a: int64): int64 {
+  var w: int64 := alloc(EFX_W * 8);
+  _efxWerte(a, 0, w);
+  var ok: int64 := peek64(w) > 0;
+  var i: int64 := 0;
+  while (i < peek64(w)) {
+    var v: int64 := peek64(w + 8 + i * 8);
+    if (v < 0 || v > 2) { ok := 0; }
+    i := i + 1;
+  }
+  free(w, EFX_W * 8);
+  if (ok != 0) { return 1; }
+  return _efxFdAusOpen(a);
 }
 
 // Definiert die Unit des laufenden Rumpfs selbst eine Funktion dieses Namens?
@@ -414,6 +645,102 @@ fn _efxEigene(nm: int64, nl: int64): int64 {
   return 0;
 }
 
+// ── Aufrufkanten (#3731) ──────────────────────────────────────────────────
+fn _efxKante(nach: int64) {
+  var i: int64 := efxKantenN - 1;
+  while (i >= 0 && peek64(efxKanten + i * 16) == efxEintrag) {
+    if (peek64(efxKanten + i * 16 + 8) == nach) { return; }
+    i := i - 1;
+  }
+  if (efxKantenN >= efxKantenC) {
+    var nb: int64 := alloc(efxKantenC * 2 * 16);
+    memcpy(nb, efxKanten, efxKantenN * 16);
+    efxKanten := nb;
+    efxKantenC := efxKantenC * 2;
+  }
+  poke64(efxKanten + efxKantenN * 16, efxEintrag);
+  poke64(efxKanten + efxKantenN * 16 + 8, nach);
+  efxKantenN := efxKantenN + 1;
+}
+
+// Name (in der Unit des Eintrags) der Funktion oder Methode von Eintrag i.
+fn _efxEintragName(i: int64, len: int64): int64 {
+  var e: int64 := erTab + i * ER_SZ;
+  var fl: int64 := peek64(e + ER_OFF_FLAGS);
+  if ((fl & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) != 0) { poke64(len, 0); return 0; }
+  var u: int64 := peek64(e + ER_OFF_UNIT);
+  var nodes: int64 := erWNodes; var src: int64 := erWSrc;
+  if (u >= 0) { nodes := pcNodes(u); src := pcSrc(u) as int64; }
+  var d: int64 := peek64(e + ER_OFF_DEKL);
+  poke64(len, erNslen(nodes, d));
+  return src + erNsval(nodes, d);
+}
+
+// Kanten zu allen Funktionen/Methoden dieses Namens (Ueberapproximation:
+// die Klasse ist am Baum nicht bekannt). `nurUnit` != -2: nur diese Unit.
+// Rueckgabe: Zahl der Ziele.
+fn _efxKantenName(nm: int64, nl: int64, nurUnit: int64): int64 {
+  var len: int64 := alloc(8);
+  var z: int64 := 0;
+  var i: int64 := 0;
+  while (i < erAnz) {
+    if (nurUnit == 0 - 2 || peek64(erTab + i * ER_SZ + ER_OFF_UNIT) == nurUnit) {
+      var m: int64 := _efxEintragName(i, len);
+      if (peek64(len) == nl && m != 0 && _efxGleich(m, nm, nl) != 0) { _efxKante(i); z := z + 1; }
+    }
+    i := i + 1;
+  }
+  free(len, 8);
+  return z;
+}
+
+// Vorgaben der Felder eines Typs laufen beim Anlegen.
+fn _efxKantenFelder() {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if ((peek64(e + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) != 0) {
+      var u: int64 := peek64(e + ER_OFF_UNIT);
+      var nodes: int64 := erWNodes;
+      if (u >= 0) { nodes := pcNodes(u); }
+      var k: int64 := erNk(nodes, peek64(e + ER_OFF_RUMPF));
+      if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) { _efxKante(i); }
+    }
+    i := i + 1;
+  }
+}
+
+// Annahmen: {Eintrag, Zahl der Stellen, Name, Laenge, ohne Angabe}.
+var efxAn:    int64 := 0;
+var efxAnN:   int64 := 0;
+var efxAnCap: int64 := 0;
+var efxAnNA:  int64 := 0;   // mindestens eine ohne Angabe: nie PASS
+
+fn _efxAnnahmeRuf(n: int64, nm: pchar, nl: int64, fl: int64) {
+  var e: int64 := _efxSuch(nm as int64, nl);
+  _efxNimm(peek64(e + 40), n, nm as int64, nl);
+  var na: int64 := 0;
+  if ((fl & EFX_NF_VTR_NA) != 0) { na := 1; efxAnNA := 1; }
+  // Je Funktion und Name eine Zeile mit der Zahl der Stellen; die Liste waechst.
+  var i: int64 := 0;
+  while (i < efxAnN) {
+    var q: int64 := efxAn + i * 40;
+    if (peek64(q) == efxEintrag && peek64(q + 24) == nl && _efxGleich(peek64(q + 16), nm as int64, nl) != 0) {
+      poke64(q + 8, peek64(q + 8) + 1);
+      return;
+    }
+    i := i + 1;
+  }
+  if (efxAnN >= efxAnCap) {
+    var nt: int64 := alloc(efxAnCap * 2 * 40);
+    memcpy(nt, efxAn, efxAnN * 40);
+    efxAn := nt; efxAnCap := efxAnCap * 2;
+  }
+  var o: int64 := efxAn + efxAnN * 40;
+  poke64(o, efxEintrag); poke64(o + 8, 1); poke64(o + 16, nm as int64); poke64(o + 24, nl); poke64(o + 32, na);
+  efxAnN := efxAnN + 1;
+}
+
 fn _efxRuf(n: int64) {
   var nl: int64 := erNslen(efxNodes, n);
   var iv: int64 := erNival(efxNodes, n) & 255;
@@ -421,20 +748,57 @@ fn _efxRuf(n: int64) {
   var nm: int64 := _efxKnotenName(n);
   var fl: int64 := _efxFlags(nm, nl);
   if (iv != 0) {
-    if ((fl & EFX_NF_OFFEN) != 0) { _efxUnbewiesen(3, n, nm, nl); }
-    else if ((fl & EFX_NF_FELDFN) != 0) { _efxUnbewiesen(2, n, nm, nl); }
+    if ((fl & EFX_NF_OFFEN) != 0) {
+      if (ZielMethodeZu(nm, nl) != 0) { _efxUnbewiesen(EFX_ZU + 3, n, nm, nl); } else { _efxUnbewiesen(3, n, nm, nl); }
+    }
+    else if ((fl & EFX_NF_FELDFN) != 0) {
+      if (ZielFeldZu(nm, nl) != 0) { _efxUnbewiesen(EFX_ZU + 2, n, nm, nl); } else { _efxUnbewiesen(2, n, nm, nl); }
+    }
     else if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); }
+    else if ((fl & EFX_NF_VTR) != 0) { _efxAnnahmeRuf(n, nm as pchar, nl, fl); }
     else if ((fl & (EFX_NF_METHODE | EFX_NF_FN | EFX_NF_TYP)) == 0) { _efxUnbewiesen(6, n, nm, nl); }
+    else if (_efxKantenName(nm, nl, 0 - 2) == 0 && (fl & EFX_NF_TYP) == 0) { _efxUnbewiesen(8, n, nm, nl); }
     return;
   }
-  if (_efxIstLokal(nm, nl) != 0 || (fl & EFX_NF_GLOBAL) != 0) { _efxUnbewiesen(2, n, nm, nl); return; }
-  if ((fl & EFX_NF_FN) != 0 && _efxEigene(nm, nl) != 0) { return; }   // Kante in cg_erreichbar
+  if (_efxIstLokal(nm, nl) != 0 || (fl & EFX_NF_GLOBAL) != 0) {
+    if (ZielZeigerZu(efxEintrag, nm, nl) != 0) { _efxUnbewiesen(EFX_ZU + 2, n, nm, nl); } else { _efxUnbewiesen(2, n, nm, nl); }
+    return;
+  }
+  if ((fl & EFX_NF_FN) != 0 && _efxEigene(nm, nl) != 0) {
+    _efxKantenName(nm, nl, peek64(erTab + efxEintrag * ER_SZ + ER_OFF_UNIT));
+    return;
+  }
   if ((fl & EFX_NF_EXTERN) != 0) { _efxUnbewiesen(1, n, nm, nl); return; }
+  if ((fl & EFX_NF_VTR) != 0) { _efxAnnahmeRuf(n, nm as pchar, nl, fl); return; }
   var e: int64 := EffektBuiltin(nm, nl);
+  if (e != EFF_KEIN_EINTRAG && nl > 15 && _efxGleich(nm, "_indirect_call_"c as int64, 15) != 0
+      && ZielFadenZu() != 0 && _efxIstFaden(peek64(erTab + efxEintrag * ER_SZ + ER_OFF_UNIT)) != 0) {
+    _efxUnbewiesen(EFX_ZU + 2, n, nm, nl);
+    return;
+  }
   if (e != EFF_KEIN_EINTRAG) {
     var art: int64 := EffektArgArt(nm, nl);
     if (art != EFA_KEINE) { e := e | _efxArgEffekt(art, erNc(efxNodes, n, 0)); }
+    if (_efxIstWorkerIpc(peek64(erTab + efxEintrag * ER_SZ + ER_OFF_UNIT), nm, nl)) {
+      e := 1 << CAP_PROCESS_EXEC;
+      efxWorkerIpc := 1;
+    }
     _efxNimm(e, n, nm, nl);
+    if (nl == 15 && _efxGleich(nm, "sys_pidfd_getfd"c as int64, 15) != 0) { efxFdGeraet := 1; }
+    var fd: int64 := erNc(efxNodes, n, 0);
+    // #3755: je Funktion vermerkt, ohne Obergrenze.
+    if ((art == EFA_WRITE || EffektLeseFd(nm, nl) != 0) && _efxFdBekannt(fd) == 0) {
+      var dm: int64 := efxDirekt + efxEintrag * 8;
+      poke64(dm, peek64(dm) | EFX_FD_FREMD);
+    }
+    if (art == EFA_WRITE && (e & (1 << CAP_FS_WRITE)) != 0 && _efxFdAusOpen(fd) == 0) {
+      if (efxFdN >= EFX_MAXOFFEN) { efxFdMehr := 1; }
+      else {
+        var o: int64 := efxFd + efxFdN * 32;
+        poke64(o, efxEintrag); poke64(o + 8, n); poke64(o + 16, nm); poke64(o + 24, nl);
+        efxFdN := efxFdN + 1;
+      }
+    }
     if ((e & EFF_UNBEKANNT) != 0) {
       // _indirect_call_N ist ein Aufruf ueber einen Zeiger, kein Builtin im engeren Sinn.
       var g: int64 := 7;
@@ -443,7 +807,12 @@ fn _efxRuf(n: int64) {
     }
     return;
   }
-  if ((fl & (EFX_NF_FN | EFX_NF_TYP)) != 0) { return; }
+  if ((fl & (EFX_NF_FN | EFX_NF_TYP)) != 0) {
+    // Eine geschachtelte Funktion hat keinen Eintrag: offen, sonst bliebe ihre
+    // Rekursion unsichtbar.
+    if (_efxKantenName(nm, nl, 0 - 2) == 0 && (fl & EFX_NF_TYP) == 0) { _efxUnbewiesen(8, n, nm, nl); }
+    return;
+  }
   _efxUnbewiesen(6, n, nm, nl);
 }
 
@@ -473,6 +842,13 @@ fn _efxLauf(ni: int64, tiefe: int64, sammelLokale: int64) {
       _efxUnbewiesen(5, cur, 0, 0);
     } else if (k == NK_NEW || k == NK_DISPOSE) {
       _efxNimm(1 << CAP_SYSTEM_MEMORY_HEAP, cur, "new/dispose"c as int64, 11);
+      // #3731: vom Codegen eingefuegte Aufrufe.
+      if (k == NK_NEW) { _efxKantenName("Create"c as int64, 6, 0 - 2); _efxKantenFelder(); }
+      else { _efxKantenName("Destroy"c as int64, 7, 0 - 2); }
+    } else if (k == NK_POOL) {
+      _efxKantenName("alloc"c as int64, 5, 0 - 2);
+      _efxKantenName("AllocPoolBeginn"c as int64, 15, 0 - 2);
+      _efxKantenName("AllocPoolEnde"c as int64, 13, 0 - 2);
     } else if (k == NK_PANIC || k == NK_ASSERT) {
       _efxNimm(EFF_KONSOLE | (1 << CAP_SYSTEM_EXIT), cur, "panic/assert"c as int64, 12);
     }
@@ -488,21 +864,44 @@ fn _efxLauf(ni: int64, tiefe: int64, sammelLokale: int64) {
   }
 }
 
-pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
+fn _efxHeapStelle(adr: int64): int64 {
+  var i: int64 := 0;
+  while (i < erHeapN) {
+    if (peek64(erHeapTab + i * 8) == adr) { return 1; }
+    i := i + 1;
+  }
+  return 0;
+}
+
+pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64, stdPfad: pchar) {
+  efxStdPfad := stdPfad;
+  efxReg := new CapabilityRegistry();
+  efxReg.Init();
+  efxAnCap := 64;
+  efxAn := alloc(efxAnCap * 40);
+  efxAnN := 0; efxAnNA := 0;
   efxWurzel := wurzelDatei;
   efxKopf := kopf;
   efxCap := 4096; efxAnz := 0;
-  efxTab := alloc(efxCap * 40);
+  efxTab := alloc(efxCap * 48);
   efxKette := alloc(efxCap * 8);
   efxHash := alloc(65536 * 8);
   efxE := 0;
   efxOrt := alloc(64 * 32);
-  efxOffen := alloc(EFX_MAXOFFEN * 40);
+  efxOffenC := EFX_MAXOFFEN;
+  efxOffen := alloc(efxOffenC * 40);
   efxOffenN := 0;
+  efxDirekt := alloc(erAnz * 8 + 8);
+  efxKantenC := 1024;
+  efxKantenN := 0;
+  efxKanten := alloc(efxKantenC * 16);
+  efxFd := alloc(EFX_MAXOFFEN * 32);
+  efxFdN := 0; efxFdMehr := 0; efxFdGeraet := 0; efxAnnahme := 0;
   efxLokalC := 256;
   efxLokal := alloc(efxLokalC * 16);
   var u: int64 := 0 - 1;
   while (u < pcAnz) { _efxSammeln(u); u := u + 1; }
+  ZielePruefen(kopf);
   var i: int64 := 0;
   while (i < erAnz) {
     var e: int64 := erTab + i * ER_SZ;
@@ -510,6 +909,7 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
       efxEintrag := i;
       _efxBaum(peek64(e + ER_OFF_UNIT));
       efxLokalN := 0;
+      efxDekl := peek64(e + ER_OFF_DEKL);
       var fl: int64 := peek64(e + ER_OFF_FLAGS);
       if ((fl & ER_F_WURZELKNOTEN) == 0) { _efxLauf(peek64(e + ER_OFF_DEKL), 0, 1); }
       var start: int64 := peek64(e + ER_OFF_RUMPF);
@@ -523,6 +923,20 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
     }
     i := i + 1;
   }
+  // Unbekannter Deskriptor: ohne Socket kann der Schreibzugriff kein Netz
+  // erreichen (nur Annahme ueber geerbte), sonst ist sein Ziel unbekannt.
+  if (efxFdN > 0 || efxFdMehr != 0) {
+    if ((efxE & EffektNetzAlle()) != 0 || efxFdGeraet != 0) {
+      var f: int64 := 0;
+      while (f < efxFdN) {
+        var q: int64 := efxFd + f * 32;
+        efxEintrag := peek64(q);
+        _efxUnbewiesen(9, peek64(q + 8), peek64(q + 16), peek64(q + 24));
+        f := f + 1;
+      }
+      efxE := efxE | EFF_UNBEKANNT;
+    } else { efxAnnahme := 1; }
+  }
   // stdout-Ausnahme (Konzept 6.1b): sie gilt nur, solange kein erreichbarer
   // Aufruf einen anderen Deskriptor auf 1/2 legen kann.
   if ((efxE & EFF_KONSOLE) != 0 && (efxE & EFF_UMBIEGEN) != 0 && (efxE & (1 << CAP_FS_WRITE)) == 0) {
@@ -534,9 +948,184 @@ pub fn EffektAnalyse(wurzelDatei: pchar, kopf: int64) {
   if (erUnsicher != 0) { efxE := efxE | EFF_UNBEKANNT; }
 }
 
+// ── Bilanz je Funktion (#3731) ────────────────────────────────────────────
+fn _efxGrund(g: int64): pchar {
+  if (g >= 100) { g := g - 100; }   // EFX_ZU: geschlossen, fuer die Huelle offen
+  if (g == 1) { return "extern-Aufruf (FFI)"c; }
+  if (g == 2) { return "Aufruf ueber Funktionszeiger/Callback"c; }
+  if (g == 3) { return "virtueller oder Interface-Aufruf"c; }
+  if (g == 4) { return "Aufruf ueber berechneten Zeiger"c; }
+  if (g == 5) { return "Inline-Assembler"c; }
+  if (g == 7) { return "Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...)"c; }
+  if (g == 8) { return "Ziel ohne Zusammenfassung (geschachtelte Funktion oder Unit ohne Quelltext)"c; }
+  if (g == 9) { return "Schreibziel unbekannt, der Deskriptor kann ein Socket sein"c; }
+  return "unbekanntes Ziel"c;
+}
+
+pub var efxBilMaske:     int64 := 0;       // Effekte der Huelle
+pub var efxBilRekursion: int64 := 0 - 1;   // Eintrag auf einem Zyklus, sonst -1
+var efxBilOffen:         int64 := 0 - 1;   // erste offene Kante (Index in efxOffen)
+var efxBilAnnahme:       int64 := 0 - 1;   // erste angenommene extern fn (Index in efxAn)
+
+// Eintrag der Funktion/Methode, deren Deklarationsknoten `dekl` in Unit u ist.
+pub fn BilanzEintrag(u: int64, dekl: int64): int64 {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e + ER_OFF_UNIT) == u && peek64(e + ER_OFF_DEKL) == dekl
+        && (peek64(e + ER_OFF_FLAGS) & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) == 0) { return i; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+// Tiefensuche ueber die Kanten; farbe: 0 neu, 1 auf dem Stapel, 2 fertig.
+fn _efxBesuch(i: int64, farbe: int64) {
+  poke64(farbe + i * 8, 1);
+  efxBilMaske := efxBilMaske | peek64(efxDirekt + i * 8);
+  if (efxBilOffen < 0) {
+    var o: int64 := 0;
+    while (o < efxOffenN && efxBilOffen < 0) {
+      if (peek64(efxOffen + o * 40) == i) { efxBilOffen := o; }
+      o := o + 1;
+    }
+  }
+  // ASSUMED traegt die Effektmenge, aber keine Schranke (wcet, stack_limit).
+  var a: int64 := 0;
+  while (a < efxAnN && efxBilAnnahme < 0) {
+    if (peek64(efxAn + a * 40) == i) { efxBilAnnahme := a; }
+    a := a + 1;
+  }
+  var k: int64 := 0;
+  while (k < efxKantenN) {
+    if (peek64(efxKanten + k * 16) == i) {
+      var z: int64 := peek64(efxKanten + k * 16 + 8);
+      var f: int64 := peek64(farbe + z * 8);
+      if (f == 1) { efxBilRekursion := z; }
+      else if (f == 0) { _efxBesuch(z, farbe); }
+    }
+    k := k + 1;
+  }
+  poke64(farbe + i * 8, 2);
+}
+
+// Huelle von Eintrag i. 1 = vollstaendig bekannt, 0 = UNKNOWN (BilanzText).
+pub fn BilanzVon(i: int64): int64 {
+  efxBilMaske := 0;
+  efxBilRekursion := 0 - 1;
+  efxBilOffen := 0 - 1;
+  efxBilAnnahme := 0 - 1;
+  if (i < 0) { return 0; }
+  var farbe: int64 := alloc(erAnz * 8 + 8);
+  _efxBesuch(i, farbe);
+  free(farbe, erAnz * 8 + 8);
+  if (efxBilOffen >= 0 || efxBilAnnahme >= 0 || efxBilRekursion >= 0 || erUnsicher != 0) { return 0; }
+  return 1;
+}
+
+fn _efxStrKopie(p: int64, l: int64): pchar {
+  var z: int64 := alloc(l + 1);
+  memcpy(z, p, l);
+  poke8(z + l, 0);
+  return z as pchar;
+}
+
+// #3779: Name des Eintrags i ("" bei Wurzelknoten und globalen Eintraegen).
+pub fn BilanzName(i: int64): pchar {
+  var len: int64 := alloc(8);
+  var m: int64 := _efxEintragName(i, len);
+  if (m == 0) { return ""c; }
+  return _efxStrKopie(m, peek64(len));
+}
+
+pub fn BilanzAnz(): int64 { return erAnz; }
+
+// #3760: k-ter Aufrufnachfolger von Eintrag i, -1 = keiner mehr.
+pub fn BilanzNachfolger(i: int64, k: int64): int64 {
+  var j: int64 := 0;
+  while (j < efxKantenN) {
+    if (peek64(efxKanten + j * 16) == i) {
+      if (k == 0) { return peek64(efxKanten + j * 16 + 8); }
+      k := k - 1;
+    }
+    j := j + 1;
+  }
+  return 0 - 1;
+}
+
+// #3777: wie BilanzVon, markiert zusaetzlich die Huelle in `farbe` (erAnz*8,
+// genullt). Ein von main unerreichbarer Eintrag wurde nie durchlaufen: offen.
+pub fn BilanzHuelle(i: int64, farbe: int64): int64 {
+  var bekannt: int64 := BilanzVon(i);
+  if (i < 0) { return 0; }
+  _efxBesuch(i, farbe);
+  if (peek64(erTab + i * ER_SZ + ER_OFF_ERR) == 0) { return 0; }
+  return bekannt;
+}
+
+// #3755: "f -> g -> h" von Eintrag i bis zum ersten mit einem Effekt aus
+// `maske`, ueber dieselben Kanten wie BilanzVon; "" = keiner.
+fn _efxSuchPfad(i: int64, maske: int64, farbe: int64): pchar {
+  poke64(farbe + i * 8, 1);
+  var len: int64 := alloc(8);
+  var m: int64 := _efxEintragName(i, len);
+  var name: pchar := "?"c;
+  if (m != 0) { name := _efxStrKopie(m, peek64(len)); }
+  if ((peek64(efxDirekt + i * 8) & maske) != 0) { return name; }
+  var k: int64 := 0;
+  while (k < efxKantenN) {
+    if (peek64(efxKanten + k * 16) == i) {
+      var z: int64 := peek64(efxKanten + k * 16 + 8);
+      if (peek64(farbe + z * 8) == 0) {
+        var r: pchar := _efxSuchPfad(z, maske, farbe);
+        if (StrLen(r) > 0) { return StrConcat(StrConcat(name, " -> "c), r); }
+      }
+    }
+    k := k + 1;
+  }
+  return ""c;
+}
+
+pub fn BilanzPfad(i: int64, maske: int64): pchar {
+  if (i < 0) { return ""c; }
+  var farbe: int64 := alloc(erAnz * 8 + 8);
+  memset(farbe, 0, erAnz * 8 + 8);
+  return _efxSuchPfad(i, maske, farbe);
+}
+
+// Die erste offene Kante (bzw. die Rekursion) der zuletzt gezogenen Bilanz.
+pub fn BilanzText(i: int64): pchar {
+  if (i < 0) { return "Funktion nicht im Aufrufgraphen (geschachtelt)"c; }
+  var len: int64 := alloc(8);
+  if (efxBilOffen >= 0) {
+    var q: int64 := efxOffen + efxBilOffen * 40;
+    var t: pchar := _efxGrund(peek64(q + 16));
+    if (peek64(q + 32) > 0) { t := StrConcat(StrConcat(StrConcat(t, " '"c), _efxStrKopie(peek64(q + 24), peek64(q + 32))), "'"c); }
+    var m: int64 := _efxEintragName(peek64(q), len);
+    if (m != 0) { t := StrConcat(StrConcat(t, " in "c), _efxStrKopie(m, peek64(len))); }
+    return t;
+  }
+  if (efxBilAnnahme >= 0) {
+    var q2: int64 := efxAn + efxBilAnnahme * 40;
+    var t2: pchar := StrConcat(StrConcat(StrConcat(_efxGrund(1), " '"c), _efxStrKopie(peek64(q2 + 16), peek64(q2 + 24))), "'"c);
+    var m2: int64 := _efxEintragName(peek64(q2), len);
+    if (m2 != 0) { t2 := StrConcat(StrConcat(t2, " in "c), _efxStrKopie(m2, peek64(len))); }
+    return t2;
+  }
+  if (efxBilRekursion >= 0) {
+    var r: int64 := _efxEintragName(efxBilRekursion, len);
+    if (r != 0) { return StrConcat("Rekursion ueber "c, _efxStrKopie(r, peek64(len))); }
+    return "Rekursion"c;
+  }
+  return "Baum zu tief verschachtelt"c;
+}
+
 // ── Bericht ───────────────────────────────────────────────────────────────
 
-fn _efxStr(p: int64, l: int64) { if (l > 0) { sys_write(1, p, l); } }
+var efxAus: int64 := 1;   // Deskriptor der Pfadausgabe (CDC-Diagnosen: 2)
+fn _efxOut(s: pchar) { sys_write(efxAus, s, StrLen(s)); }
+
+fn _efxStr(p: int64, l: int64) { if (l > 0) { sys_write(efxAus, p, l); } }
 
 // "(datei:zeile)" des Knotens n der Unit des Eintrags.
 fn _efxOrtsangabe(n: int64) {
@@ -555,72 +1144,187 @@ fn _efxOrtsangabe(n: int64) {
     if (peek8(efxSrc + i) == 10) { zeile := zeile + 1; }
     i := i + 1;
   }
-  PrintStr(" ("c);
-  if (pfad != 0 as pchar) { PrintStr(pfad); }
-  PrintStr(":"c);
-  PrintInt(zeile);
-  PrintStr(")"c);
+  _efxOut(" ("c);
+  if (pfad != 0 as pchar) { _efxOut(pfad); }
+  _efxOut(":"c);
+  if (efxAus == 2) { EPrintInt(zeile); } else { PrintInt(zeile); }
+  _efxOut(")"c);
 }
 
 fn _efxPfad(i: int64, tiefe: int64) {
   var e: int64 := erTab + i * ER_SZ;
   var h: int64 := peek64(e + ER_OFF_HERKUNFT);
-  if (h >= 0 && tiefe < 64) { _efxPfad(h, tiefe + 1); PrintStr(" -> "c); }
+  if (h >= 0 && tiefe < 64) { _efxPfad(h, tiefe + 1); _efxOut(" -> "c); }
   efxEintrag := i;
   _efxBaum(peek64(e + ER_OFF_UNIT));
   var fl: int64 := peek64(e + ER_OFF_FLAGS);
   var d: int64 := peek64(e + ER_OFF_DEKL);
-  if ((fl & ER_F_WURZELKNOTEN) != 0) { PrintStr("Initialisierer "c); }
-  if ((fl & ER_F_METHODE) != 0) { PrintStr("Methode "c); }
+  if ((fl & ER_F_WURZELKNOTEN) != 0) { _efxOut("Initialisierer "c); }
+  if ((fl & ER_F_METHODE) != 0) { _efxOut("Methode "c); }
   _efxStr(_efxKnotenName(d), erNslen(efxNodes, d));
   _efxOrtsangabe(d);
 }
 
 fn _efxBitName(b: int64) {
-  if (b == 62) { PrintStr("unbekannt"c); }
-  else if (b == 61) { PrintStr("konsole"c); }
-  else if (b == 60) { PrintStr("fd-umlegen"c); }
-  else { PrintStr(cap_nameOf(b)); }
+  if (b == 62) { _efxOut("unbekannt"c); }
+  else if (b == 61) { _efxOut("konsole"c); }
+  else if (b == 60) { _efxOut("fd-umlegen"c); }
+  else { _efxOut(cap_nameOf(b)); }
+}
+
+fn _efxZeile(b: int64) {
+  var o: int64 := efxOrt + b * 32;
+  _efxOut("  "c); _efxBitName(b); _efxOut(": "c);
+  _efxPfad(peek64(o), 0);
+  _efxOut(" -> "c);
+  _efxStr(peek64(o + 16), peek64(o + 24));
+  _efxOrtsangabe(peek64(o + 8));
+  _efxOut("\n"c);
+}
+
+pub fn EffektOffene() {
+  var j: int64 := 0;
+  while (j < efxOffenN && j < EFX_MAXOFFEN) {
+    var q: int64 := efxOffen + j * 40;
+    var g: int64 := peek64(q + 16);
+    if (g >= EFX_ZU) { j := j + 1; continue; }
+    _efxOut("  UNPROVEN "c);
+    if (g == 1) { _efxOut("extern-Aufruf (FFI)"c); }
+    else if (g == 2) { _efxOut("Aufruf ueber Funktionszeiger/Callback"c); }
+    else if (g == 3) { _efxOut("virtueller oder Interface-Aufruf"c); }
+    else if (g == 4) { _efxOut("Aufruf ueber berechneten Zeiger"c); }
+    else if (g == 5) { _efxOut("Inline-Assembler"c); }
+    else { _efxOut(_efxGrund(g)); }
+    if (peek64(q + 32) > 0) { _efxOut(" '"c); _efxStr(peek64(q + 24), peek64(q + 32)); _efxOut("'"c); }
+    _efxOut(": "c);
+    var i2: int64 := peek64(q);
+    _efxPfad(i2, 0);
+    _efxOut(" -> Aufrufstelle"c);
+    _efxOrtsangabe(peek64(q + 8));
+    _efxOut("\n"c);
+    j := j + 1;
+  }
+}
+
+// #3684: je geschlossenem Aufruf Herkunft, Zielmenge und Pfad.
+pub fn EffektGeschlossene() {
+  var j: int64 := 0;
+  while (j < efxOffenN) {
+    var q: int64 := efxOffen + j * 40;
+    var g: int64 := peek64(q + 16);
+    if (g < EFX_ZU) { j := j + 1; continue; }
+    _efxOut("  Ziele abgeschlossen '"c); _efxStr(peek64(q + 24), peek64(q + 32));
+    _efxOut("' in "c); _efxPfad(peek64(q), 0);
+    if (g == EFX_ZU + 3) { _efxOut(": alle Umsetzungen der Methode\n"c); }
+    else {
+      _efxOut(":"c);
+      var i: int64 := 0;
+      while (i < ZielWertZahl()) { _efxOut(" "c); _efxStr(ZielWertName(i), ZielWertLen(i)); i := i + 1; }
+      _efxOut("\n"c);
+    }
+    j := j + 1;
+  }
+}
+
+// #3684: die erste Stelle, an der ein fremder Wert in einen Funktionszeiger gelangt.
+pub fn EffektZielGrund() {
+  if (czGrundLen > 0) {
+    _efxOut("  Funktionszeiger offen bei '"c); _efxStr(czGrund, czGrundLen); _efxOut("': ein Wert, der kein Funktionsname ist\n"c);
+  }
+}
+
+// Vertrag hinter der an-ten Annahme, -1 = vertrauter Baum.
+fn _efxAnnVertrag(an: int64): int64 {
+  var q: int64 := efxAn + an * 40;
+  if ((_efxFlags(peek64(q + 16), peek64(q + 24)) & EFX_NF_VTRG) == 0) { return 0 - 1; }
+  return IvSuche(IV_CONTRACT, peek64(q + 16), peek64(q + 24));
+}
+
+// #3686: Vertrag zu EffektListe(3, i), -1 = vertrauter Baum.
+pub fn EffektAnnahmeVertrag(i: int64): int64 {
+  if (i >= efxAnN) { return 0 - 1; }
+  return _efxAnnVertrag(i);
+}
+
+pub fn EffektAnnahmenListe() {
+  var an: int64 := 0;
+  while (an < efxAnN) {
+    var q2: int64 := efxAn + an * 40;
+    _efxOut("  ASSUMED extern '"c); _efxStr(peek64(q2 + 16), peek64(q2 + 24));
+    var v: int64 := _efxAnnVertrag(an);
+    if (v >= 0) {   // #3686
+      _efxOut("' nach Vertrag owner="c); _efxOut(IvKv(v, "owner"c));
+      _efxOut(" lib_sha256="c); _efxOut(IvKv(v, "sha256"c)); _efxOut(": "c);
+    } else if (peek64(q2 + 32) != 0) { _efxOut("' Effekt nicht angegeben: "c); } else { _efxOut("' nach Angabe: "c); }
+    _efxPfad(peek64(q2), 0);
+    if (peek64(q2 + 8) > 1) { _efxOut(" ("c); if (efxAus == 2) { EPrintInt(peek64(q2 + 8)); } else { PrintInt(peek64(q2 + 8)); } _efxOut(" Stellen)"c); }
+    _efxOut("\n"c);
+    an := an + 1;
+  }
 }
 
 pub fn EffektBericht() {
   PrintStrLn("Effekte (linux-x86_64), je Effekt ein Aufrufpfad:"c);
   var b: int64 := 0;
   while (b < 62) {
-    if ((efxE & (1 << b)) != 0) {
-      var o: int64 := efxOrt + b * 32;
-      PrintStr("  "c); _efxBitName(b); PrintStr(": "c);
-      var i: int64 := peek64(o);
-      _efxPfad(i, 0);
-      PrintStr(" -> "c);
-      _efxStr(peek64(o + 16), peek64(o + 24));
-      _efxOrtsangabe(peek64(o + 8));
-      PrintStrLn(""c);
-    }
+    if ((efxE & (1 << b)) != 0) { _efxZeile(b); }
     b := b + 1;
   }
+  EffektOffene();
+  EffektAnnahmenListe();
+  if ((parserCapGruppen & 1) != 0) { PrintStrLn("  Capability-Gruppe network@1"c); }
+  if ((parserCapGruppen & 2) != 0) { PrintStrLn("  Capability-Gruppe fs.mutate@1"c); }
+  if (efxAnnahme != 0) { PrintStrLn("  ASSUMED geerbte Deskriptoren sind keine Sockets"c); }
+  if (erUnsicher != 0) { PrintStrLn("  UNPROVEN Baum zu tief verschachtelt, Analyse unvollstaendig"c); }
+  // Dieses Urteil steht fest (der Codegen kann nur noch Speicher ergaenzen).
+  if ((efxE & EFF_UNBEKANNT) != 0) { PrintStrLn("Effektergebnis: UNPROVEN"c); }
+}
+
+// Nach dem Codegen: Speicheranforderungen, die erst er kennt, dann Menge und
+// gegebenenfalls PASS. Bricht der Codegen ab, gibt es nie ein PASS.
+// Speicheranforderungen, die erst der Codegen kennt, in die Menge nehmen.
+pub fn EffektSpeicher(zeigen: int64) {
+  var heap: int64 := 1 << CAP_SYSTEM_MEMORY_HEAP;
+  // Eine Anforderung, die zu keiner erfassten Funktion gehoert (Anfangswert,
+  // Lambda), laesst sich nicht als unerreichbar ausschliessen: sie zaehlt.
+  var frei: int64 := 0;
   var j: int64 := 0;
-  while (j < efxOffenN) {
-    var q: int64 := efxOffen + j * 40;
-    var g: int64 := peek64(q + 16);
-    PrintStr("  UNPROVEN "c);
-    if (g == 1) { PrintStr("extern-Aufruf (FFI)"c); }
-    else if (g == 2) { PrintStr("Aufruf ueber Funktionszeiger/Callback"c); }
-    else if (g == 3) { PrintStr("virtueller oder Interface-Aufruf"c); }
-    else if (g == 4) { PrintStr("Aufruf ueber berechneten Zeiger"c); }
-    else if (g == 5) { PrintStr("Inline-Assembler"c); }
-    else if (g == 7) { PrintStr("Builtin ohne bestimmten Effekt (JIT/W+X, ioctl, ...)"c); }
-    else { PrintStr("unbekanntes Ziel"c); }
-    if (peek64(q + 32) > 0) { PrintStr(" '"c); _efxStr(peek64(q + 24), peek64(q + 32)); PrintStr("'"c); }
-    PrintStr(": "c);
-    var i2: int64 := peek64(q);
-    _efxPfad(i2, 0);
-    PrintStr(" -> Aufrufstelle"c);
-    _efxOrtsangabe(peek64(q + 8));
-    PrintStrLn(""c);
+  while (j < erHeapN) {
+    var bekannt: int64 := 0;
+    var m: int64 := 0;
+    while (m < erAnz && bekannt == 0) {
+      var em: int64 := erTab + m * ER_SZ;
+      if ((peek64(em + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) == 0) {
+        _efxBaum(peek64(em + ER_OFF_UNIT));
+        if (efxNodes + peek64(em + ER_OFF_RUMPF) * 88 == peek64(erHeapTab + j * 8)) { bekannt := 1; }
+      }
+      m := m + 1;
+    }
+    if (bekannt == 0) { frei := 1; }
     j := j + 1;
   }
-  if (erUnsicher != 0) { PrintStrLn("  UNPROVEN Baum zu tief verschachtelt, Analyse unvollstaendig"c); }
+  var k: int64 := 0;
+  while (k < erAnz && (efxE & heap) == 0) {
+    var en: int64 := erTab + k * ER_SZ;
+    if (peek64(en + ER_OFF_ERR) != 0 && (peek64(en + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) == 0) {
+      efxEintrag := k;
+      _efxBaum(peek64(en + ER_OFF_UNIT));
+      if (_efxHeapStelle(efxNodes + peek64(en + ER_OFF_RUMPF) * 88) != 0) {
+        _efxNimm(heap, peek64(en + ER_OFF_DEKL), "Speicheranforderung"c as int64, 19);
+        if (zeigen != 0) { _efxZeile(CAP_SYSTEM_MEMORY_HEAP); }
+      }
+    }
+    k := k + 1;
+  }
+  if (frei != 0 && (efxE & heap) == 0) {
+    efxE := efxE | heap;
+    if (zeigen != 0) { PrintStrLn("  system.memory.heap: Speicheranforderung in Anfangswert oder Lambda"c); }
+  }
+}
+
+pub fn EffektAbschluss() {
+  EffektSpeicher(1);
+  var b: int64 := 0;
   PrintStr("Effektmenge: {"c);
   var erst: int64 := 1;
   b := 0;
@@ -633,6 +1337,161 @@ pub fn EffektBericht() {
     b := b + 1;
   }
   PrintStrLn("}"c);
-  if ((efxE & EFF_UNBEKANNT) != 0) { PrintStrLn("Effektergebnis: UNPROVEN"c); }
-  else { PrintStrLn("Effektergebnis: PASS"c); }
+  if ((efxE & EFF_UNBEKANNT) == 0) {
+    if (efxAnNA != 0) { PrintStrLn("Effektergebnis: UNPROVEN"c); }
+    else if (efxAnN > 0 || efxAnnahme != 0) { PrintStrLn("Effektergebnis: PASS (ASSUMED)"c); }
+    else { PrintStrLn("Effektergebnis: PASS"c); }
+  }
+}
+
+// ── Fuer die Freigaberegel (src/frontend/cdc_regel.lyx, #3672) ───────────
+pub fn EffektMenge(): int64 { return efxE; }
+
+fn _efxUnitNr(nm: int64, nl: int64): int64 {
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    if (pcNameLen(u) == nl && _efxGleich(pcName(u) as int64, nm, nl) != 0) { return u; }
+    u := u + 1;
+  }
+  return 0 - 1;
+}
+
+fn _efxImportMarke(u: int64, marke: int64) {
+  if (u < 0 || peek8(marke + u) != 0) { return; }
+  poke8(marke + u, 1);
+  _efxImporte(u, pcHead(u), marke);
+}
+
+fn _efxImporte(u: int64, kopf: int64, marke: int64) {
+  var nodes: int64 := erWNodes; var src: int64 := erWSrc;
+  if (u >= 0) { nodes := pcNodes(u); src := pcSrc(u) as int64; }
+  var cur: int64 := kopf;
+  while (cur >= 0) {
+    if (erNk(nodes, cur) == NK_IMPORT) { _efxImportMarke(_efxUnitNr(src + erNsval(nodes, cur), erNslen(nodes, cur)), marke); }
+    cur := erNnext(nodes, cur);
+  }
+}
+
+// Effekte aller erreichbaren Ruempfe der Unit `name` und dessen, was sie
+// importiert ("ein grant gilt fuer den Import und alles, was er importiert").
+// Ueber die Importe statt ueber Aufrufkanten: ein Funktionsname als Wert traegt
+// keine Kante. Unbekannt, wenn die Unit nicht im Graphen ist.
+pub fn EffektImport(name: int64, len: int64): int64 {
+  var u0: int64 := _efxUnitNr(name, len);
+  if (u0 < 0) { return EFF_UNBEKANNT; }
+  var marke: int64 := alloc(pcAnz + 1);
+  memset(marke, 0, pcAnz + 1);
+  _efxImportMarke(u0, marke);
+  var e: int64 := 0;
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var en: int64 := erTab + i * ER_SZ;
+    var u: int64 := peek64(en + ER_OFF_UNIT);
+    if (u >= 0 && peek64(en + ER_OFF_ERR) != 0 && peek8(marke + u) != 0) { e := e | peek64(efxDirekt + i * 8); }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < efxOffenN) {
+    var u2: int64 := peek64(erTab + peek64(efxOffen + i * 40) * ER_SZ + ER_OFF_UNIT);
+    if (u2 >= 0 && peek8(marke + u2) != 0) { e := e | EFF_UNBEKANNT; }
+    i := i + 1;
+  }
+  free(marke, pcAnz + 1);
+  return e & (~EFX_FD_FREMD);
+}
+pub fn EffektUnbekannt(): int64 { return EFF_UNBEKANNT; }
+// #3682: fuer die Pfadpruefung.
+pub fn EffektUnitVertraut(u: int64): int64 { return _efxVertraut(u); }
+pub fn EffektZeile(u: int64, n: int64): int64 {
+  var src: int64 := erWSrc; var nodes: int64 := erWNodes;
+  if (u >= 0) { src := pcSrc(u) as int64; nodes := pcNodes(u); }
+  var off: int64 := erNsval(nodes, n);
+  var zeile: int64 := 1;
+  var i: int64 := 0;
+  while (i < off) { if (peek8(src + i) == 10) { zeile := zeile + 1; } i := i + 1; }
+  return zeile;
+}
+// #3674: ist der uebersetzte Rumpf an `adr` erreichbar? Unbekannt zaehlt als ja.
+pub fn EffektRumpfErreicht(adr: int64): int64 {
+  var i: int64 := 0;
+  var gefunden: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if ((peek64(e + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) == 0) {
+      _efxBaum(peek64(e + ER_OFF_UNIT));
+      if (efxNodes + peek64(e + ER_OFF_RUMPF) * 88 == adr) {
+        if (peek64(e + ER_OFF_ERR) != 0) { return 1; }
+        gefunden := 1;
+      }
+    }
+    i := i + 1;
+  }
+  return 1 - gefunden;
+}
+pub fn EffektAusgabe(fd: int64) { efxAus := fd; }
+pub fn EffektAnnahmen(): int64 {
+  if (efxAnNA != 0) { return 2; }
+  if (efxAnN > 0 || efxAnnahme != 0) { return 1; }
+  return 0;
+}
+// Aufrufkette bis zur Stelle, an der Effekt `b` entsteht.
+pub fn EffektKette(b: int64) { _efxZeile(b); }
+// #3755: Kann ein fremder Deskriptor dieser Huelle ein Socket des Programms
+// sein? `maske` = efxBilMaske. Liefert die Bits, deren Pfad zu nennen ist.
+pub fn EffektFdNetz(maske: int64): int64 {
+  if ((efxE & (EffektNetzAlle() | EFF_UNBEKANNT)) == 0 && efxFdGeraet == 0) { return 0; }
+  var bits: int64 := maske & EFX_FD_FREMD;
+  // dup2 kann einen Socket auf 0/1/2 legen.
+  if ((efxE & EFF_UMBIEGEN) != 0) { bits := bits | (maske & (EFF_KONSOLE | (1 << CAP_FS_READ))); }
+  return bits;
+}
+
+// #3680: Eintraege fuer den Pruefbericht, i ab 0, 0 = Ende.
+// art: 1 Wurzeln, 2 unbekannte Ziele, 3 angenommene extern fn, 4 unerreichbare Funktionen.
+pub fn EffektListe(art: int64, i: int64): pchar {
+  var len: int64 := alloc(8);
+  if (art == 2 || art == 3) {
+    var n: int64 := efxOffenN;
+    if (art == 3) { n := efxAnN; }
+    var idx: int64 := i;
+    if (art == 2) {
+      // #3684: geschlossene Aufrufe sind keine unbekannten Ziele.
+      var z: int64 := 0;
+      idx := 0;
+      while (idx < n) {
+        if (peek64(efxOffen + idx * 40 + 16) < EFX_ZU) {
+          if (z == i) { break; }
+          z := z + 1;
+        }
+        idx := idx + 1;
+      }
+    }
+    if (idx >= n) { return 0 as pchar; }
+    var q: int64 := efxOffen + idx * 40;
+    var nm: int64 := 0;
+    var nl: int64 := 0;
+    var t: pchar := 0 as pchar;
+    if (art == 2) { t := _efxGrund(peek64(q + 16)); nm := peek64(q + 24); nl := peek64(q + 32); }
+    else { q := efxAn + i * 40; t := "extern fn"c; nm := peek64(q + 16); nl := peek64(q + 24); }
+    if (nl > 0) { t := StrConcat(StrConcat(StrConcat(t, " '"c), _efxStrKopie(nm, nl)), "'"c); }
+    var m: int64 := _efxEintragName(peek64(q), len);
+    if (m != 0) { t := StrConcat(StrConcat(t, " in "c), _efxStrKopie(m, peek64(len))); }
+    return t;
+  }
+  var k: int64 := 0;
+  var j: int64 := 0;
+  while (j < erAnz) {
+    var e: int64 := erTab + j * ER_SZ;
+    var da: bool := peek64(e + ER_OFF_ERR) != 0;
+    var passt: bool := false;
+    if (art == 1) { passt := da && peek64(e + ER_OFF_HERKUNFT) < 0; }
+    else { passt := !da; }
+    var m2: int64 := _efxEintragName(j, len);
+    if (passt && m2 != 0) {
+      if (k == i) { return _efxStrKopie(m2, peek64(len)); }
+      k := k + 1;
+    }
+    j := j + 1;
+  }
+  return 0 as pchar;
 }

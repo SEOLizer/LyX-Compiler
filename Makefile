@@ -21,8 +21,8 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.15B
-VERSION_DATE := 2026-12-26
+VERSION   := 1.3.16A
+VERSION_DATE := 2026-12-27
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
 #
@@ -419,6 +419,10 @@ $(DATA_DST)/%.lyu: data/%.lyx lyxc
 	@echo "  precompile $<"
 	./lyxc --std-path=. $(LYU_TARGET) $(LYU_OBJCODE) --compile-unit $< -o $@
 
+# #3681: eigenstaendiger Pruefer: lyxc-capcheck --artifact/--report/--policy.
+capcheck: lyxc
+	./lyxc src/tools/capcheck/lyxc_capcheck.lyx -I . --std-path=. -o lyxc-capcheck
+
 # ── Keygen (nicht für Endkunden — nur intern verwenden) ──────────────────────
 
 # Baut lyxc-keygen mit dem Seed-Binary (kein lyxc nötig).
@@ -429,7 +433,7 @@ keygen:
 # ── Aufräumen ─────────────────────────────────────────────────────────────────
 
 clean:
-	rm -f lyxc lyxc.new lyxc-keygen build/unit_deps.mk build/unit_deps.mk.neu
+	rm -f lyxc lyxc.new lyxc-keygen lyxc-capcheck build/unit_deps.mk build/unit_deps.mk.neu
 
 # Alle uebersetzbaren .lyx-Tests ausserhalb von `make test` (Inventur zu #1004).
 # Dauert rund fuenf Minuten und ist deshalb nicht Teil von `make test`.
