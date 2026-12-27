@@ -161,7 +161,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Punkt | Verhalten |
 |---|---|
 | Ziel | nur x86-64 Linux; jedes andere Ziel: `LYX-IFC-008` |
-| Geprüft | die Wurzel-Unit und jede Quelltext-Unit außerhalb des `std`-Baums |
+| Geprüft | jede Quelltext-Unit; im `std`-Baum nur, was der Aufrufgraph erreicht |
 | Genauigkeit | ohne Ablaufreihenfolge: eine Variable trägt alle je zugewiesenen Kennzeichnungen |
 | Felder | nach Feldnamen; ein gekennzeichnetes Feld kennzeichnet das ganze Objekt |
 | Funktionsgrenze | Zusammenfassung je Funktionsname; gleiche Namen werden vereinigt |
@@ -169,19 +169,28 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Alias | zwei Namen für denselben Speicher: ein Schreiben trifft beide |
 | Vertrauensgrenze | FFI, `asm`, Funktionszeiger, Rohspeicher: Zeile `IFC-Vertrauensannahme`; keine Ausnahme |
 | `LYX-FLOW-004` | in `explicit` Hinweis (`UNPROVEN`, rc 0), in `strict` Fehler |
-| `std` | nicht zusammengefasst: registrierte Funktionen sind Senken, jede andere ist unbekannt |
+| `std` | aus dem Quelltext zusammengefasst; registrierte Funktionen behalten die Senkenklasse aus dem Register |
+| Meldungen in `std` | `LYX-FLOW-004` ohne Kennzeichnung schweigt dort; `001` bis `003` und Befunde mit Kennzeichnung bleiben |
+| `peek*` | trägt die Kennzeichnung der Basis; eine Adresse nur aus Zahlen bleibt unbekannt |
+| Anonymes `mmap`, `alloc` | frischer Speicher, nicht unbekannt |
 | `.lyu` | `--compile-unit` schreibt die Angaben, wenn die Unit IFC-Attribute hat oder `--flow` gesetzt ist |
 | Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
 | Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur ohne Befund und ohne Hinweis, nie in `report` |
 
 Nicht erfasst:
 
-- Schreibt eine `std`-Funktion in einen Puffer, gilt er nur bei bekannten Lesefunktionen (Datei, Socket, Warteschlange) als unbekannt.
+- Füllt ein nicht modellierter Weg einen Speicher, den die Analyse nicht sieht, gilt er als öffentlich. Modelliert sind fremde Funktionen, nicht modellierte Builtins und die Lesefunktionen für Datei, Socket und Warteschlange.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
 - Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
-Bekannte Überschreitung: Werte aus `std`-Funktionen erreichen eine Senke als `LYX-FLOW-004`,
-auch wenn kein Geheimnis im Programm fließt.
+Verbleibende Meldungen ohne Geheimnis: Daten von außen (Netz, Datei, Kindprozess, roher Speicher) bleiben unbekannt.
+Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
+Messung an `examples/` (207 Programme mit einem ungenutzten gekennzeichneten Typ):
+
+| Profil | Programme mit `LYX-FLOW-004` | davon mit Import aus `std.net` oder `std.db` | Befunde `001` bis `003` |
+|---|---:|---:|---:|
+| `explicit` | 158 | 135 | 0 |
+| `strict` | 159 | 135 | 0 |
 
 | Code | Bedeutung |
 |---|---|
@@ -200,7 +209,7 @@ auch wenn kein Geheimnis im Programm fließt.
 | Berührungspunkt | Entscheidung | Grund | Herkunft |
 |---|---|---|---|
 | Effekt- und Senkentabelle (#3670) | eine Tabelle; IFC ergänzt je Parameter die Senkenklasse | keine zweite Aufzählung | Nutzer |
-| Aufrufgraph (#3671) | Entscheidung: ein Graph. Abweichung in #3714: IFC löst Aufrufe über den Namen in einem eigenen Fixpunkt auf | offen | Nutzer |
+| Aufrufgraph (#3671) | ein Erreichbarkeitsgraph: IFC nutzt `cg_erreichbar` wie Effekte und CDC. Die Kanten je Aufrufstelle löst IFC weiter selbst über den Namen auf | die Effektanalyse speichert nur Namenskanten, IFC braucht je Stelle die Zuordnung der Argumente | Nutzer |
 | FFI-Regeln (#3677) | gleiche Erkennung der Grenze, getrennte Vertrauensregeln | Rechte und Daten sind verschiedene Verträge | Entwurf |
 | Bericht (#3680) | ein Schema `lyx.evidence/1.0` | `docs/edp-rahmen.md`, Abschnitt 8 | Entwurf |
 

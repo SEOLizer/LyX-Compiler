@@ -33,7 +33,8 @@ var kanal: pchar := "x"c;
 fn lies(a: int64): int64 { PrintLn(kanal); return 0; }
 fn main(): int64 { var p: Geheim := "g"c; kanal := p; ThreadCreate(lies as int64, 0); return 0; }'
 # Nachricht an eine Warteschlange, und was aus ihr kommt, ist nicht oeffentlich.
-offen warteschlange 'import std.mqueue;
+# Der std-Rumpf wird gelesen: sys_mq_timedsend ist eine registrierte Netzsenke.
+leck warteschlange 'import std.mqueue;
 fn main(): int64 { var p: Geheim := "g"c; MqSend(3, p as int64, 1, 0); return 0; }'
 offen empfang 'import std.mqueue;
 fn main(): int64 { var b: int64[8]; MqRecv(3, b as int64, 8, 0); PrintInt(b[0]); return 0; }'
