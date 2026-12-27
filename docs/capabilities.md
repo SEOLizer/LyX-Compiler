@@ -875,7 +875,9 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 - Es gibt keinen Schutz für den Informationsfluss. Ein erlaubtes Lesen kann erlaubt ausgegeben werden.
 - Es gibt keine Trennung zwischen Units. Alle Rechte gelten für den ganzen Prozess.
 - Mounts und harte Verweise in einem erlaubten Pfad zählen zu diesem Pfad.
-- Ein wörtlicher Pfad außerhalb von `path:` ist kein Buildfehler. Erst der Kernel verweigert den Zugriff.
+- Unter `strict` ist ein wörtlicher absoluter Pfad außerhalb von `path:` ein Buildfehler (`CDC003`). `audit` meldet ihn.
+- Berechnete Pfade, relative Pfade und Pfade mit `..` prüft erst der Kernel.
+- Die Pfadprüfung folgt nur Parametern, die eine Funktion direkt weiterreicht.
 - `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu.
 - Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
 

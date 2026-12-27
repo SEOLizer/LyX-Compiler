@@ -37,7 +37,8 @@ if bau lesen "$L" $S --capability-report=lesen.json; then
   [ "$(timeout 30 ./lesen "$TMP/aus/g")" = verweigert ] && ok "Lesen ausserhalb zur Laufzeit verweigert" || nok "Lesen ausserhalb"
   pruefe lesen "fs.read $TMP/in\n" && ok "Pruefer nimmt Lesebuild" || nok "Pruefer: $(head -3 aus.txt)"
 else nok "bau lesen: $(grep -a 'error\|CDC' log | head -3)"; fi
-echo "OFFEN Matrix 'Lesen ausserhalb': ein woertlicher Pfad ausserhalb path: ist kein Buildfehler, nur Laufzeitsperre"
+W2="$C$KOPF"'fn main(): int64 { var b: int64 := alloc(64); return ReadFile("/etc/passwd"c, b as pchar, 63); }'
+if bau wl "$W2" $S; then nok "woertlicher Pfad ausserhalb: uebersetzt"; elif grep -aq "CDC003: Pfad ausserhalb" log && [ ! -e wl ]; then ok "woertlicher Pfad ausserhalb: Buildfehler"; else nok "woertlicher Pfad: $(head -5 log)"; fi
 
 # 3 erreichbares WriteFile
 W='@forbid([fs.write])\nimport std.fs;\nfn save() { var b: int64 := alloc(8); WriteFile("neu"c, b as pchar, 1); }\nfn main(): int64 { save(); return 0; }'

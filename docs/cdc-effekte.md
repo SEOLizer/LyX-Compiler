@@ -205,8 +205,13 @@ Threads erben Filter und Landlock-Regeln.
 ## Pfade und geerbte Deskriptoren (#3679)
 
 Jedes `path:` wird eine eigene Landlock-Regel. Gibt ein Recht ohne Pfad dieselben Zugriffe frei,
-ist das unter `strict` ein Fehler. Die Pfade der Aufrufe prüft der Compiler nicht; der Bericht nennt
-die Prüfung „statisch ungeklärt“. Die Grenze setzt der Kern.
+ist das unter `strict` ein Fehler.
+
+Der Compiler prüft nur wörtliche Pfade (`src/frontend/cdc_pfad.lyx`, #3682): absolut, ohne `..` und ohne
+Escape, direkt oder über Parameter an den Systemaufruf gereicht. Liegt ein solcher Pfad außerhalb jedes
+`path:` des Rechts, meldet `strict` den Fehler `CDC003` und `audit` eine Zeile. Verglichen wird je
+Pfadkomponente: `/etc/myapp2` liegt nicht in `/etc/myapp`. Alle anderen Pfade nennt der Bericht
+„statisch ungeklärt“. Die Grenze setzt der Kern.
 
 Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
 

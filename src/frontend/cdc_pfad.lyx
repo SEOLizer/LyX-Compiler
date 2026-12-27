@@ -1,0 +1,320 @@
+// src/frontend/cdc_pfad.lyx -- #3682: ein woertlicher Pfad ausserhalb von path:
+// ist ein beweisbarer Verstoss (Konzept 18, "Lesen ausserhalb").
+//
+// Welche Parameter ein Pfad sind, wird aus den Ruempfen abgeleitet: Ausgang sind
+// die Builtins, dann Fixpunkt ueber freie Funktionen, die ihren Parameter direkt
+// weiterreichen (ReadFile(path) -> open(path, O_RDONLY)). Gemeldet werden nur
+// Aufrufe im eigenen Code (Wurzeldatei und fremde Units). Alles andere --
+// berechnete Pfade, relative Pfade, `..`, unbekannte Flags -- bleibt
+// "statisch ungeklaert"; dort setzt Landlock die Grenze.
+
+unit src.frontend.cdc_pfad;
+
+import src.std.alloc;
+import src.parser;
+import src.parse_cache;
+import src.cg_erreichbar;
+import src.cg_effekte;
+import src.security.capabilities;
+import src.security.effekte;
+
+con CP_SZ: int64 := 32;   // {name, len, argIndex, rechte}
+
+var cpTab: int64 := 0;
+var cpN:   int64 := 0;
+var cpCap: int64 := 0;
+var cpNeu: int64 := 0;
+
+var cpNodes: int64 := 0;
+var cpSrc:   int64 := 0;
+var cpNc:    int64 := 0;
+var cpUnit:  int64 := 0;
+
+var cpKopf:    int64 := 0;   // Attributkette der Wurzeldatei
+var cpNodesW:  int64 := 0;
+var cpSrcW:    int64 := 0;
+var cpBeschr:  int64 := 0;   // Rechte mit mindestens einem path:
+var cpNackt:   int64 := 0;   // Rechte, die auch ohne path: erteilt sind
+var cpStreng:  int64 := 0;
+var cpBefunde: int64 := 0;
+
+fn _cpGleich(a: int64, b: int64, l: int64): int64 {
+  var i: int64 := 0;
+  while (i < l) {
+    if (peek8(a + i) != peek8(b + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+fn _cpKind(n: int64): int64 {
+  if (n < 0 || n >= cpNc) { return 0 - 1; }
+  return erNk(cpNodes, n);
+}
+
+fn _cpNm(n: int64): int64 { return cpSrc + erNsval(cpNodes, n); }
+fn _cpLen(n: int64): int64 { return erNslen(cpNodes, n); }
+
+fn _cpDazu(nm: int64, nl: int64, idx: int64, rechte: int64) {
+  var i: int64 := 0;
+  while (i < cpN) {
+    var q: int64 := cpTab + i * CP_SZ;
+    if (peek64(q + 8) == nl && peek64(q + 16) == idx && _cpGleich(peek64(q), nm, nl) != 0) {
+      if ((peek64(q + 24) | rechte) != peek64(q + 24)) { poke64(q + 24, peek64(q + 24) | rechte); cpNeu := 1; }
+      return;
+    }
+    i := i + 1;
+  }
+  if (cpN >= cpCap) {
+    var nb: int64 := alloc(cpCap * 2 * CP_SZ);
+    memcpy(nb, cpTab, cpN * CP_SZ);
+    cpTab := nb; cpCap := cpCap * 2;
+  }
+  var o: int64 := cpTab + cpN * CP_SZ;
+  poke64(o, nm); poke64(o + 8, nl); poke64(o + 16, idx); poke64(o + 24, rechte);
+  cpN := cpN + 1;
+  cpNeu := 1;
+}
+
+// Pfadargumente der Builtins. Die Rechte sind die der Effekttabelle.
+fn _cpBuiltin(liste: pchar, idx: int64) {
+  var p: int64 := liste as int64;
+  var i: int64 := 0;
+  while (peek8(p + i) != 0) {
+    var k: int64 := 0;
+    while (peek8(p + i + k) != 32) { k := k + 1; }
+    var r: int64 := EffektBuiltin(p + i, k);
+    if (r > 0) { _cpDazu(p + i, k, idx, r & ((1 << CAP_COUNT) - 1) & (~(1 << CAP_SYSTEM_MEMORY_HEAP))); }
+    i := i + k + 1;
+  }
+}
+
+// Wert eines Flag-Ausdrucks; -1 = unbekannt.
+fn _cpFlags(n: int64, tiefe: int64): int64 {
+  var k: int64 := _cpKind(n);
+  if (k == NK_LIT_INT) { return erNival(cpNodes, n); }
+  if (tiefe > 8) { return 0 - 1; }
+  if (k == NK_IDENT) {
+    var namen: pchar := "O_RDONLY O_WRONLY O_RDWR O_CREAT O_TRUNC O_APPEND "c;
+    var werte: int64[6] := [0, 1, 2, 64, 512, 1024];
+    var p: int64 := namen as int64;
+    var i: int64 := 0;
+    var idx: int64 := 0;
+    while (peek8(p + i) != 0) {
+      var l: int64 := 0;
+      while (peek8(p + i + l) != 32) { l := l + 1; }
+      if (l == _cpLen(n) && _cpGleich(p + i, _cpNm(n), l) != 0) { return werte[idx]; }
+      i := i + l + 1;
+      idx := idx + 1;
+    }
+    return 0 - 1;
+  }
+  if (k == NK_BINOP) {
+    var a: int64 := _cpFlags(erNc(cpNodes, n, 0), tiefe + 1);
+    var b: int64 := _cpFlags(erNc(cpNodes, n, 1), tiefe + 1);
+    // Nur die Veroderung von Flags; TK_PIPE traegt der Knoten als iVal.
+    if (a < 0 || b < 0 || erNival(cpNodes, n) != TK_BITOR) { return 0 - 1; }
+    return a | b;
+  }
+  return 0 - 1;
+}
+
+// Ist `lit` (Laenge l) gleich `wurzel` oder liegt darunter (Komponentengrenze)?
+fn _cpDarunter(lit: int64, l: int64, wurzel: int64, w: int64): int64 {
+  while (w > 1 && peek8(wurzel + w - 1) == 47) { w := w - 1; }
+  if (l < w || _cpGleich(lit, wurzel, w) == 0) { return 0; }
+  return l == w || peek8(lit + w) == 47 || w == 1;
+}
+
+// Literalknoten tragen den Tokentext ("..." oder "..."c): Inhalt ohne Huelle.
+fn _cpInhalt(src: int64, nodes: int64, n: int64, raus: int64): int64 {
+  var p: int64 := src + erNsval(nodes, n);
+  var l: int64 := erNslen(nodes, n);
+  if (l >= 3 && peek8(p + l - 1) == 99 && peek8(p + l - 2) == 34) { l := l - 1; }
+  if (l >= 2 && peek8(p) == 34 && peek8(p + l - 1) == 34) { p := p + 1; l := l - 2; }
+  poke64(raus, l);
+  return p;
+}
+
+// 1 = absoluter Pfad ohne `..` und ohne Escape: statisch entscheidbar.
+fn _cpEntscheidbar(lit: int64, l: int64): int64 {
+  if (l < 1 || peek8(lit) != 47) { return 0; }
+  var i: int64 := 0;
+  while (i < l) {
+    if (peek8(lit + i) == 92) { return 0; }
+    if (peek8(lit + i) == 46 && i + 1 < l && peek8(lit + i + 1) == 46) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+// Deckt ein path: des Rechts `id` den Pfad?
+fn _cpGedeckt(id: int64, lit: int64, l: int64): int64 {
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var n: int64 := cpKopf;
+  while (n >= 0) {
+    if (erNk(cpNodesW, n) == NK_CAPABILITY_ATTR) {
+      var d: int64 := erNc(cpNodesW, n, 0);
+      while (d >= 0) {
+        if (reg.LookupId(cpSrcW + erNsval(cpNodesW, d), erNslen(cpNodesW, d)) == id) {
+          var a: int64 := erNc(cpNodesW, d, 0);
+          while (a >= 0) {
+            var v: int64 := erNc(cpNodesW, a, 0);
+            if (erNslen(cpNodesW, a) == 4 && _cpGleich(cpSrcW + erNsval(cpNodesW, a), "path"c as int64, 4) != 0
+                && v >= 0 && erNk(cpNodesW, v) == NK_LIT_STR) {
+              // Argumente der Annotation tragen nur den Inhalt, ohne Anfuehrungszeichen.
+              if (_cpDarunter(lit, l, cpSrcW + erNsval(cpNodesW, v), erNslen(cpNodesW, v)) != 0) { return 1; }
+            }
+            a := erNnext(cpNodesW, a);
+          }
+        }
+        d := erNnext(cpNodesW, d);
+      }
+    }
+    n := erNnext(cpNodesW, n);
+  }
+  return 0;
+}
+
+fn _cpMelde(id: int64, lit: int64, l: int64, call: int64) {
+  if (cpStreng != 0) { EPrintStr("error: "c); } else { EPrintStr("audit: "c); }
+  EPrintStr("CDC003: Pfad ausserhalb path: "c); EPrintStr(cap_nameOf(id));
+  EPrintStr(" \""c); sys_write(2, lit, l); EPrintStr("\" bei "c);
+  sys_write(2, _cpNm(call), _cpLen(call));
+  EPrintStr(" in "c);
+  if (cpUnit < 0) { EPrintStr("der Wurzeldatei"c); } else { EPrintStr(pcName(cpUnit)); }
+  EPrintStr(" Zeile "c); EPrintInt(EffektZeile(cpUnit, call)); EPrintStrLn(""c);
+  cpBefunde := cpBefunde + 1;
+}
+
+// Name des n-ten Parameters, den der Rumpf nicht neu belegt: Index, sonst -1.
+fn _cpParam(fnDekl: int64, nm: int64, nl: int64): int64 {
+  var p: int64 := erNc(cpNodes, fnDekl, 0);
+  var i: int64 := 0;
+  while (p >= 0 && p < cpNc && i < 1000) {
+    if (_cpLen(p) == nl && _cpGleich(_cpNm(p), nm, nl) != 0) { return i; }
+    p := erNnext(cpNodes, p);
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+fn _cpArg(args: int64, idx: int64): int64 {
+  var a: int64 := args;
+  var i: int64 := 0;
+  while (a >= 0 && a < cpNc && i < idx) { a := erNnext(cpNodes, a); i := i + 1; }
+  return a;
+}
+
+fn _cpRuf(call: int64, fnDekl: int64, fnNm: int64, fnLen: int64, melden: int64) {
+  if ((erNival(cpNodes, call) & 255) != 0) { return; }
+  var nm: int64 := _cpNm(call);
+  var nl: int64 := _cpLen(call);
+  var args: int64 := erNc(cpNodes, call, 0);
+  var offen: bool := (nl == 4 && _cpGleich(nm, "open"c as int64, 4) != 0)
+                  || (nl == 8 && _cpGleich(nm, "sys_open"c as int64, 8) != 0);
+  var i: int64 := 0;
+  var n: int64 := cpN;
+  if (offen) {
+    var f: int64 := _cpFlags(_cpArg(args, 1), 0);
+    if (f < 0) { return; }   // Zugriffsart unbekannt: nichts beweisbar
+    var r: int64 := EffektOpen(f, 1) & ((1 << CAP_COUNT) - 1);
+    n := 0;
+    _cpEinArg(call, _cpArg(args, 0), r, fnDekl, fnNm, fnLen, melden);
+  }
+  while (i < n) {
+    var q: int64 := cpTab + i * CP_SZ;
+    if (peek64(q + 8) == nl && _cpGleich(peek64(q), nm, nl) != 0) {
+      _cpEinArg(call, _cpArg(args, peek64(q + 16)), peek64(q + 24), fnDekl, fnNm, fnLen, melden);
+    }
+    i := i + 1;
+  }
+}
+
+fn _cpEinArg(call: int64, a: int64, rechte: int64, fnDekl: int64, fnNm: int64, fnLen: int64, melden: int64) {
+  var k: int64 := _cpKind(a);
+  if (k == NK_IDENT && fnDekl >= 0) {
+    var idx: int64 := _cpParam(fnDekl, _cpNm(a), _cpLen(a));
+    if (idx >= 0) { _cpDazu(fnNm, fnLen, idx, rechte); }
+    return;
+  }
+  if (melden == 0 || k != NK_LIT_STR) { return; }
+  var lb: int64 := alloc(8);
+  var lit: int64 := _cpInhalt(cpSrc, cpNodes, a, lb);
+  var l: int64 := peek64(lb);
+  if (_cpEntscheidbar(lit, l) == 0) { return; }
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((rechte & cpBeschr & (~cpNackt) & (1 << b)) != 0 && _cpGedeckt(b, lit, l) == 0) {
+      _cpMelde(b, lit, l, call);
+      return;
+    }
+    b := b + 1;
+  }
+}
+
+fn _cpLauf(ni: int64, tiefe: int64, fnDekl: int64, fnNm: int64, fnLen: int64, melden: int64) {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < cpNc) {
+    if (tiefe >= 1024) { return; }
+    var k: int64 := erNk(cpNodes, cur);
+    if (k == NK_CALL && _cpLen(cur) > 0) { _cpRuf(cur, fnDekl, fnNm, fnLen, melden); }
+    var cmax: int64 := 4;
+    if (k == NK_BLOCK) { cmax := 1; }
+    var c: int64 := 0;
+    while (c < cmax) {
+      _cpLauf(erNc(cpNodes, cur, c), tiefe + 1, fnDekl, fnNm, fnLen, melden);
+      c := c + 1;
+    }
+    if (tiefe == 0) { return; }
+    cur := erNnext(cpNodes, cur);
+  }
+}
+
+fn _cpRunde(melden: int64) {
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    var fl: int64 := peek64(e + ER_OFF_FLAGS);
+    var u: int64 := peek64(e + ER_OFF_UNIT);
+    if (peek64(e + ER_OFF_ERR) != 0 && (fl & ER_F_GLOBAL) == 0) {
+      cpUnit := u;
+      if (u < 0) { cpNodes := erWNodes; cpSrc := erWSrc; cpNc := erWNc; }
+      else { cpNodes := pcNodes(u); cpSrc := pcSrc(u) as int64; cpNc := pcNodeCount(u); }
+      // Befunde nur im eigenen Code; Zusammenfassungen ueber alles.
+      var meld: int64 := melden;
+      if (meld != 0 && u >= 0 && EffektUnitVertraut(u) != 0) { meld := 0; }
+      var start: int64 := peek64(e + ER_OFF_RUMPF);
+      var fnDekl: int64 := 0 - 1;
+      var fnNm: int64 := 0;
+      var fnLen: int64 := 0;
+      if ((fl & (ER_F_WURZELKNOTEN | ER_F_METHODE)) == 0) {
+        fnDekl := peek64(e + ER_OFF_DEKL);
+        fnNm := _cpNm(fnDekl); fnLen := _cpLen(fnDekl);
+      }
+      var k: int64 := _cpKind(start);
+      if (k != NK_TYPE_DECL && k != NK_CLASS_DECL) {
+        _cpLauf(start, 0, fnDekl, fnNm, fnLen, meld);
+      }
+    }
+    i := i + 1;
+  }
+}
+
+// kopf = Kopfknoten der Wurzeldatei, nackt/beschr = Rechte ohne bzw. mit path:.
+// Setzt ErVorpass + EffektAnalyse voraus. Rueckgabe: Zahl der Befunde.
+pub fn CdcPfadPruefen(kopf: int64, beschr: int64, nackt: int64, streng: int64): int64 {
+  cpBefunde := 0;
+  if (beschr == 0) { return 0; }
+  cpKopf := kopf; cpNodesW := erWNodes; cpSrcW := erWSrc;
+  cpBeschr := beschr; cpNackt := nackt; cpStreng := streng;
+  cpCap := 256; cpN := 0; cpTab := alloc(cpCap * CP_SZ);
+  _cpBuiltin("FileReadAll FileWriteAll unlink sys_unlink mkdir sys_mkdir rmdir truncate sys_truncate stat lstat sys_stat sys_lstat FileSize chmod chown rename sys_rename "c, 0);
+  _cpBuiltin("rename sys_rename "c, 1);
+  cpNeu := 1;
+  var runden: int64 := 0;
+  while (cpNeu != 0 && runden < 64) { cpNeu := 0; _cpRunde(0); runden := runden + 1; }
+  _cpRunde(1);
+  return cpBefunde;
+}
