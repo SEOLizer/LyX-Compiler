@@ -40,6 +40,15 @@ baue p.lyx a --perf-messung=m && grep -q 'TARGET_UNKNOWN.*keine Messung' log && 
 # Messung ueber der statischen Stapelschranke sperrt den Nachweis
 echo "code=$H symbol=calc stack=100000" > m
 baue p.lyx b --perf-messung=m; [ $? != 0 ] && [ ! -f b ] && grep -q 'LYX-PERF-008' log && ok || no 008 "$(grep LYX log)"
+# #3746: das Gegenbeispiel ist archiviert: Artefakt, Zeile (Zaehler/Eingabe), Version
+grep -q "^gegenbeispiel artefakt=$H .*symbol=calc metrik=max_stack gemessen=100000 .* modell=." m.gegenbeispiel && grep -q '^code=.* stack=100000$' m.gegenbeispiel && [ "$(sha256sum "m.$H.code" | cut -d' ' -f1)" = "$H" ] && ok || no Archiv "$(cat m.gegenbeispiel 2>/dev/null)"
+# Nullregel Heap: eine beobachtete Anforderung widerspricht max_heap: 0
+printf '@performance(target_cycles: 100, evidence: "measured", max_heap: 0)\nfn calc(n: int64): int64 { return n + 1; }\nfn main(): int64 { return calc(0) - 1; }\n' > h.lyx
+baue h.lyx h --perf-auftrag=aufh; HH="$(sed -n '1s/code=\([0-9a-f]*\).*/\1/p' aufh)"
+echo "code=$HH symbol=calc stack=8 heap_anforderungen=1" > mh
+baue h.lyx h2 --perf-messung=mh; [ $? != 0 ] && [ ! -f h2 ] && grep -q 'LYX-PERF-008: calc: max_heap' log && grep -q 'metrik=max_heap' mh.gegenbeispiel && ok || no "008 Heap" "$(grep LYX log)"
+echo "code=$HH symbol=calc stack=8 heap_anforderungen=0" > mh0
+baue h.lyx h3 --perf-messung=mh0 && [ ! -f mh0.gegenbeispiel ] && ok || no "008 Heap ohne Anforderung" "$(grep LYX log)"
 # Messung erfuellt nie max_cycles
 sed 's/target_cycles: 100, evidence: "measured", /max_cycles: 500, /' p.lyx > q.lyx
 baue q.lyx c --perf-messung=m; [ $? != 0 ] && grep -q 'LYX-PERF-004' log && ok || no max_cycles "$(grep error log)"
@@ -70,8 +79,8 @@ done
 # ── gemessener Stapel statt Handeintrag ───────────────────────────────────
 if command -v gdb >/dev/null; then
   : > ms
-  baue p.lyx s --map-file --perf-auftrag=aufs && bash "$ROOT/tools/perf_stapel.sh" aufs ms s && grep -q ' symbol=calc stack=[1-9][0-9]*$' ms && ok || no Stapelwerkzeug "$(cat ms log)"
-  W="$(sed -n 's/.* stack=//p' ms)"
+  baue p.lyx s --map-file --perf-auftrag=aufs && bash "$ROOT/tools/perf_stapel.sh" aufs ms s && grep -q ' symbol=calc stack=[1-9][0-9]* heap_anforderungen=0 zaehler=gdb_stepi eingabe=-$' ms && ok || no Stapelwerkzeug "$(cat ms log)"
+  W="$(sed -n 's/.* stack=\([0-9]*\).*/\1/p' ms)"
   baue p.lyx s2 --perf-messung=ms --explain-performance && ! grep -q 'LYX-PERF-008' log && ok || no "Stapel widerspricht nicht" "w=$W $(grep LYX log)"
 else echo "HINWEIS: gdb fehlt, Stapelwerkzeug nicht gefahren"; fi
 

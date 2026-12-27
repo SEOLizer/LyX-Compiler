@@ -15,11 +15,13 @@ rc=0
 while read -r c s _; do
   sym="${s#symbol=}"
   adr="$(awk -v s="${sym//./_}" '$NF==s && $1 ~ /^0x/ {print $1; exit}' "$prog.map")"
-  wert=""
+  wert=""; anf=""
   if [ -n "$adr" ]; then
-    wert="$(STAPEL_ADR="$adr" STAPEL_ARGS="$*" gdb -q -batch -x "$(dirname "$0")/perf_stapel.py" "$prog" 2>/dev/null | awk '$1=="STAPEL"{print $2}')"
+    read -r _ wert anf < <(STAPEL_ADR="$adr" STAPEL_ARGS="$*" gdb -q -batch -x "$(dirname "$0")/perf_stapel.py" "$prog" 2>/dev/null | grep '^STAPEL') || true
   fi
-  if [ -n "$wert" ]; then echo "$c $s stack=$wert" >> "$erg"
+  if [ -n "$wert" ]; then
+    eingabe="$(IFS=,; echo "${*:--}")"
+    echo "$c $s stack=$wert heap_anforderungen=$anf zaehler=gdb_stepi eingabe=${eingabe// /_}" >> "$erg"
   else echo "kein Stapelwert fuer $sym" >&2; rc=1; fi
 done < <(sort -u "$auftrag")
 exit $rc

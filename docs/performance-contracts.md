@@ -282,7 +282,14 @@ Die Messung gilt nur für denselben Code-Hash. Sonst bleibt `TARGET_UNKNOWN`.
 Der Messrahmen (Zählerlesen) steckt in den Werten und steht als `rahmen` im Ergebnis.
 Jeder Kandidat liefert auch den Durchsatz (`durchsatz=`, Takte je Aufruf am Stück).
 `lyxc` wertet ihn nicht aus. Die Kandidaten laufen nacheinander, nicht verschränkt.
-Steht in der Ergebnisdatei ein Stapelwert (`stack=N`) über der Schranke, meldet `lyxc` `LYX-PERF-008`.
+`lyxc` meldet `LYX-PERF-008` in zwei Fällen:
+
+- Ein Stapelwert (`stack=N`) liegt über der statischen Schranke.
+- Bei `max_heap: 0` nennt die Datei eine Speicheranforderung (`heap_anforderungen=N`, größer als 0).
+
+Größere Heapgrenzen vergleicht `lyxc` nicht: Die Grenze zählt angeforderte Bytes, eine Beobachtung sieht auch die Verwaltung des Allokators.
+Das Gegenbeispiel steht danach neben der Ergebnisdatei:
+`<ergebnis>.gegenbeispiel` mit Artefakt-Hash, Werten, Compilerversion und den Messzeilen (Zähler, Eingabe), und `<ergebnis>.<hash>.code` mit dem geprüften Code.
 `tools/perf_messen.sh` erzeugt diesen Wert noch nicht; tragen Sie ihn selbst ein.
 Eine Zyklenschranke gibt es nicht; `max_cycles` erfüllt eine Messung nie.
 

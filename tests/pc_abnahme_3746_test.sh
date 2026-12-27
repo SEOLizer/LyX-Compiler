@@ -30,6 +30,24 @@ lauf "var gTab: int64 := 0;
 $M"
 [ $? != 0 ] && [ ! -e c ] && grep -q 'LYX-PERF-002' log && ok || no "Erstinitialisierung" "$(grep -m2 error log)"
 
+# Zeile 12 bei Grenze > 0: die Schranke gilt fuer JEDEN Aufruf, auch den ersten
+# (Erstinitialisierung) und den langsamen Zweig.
+E="var gTab: int64 := 0;
+fn auf(i: int64): int64 { if (gTab == 0) { gTab := mmap(0, 4096, 3, 34, 0 - 1, 0); } return peek64(gTab + i * 8); }"
+lauf "$E
+@performance(max_heap: 100) fn f(i: int64): int64 { return auf(i); }
+$M"
+[ $? != 0 ] && [ ! -e c ] && grep -q 'LYX-PERF-002.*max_heap' log && ok || no "Erstinit Grenze 100" "$(grep -m2 error log)"
+lauf "$E
+@performance(max_heap: 4096) fn f(i: int64): int64 { return auf(i); }
+$M"
+[ $? = 0 ] && ok || no "Erstinit Grenze 4096" "$(grep -m2 error log)"
+S="fn langsam(x: int64): int64 { var a: int64[100]; a[x] := x; return a[x]; }"
+lauf "$S
+@performance(max_stack: 400) fn f(x: int64): int64 { if (x == 77) { return langsam(x); } return x; }
+$M"
+[ $? != 0 ] && [ ! -e c ] && grep -q 'LYX-PERF-002.*max_stack.*langsam' log && ok || no "langsamer Zweig" "$(grep -m2 error log)"
+
 # Zeile 16: Suchlimit erreicht, kein Treffer -> keine Unmoeglichkeitsaussage
 R='var s: int64 := 0; for i := 0 to 31 do { s := s ^ peek64(data + i * 8); } return s;'
 lauf "@performance(prefer: [\"code_size\"]) fn f1(data: int64): int64 { $R }

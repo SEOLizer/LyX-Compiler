@@ -15,14 +15,14 @@ Zuordnung der Zeilen aus Konzept 13.1 zu Tests (#3746). Harte Zyklengrenzen sind
 | Geprüfter Überlauf bei umgruppierter Summe | `pc_varianten_3738` | geprüft |
 | Restlängen um die Vektorbreite | `pc_varianten_3738` | geprüft |
 | Nicht verfügbare ISA-Erweiterung | `pc_varianten_3738` | geprüft mit `qemu64`, falls vorhanden |
-| Langsamer Fallback oder Erstinitialisierung | `pc_abnahme_3746` | nur für Heapgrenze 0; harte Zeitgrenze fehlt |
+| Langsamer Fallback oder Erstinitialisierung | `pc_abnahme_3746` | geprüft für Heap (0, 100, 4096) und Stapel; harte Zeitgrenze fehlt |
 | Zwei Verträge teilen einen Helfer | `pc_bilanz_3732`, `pc_gruppen_3743` | geprüft |
 | Nachträglich eingefügtes Trampolin | `pc_bericht_3736` | geprüft |
 | Zufällige Parallelreihenfolge | `pc_suche_3739`, `pc_gruppen_3743` | geprüft mit umgekehrter Startfolge |
 | Suchlimit erreicht, kein Treffer | `pc_abnahme_3746` | geprüft |
 | Geänderte Bibliothek, gleicher Funktionsname | `pc_bericht_3736`, `pc_cache_3744` | geprüft |
-| Fehlendes Messgerät beim Cross-Build | `pc_messen_3742`, `pc_matrix_3745` | teilweise: ohne Messung `TARGET_UNKNOWN`; andere Ziele brechen mit `LYX-PERF-001` ab |
-| Messung über einer geglaubten Schranke | `pc_messen_3742` | teilweise: `LYX-PERF-008` nur für den Stapel; kein eigenes Archiv des Gegenbeispiels |
+| Fehlendes Messgerät beim Cross-Build | `pc_messen_3742`, `pc_matrix_3745` | geprüft: `TARGET_UNKNOWN` mit Messauftrag (x86-64, AArch64, RISC-V); ohne Auftrag und Messung bricht das Fremdziel mit `LYX-PERF-001` ab |
+| Messung über einer geglaubten Schranke | `pc_messen_3742` | geprüft für Stapel und Heapgrenze 0, mit Archiv des Gegenbeispiels; andere Grenzen haben keine vergleichbare Beobachtung |
 
 Die Tests liegen in `tests/` als `<name>_test.sh`.
 

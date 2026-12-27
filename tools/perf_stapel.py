@@ -19,9 +19,13 @@ def rsp():
 
 ein = tief = rsp()
 ret = int(gdb.parse_and_eval("*(unsigned long*)$rsp"))
+anforderungen = 0  # mmap, brk, mremap, shmat
 for i in range(int(os.environ.get("STAPEL_SCHRITTE", "400000"))):
-    if int(gdb.parse_and_eval("$pc")) == ret and rsp() == ein + 8:
+    pc = int(gdb.parse_and_eval("$pc"))
+    if pc == ret and rsp() == ein + 8:
         break
+    if bytes(gdb.selected_inferior().read_memory(pc, 2)) == b"\x0f\x05":
+        anforderungen += int(gdb.parse_and_eval("$rax")) in (9, 12, 25, 29)
     gdb.execute("stepi", to_string=True)
     tief = min(tief, rsp())
-print("STAPEL", ein + 8 - tief)
+print("STAPEL", ein + 8 - tief, anforderungen)
