@@ -35,6 +35,8 @@ o = p[0]; c = o["capability"]
 def soll(name, ist, wert):
     print(("PASS " if ist == wert else "FAIL ") + name + ("" if ist == wert else ": %r" % (ist,)))
 sha = lambda f: hashlib.sha256(open(f, "rb").read()).hexdigest()
+soll("kein Verzeichnis im Bericht", [x for x in [sys.argv[1], sys.argv[2]] if x in open("a.caps.json").read()], [])
+soll("Unit-Zeilen verweisen auf das Programm", sorted({o["open"].split(": ")[-1] for o in b["obligations"] if o["kind"] == "capabilities"}), ["a.program/capability"])
 soll("Artefakthash", b["subject"]["artifact_sha256"], sha("a"))
 soll("Quellhash", [s["sha256"] for s in b["sources"] if s["path"] == "a.lyx"], [sha("a.lyx")])
 soll("Abhaengigkeit std.fs", [s["sha256"] for s in b["sources"] if s["path"] == "unit:std.fs"], [sha(sys.argv[1] + "/std/fs.lyx")])
@@ -61,7 +63,7 @@ soll("Pfadregeln", r["path_rules"], [{"right": "fs.read", "path": "/etc"}])
 soll("Grenzen genannt", len(r["limits"]) > 0, True)
 soll("Tests getrennt", c["tests_executed"], [])
 PY
-aus=$(timeout 60 python3 -I pruef.py "$ROOT") || nok "Pruefskript: $aus"
+aus=$(timeout 60 python3 -I pruef.py "$ROOT" "$TMP") || nok "Pruefskript: $aus"
 echo "$aus"; echo "$aus" | grep -q '^FAIL' && FAIL=1
 python3 -I "$ROOT/tools/evidence_check.py" a.caps.json a | grep -q '^OK' && ok "evidence_check" || nok "evidence_check"
 
