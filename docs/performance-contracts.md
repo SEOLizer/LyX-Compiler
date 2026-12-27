@@ -44,6 +44,44 @@ lyxc programm.lyx -o programm --explain-performance
 
 Sie sehen je Grenze den Wert, die Grenze, den Status und die Nachweisklasse.
 
+## Variante je Funktion wählen
+
+Mit dem Schlüssel `variant` legen Sie fest, wie `lyxc` die Schleifen einer Funktion übersetzt.
+Er gilt für freie Funktionen und Methoden auf x86-64 Linux.
+
+```
+@performance(variant: "unroll2")
+fn summe(p: int64, n: int64): int64 { ... }
+```
+
+| Wert | Wirkung |
+|---|---|
+| `"scalar"` | eine Kopie je Schleife, keine Vektorfassung |
+| `"unroll2"`, `"unroll4"` | zwei oder vier Kopien je Schleife, keine Vektorfassung |
+| `"vector"` | Vektorfassung, wo die Vorbedingungen der Schleife gelten |
+
+Entrollt werden `while`, `for ... to` und `for (...; ...; ...)`.
+Ganze-Feld-Operationen auf Vektortypen ändert der Schalter nicht.
+
+`lyxc` bricht in diesen Fällen ab:
+
+- Keine Schleife der Funktion lässt `"unroll2"`, `"unroll4"` oder `"vector"` zu (`LYX-PERF-005`).
+- Dieselbe Funktion trägt `@energy` oder `@flight_crit` (`LYX-PERF-001`).
+
+`@energy(N);` mit Semikolon ist eine Vorgabe für den Bereich. Dann gilt `variant`.
+
+Eine Schleife mit Überlaufprüfung, `limit(N)` oder schmalerem Sammler bleibt skalar.
+Schleifen, die sich nicht vektorisieren lassen, bleiben bei `"vector"` skalar.
+Das Protokoll nennt je Schleife die Gründe.
+
+Zeigen Sie das Protokoll mit diesem Befehl an:
+
+```bash
+lyxc programm.lyx -o programm --explain-performance
+```
+
+`--perf-report` schreibt dieselben Zeilen in den Bericht.
+
 ## Fehlermeldungen
 
 | Code | Bedeutung | Was Sie tun |

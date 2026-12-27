@@ -61,6 +61,7 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 | `target_cycles`, `evidence` (`"estimate"`) | kein Zeitziel | #3740 |
 | `prefer` | Zeit, dann Codegröße und Stack | #3739 |
 | `evidence: "measured"` | keine | #3742 |
+| `variant` (`"scalar"`, `"unroll2"`, `"unroll4"`, `"vector"`) | Wahl durch `@energy` | #3738 |
 | `max_cycles` | kein Zeitnachweis | noch keines: braucht ein Maschinenmodell (PC-10, PC-11 im Konzept) |
 
 Stand: `max_stack`, `max_heap: 0`, `max_code_size`, `max_rodata`, `max_static` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
@@ -105,9 +106,12 @@ Methodentabellen (`new K`) und in den Code eingebettete Meldetexte zählen als `
 LYX-PERF-006 vergleicht Code und Datenbereich der Datei. `evidence_check.py --freigabe` sperrt auch einen Bericht ohne Verpflichtung.
 `@energy(N)` ohne `;` vor einer Deklaration, die keine Funktion ist, ist ein Fehler.
 
-**Offen zu #3738:** kein Regelprotokoll (Annahme/Ablehnung je Transformation), keine Schalter je Familie, kein Überlese-Nachweis für die Restlängen.
+Schalter je Funktion (#3738): `@performance(variant: "scalar"|"unroll2"|"unroll4"|"vector")`.
+Das Regelprotokoll steht in `--explain-performance` und als Annahme im Bericht.
+`@energy` an derselben Funktion und `@flight_crit` sind mit dem Schalter ein Fehler.
+Belegt durch `tests/pc_varianten_3738_test.sh`.
 
-Neue Varianten brauchen je Familie eine Vorbedingung und einen Wirkungsnachweis (#3738).
+Neue Varianten brauchen je Familie eine Vorbedingung und einen Wirkungsnachweis.
 
 ## 5. Konfliktregeln
 
@@ -132,7 +136,7 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | `LYX-PERF-002` | Grenze nicht eingehalten: exakter Wert (`FAIL`) oder obere Schranke (`UNPROVEN`) liegt darüber | Pfad oder exakter Bereich, Differenz | #3732 |
 | `LYX-PERF-003` | unbekannter Ressourceneffekt | erste offene Aufrufkante | #3731 |
 | `LYX-PERF-004` | Zeitschranke fehlt oder ist zu grob | fehlendes Modell oder Obergrenze | #3730 |
-| `LYX-PERF-005` | keine passende Variante im Suchbudget | geprüfte und ausgelassene Pläne | #3739 |
+| `LYX-PERF-005` | keine passende Variante im Suchbudget oder verlangte `variant` für keine Schleife zulässig | geprüfte und ausgelassene Pläne | #3739 |
 | `LYX-PERF-006` | Abbild weicht vom Nachweis ab | geänderte Abhängigkeit oder Layout | #3736 |
 | `LYX-PERF-007` | weiches Ziel verfehlt oder unbekannt | beste zulässige Alternative | #3740 |
 | `LYX-PERF-008` | Widerspruch zwischen Nachweis und Messung | Artefakt, Eingabe, Modell | #3742 |

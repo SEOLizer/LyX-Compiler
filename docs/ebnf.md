@@ -502,11 +502,13 @@ FlowSinkAttr        = "@flow_sink" "(" "kind" ":" ( '"log"' | '"network"' )
    (LYX-PERF-002 verletzt, LYX-PERF-003 Effekt unbekannt; #3731-#3734).
    `max_cycles` endet mit LYX-PERF-004, jeder andere Schluessel mit
    LYX-PERF-001 und dem freischaltenden Issue; jedes Ziel ausser x86-64 Linux
-   mit LYX-PERF-001. *)
+   mit LYX-PERF-001. `variant` waehlt die Uebersetzung der Schleifen (#3738);
+   ohne zulaessige Schleife LYX-PERF-005. *)
 PerformanceAttr     = "@performance" "(" PerfArg { "," PerfArg } [ "," ] ")" ;
 PerfArg             = PerfBound ":" IntLiteral
                     | "scope" ":" ( '"closure"' | '"local"' )
                     | "evidence" ":" ( '"estimate"' | '"measured"' )
+                    | "variant" ":" ( '"scalar"' | '"unroll2"' | '"unroll4"' | '"vector"' )
                     | "prefer" ":" "[" PerfMetric { "," PerfMetric } [ "," ] "]" ;
 PerfBound           = "max_stack" | "max_heap" | "max_code_size" | "max_rodata"
                     | "max_static" | "target_cycles" | "max_cycles" ;
