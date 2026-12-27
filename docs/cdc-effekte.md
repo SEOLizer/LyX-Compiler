@@ -213,7 +213,7 @@ beweist nichts, weil Inlining Code verlegt.
 
 ## Unabhängiger Prüfer `lyxc-capcheck` (#3681)
 
-`make capcheck` baut den Prüfer. Das Debian-Paket liefert ihn mit.
+`make capcheck` baut den Prüfer. Das mit `make deb` gebaute Debian-Paket liefert ihn mit, `make package` nicht.
 
 ```
 lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
@@ -229,6 +229,7 @@ system.time
 Exit-Code 0 heißt angenommen, 1 abgelehnt, 2 Aufruf- oder Lesefehler. Ohne Richtlinie prüft er nicht.
 
 Er prüft am Erzeugnis: Hash gegen den Bericht, Systemaufrufe im Code, den installierten seccomp-Filter gegen die Richtlinie und die Landlock-Pfade.
+Er verlangt außerdem, dass ein Installationsfehler den Start abbricht. Ein Build mit `audit` besteht darum nicht.
 Er benutzt keine Analyse des Compilers. Gemeinsam ist nur der Befehlsdekodierer in `src/tools/disasm`.
 
 Grenzen:

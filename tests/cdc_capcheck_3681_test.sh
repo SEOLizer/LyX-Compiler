@@ -40,6 +40,10 @@ pruefe "unbekanntes Recht"               1 a a.json 'alles.duerfen\n' "unbekannt
 (timeout 60 ./capcheck --artifact a --report a.json > aus 2>&1); [ $? = 2 ] && ok "ohne Richtlinie abgewiesen" || nok "ohne Richtlinie"
 pruefe "Bericht fehlt"                   1 a fehlt.json 'fs.read /etc\n' "Bericht fehlt"
 
+# audit: dieselben Regeln, aber bei Installationsfehler laeuft das Programm weiter.
+cp a.lyx au.lyx
+bau au audit && pruefe "audit-Build abgewiesen" 1 au au.json 'fs.read /etc\n' "bricht nicht ab"
+
 cp a a2; python3 -I -c 'd=bytearray(open("a2","rb").read()); d[-1]^=1; open("a2","wb").write(d)'
 pruefe "ein geaendertes Byte"            1 a2 a.json 'fs.read /etc\n' "Hash des Erzeugnisses"
 
