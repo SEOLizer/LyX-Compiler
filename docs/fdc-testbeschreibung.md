@@ -189,7 +189,8 @@ Sonst bleibt die Verpflichtung `UNPROVEN`; der Bericht nennt die Ursache.
 Andere atomare Verfahren, zum Beispiel eine Schleife mit `atomic_cas` auf dem Stand, prüft `lyxc` nicht.
 Nimmt die Unit mit `@` die Adresse einer Modulvariable, bleibt die Verpflichtung `UNPROVEN`:
 Von dort erreicht Zeigerrechnung auch den Stand. `@lk` in den beiden Formen ist erlaubt.
-Zugriffe über feste Adressen prüft `lyxc` nicht; der Bericht führt das als Annahme.
+Zeigerrechnung aus anderen Units und Zugriffe über feste Adressen prüft `lyxc` nicht.
+Der Bericht führt das als Annahme.
 Schreibzugriffe über Zeiger oder Puffer liegen außerhalb der Teilmenge (`UNSUPPORTED`).
 
 ## Timeout-Automat
