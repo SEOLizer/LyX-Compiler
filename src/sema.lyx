@@ -445,6 +445,8 @@ pub type Sema = class {
   // beantworten": vermerkt wird, solange die fremde Arena noch gilt. Eintrag:
   // {namePtr, nameLen, istReferenz} = 24 Byte, geschluesselt ueber den NAMEN
   // (Symbolindizes werden wiederverwendet).
+  tnP:        pchar;   // #4122: Ergebnis von _typName
+  tnL:        int64;
   klsTab:     int64;
   klsCount:   int64;
   // #3525: Null-Angaben der Felder und Methoden importierter Typen, abgeschrieben
@@ -10214,6 +10216,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if (self.istImportPass1 != 0 && self._nlZeigerZiel(self.sn_c1(ni)) >= 0 && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
         self._nlImpEintrag("#fn"c, 3, ni, self.sn_c1(ni), 0, 0);
       }
+      // #4122: benannter Rueckgabetyp (`var o := mk(); var q := o.p`) -- eigener Schluessel,
+      // "#fn" heisst "gibt ^T zurueck".
+      if (self.istImportPass1 != 0 && self.sn_c1(ni) >= 0 && self.sn_kind(self.sn_c1(ni)) == SNK_TYPE_NAME
+          && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
+        self._nlImpEintrag("#rt"c, 3, ni, self.sn_c1(ni), 0, 0);
+      }
       // #2948: Eine eigene Funktion MIT RUMPF verdeckt ein Builtin gleichen
       // Namens vollstaendig (ebnf.md 15.4, #2082) -- das ist festgelegt und
       // gewollt. Gemeldet wird es trotzdem, wegen der Asymmetrie zwei Absaetze
@@ -16680,21 +16688,80 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   }
 
   // #4122: `var q := o.p` mit Klassenfeld: ohne Typknoten kannte kein Codegen die Klasse
-  // von `q`, und `q.x` scheiterte (#2134). Der Knoten des Felds wird zum Typ des Locals.
+  // von `q`, und `q.x` scheiterte (#2134). Das Local bekommt den Typ des Felds als Namen --
+  // wie `var q: P := o.p`, auch wenn die Klasse aus einer importierten Unit kommt.
   fn _klassenFeldTyp(ni: int64, initNi: int64): int64 {
     var f: int64 := initNi;
     if (f >= 0 && self.sn_kind(f) == SNK_NOT_NULL) { f := self.sn_c0(f); }
-    if (f < 0 || self.sn_kind(f) != SNK_FIELD) { return 0 - 1; }
-    var ft: int64 := self._nlTypVon(f);
-    if (ft < 0) { ft := self._feldTn(f, 0); }
-    if (ft < 0 || self.sn_kind(ft) != SNK_TYPE_NAME) { return 0 - 1; }
-    var ts: int64 := self.Lookup(self.sn_sVal(ft), self.sn_sLen(ft));
-    if (ts < 0) { return 0 - 1; }
-    var td: int64 := self.SymNodeIdx(ts);
-    if (td < 0 || self.sn_kind(td) != SNK_TYPE_DECL || (self.sn_iVal(td) & (2 | 32)) != 0) { return 0 - 1; }   // Klasse und Struct wie mit ausgeschriebenem Typ
-    poke64(self.sn_off(ni) + NODE_OFF_C0, ft);
+    if (f < 0 || self.sn_kind(f) != SNK_FIELD || self._typName(f, 0) == 0) { return 0 - 1; }
+    var nm: pchar := self.tnP;
+    var nl: int64 := self.tnL;
+    var d: int64 := self._nlDeklVonName(nm, nl);
+    if (d >= 0) {
+      if ((self.sn_iVal(d) & (2 | 32)) != 0) { return 0 - 1; }   // Alias, Interface
+    } else if (self._nlImpHatTyp(nm, nl) == 0) { return 0 - 1; }   // keine Klasse/kein Struct
+    var tn: int64 := self._neuerKnoten(SNK_TYPE_NAME, self.sn_tokIdx(ni));
+    self.sn_set_sVal(tn, nm, nl);
+    self.sn_set_c0(ni, tn);
+    self.nutzUmbau += 1;
     pcMarkiert(self.pNodes);
-    return ft;
+    return tn;
+  }
+
+  fn _nlImpHatTyp(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nlTabN) {
+      var b: int64 := self.nlTab + i * 64;
+      if (self._strNEq(peek64(b) as pchar, peek64(b + 8), nm, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Typname des Ausdrucks `e` nach tnP/tnL, auch ueber Units und untypisierte Locals. 0 = unbekannt.
+  fn _typName(e: int64, tiefe: int64): int64 {
+    if (e < 0 || tiefe > 16) { return 0; }
+    var k: int64 := self.sn_kind(e);
+    if (k == SNK_NOT_NULL) { return self._typName(self.sn_c0(e), tiefe + 1); }
+    if (k == SNK_NEW) {
+      if ((self.sn_iVal(e) & 8) != 0) { return 0; }
+      self.tnP := self.sn_sVal(e); self.tnL := self.sn_sLen(e); return 1;
+    }
+    var t: int64 := 0 - 1;
+    var fi: int64 := 0 - 1;
+    if (k == SNK_IDENT) {
+      if (self._nlIstSelf(e) != 0) {
+        if (self.curClassNi < 0) { return 0; }
+        self.tnP := self.sn_sVal(self.curClassNi); self.tnL := self.sn_sLen(self.curClassNi); return 1;
+      }
+      var si: int64 := self.Lookup(self.sn_sVal(e), self.sn_sLen(e));
+      if (si >= 0 && self.SymKind(si) == SYM_VAR) {
+        var vd: int64 := self.SymNodeIdx(si);
+        if (vd >= 0 && vd < self.pNodeCount && self.sn_kind(vd) == SNK_VAR_DECL && self.sn_c0(vd) < 0
+            && self._strNEq(self.sn_sVal(vd), self.sn_sLen(vd), self.sn_sVal(e), self.sn_sLen(e)) != 0) {
+          return self._typName(self.sn_c1(vd), tiefe + 1);
+        }
+      }
+      t := self._nlTypVon(e);
+    } else if (k == SNK_FIELD) {
+      if (self._typName(self.sn_c0(e), tiefe + 1) == 0) { return 0; }
+      var d: int64 := self._nlDeklVonName(self.tnP, self.tnL);
+      if (d >= 0) { t := self._feldTypNodeInDecl(d, self.sn_sVal(e), self.sn_sLen(e)); }
+      else { fi := self._nlImpFind(self.tnP, self.tnL, self.sn_sVal(e), self.sn_sLen(e), 0); }
+    } else if (k == SNK_CALL && self.sn_iVal(e) == 0 && self._nlFnDekl(e) < 0) {
+      fi := self._nlImpFind("#rt"c, 3, self.sn_sVal(e), self.sn_sLen(e), 0);
+    } else {
+      t := self._nlTypVon(e);
+    }
+    if (t <= -2) { fi := 0 - t - 2; }
+    if (fi >= 0) {
+      var b: int64 := self.nlTab + fi * 64;
+      self.tnP := peek64(b + 40) as pchar; self.tnL := peek64(b + 48);
+      return self.tnL > 0;
+    }
+    if (t < 0 || self.sn_kind(t) != SNK_TYPE_NAME) { return 0; }
+    self.tnP := self.sn_sVal(t); self.tnL := self.sn_sLen(t);
+    return 1;
   }
 
   // #4122: Klasse/Struct eines Ausdrucks, auch wenn das Local ohne Typangabe deklariert ist

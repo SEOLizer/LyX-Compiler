@@ -165,5 +165,56 @@ fn i(): int64 { var s: S := S{a:5,b:6}; var a: [3]S := [s, mk(1000), S{b:2}]; a[
 fn main(): int64 { PrintLn(h()); PrintLn(i()); return 0; }
 LYX
 
+# 5: Klasse aus importierter Unit, auch ueber untypisiertes Local und Aufruf
+cat > "$TMP/kl_u.lyx" <<'LYX'
+unit kl_u;
+pub type P = class { x: int64; };
+pub type S = struct { a: int64; };
+pub type O = class { p: P; s: S; };
+pub fn mk(): O { var o := new O(); o.p := new P(); o.p.x := 4; o.s.a := 2; return o; }
+LYX
+wert "5 var q := o.p bei importierter Klasse" "4 2 4 3 4 4" <<'LYX'
+import kl_u;
+type L = class { o: O; };
+fn main(): int64 {
+  var o: O := mk(); var q := o.p; PrintLn(q.x); var s := o.s; PrintLn(s.a);
+  var m := mk(); var r := m.p; PrintLn(r.x);
+  var n := new O(); n.p := new P(); n.p.x := 3; var t := n.p; PrintLn(t.x);
+  var l := new L(); l.o := mk(); var u := l.o.p; PrintLn(u.x); var w := mk().p; PrintLn(w.x); return 0; }
+LYX
+
+# 7: weniger Elemente als N, Aggregatfelder, Kopie `var z := a[i]`, `dispose`
+for t in arm64 riscv64; do
+  speicher "7 weniger Elemente als N" $t 30000 <<'LYX'
+type S = struct { a: int64; b: int64; };
+fn h(i: int64): int64 { var a: [4]S := [S{a:i,b:1}]; return a[0].a + a[0].b; }
+fn main(): int64 { var i: int64 := 0; var r: int64 := 0; while (i < 600000) { r := r + h(i); i := i + 1; } PrintLn(r); return 0; }
+LYX
+  speicher "7 S mit Aggregat- und pchar-Feldern" $t 30000 <<'LYX'
+type I = struct { u: int64; v: int64; };
+type T = struct { a: int64; inner: I; name: pchar; f: [3]int64; };
+fn h(i: int64): int64 { var a: [2]T := [T{a:i}, T{a:2}]; a[0].inner.u := 3; a[0].f[1] := 4; a[0].name := "xy"c;
+  return a[0].a + a[0].inner.u + a[0].f[1] + StrLen(a[0].name) + a[1].a; }
+fn main(): int64 { var i: int64 := 0; var r: int64 := 0; while (i < 400000) { r := r + h(i); i := i + 1; } PrintLn(r); return 0; }
+LYX
+done
+# Gegenseite: was aus dem Array herauskommt, ueberlebt die Freigabe
+wert "7 entkommene Werte bleiben gueltig" "6 42 7 0" <<'LYX'
+type I = struct { u: int64; v: int64; };
+type S = struct { a: int64; b: int64; };
+type T = struct { a: int64; inner: I; };
+var gs: S;
+var gi: I;
+fn ret(): S { var a: [2]S := [S{a:5}, S{a:6}]; return a[1]; }
+fn agg() { var a: [1]T := [T{a:1}]; a[0].inner.u := 42; gi := a[0].inner; }
+fn behalte(s: S) { gs := s; }
+fn arg() { var a: [1]S := [S{a:7}]; behalte(a[0]); }
+fn muell(): int64 { var a: [2]S := [S{a:90}, S{a:91}]; var b: [1]T := [T{a:92}]; return a[0].a + b[0].a; }
+fn disp(): int64 { var k: int64 := 0; while (k < 3) { k := k + 1; var a: [2]S := [S{a:k}, S{a:2}]; dispose a; }
+  var b: [2]S := [S{a:1}, S{a:2}]; var d: [2]S := [S{a:3}, S{a:4}]; return b[1].a + d[0].a - 5 + b[0].a - 1; }
+fn main(): int64 { var r: S := ret(); agg(); arg(); var x: int64 := muell();
+  PrintLn(r.a); PrintLn(gi.u); PrintLn(gs.a); PrintLn(disp()); return 0; }
+LYX
+
 echo "rest_4122: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
