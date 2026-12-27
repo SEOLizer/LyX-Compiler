@@ -1,0 +1,473 @@
+// #3739/#3743: Variantensuche (pc-spezifikation §4, Konzept 8).
+//
+// Jeder Kandidat ist ein vollstaendig erzeugtes Image in einem eigenen
+// Kindprozess (fork): der Codegen haelt viel Zustand, und ein unzulaessiger
+// Plan beendet ihn mit exit(1). Das Kind laeuft durch denselben Weg wie der
+// Elternprozess bis einschliesslich PcPruefen und legt die Messwerte in einen
+// gemeinsamen Speicherbereich. Der Elternprozess waehlt, setzt den Plan und
+// uebersetzt normal weiter -- das ausgelieferte Image wird also selbst
+// geprueft.
+//
+// Gruppen: waehlbare Funktion und Vertrag gehoeren zusammen, wenn die
+// Funktion in der Huelle des Vertrags liegt. Gruppen suchen unabhaengig.
+
+unit src.frontend.pc_suche;
+
+import src.std.alloc;
+import src.std.io;
+import src.frontend.pflichten;
+import src.frontend.vertraege;
+import src.frontend.vertraege_pruefen;
+import src.frontend.pc_variante;
+import src.frontend.pc_pruefen;
+
+pub con PCS_KANDIDATEN: int64 := 8;   // Varianten je Funktion
+pub con PCS_LINKS:      int64 := 4;   // Linkversuche je Gruppe
+
+var psLimKand: int64 := 8;
+var psLimLink: int64 := 4;
+var psReihe: bool := false;   // Testschalter: Kinder in umgekehrter Folge starten
+var psSm: int64 := 0;         // gemeinsamer Speicher
+var psSlotN: int64 := 0;
+var psSlotG: int64 := 0;
+var psNv: int64 := 0;         // Vertragsfunktionen
+var psNs: int64 := 0;         // waehlbare Funktionen
+var psSuch: int64 := 0;       // j je waehlbarer Funktion
+var psRumpf: int64 := 0;      // Rumpf je waehlbarer Funktion
+var psIch: int64 := 0 - 1;    // Slot dieses Kindprozesses
+var psText: pchar := ""c;     // Protokoll
+var psVollstaendig: bool := true;
+
+pub fn PcSucheGrenzen(kand: int64, link: int64) { psLimKand := kand; psLimLink := link; }
+pub fn PcSucheUmgekehrt() { psReihe := true; }
+pub fn PcSucheKind(): bool { return psIch >= 0; }
+pub fn PcSucheText(): pchar { return psText; }
+pub fn PcSucheVollstaendig(): bool { return psVollstaendig; }
+
+// Variante an Stelle v der festen Reihenfolge: normal, scalar, vector, unroll2, unroll4.
+fn _psVariante(v: int64): int64 {
+  if (v == 0) { return 0; }
+  if (v == 1) { return 1; }
+  if (v == 2) { return 4; }
+  if (v == 3) { return 2; }
+  return 3;
+}
+
+fn _psName(v: int64): pchar {
+  if (v == 0) { return "normal"c; }
+  return PvName(_psVariante(v));
+}
+
+fn _psZahlWahl(): int64 {
+  var n: int64 := 5;
+  if (psLimKand < n) { n := psLimKand; }
+  return n;
+}
+
+// ── Slot: [0] fertig, dann je Vertrag PCM_ANZ Zahlen + 160 Byte Grund ─────
+fn _psZeile(slot: int64, j: int64): int64 {
+  return psSm + slot * psSlotG + 8 + j * (PCM_ANZ * 8 + 160);
+}
+
+// Im Kind nach PcPruefen: Messwerte ablegen. Der Aufrufer beendet den Prozess.
+pub fn PcSucheMelden() {
+  var j: int64 := 0;
+  while (j < psNv) {
+    var z: int64 := _psZeile(psIch, j);
+    var m: int64 := 0;
+    while (m < PCM_ANZ) {
+      var w: int64 := 0 - 1;
+      if (VpFnIstPerf(j)) { w := PcMetrik(j, m); }
+      poke64(z + m * 8, w);
+      m := m + 1;
+    }
+    var t: pchar := ""c;
+    if (VpFnIstPerf(j) && PcMetrik(j, PCM_FEHLER) != 0) { t := PcGrund(j); }
+    var i: int64 := 0;
+    while (i < 159 && peek8(t as int64 + i) != 0) { poke8(z + PCM_ANZ * 8 + i, peek8(t as int64 + i)); i := i + 1; }
+    poke8(z + PCM_ANZ * 8 + i, 0);
+    // Huellenzugehoerigkeit je waehlbarer Funktion (nur der Grundplan braucht sie).
+    j := j + 1;
+  }
+  var base: int64 := psSm + psIch * psSlotG + 8 + psNv * (PCM_ANZ * 8 + 160);
+  j := 0;
+  while (j < psNv) {
+    var s: int64 := 0;
+    while (s < psNs) {
+      var in_: int64 := 0;
+      if (VpFnIstPerf(j) && PcInHuelleVon(j, s)) { in_ := 1; }
+      poke8(base + j * psNs + s, in_);
+      s := s + 1;
+    }
+    j := j + 1;
+  }
+  poke64(psSm + psIch * psSlotG, 1);
+}
+
+fn _psStumm() {
+  close(1); close(2);
+  open("/dev/null"c, 1, 0); open("/dev/null"c, 1, 0);
+}
+
+// Startet ein Kind fuer den in PvPlan* gesetzten Plan. Rueckgabe: pid, 0 = Kind.
+fn _psStart(slot: int64): int64 {
+  var pid: int64 := sys_fork();
+  if (pid < 0) {
+    EPrintStrLn("error: LYX-PERF-005: --perf-search braucht fork (nicht verfuegbar)"c);
+    exit(1);
+  }
+  if (pid == 0) { psIch := slot; _psStumm(); }
+  return pid;
+}
+
+fn _psWarte(pid: int64) {
+  var st: int64 := alloc(8);
+  poke64(st, 0);
+  sys_wait4(pid, st, 0);
+  var s: int64 := peek64(st);
+  if ((s & 127) != 0) {
+    EPrintStr("error: interner Fehler: Variantenkandidat durch Signal beendet ("c);
+    EPrintInt(s & 127); EPrintStrLn(")"c);
+    exit(1);
+  }
+}
+
+// Plan k (Basis-5-Zahl ueber die Funktionen der Gruppe, je Stelle 0..4).
+fn _psSetze(grp: int64, gn: int64, wahl: int64) {
+  PvPlanLeeren();
+  var i: int64 := 0;
+  while (i < gn) {
+    var s: int64 := peek64(grp + i * 8);
+    var v: int64 := peek64(wahl + i * 8);
+    if (v > 0) { PvPlanSetzen(peek64(psRumpf + s * 8), _psVariante(v)); }
+    i := i + 1;
+  }
+}
+
+fn _psNichtNormal(wahl: int64, gn: int64): int64 {
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < gn) { if (peek64(wahl + i * 8) != 0) { n := n + 1; } i := i + 1; }
+  return n;
+}
+
+fn _psGleich(wahl: int64, gn: int64): bool {
+  var i: int64 := 1;
+  while (i < gn) { if (peek64(wahl + i * 8) != peek64(wahl)) { return false; } i := i + 1; }
+  return true;
+}
+
+// Feste Planfolge: erst die einheitlichen Plaene, dann gemischte nach Zahl
+// der Abweichungen. Legt hoechstens `max` Plaene an (je gn Zahlen) und gibt
+// ihre Zahl zurueck; 0 = normal ist immer Plan 0.
+fn _psPlaene(gn: int64, max: int64, aus: int64): int64 {
+  var n: int64 := 0;
+  var k: int64 := _psZahlWahl();
+  var v: int64 := 0;
+  while (v < k && n < max) {
+    var i: int64 := 0;
+    while (i < gn) { poke64(aus + (n * gn + i) * 8, v); i := i + 1; }
+    n := n + 1;
+    v := v + 1;
+  }
+  if (gn < 2) { return n; }
+  var wahl: int64 := alloc(gn * 8 + 8);
+  var abw: int64 := 1;
+  while (abw <= gn && n < max) {
+    var i: int64 := 0;
+    while (i < gn) { poke64(wahl + i * 8, 0); i := i + 1; }
+    var fertig: bool := false;
+    while (!fertig && n < max) {
+      if (_psNichtNormal(wahl, gn) == abw && !_psGleich(wahl, gn)) {
+        memcpy(aus + n * gn * 8, wahl, gn * 8);
+        n := n + 1;
+      }
+      // letzte Stelle zaehlt am schnellsten
+      var p: int64 := gn - 1;
+      while (p >= 0) {
+        var w: int64 := peek64(wahl + p * 8) + 1;
+        if (w < k) { poke64(wahl + p * 8, w); break; }
+        poke64(wahl + p * 8, 0);
+        p := p - 1;
+      }
+      if (p < 0) { fertig := true; }
+    }
+    abw := abw + 1;
+  }
+  return n;
+}
+
+fn _psGesamt(gn: int64): int64 {
+  var n: int64 := 1;
+  var i: int64 := 0;
+  while (i < gn && n < 1000000000) { n := n * _psZahlWahl(); i := i + 1; }
+  return n;
+}
+
+// ── Rangfolge ─────────────────────────────────────────────────────────────
+fn _psWert(slot: int64, j: int64, m: int64): int64 { return peek64(_psZeile(slot, j) + m * 8); }
+
+fn _psSchluessel(slot: int64, j: int64, m: int64): int64 {
+  var w: int64 := _psWert(slot, j, m);
+  if (w < 0) { return 9223372036854775807; }   // unbekannt hinter bekannt
+  return w;
+}
+
+// Metriknummer in `prefer` (1..6) -> PCM_*.
+fn _psMetrik(m: int64): int64 {
+  if (m == 1) { return PCM_CYCLES; }
+  if (m == 2) { return PCM_CODE; }
+  if (m == 3) { return PCM_STACK; }
+  if (m == 4) { return PCM_HEAP; }
+  if (m == 5) { return PCM_RODATA; }
+  return PCM_STATIC;
+}
+
+// <0: Slot a besser als b fuer Vertrag j.
+fn _psVergleich(a: int64, b: int64, j: int64): int64 {
+  var ziel: int64 := VpFnPerfWert(j, VT_PERF_TARGET_CYCLES);
+  if (ziel >= 0) {
+    // getroffen < verfehlt (kleinste Ueberschreitung) < unbekannt
+    var ka: int64 := _psSchluessel(a, j, PCM_CYCLES);
+    var kb: int64 := _psSchluessel(b, j, PCM_CYCLES);
+    if (ka <= ziel) { ka := 0; }
+    if (kb <= ziel) { kb := 0; }
+    if (ka < kb) { return 0 - 1; }
+    if (ka > kb) { return 1; }
+  }
+  var pref: int64 := VpFnPerfWert(j, VT_PERF_PREFER);
+  if (pref < 0) { pref := 0x321; }   // cycles, code_size, stack
+  while (pref != 0) {
+    var m: int64 := _psMetrik(pref & 15);
+    var wa: int64 := _psSchluessel(a, j, m);
+    var wb: int64 := _psSchluessel(b, j, m);
+    if (wa < wb) { return 0 - 1; }
+    if (wa > wb) { return 1; }
+    pref := pref >> 4;
+  }
+  return 0;
+}
+
+fn _psZeileText(t: pchar) { psText := StrConcat(StrConcat(psText, t), "\n"c); }
+
+fn _psPlanText(grp: int64, gn: int64, wahl: int64): pchar {
+  var t: pchar := ""c;
+  var i: int64 := 0;
+  while (i < gn) {
+    var j: int64 := peek64(psSuch + peek64(grp + i * 8) * 8);
+    if (i > 0) { t := StrConcat(t, ", "c); }
+    t := StrConcat(StrConcat(StrConcat(t, PfTextVon(VpFnAb(j), PF_SYMBOL)), "="c), _psName(peek64(wahl + i * 8)));
+    i := i + 1;
+  }
+  return t;
+}
+
+// Fully qualified name: Vertragsindizes sortiert.
+fn _psSortiere(a: int64, n: int64) {
+  var i: int64 := 1;
+  while (i < n) {
+    var x: int64 := peek64(a + i * 8);
+    var k: int64 := i - 1;
+    while (k >= 0 && StrCmp(PfTextVon(VpFnAb(peek64(a + k * 8)), PF_ID), PfTextVon(VpFnAb(x), PF_ID)) > 0) {
+      poke64(a + (k + 1) * 8, peek64(a + k * 8));
+      k := k - 1;
+    }
+    poke64(a + (k + 1) * 8, x);
+    i := i + 1;
+  }
+}
+
+// Sucht und setzt den Plan in pc_variante. Rueckgabe: 0 = weiter uebersetzen,
+// 1 = keine passende Variante (LYX-PERF-005 ist gemeldet). Kehrt auch in
+// jedem Kindprozess mit 0 zurueck (PcSucheKind() ist dann wahr).
+pub fn PcSuche(): int64 {
+  psNv := VpFnZahl();
+  psSuch := alloc(psNv * 8 + 8);
+  psRumpf := alloc(psNv * 8 + 8);
+  psNs := 0;
+  var j: int64 := 0;
+  while (j < psNv) {
+    if (VpFnSuchbar(j)) {
+      poke64(psSuch + psNs * 8, j);
+      poke64(psRumpf + psNs * 8, VpFnRumpf(j));
+      psNs := psNs + 1;
+    }
+    j := j + 1;
+  }
+  if (psNs == 0) {
+    _psZeileText("Suche: keine waehlbare Funktion"c);
+    return 0;
+  }
+  PcBeobachte(psRumpf, psNs);
+  psSlotG := 8 + psNv * (PCM_ANZ * 8 + 160) + psNv * psNs + 8;
+  psSlotG := (psSlotG + 15) & (0 - 16);
+  psSlotN := psLimLink * psNs + 1;
+  var groesse: int64 := psSlotN * psSlotG + 4096;
+  psSm := mmap(0, groesse, 3, 33, 0 - 1, 0);   // MAP_SHARED | MAP_ANONYMOUS
+  if (psSm <= 0) { EPrintStrLn("error: LYX-PERF-005: kein gemeinsamer Speicher fuer die Suche"c); exit(1); }
+
+  // Grundplan (normal ueberall): liefert die Gruppen und Plan 0 aller Gruppen.
+  PvPlanLeeren();
+  var pid: int64 := _psStart(0);
+  if (pid == 0) { return 0; }
+  _psWarte(pid);
+  if (peek64(psSm) != 1) {
+    _psZeileText("Suche: Grundplan nicht uebersetzbar, keine Suche"c);
+    return 0;
+  }
+
+  // Gruppen: Union-Find ueber waehlbare Funktionen.
+  var eltern: int64 := alloc(psNs * 8 + 8);
+  var s: int64 := 0;
+  while (s < psNs) { poke64(eltern + s * 8, s); s := s + 1; }
+  var base: int64 := psSm + 8 + psNv * (PCM_ANZ * 8 + 160);
+  j := 0;
+  while (j < psNv) {
+    var erst: int64 := 0 - 1;
+    s := 0;
+    while (s < psNs) {
+      if (peek8(base + j * psNs + s) != 0 || peek64(psSuch + s * 8) == j) {
+        if (erst < 0) { erst := s; }
+        else {
+          var a: int64 := erst; while (peek64(eltern + a * 8) != a) { a := peek64(eltern + a * 8); }
+          var b: int64 := s;    while (peek64(eltern + b * 8) != b) { b := peek64(eltern + b * 8); }
+          if (a < b) { poke64(eltern + b * 8, a); } else { poke64(eltern + a * 8, b); }
+        }
+      }
+      s := s + 1;
+    }
+    j := j + 1;
+  }
+  s := 0;
+  while (s < psNs) {
+    var a: int64 := s; while (peek64(eltern + a * 8) != a) { a := peek64(eltern + a * 8); }
+    poke64(eltern + s * 8, a);
+    s := s + 1;
+  }
+
+  var siegerS: int64 := alloc(psNs * 8 + 8);   // gewaehlte Stelle je waehlbarer Funktion
+  s := 0;
+  while (s < psNs) { poke64(siegerS + s * 8, 0); s := s + 1; }
+  var fehler: int64 := 0;
+  var g: int64 := 0;
+  while (g < psNs) {
+    if (peek64(eltern + g * 8) == g) {
+      var grp: int64 := alloc(psNs * 8 + 8);
+      var gn: int64 := 0;
+      s := 0;
+      while (s < psNs) { if (peek64(eltern + s * 8) == g) { poke64(grp + gn * 8, s); gn := gn + 1; } s := s + 1; }
+      // Vertraege der Gruppe, nach vollqualifiziertem Namen.
+      var vt: int64 := alloc(psNv * 8 + 8);
+      var nvt: int64 := 0;
+      j := 0;
+      while (j < psNv) {
+        var drin: bool := false;
+        var i: int64 := 0;
+        while (i < gn) {
+          var sx: int64 := peek64(grp + i * 8);
+          if (VpFnIstPerf(j) && (peek8(base + j * psNs + sx) != 0 || peek64(psSuch + sx * 8) == j)) { drin := true; }
+          i := i + 1;
+        }
+        if (drin) { poke64(vt + nvt * 8, j); nvt := nvt + 1; }
+        j := j + 1;
+      }
+      _psSortiere(vt, nvt);
+
+      var plaene: int64 := alloc(psLimLink * gn * 8 + 8);
+      var np: int64 := _psPlaene(gn, psLimLink, plaene);
+      // Plan 0 ist der Grundplan (Slot 0); Slot je weiterem Plan 1..np-1.
+      var pids: int64 := alloc(np * 8 + 8);
+      var k: int64 := 1;
+      while (k < np) {
+        var q: int64 := k;
+        if (psReihe) { q := np - k; }
+        poke64(psSm + q * psSlotG, 0);
+        _psSetze(grp, gn, plaene + q * gn * 8);
+        var p: int64 := _psStart(q);
+        if (p == 0) { return 0; }
+        poke64(pids + q * 8, p);
+        k := k + 1;
+      }
+      k := 1;
+      while (k < np) { _psWarte(peek64(pids + k * 8)); k := k + 1; }
+
+      var best: int64 := 0 - 1;
+      var protokoll: pchar := ""c;
+      k := 0;
+      while (k < np) {
+        var zt: pchar := StrConcat("Plan "c, _psPlanText(grp, gn, plaene + k * gn * 8));
+        var ok: bool := peek64(psSm + k * psSlotG) == 1;
+        if (!ok) { zt := StrConcat(zt, ": vom Codegen abgelehnt"c); }
+        var i: int64 := 0;
+        while (i < nvt && peek64(psSm + k * psSlotG) == 1) {
+          var v: int64 := peek64(vt + i * 8);
+          if (_psWert(k, v, PCM_FEHLER) != 0) {
+            ok := false;
+            zt := StrConcat(StrConcat(StrConcat(StrConcat(zt, ": "c), PfTextVon(VpFnAb(v), PF_SYMBOL)), " "c), (_psZeile(k, v) + PCM_ANZ * 8) as pchar);
+          } else {
+            zt := StrConcat(StrConcat(StrConcat(StrConcat(zt, "; "c), PfTextVon(VpFnAb(v), PF_SYMBOL)), " code="c), IntToStr(_psWert(k, v, PCM_CODE)));
+            zt := StrConcat(StrConcat(zt, " stack="c), IntToStr(_psWert(k, v, PCM_STACK)));
+            if (_psWert(k, v, PCM_CYCLES) >= 0) { zt := StrConcat(StrConcat(zt, " cycles~"c), IntToStr(_psWert(k, v, PCM_CYCLES))); }
+          }
+          i := i + 1;
+        }
+        protokoll := StrConcat(StrConcat(protokoll, zt), "\n"c);
+        if (ok) {
+          if (best < 0) { best := k; }
+          else {
+            var i2: int64 := 0;
+            var c: int64 := 0;
+            while (i2 < nvt && c == 0) { c := _psVergleich(k, best, peek64(vt + i2 * 8)); i2 := i2 + 1; }
+            if (c < 0) { best := k; }   // Gleichstand: kleinere Plan-ID bleibt
+          }
+        }
+        k := k + 1;
+      }
+      var gesamt: int64 := _psGesamt(gn);
+      if (gesamt > np) {
+        psVollstaendig := false;
+        protokoll := StrConcat(StrConcat(protokoll, "NOT_EXPLORED: "c), IntToStr(gesamt - np));
+        protokoll := StrConcat(protokoll, " Plaene (Linkversuche je Gruppe begrenzt)\n"c);
+      }
+      psText := StrConcat(psText, protokoll);
+      if (best < 0) {
+        fehler := 1;
+        EPrintStr("error: LYX-PERF-005: "c);
+        var i: int64 := 0;
+        while (i < gn) {
+          if (i > 0) { EPrintStr(", "c); }
+          EPrintStr(PfTextVon(VpFnAb(peek64(psSuch + peek64(grp + i * 8) * 8)), PF_SYMBOL));
+          i := i + 1;
+        }
+        EPrintStr(": keine passende Variante im Suchbudget; geprueft "c);
+        EPrintInt(np); EPrintStr(" von "c); EPrintInt(gesamt);
+        EPrintStr(" Plaenen, search_complete: "c);
+        if (gesamt > np) { EPrintStrLn("false (keine Aussage ueber Unmoeglichkeit)"c); } else { EPrintStrLn("true"c); }
+        EPrintStr(protokoll);
+      } else {
+        var i: int64 := 0;
+        while (i < gn) { poke64(siegerS + peek64(grp + i * 8) * 8, peek64(plaene + (best * gn + i) * 8)); i := i + 1; }
+        _psZeileText(StrConcat("Gewaehlt: "c, _psPlanText(grp, gn, plaene + best * gn * 8)));
+      }
+    }
+    g := g + 1;
+  }
+  PvPlanLeeren();
+  s := 0;
+  while (s < psNs) {
+    var v: int64 := peek64(siegerS + s * 8);
+    if (v > 0) { PvPlanSetzen(peek64(psRumpf + s * 8), _psVariante(v)); }
+    s := s + 1;
+  }
+  if (psVollstaendig) { _psZeileText("search_complete: true"c); } else { _psZeileText("search_complete: false"c); }
+  // Die Entscheidung steht am Bericht: je Verpflichtung als Annahme.
+  j := 0;
+  while (j < psNv) {
+    if (VpFnIstPerf(j)) {
+      var i: int64 := VpFnAb(j);
+      while (i < VpFnBis(j)) { PfAnnahme(i, psText, "lyxc"c, "--perf-search"c); i := i + 1; }
+    }
+    j := j + 1;
+  }
+  return fehler;
+}

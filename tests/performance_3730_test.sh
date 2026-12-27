@@ -47,7 +47,8 @@ gate() { # name, argumente, code, issue
 gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
 gate target        'target_cycles: 5, evidence: "estimate"' "target_cycles noch nicht" '#3739, #3740'
 gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
-gate prefer        'prefer: ["stack"]'     "prefer noch nicht" '#3739, #3740'
+lauf '@performance(prefer: ["stack"]) fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && ok || no prefer "$(grep -m2 error "$TMP/log")"
 gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles keine Zyklenschranke" '#3747, #3748'
 
 # hex_max: die groesste Grenze 2^63-1 wird angenommen und geprueft
