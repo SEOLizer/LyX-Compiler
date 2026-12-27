@@ -36,7 +36,8 @@ und `tests/speicherregionen_2908_test.sh`. Andere Ziele wie `win64` haben keinen
 ## Grenzen von `software_lockstep`
 
 - Nur der Rückgabeausdruck wird zweimal gerechnet. Adaptive `num`-Funktionen rechnen laut `docs/ebnf.md` den ganzen Rumpf zweimal; der Bericht belegt das nicht.
-- `integrity_return` ist nur belegt, wenn jede `return`-Anweisung einen Vergleich im Erzeugnis hat.
+- `integrity_return` ist nur belegt, wenn vor jedem `return`-Vergleich eine zweite, byte-gleiche Rechnung im Erzeugnis steht.
+- Liest der Rückgabeausdruck eine Modulvariable, bleibt die Pflicht `UNPROVEN`.
 - Zwischenwerte, Steuerfluss und Eingaben bleiben einfach. Der Bericht führt sie als eigene, offene Pflichten.
 - Beide Rechnungen nutzen dieselben Eingaben, Formel, Zeitbasis, Speicher und Übersetzer.
 
@@ -70,13 +71,16 @@ time lauf exec 50 us
 Profil `pilot-x64-v1`: x86-64 Linux, SysV, statisches ELF. `lyxc` hat dafür keinen eigenen Schalter.
 Quellen und Pflichtliste stehen in `tests/fdc/pilot/`. Der Test ist `tests/fdc_pilot_3775_test.sh`.
 
-| Messwert (ein Entwicklungsrechner, 2026-12-27) | Wert |
+| Messwert (ein Entwicklungsrechner, 2026-12-27, `lyxc` 1.3.15B, SHA-256 `2e15f4e99069136b…`) | Wert |
 | --- | --- |
 | Testvektoren Kapazität / Timeout | 2176 / 288, alle richtig |
-| Übersetzen mit Prüfung (Kapazität) | etwa 192 ms, Spitzenspeicher 24488 kB |
+| Übersetzen mit Prüfung (Kapazität / Zeit) | etwa 110 ms / 125 ms, Spitzenspeicher 31208 kB / 34404 kB |
 | Erzeugnis Kapazität / Zeit | 126760 B / 130696 B |
 | Lokaler Stack (`kap` / `passt` / Zeitschritt) | 72 / 64 / 72 B |
-| Laufzeit 2176 / 288 Vektoren | etwa 68 ms / 16 ms |
+| Laufzeit 2176 / 288 Vektoren | etwa 45 ms / 10 ms |
+| Offene Nachweise, je Ursache | 0, keine Ursache |
+| Fehlalarme an den korrigierten Varianten | 0 |
+| Monitorgröße | nicht getrennt messbar: die Prüfung ist Teil des Programms (Erzeugnis Zeit 130696 B) |
 
 Die Zahlen sind Messungen, keine Zusagen.
 

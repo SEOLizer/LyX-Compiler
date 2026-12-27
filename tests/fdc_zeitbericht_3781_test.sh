@@ -66,6 +66,10 @@ printf 'fn gross(a: u32): u32 { return a + 1; }\nfn isr() { }\nfn main(): int64 
 printf 'model i version 1\nsymbol i.gross\ninput a: u32 [0 .. 9]\ninterrupt isr\nstack r local 4096 B\n' > i.fdc
 baue i.lyx i --fdc-model i.fdc --evidence-report i.json || no "Bau i" "$(tail -3 i.log)"
 pruefe "Interrupttiefe offen" i.json i.gross/fdc_interrupt_depth 'UNPROVEN|*Interrupttiefe*'
+# Widerspruechliche Annahmen: der Rahmen passt, trotzdem kein PASS.
+sed 's/^stack/assume n > 5 owner "x" source "y"\nassume n < 3 owner "x" source "y"\n&/' s.fdc > w.fdc; baue s.lyx w --fdc-model w.fdc --evidence-report w.json
+pruefe "gesperrtes Modell: Stack" w.json s.summe/fdc_stack_local_rahmen 'UNPROVEN|*Modell gesperrt*'
+
 
 cat > r.lyx <<'LYX'
 @performance(max_stack: 4096)

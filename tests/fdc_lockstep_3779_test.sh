@@ -42,6 +42,17 @@ pruefe "Steuerfluss offen"  l.json l.rein/integrity_control UNPROVEN "nicht wied
 pruefe "Eingaben offen"     l.json l.rein/integrity_inputs UNPROVEN "unerkannt"
 pruefe "keine Wirkung"      l.json l.rein/integrity_outputs PASS ""
 pruefe "Wirkung vor Vergleich" l.json l.laut/integrity_outputs FAIL "vor dem Vergleich"
+# Rueckgabe liest eine Modulvariable: die beiden Rechnungen sind nicht
+# byte-gleich, also kein PASS (lieber offen als unbelegt).
+printf 'var g: int64 := 3;\n@integrity(mode: software_lockstep)\nfn h(a: int64): int64 { return a + g; }\nfn main(): int64 { return h(1); }\n' > q.lyx
+baue q.lyx q --evidence-report q.json || no "Bau q" "$(tail -3 q.log)"
+pruefe "ohne byte-gleichen Beleg offen" q.json q.h/integrity_return UNPROVEN "byte-gleiche"
+# Ungueltiges Modell: monitor nie PASS, Grund sichtbar.
+printf 'model wache version 1\nsymbol n.primaer\ninput a: u32 [5 .. 1]\nmonitor wd primary primaer check waechter\n' > n.fdc
+printf 'fn primaer(a: u32): u32 { return a + 1; }\nfn waechter(a: u32): u32 { return 1 + a; }\nfn main(): int64 { return primaer(1) as int64 + waechter(1) as int64; }\n' > n.lyx
+baue n.lyx n --fdc-model n.fdc --evidence-report n.json
+pruefe "gesperrtes Modell" n.json n.primaer/fdc_independent_wd UNPROVEN "Modell gesperrt"
+
 # Gegenprobe: ohne Attribut keine dieser Pflichten
 sed 's/^@integrity(mode: software_lockstep)$//' l.lyx > o.lyx
 baue o.lyx o --evidence-report o.json && ! grep -q integrity_ o.json && ok || no "ohne Attribut" "$(tail -3 o.log)"
