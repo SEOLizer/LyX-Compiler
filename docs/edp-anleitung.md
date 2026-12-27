@@ -48,6 +48,27 @@ Ein Überschreiten ist damit kein Gegenbeispiel.
 Den Ablauf beschreibt `docs/edp-freigabe.md`.
 Jede Annahme einer erfüllten Verpflichtung tragen Sie in `accepted_assumptions` ein.
 
+## Nachweise wiederverwenden
+
+`tools/evidence_graph.py <alt.json> <neu.json>` vergleicht zwei Berichte.
+Je Verpflichtung nennt das Werkzeug `WIEDERVERWENDBAR`, `NEUBEWERTET` oder `NEUPRUEFEN` mit Grund.
+
+Abhängigkeiten stehen im Feld `depends` jeder Verpflichtung mit vollständiger Aufrufhülle.
+Es enthält je Funktion der Hülle den Hash des Rumpfs und den Hash `residue` für alles Übrige.
+Kommentare, Leerraum und die Grenzen reiner Verträge zählen nicht.
+
+| Änderung | Folge |
+|---|---|
+| Rumpf eines Helfers, auch bei gleicher Signatur | alle Aufrufer neu |
+| Signatur, Konstante, Struktur, Modulvariable, anderes Attribut | alle neu |
+| nur eine Grenze | alte Schranke gegen die neue Grenze |
+| Compiler, Schalter, Zielprofil, `.lyu` | alle neu |
+| anderes Erzeugnis | `max_stack`, `max_heap`, `max_code_size` neu |
+| offene Hülle oder Verpflichtung ohne `depends` | immer neu |
+
+`--limit <Kennung>=<N>` bewertet die alte Schranke ohne Bau.
+Das Werkzeug ersetzt keine Prüfung. `lyxc` prüft bei jedem Bau, und `--release` baut weiter neu.
+
 ## Grenzen
 
 - Nur Linux x86-64 und statische Programme.

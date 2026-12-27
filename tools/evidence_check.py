@@ -187,6 +187,12 @@ def schema(b):
             f = p.get("fdc")
             if not isinstance(f, dict) or set(f) != BLOCK or f["version"] != "lyx.fdc/1":
                 raise ValueError("fdc-Zusatz von " + str(p.get("id")))
+        d = p.get("depends")   # #3760, gelesen von tools/evidence_graph.py
+        if "depends" in p:
+            if not (isinstance(d, dict) and set(d) == {"closure", "residue"} and d["closure"]
+                    and all(set(f) == {"fn", "sha256", "calls"} for f in d["closure"])):
+                raise ValueError("depends von " + str(p.get("id")))
+            extra = extra | {"depends"}
         if set(p) - extra != PFLICHT:
             raise ValueError("Felder der Verpflichtung %s: %s" % (p.get("id"), sorted(set(p) ^ PFLICHT)))
         if p["status"] not in STATUS or p["evidence_kind"] not in ARTEN:

@@ -1,0 +1,275 @@
+// #3760 (EDP-10): Abhaengigkeiten eines Belegs fuer die Wiederverwendung,
+// gelesen von tools/evidence_graph.py. Huelle aus dem Aufrufgraphen von
+// cg_effekte (kein zweiter Graph). Je Funktion der Huelle der Hash ihres
+// Rumpftexts; `residue` ist alles uebrige aller Units (Signaturen, Konstanten,
+// Strukturen, Modulvariablen, Attribute). Kommentare, Leerraum und die
+// Grenzen reiner Vertraege zaehlen nicht. Im Zweifel liefert AbhaengigJson "",
+// dann wird nie wiederverwendet.
+
+unit src.frontend.abhaengig;
+
+import src.std.alloc;
+import src.parser;
+import src.parse_cache;
+import src.cg_erreichbar;
+import src.cg_effekte;
+import src.frontend.evidence;
+
+var abPuf: int64 := 0;
+var abLen: int64 := 0;
+var abCap: int64 := 0;
+var abRest: pchar := 0 as pchar;   // Hash des Rests, einmal je Lauf
+
+fn _abByte(c: int64) {
+  if (abLen + 1 >= abCap) {
+    var nc: int64 := abCap * 2 + 4096;
+    var nb: int64 := alloc(nc);
+    if (abLen > 0) { memcpy(nb, abPuf, abLen); }
+    abPuf := nb; abCap := nc;
+  }
+  poke8(abPuf + abLen, c);
+  abLen := abLen + 1;
+}
+
+fn _abIdent(c: int64): bool {
+  return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95;
+}
+
+// Hinter Zeichenkette oder Zeichen ab `p` (dort steht das Anfuehrungszeichen).
+fn _abLiteral(src: int64, p: int64, bis: int64): int64 {
+  var q: int64 := peek8(src + p);
+  p := p + 1;
+  while (p < bis) {
+    var c: int64 := peek8(src + p);
+    if (c == 92) { p := p + 2; continue; }
+    p := p + 1;
+    if (c == q) { return p; }
+  }
+  return bis;
+}
+
+// Hinter Kommentar ab `p`, sonst `p`.
+fn _abKommentar(src: int64, p: int64, bis: int64): int64 {
+  if (p + 1 >= bis || peek8(src + p) != 47) { return p; }
+  var d: int64 := peek8(src + p + 1);
+  if (d == 47) {
+    while (p < bis && peek8(src + p) != 10) { p := p + 1; }
+    return p;
+  }
+  if (d == 42) {
+    p := p + 2;
+    while (p + 1 < bis && !(peek8(src + p) == 42 && peek8(src + p + 1) == 47)) { p := p + 1; }
+    return p + 2;
+  }
+  return p;
+}
+
+fn _abIst(src: int64, p: int64, n: int64, wort: pchar): bool {
+  if (StrLen(wort) != n) { return false; }
+  var i: int64 := 0;
+  while (i < n) {
+    if (peek8(src + p + i) != peek8(wort as int64 + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+// Reine Vertraege: aendern Pruefung und Grenze, nie das Verhalten. Alle
+// anderen Attribute (@decision, @redundant, @capabilities ...) bleiben im Text.
+fn _abVertrag(src: int64, p: int64, n: int64): bool {
+  return _abIst(src, p, n, "performance"c) || _abIst(src, p, n, "no_heap"c)
+      || _abIst(src, p, n, "no_network"c) || _abIst(src, p, n, "stack_limit"c)
+      || _abIst(src, p, n, "wcet"c) || _abIst(src, p, n, "verified"c)
+      || _abIst(src, p, n, "portable"c);
+}
+
+// Text von [von,bis) normalisiert anhaengen.
+fn _abText(src: int64, von: int64, bis: int64) {
+  var p: int64 := von;
+  var luecke: bool := false;
+  while (p < bis) {
+    var c: int64 := peek8(src + p);
+    if (c <= 32) { luecke := true; p := p + 1; continue; }
+    var k: int64 := _abKommentar(src, p, bis);
+    if (k != p) { luecke := true; p := k; continue; }
+    if (c == 64) {
+      var e: int64 := p + 1;
+      while (e < bis && _abIdent(peek8(src + e))) { e := e + 1; }
+      if (_abVertrag(src, p + 1, e - p - 1)) {
+        while (e < bis && peek8(src + e) <= 32) { e := e + 1; }
+        if (e < bis && peek8(src + e) == 40) {
+          var t: int64 := 0;
+          while (e < bis) {
+            var x: int64 := peek8(src + e);
+            if (x == 34 || x == 39) { e := _abLiteral(src, e, bis); continue; }
+            e := e + 1;
+            if (x == 40) { t := t + 1; }
+            if (x == 41) { t := t - 1; if (t == 0) { break; } }
+          }
+        }
+        luecke := true;
+        p := e;
+        continue;
+      }
+    }
+    if (luecke) { _abByte(32); luecke := false; }
+    if (c == 34 || c == 39) {
+      var z: int64 := _abLiteral(src, p, bis);
+      while (p < z) { _abByte(peek8(src + p)); p := p + 1; }
+      continue;
+    }
+    _abByte(c);
+    p := p + 1;
+  }
+}
+
+// Ende (hinter '}') des Blocks ab `p`; -1, wenn dort kein Block beginnt.
+fn _abBlockEnde(src: int64, p: int64, bis: int64): int64 {
+  if (p < 0 || p >= bis || peek8(src + p) != 123) { return 0 - 1; }
+  var t: int64 := 0;
+  while (p < bis) {
+    var c: int64 := peek8(src + p);
+    if (c == 34 || c == 39) { p := _abLiteral(src, p, bis); continue; }
+    var k: int64 := _abKommentar(src, p, bis);
+    if (k != p) { p := k; continue; }
+    p := p + 1;
+    if (c == 123) { t := t + 1; }
+    if (c == 125) { t := t - 1; if (t == 0) { return p; } }
+  }
+  return 0 - 1;
+}
+
+// Anfang des Rumpfs der Funktion n, -1 = keiner: die erste '{' hinter dem Namen
+// ausserhalb der Parameterklammern (Blockknoten tragen keine Textstelle).
+fn _abRumpf(nodes: int64, src: int64, len: int64, n: int64): int64 {
+  var b: int64 := erNc(nodes, n, 2);
+  if (b < 0 || erNk(nodes, b) != NK_BLOCK) { return 0 - 1; }
+  var p: int64 := erNsval(nodes, n);
+  var t: int64 := 0;
+  while (p < len) {
+    var c: int64 := peek8(src + p);
+    if (c == 34 || c == 39) { p := _abLiteral(src, p, len); continue; }
+    var k: int64 := _abKommentar(src, p, len);
+    if (k != p) { p := k; continue; }
+    if (c == 40) { t := t + 1; }
+    if (c == 41) { t := t - 1; }
+    if (c == 123 && t <= 0) { return p; }
+    p := p + 1;
+  }
+  return 0 - 1;
+}
+
+// Die Kette ab `n` durchgehen und jeden Funktionsrumpf aus dem Text schneiden.
+// `ab` = bis hierher ist der Text schon angehaengt.
+fn _abKette(nodes: int64, src: int64, len: int64, n: int64, ab: int64): int64 {
+  while (n >= 0) {
+    var k: int64 := erNk(nodes, n);
+    if (k == NK_FUNC_DECL) {
+      var r: int64 := _abRumpf(nodes, src, len, n);
+      var e: int64 := _abBlockEnde(src, r, len);
+      // Unbekannter Rumpf bleibt im Text: aendert er sich, ist alles neu.
+      if (e > 0 && r >= ab) { _abText(src, ab, r); ab := e; }
+    } else if ((k == NK_TYPE_DECL || k == NK_CLASS_DECL) && (erNival(nodes, n) & 2) == 0) {
+      ab := _abKette(nodes, src, len, erNc(nodes, n, 1), ab);
+    }
+    n := erNnext(nodes, n);
+  }
+  return ab;
+}
+
+fn _abUnit(nodes: int64, src: int64, kopf: int64) {
+  var len: int64 := StrLen(src as pchar);
+  var ab: int64 := _abKette(nodes, src, len, kopf, 0);
+  _abText(src, ab, len);
+  _abByte(0);
+}
+
+fn _abRestHash(wKopf: int64): pchar {
+  if (abRest != 0 as pchar) { return abRest; }
+  abLen := 0;
+  _abUnit(erWNodes, erWSrc, wKopf);
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    if (pcNodes(u) == 0 || pcSrc(u) == 0 as pchar) { return ""c; }
+    _abUnit(pcNodes(u), pcSrc(u) as int64, pcHead(u));
+    u := u + 1;
+  }
+  abRest := EvShaHex(abPuf, abLen);
+  return abRest;
+}
+
+fn _abName(i: int64, wurzel: pchar): pchar {
+  var u: int64 := peek64(erTab + i * ER_SZ + ER_OFF_UNIT);
+  var un: pchar := wurzel;
+  if (u >= 0) { un := StrSub(pcName(u), 0, pcNameLen(u)); }
+  return StrConcat(StrConcat(un, "."c), BilanzName(i));
+}
+
+// Gleiche Namen (Methoden, Ueberladungen) bekommen "#2", "#3" in Tabellenfolge.
+fn _abSchluessel(i: int64, wurzel: pchar): pchar {
+  var n: pchar := _abName(i, wurzel);
+  var z: int64 := 1;
+  var j: int64 := 0;
+  while (j < i) {
+    if (StrEquals(_abName(j, wurzel), n)) { z := z + 1; }
+    j := j + 1;
+  }
+  if (z > 1) { n := StrConcat(StrConcat(n, "#"c), IntToStr(z)); }
+  return n;
+}
+
+fn _abHuelle(i: int64, marke: int64) {
+  if (peek8(marke + i) != 0) { return; }
+  poke8(marke + i, 1);
+  var k: int64 := 0;
+  var z: int64 := BilanzNachfolger(i, k);
+  while (z >= 0) {
+    _abHuelle(z, marke);
+    k := k + 1;
+    z := BilanzNachfolger(i, k);
+  }
+}
+
+// JSON-Objekt {"closure":[...],"residue":"..."} fuer Eintrag `start`,
+// "" wenn nicht bestimmbar. Nur fuer eine VOLLSTAENDIGE Huelle aufrufen.
+pub fn AbhaengigJson(start: int64, wurzel: pchar, wKopf: int64): pchar {
+  if (start < 0) { return ""c; }
+  var rest: pchar := _abRestHash(wKopf);
+  if (StrLen(rest) == 0) { return ""c; }
+  var marke: int64 := alloc(BilanzAnz() + 1);
+  memset(marke, 0, BilanzAnz() + 1);
+  _abHuelle(start, marke);
+  var j: pchar := "{\"closure\": ["c;
+  var erst: bool := true;
+  var i: int64 := 0;
+  while (i < BilanzAnz()) {
+    if (peek8(marke + i) != 0) {
+      var u: int64 := peek64(erTab + i * ER_SZ + ER_OFF_UNIT);
+      var nodes: int64 := erWNodes;
+      var src: int64 := erWSrc;
+      if (u >= 0) { nodes := pcNodes(u); src := pcSrc(u) as int64; }
+      var r: int64 := _abRumpf(nodes, src, StrLen(src as pchar), peek64(erTab + i * ER_SZ + ER_OFF_DEKL));
+      var e: int64 := _abBlockEnde(src, r, StrLen(src as pchar));
+      if (e < 0) { return ""c; }
+      abLen := 0;
+      _abText(src, r, e);
+      var h: pchar := EvShaHex(abPuf, abLen);
+      if (!erst) { j := StrConcat(j, ", "c); }
+      erst := false;
+      j := StrConcat(StrConcat(j, "{\"fn\": "c), EvJsonStr(_abSchluessel(i, wurzel)));
+      j := StrConcat(StrConcat(j, ", \"sha256\": \""c), h);
+      j := StrConcat(j, "\", \"calls\": ["c);
+      var k: int64 := 0;
+      var z: int64 := BilanzNachfolger(i, k);
+      while (z >= 0) {
+        if (k > 0) { j := StrConcat(j, ", "c); }
+        j := StrConcat(j, EvJsonStr(_abSchluessel(z, wurzel)));
+        k := k + 1;
+        z := BilanzNachfolger(i, k);
+      }
+      j := StrConcat(j, "]}"c);
+    }
+    i := i + 1;
+  }
+  return StrConcat(StrConcat(StrConcat(j, "], \"residue\": \""c), rest), "\"}"c);
+}
