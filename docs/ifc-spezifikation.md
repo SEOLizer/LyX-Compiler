@@ -126,6 +126,8 @@ Entscheidung (Entwurf): Das Register ist diese Tabelle. Es gibt bisher kein `LYX
 | `LYX-FLOW-006` | Speicherregion nicht nachgewiesen | 3 |
 | `LYX-FLOW-007` | nicht autorisierte Herabstufung | 2 |
 
+Die Codes 101 bis 109 meldet der Speicherbroker zur Laufzeit (`docs/ifc-broker.md`).
+
 Laufzeitverletzungen erhalten ab Stufe 3 eigene Codes ab `LYX-FLOW-101`.
 Diagnosen nennen nie Werte.
 
