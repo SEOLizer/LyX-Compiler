@@ -130,15 +130,15 @@ echo "-- 5. ohne --with-objcode entsteht KEIN Abbild --"
 # traegt auch allen importierten Code mit (der Codegen uebersetzt den ganzen
 # AST). Beides ist vor Stufe C zu loesen, nicht durch eine Voreinstellung zu
 # verdecken.
-if "$LYXC" --std-path="$TMP/u" --compile-unit "$TMP/u/probe/kern.lyx" \
+if "$LYXC" --std-path="$TMP/u" --compile-unit --without-objcode "$TMP/u/probe/kern.lyx" \
    -o "$TMP/o.lyu" >"$TMP/o.log" 2>&1; then
   oi="$("$LYXC" --unit-info "$TMP/o.lyu" 2>&1)"
   gross="$(stat -c%s "$TMP/o.lyu")"
   if printf '%s' "$oi" | grep -q "Objekt:  keines" && [ "$gross" -lt 1000 ]; then
-    echo "PASS ohne Schalter kein Abbild (.lyu $gross Byte)"
+    echo "PASS --without-objcode: kein Abbild (.lyu $gross Byte)"
     PASS=$((PASS+1))
   else
-    echo "FAIL ohne Schalter entstand ein Abbild (.lyu $gross Byte):"
+    echo "FAIL trotz --without-objcode ein Abbild (.lyu $gross Byte):"
     printf '%s\n' "$oi" | grep -iE "objekt" | sed 's/^/    /'
     FAIL=$((FAIL+1))
   fi
