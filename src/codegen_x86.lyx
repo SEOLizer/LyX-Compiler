@@ -28,6 +28,8 @@ import src.backend.sha_ni;   // #2438: die SHA-NI-Folge, EINMAL beschrieben
 import src.parse_cache;
 import src.magie;   // #2893: Magiekonstante, EINMAL fuer alle Ziele
 import src.tools.disasm.x86;   // #3820: Befehlslaengen fuer die Stapeltiefe
+import src.frontend.pc_variante;   // #3738
+import src.frontend.vertraege;     // #3738: VT_PERF_VARIANT
 import src.frontend.pc_maschine;   // #3731: Befehlsschritt, Funktionsbereiche, Speicherstellen
 import src.cg_erreichbar;   // #2551   // #2176: Unit einmal lesen und parsen
 //
@@ -2043,6 +2045,14 @@ pub type Codegen = class {
   scopeCpuBmi:  int64;   // #2863: BMI-Zusage aus @cpu im Rumpf/auf oberster Ebene
   fnCpuStufe:   int64;   // wirksame Stufe der laufenden Funktion
   fnEnergyLevel:     int64;  // effective for current function
+  // #3738: Schalter @performance(variant) der laufenden Funktion (0 = keiner,
+  // sonst PvName) und was er bisher bewirkt hat.
+  fnVariante:        int64;
+  fnVarName:         pchar;
+  fnVarWirkt:        int64;  // Schleifen in der verlangten Form
+  varCpAktiv:        int64;
+  varCpN:            int64;
+  varCodeLen:        int64;
   // #1162: `@energy(N);` als Direktive vor/zwischen den Deklarationen. Auf
   // oberster Ebene nimmt der Parser diese Schreibweise als eigenen Knoten,
   // nicht als Annotation der folgenden fn — der Wert ging deshalb verloren,
@@ -22918,7 +22928,15 @@ pub type Codegen = class {
     var alt: int64 := self.efxRumpfAdr;
     self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
     var pcFn: int64 := PcFnBeginn(self.efxRumpfAdr, self.codeLen, self.codeLen);   // Marke = Methodenanfang
+    var sv: int64 := self.fnVariante;   // #3738
+    var sn: pchar := self.fnVarName;
+    var sw: int64 := self.fnVarWirkt;
+    self.cg_varianteEin(ni);
     self.cg_genMethodDeclEine(ni, className, classNameLen);
+    self.cg_varianteEnde();
+    self.fnVariante := sv;
+    self.fnVarName  := sn;
+    self.fnVarWirkt := sw;
     PcFnEnde(pcFn, self.codeLen);
     self.efxRumpfAdr := alt;
   }
@@ -35844,6 +35862,7 @@ pub type Codegen = class {
       self.scopeCpuBmi   := (self.cg_nival(ni) >> 8) & 2097392;   // #2863, #2862 (ADX = 64), #2895 (FMA = 128), #2887 (F16C = Bit 21)
       self.fnCpuBmi      := self.cgCpuBmi | self.scopeCpuBmi;
     } else if (k == CGN_AT_ENERGY) {  // WP-EN-04: @energy(N); statement override
+      if (self.fnVariante != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "und @energy an derselben Funktion widersprechen sich"c); }
       self.fnEnergyLevel := self.cg_nival(ni);
 
     } else if (k == CGN_DEFER) {
@@ -38651,7 +38670,7 @@ pub type Codegen = class {
       // ---- #4029: c[i] := a[i] OP b[i] auf Ganzzahl-Arrays gleicher Breite ----
       // Gepackte Addition usw. rechnet modulo der Elementbreite wie die skalare
       // Fassung (rechnen in 64 Bit, Ablegen kuerzt). Mit Pruefungen skalar.
-      if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return 0; }
+      if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OVERFLOW_CHECK"c); }
       cOff := self.cg_vfArrayBasis(self.cg_nc0(s1), iOff, 1);
       breite := self.vfW;
       var gw: int64 := self.cg_nc1(s1);
@@ -38779,7 +38798,7 @@ pub type Codegen = class {
       if (self.cg_vmIdentOff(self.cg_nc0(summe)) != sOff) { return self._vmNein("VF_SUM_LEFT_NOT_ACC"c); }
       if (ganz != 0) {
         // ---- #4029: s := s + a[i], s 64 Bit, Elemente jeder Ganzzahlbreite ----
-        if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OP_NOT_VECTORIZABLE"c); }
+        if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vmNein("VF_OVERFLOW_CHECK"c); }
         var si: int64 := self.cg_findLocalIdx(self.cg_nsval(self.cg_nc0(s1)), self.cg_nslen(self.cg_nc0(s1)));
         if (si < 0) { return self._vmNein("VF_ACC_NOT_LOCAL"c); }
         var st2: int64 := self.localTypes + si * CG_LOCTYPE_SZ;
@@ -39899,6 +39918,8 @@ pub type Codegen = class {
     // cg_vmErkennen; _vrNein bekommt ihn nicht als Argument).
     self.cpVmNi := ni;
     if (self.debugMode != 0 || self.debugInfoEnabled != 0) { return self._vrNein("VR_DEBUG_MODE"c); }
+    // #3738: der Sammler addiert ungeprueft -- dieselbe Sperre wie cg_vfErkennen.
+    if (self.overflowCheckEnabled != 0 || self.runtimeChecks != 0) { return self._vrNein("VR_OVERFLOW_CHECK"c); }
     var bed: int64 := self.cg_nc0(ni);
     if (bed < 0 || self.cg_nkind(bed) != CGN_BINOP) { return self._vrNein("VR_COND_NOT_BINOP"c); }
     // Der Zaehler ist ein Bezeichner und traegt eine Quellzeile, der while-Knoten
@@ -39954,6 +39975,15 @@ pub type Codegen = class {
     // Ziel des Sammlers
     var sOff: int64 := self.cg_vmIdentOff(self.cg_nc0(s1));
     if (sOff == 0) { return self._vrNein("VR_ACC_NOT_LOCAL"c); }
+    // #3738: nur ein 64-Bit-Sammler -- Bereichstyp und Verschmaelerung wirken je
+    // Zuweisung und entfielen sonst (dieselbe Pruefung wie in cg_vfErkennen).
+    var si: int64 := self.cg_findLocalIdx(self.cg_nsval(self.cg_nc0(s1)), self.cg_nslen(self.cg_nc0(s1)));
+    if (si < 0) { return self._vrNein("VR_ACC_UNTYPED"c); }
+    var stp: pchar := peek64(self.localTypes + si * CG_LOCTYPE_SZ) as pchar;
+    var stl: int64 := peek64(self.localTypes + si * CG_LOCTYPE_SZ + CG_LOCTYPE_OFF_LEN);
+    if (stp == 0 as pchar || (self.cg_seq(stp, stl, "int64"c, 5) == 0 && self.cg_seq(stp, stl, "uint64"c, 6) == 0)) {
+      return self._vrNein("VR_ACC_NOT_INT64"c);
+    }
     if (sOff == iOff) { return self._vrNein("VR_ACC_IS_COUNTER"c); }
     if (sOff == nOff) { return self._vrNein("VR_ACC_IS_BOUND"c); }
     // rechte Seite: s + peekW(...), und der linke Summand muss derselbe
@@ -40544,7 +40574,12 @@ pub type Codegen = class {
   // Zaehler fort, die skalare Schleife dahinter bleibt unveraendert).
   fn cg_vfSchleife(ni: int64) {
     var k: int64 := alloc(168);
-    if (self.cg_vfErkennen(ni, k) != 0) { self.cg_tmrLoopSweep(); self.cg_vfEmit(k); }
+    var vSperre: int64 := self.cg_varianteVor();   // #3738
+    if (vSperre == 0 && self.cg_vfErkennen(ni, k) != 0) { self.cg_tmrLoopSweep(); self.cg_vfEmit(k); }
+    var art: int64 := self.cg_nkind(ni);
+    var z: int64 := ni;
+    if (art == CGN_FOR_C && self.cg_nc1(ni) >= 0) { z := self.cg_nc0(self.cg_nc1(ni)); }
+    self.cg_varianteNach(z, (art != CGN_FOR_RANGE) as int64);
   }
 
   fn cg_genWhile(ni: int64) {
@@ -40565,7 +40600,10 @@ pub type Codegen = class {
     if (bed0 >= 0 && self.cg_nkind(bed0) == CGN_BINOP) {
       f64Bed := self.cg_isF64Expr(self.cg_nc0(bed0)) | self.cg_isF64Expr(self.cg_nc1(bed0));
     }
-    if (f64Bed != 0) { }
+    var vSperre: int64 := self.cg_varianteVor();   // #3738
+    if (f64Bed != 0 || vSperre != 0) { }
+    // `limit(N)` zaehlt Durchlaeufe; die Vektorfassungen zaehlen nicht mit (#3738).
+    else if (self.cg_nc2(ni) >= 0) { if (self.cpDecAktiv != 0) { self._cpDecAdd("LIMIT_LOOP"c, 0); } }
     else if (self.cg_vmErkennen(ni, vmKasten) != 0) { self.cg_tmrLoopSweep(); vmUeber := self.cg_vmEmit(vmKasten); }
     // #2335: sonst vielleicht eine Reduktion. Die beiden Formen schliessen
     // sich aus — die eine schreibt in ein Feld, die andere in ein Local —,
@@ -40579,6 +40617,9 @@ pub type Codegen = class {
     // KEINEN Sprung ueber die skalare Fassung — das Vorspulen steht davor
     // und die skalare Schleife laeuft danach mit dem vorgespulten `i`.
     else if (self.cg_vsErkennen(ni, vsKasten) != 0) { self.cg_tmrLoopSweep(); self.cg_vsEmit(vsKasten); }   // #3447 Punkt 3
+    var vz: int64 := self.cg_nc0(ni);
+    if (vz >= 0 && self.cg_nc0(vz) >= 0) { vz := self.cg_nc0(vz); }
+    self.cg_varianteNach(vz, 1);
     var U:              int64 := self.cg_unrollFactor();
     var savedBreakHead: int64 := self.curBreakHead;
     var savedContHead:  int64 := self.curContHead;
@@ -40672,6 +40713,7 @@ pub type Codegen = class {
   // WP-BC-04: repeat { body } until (cond)
   // body executes first; loop back while cond == 0 (false)
   fn cg_genRepeatUntil(ni: int64) {
+    if (self.fnVariante != 0) { self.cg_varianteNotiz(self.cg_nc1(ni), "Schleifenform repeat: ohne Variante"c); }   // #3738
     // #2206: Marke der Vektorarena — `repeat ... until`, Rumpf in c0.
     var vecMarke: int64 := 1;   // 1 = keine Marke (Rahmenabstaende sind negativ)
     if (self.cg_vecRumpfLegtAnRumpf(self.cg_nc0(ni)) != 0
@@ -42296,10 +42338,118 @@ pub type Codegen = class {
   // WP-EN-04: unroll factor for current function's energy level
   // Level 1→1, 2→2, 3→4, 4→4, 5→8
   fn cg_unrollFactor(): int64 {
+    // #3738: der Schalter schlaegt die Stufe (Bereichs- und CLI-Vorgabe).
+    if (self.fnVariante == 2) { return 2; }
+    if (self.fnVariante == 3) { return 4; }
+    if (self.fnVariante != 0) { return 1; }
     if (self.fnEnergyLevel <= 1) { return 1; }
     if (self.fnEnergyLevel == 2) { return 2; }
     if (self.fnEnergyLevel == 5) { return 8; }
     return 4;  // levels 3 and 4
+  }
+
+  // ── #3738: Variantenschalter ─────────────────────────────────────────────
+  // Wert von @performance(variant: ...) am Rumpfblock + 1, 0 = keiner.
+  fn cg_varianteVon(body: int64): int64 {
+    if (body < 0 || self.cg_nkind(body) != CGN_BLOCK) { return 0; }
+    var p: int64 := self.cg_nc3(body);
+    if (p < 0 || self.cg_nkind(p) != NK_PERFORMANCE) { return 0; }
+    var a: int64 := self.cg_nc0(p);
+    while (a >= 0) {
+      if (self.cg_nival(a) == VT_PERF_VARIANT) { return self.cg_nival(self.cg_nc0(a)) + 1; }
+      a := self.cg_nnext(a);
+    }
+    return 0;
+  }
+
+  fn cg_varianteFehler(code: pchar, text: pchar) {
+    EPrintStr("error: "c); EPrintStr(code); EPrintStr(": "c); EPrintStr(self.fnVarName);
+    EPrintStr(": variant \""c); EPrintStr(PvName(self.fnVariante)); EPrintStr("\" "c); EPrintStrLn(text);
+    exit(1);
+  }
+
+  // Schalter fuer die Funktion `ni` setzen; die Sicherung haelt der Aufrufer.
+  fn cg_varianteEin(ni: int64) {
+    self.fnVariante := self.cg_varianteVon(self.cg_nc2(ni));
+    self.fnVarWirkt := 0;
+    if (self.fnVariante == 0) { return; }
+    var l: int64 := self.cg_nslen(ni);
+    var nm: int64 := alloc(l + 1);
+    memcpy(nm, self.cg_nsval(ni), l);
+    poke8(nm + l, 0);
+    self.fnVarName := nm as pchar;
+    // Das Bit liegt bei Funktionen und Methoden an derselben Stelle.
+    if ((self.cg_nival(ni) & ANNO_FLIGHTCRIT) != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "ist bei @flight_crit nicht erlaubt"c); }
+  }
+
+  fn cg_zeileOder0(ni: int64): int64 {
+    if (ni < 0 || self.cg_nsoff(ni) <= 0) { return 0; }
+    return self.cg_lineOf(ni);
+  }
+
+  fn cg_varianteNotiz(ni: int64, was: pchar) {
+    var t: pchar := StrConcat(StrConcat(self.fnVarName, " Zeile "c), IntToStr(self.cg_zeileOder0(ni)));
+    t := StrConcat(StrConcat(StrConcat(t, ": variant "c), PvName(self.fnVariante)), " [Herkunft @performance(variant)] "c);
+    PvNotiz(self.efxRumpfAdr, StrConcat(t, was));
+  }
+
+  // Vor den Erkennern einer Schleife. Ergebnis: 1 = Vektorwege sperren.
+  fn cg_varianteVor(): int64 {
+    if (self.fnVariante == 0) { return 0; }
+    if (self.fnVariante != 4) { return 1; }
+    // Die Ablehnungsgruende sammelt dieselbe Senke wie --compile-profile.
+    self.varCpAktiv := self.cpDecAktiv;
+    self.varCpN := self.cpDecN;
+    if (self.cpDecAktiv == 0) { self.cpDecAktiv := 1; self.cpDecMax := self.cpDecN + 64; }
+    self.varCodeLen := self.codeLen;
+    return 0;
+  }
+
+  // ni = Knoten mit Quellzeile; entrollt = 1, wenn die Form U Kopien bekommt.
+  fn cg_varianteNach(ni: int64, entrollt: int64) {
+    if (self.fnVariante == 0) { return; }
+    if (self.fnVariante != 4) {
+      var t: pchar := "SIMD nicht erwogen, eine Kopie"c;
+      if (self.fnVariante > 1) {
+        if (entrollt != 0) {
+          self.fnVarWirkt := self.fnVarWirkt + 1;
+          t := StrConcat("SIMD nicht erwogen, Kopien: "c, IntToStr(self.cg_unrollFactor()));
+        } else {
+          t := "nicht entrollt (Schleifenform ohne Entrollung)"c;
+        }
+      }
+      self.cg_varianteNotiz(ni, t);
+      return;
+    }
+    var gruende: pchar := ""c;
+    var i: int64 := self.varCpN;
+    while (i < self.cpDecN) {
+      var e: int64 := self.cpDec + i * 56;
+      if (StrLen(gruende) > 0) { gruende := StrConcat(gruende, ", "c); }
+      gruende := StrConcat(gruende, peek64(e) as pchar);
+      i := i + 1;
+    }
+    if (self.varCpAktiv == 0) { self.cpDecAktiv := 0; self.cpDecN := self.varCpN; }
+    var was: pchar := "SIMD abgelehnt: "c;
+    if (self.codeLen != self.varCodeLen) {
+      self.fnVarWirkt := self.fnVarWirkt + 1;
+      was := "SIMD angewendet: "c;
+    } else if (StrLen(gruende) == 0) {
+      gruende := "keine Vektorform erkannt"c;
+    }
+    self.cg_varianteNotiz(ni, StrConcat(was, gruende));
+  }
+
+  // Funktionsende: eine verlangte Variante ohne eine einzige Schleife in dieser
+  // Form ist ein Fehler, kein stiller Rueckfall.
+  fn cg_varianteEnde() {
+    if (self.fnVariante < 2 || self.fnVarWirkt > 0) { return; }
+    var i: int64 := 0;
+    while (i < PvZahl()) {
+      if (PvRumpf(i) == self.efxRumpfAdr) { EPrintStrLn(PvText(i)); }
+      i := i + 1;
+    }
+    self.cg_varianteFehler("LYX-PERF-005"c, "ist fuer keine Schleife dieser Funktion zulaessig"c);
   }
 
   // Verschachtelte fn-Deklaration für spätere Emission vormerken.
@@ -44242,7 +44392,19 @@ pub type Codegen = class {
   fn cg_genFuncDeclEine(ni: int64) {
     var alt: int64 := self.efxRumpfAdr;
     self.efxRumpfAdr := self.pNodes + self.cg_nc2(ni) * 88;
+    var sv: int64 := self.fnVariante;   // #3738
+    var sn: pchar := self.fnVarName;
+    var sw: int64 := self.fnVarWirkt;
+    self.cg_varianteEin(ni);
+    if (self.fnVariante != 0) {
+      var iv: int64 := self.cg_nival(ni);
+      if (((iv >> ANNO_ENERGY_SHIFT) & 7) != 0) { self.cg_varianteFehler("LYX-PERF-001"c, "und @energy an derselben Funktion widersprechen sich"c); }
+    }
     self.cg_genFuncDeclInnen(ni);
+    self.cg_varianteEnde();
+    self.fnVariante := sv;
+    self.fnVarName  := sn;
+    self.fnVarWirkt := sw;
     self.efxRumpfAdr := alt;
   }
 
