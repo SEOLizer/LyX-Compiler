@@ -45,7 +45,8 @@ gate() { # name, argumente, code, issue
   else no "$1" "$(grep -m3 -E 'error' "$TMP/log")"; fi
 }
 gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
-gate target        'target_cycles: 5, evidence: "estimate"' "target_cycles noch nicht" '#3739, #3740'
+lauf '@performance(target_cycles: 5, evidence: "estimate") fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && grep -q "TARGET_UNKNOWN" "$TMP/log" && ok || no target "$(grep -m2 -E "error|LYX" "$TMP/log")"
 gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
 lauf '@performance(prefer: ["stack"]) fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && ok || no prefer "$(grep -m2 error "$TMP/log")"
@@ -58,16 +59,16 @@ lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'
 # Methode, geschachtelte Funktion, generische Funktion, importierte Unit
 lauf 'type K = class { x: int64; @performance(target_cycles: 8, evidence: "estimate") fn m(): int64 { return 0; } };
 fn main(): int64 { return 0; }'
-grep -q 'an K.m: target_cycles noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
+grep -q 'K.m: TARGET_UNKNOWN' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
 lauf 'fn main(): int64 { @performance(target_cycles: 8, evidence: "estimate") fn g(): int64 { return 0; } return g(); }'
-grep -q 'an main.g: target_cycles noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
+grep -q 'main.g: TARGET_UNKNOWN' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
 lauf '@performance(target_cycles: 8, evidence: "estimate") fn id<T>(x: T): T { return x; }
 fn main(): int64 { return id<int64>(0); }'
-grep -q 'an id: target_cycles noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
+grep -q 'id: TARGET_UNKNOWN' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
 printf 'unit u;\n@performance(target_cycles: 0, evidence: "estimate") pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
 lauf 'import u;
 fn main(): int64 { return h(); }' "-I $TMP"
-grep -q 'u.lyx:2: LYX-PERF-001: @performance an h' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 error "$TMP/log")"
+grep -q 'h: TARGET_UNKNOWN' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 -E 'error|LYX' "$TMP/log")"
 # ohne Rumpf
 lauf 'type K = abstract class { abstract @performance(max_stack: 8) fn m(): int64; };
 fn main(): int64 { return 0; }'

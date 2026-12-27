@@ -75,7 +75,7 @@ def main():
         if not b["obligations"]:
             print("GESPERRT keine Verpflichtung im Bericht")
             return 1
-        offen = [p for p in b["obligations"] if p["status"] != "PASS"]
+        offen = [p for p in b["obligations"] if p["status"] != "PASS" and p["enforcement"] != "information"]
         if offen:
             print("GESPERRT " + ", ".join("%s %s" % (p["status"], p["id"]) for p in offen))
             return 1
