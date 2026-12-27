@@ -28,6 +28,14 @@ printf 'import d.u as z;\n@dal(A)\nfn f(a: int64): int64 { PrintLn("x"c); return
 u ''
 schlecht dal_import "ohne Einstufung" da.lyx -o da
 schlecht dal_alias  "ohne Einstufung" dz.lyx -o dz
+# Gegenprobe: ein Methodenaufruf und ein Builtin gleichen Namens sind kein
+# importiertes Ziel.
+printf 'pub fn StrLen(s: pchar): int64 { return 3; }\n' >> d/u.lyx
+printf 'pub type K = class { fn g(x: int64): int64 { return x; } };\n' >> d/u.lyx
+printf 'import d.u;\n@dal(A)\nfn f(a: int64): int64 { var k: K := new K(); return k.g(a); }\nfn main(): int64 { return f(1); }\n' > dm.lyx
+gut dal_methode dm.lyx -o dm
+printf 'import d.u;\n@dal(A)\nfn f(a: int64): int64 { return StrLen("ab"c) + a; }\nfn main(): int64 { return f(1); }\n' > db.lyx
+gut dal_builtin_gleichen_namens db.lyx -o db
 u $'@dal(E)\n'
 schlecht dal_schwaecher "weniger streng" dz.lyx -o dz
 u $'@dal(A)\n'
