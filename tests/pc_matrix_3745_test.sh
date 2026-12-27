@@ -11,7 +11,8 @@ ok() { PASS=$((PASS+1)); }
 no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 printf '@performance(max_code_size: 500)\nfn f(a: int64): int64 { return a + 1; }\nfn main(): int64 { return f(0) - 1; }\n' > p.lyx
 
-for z in arm64 riscv64 i386 arm32 win64 windows-arm64 macos-x86_64 macos-arm64 android-arm64 arm-cm4 esp32 wasm32 lyxos lyxos-kernel; do
+# arm64/riscv64 pruefen Code/Stapel: tests/pc_fremd_3745_test.sh
+for z in i386 arm32 win64 windows-arm64 macos-x86_64 macos-arm64 android-arm64 arm-cm4 esp32 wasm32 lyxos lyxos-kernel; do
   rm -f x; timeout 120 "$LYXC" --std-path="$ROOT" p.lyx -o x --target=$z > log 2>&1; rc=$?
   [ $rc != 0 ] && [ ! -e x ] && grep -q 'LYX-PERF-001' log && ok || no "$z" "rc=$rc $(grep -m1 -E 'LYX|rror' log)"
 done
@@ -19,8 +20,8 @@ for a in --format=pe --format=macho; do
   rm -f x; timeout 120 "$LYXC" --std-path="$ROOT" p.lyx -o x $a > log 2>&1; [ $? != 0 ] && [ ! -e x ] && ok || no "$a" "Image ohne Pruefung"
 done
 
-bash "$ROOT/tools/perf_matrix.sh" "$LYXC" p.lyx m x86_64 arm64 -- --std-path="$ROOT" > log 2>&1
-[ $? = 1 ] && grep -q '^x86_64: PASS' log && grep -q '^arm64: FAIL' log && grep -q 'Matrix: gesperrt' log && [ -f m/x86_64.bin ] && [ -f m/x86_64.json ] && [ ! -f m/arm64.bin ] && ok || no "Matrix gesperrt" "$(cat log)"
+bash "$ROOT/tools/perf_matrix.sh" "$LYXC" p.lyx m x86_64 wasm32 -- --std-path="$ROOT" > log 2>&1
+[ $? = 1 ] && grep -q '^x86_64: PASS' log && grep -q '^wasm32: FAIL' log && grep -q 'Matrix: gesperrt' log && [ -f m/x86_64.bin ] && [ -f m/x86_64.json ] && [ ! -f m/wasm32.bin ] && ok || no "Matrix gesperrt" "$(cat log)"
 bash "$ROOT/tools/perf_matrix.sh" "$LYXC" p.lyx m x86_64 -- --std-path="$ROOT" > log 2>&1 && grep -q 'Matrix: PASS' log && ok || no "Matrix PASS" "$(cat log)"
 
 # Verbraucher prueft nach dem Linken: die Unit zaehlt im Budget mit

@@ -77,7 +77,7 @@ fn main(): int64 { return 0; }'
 [ $? != 0 ] && grep -q 'verlangt eine Funktion mit Rumpf' "$TMP/log" && ok || no "abstrakt" "$(grep -m2 error "$TMP/log")"
 
 # anderes Ziel: laut
-lauf "@performance(max_stack: 8) fn f(): int64 { return 0; }"$'\n'"$MAIN" --target=arm64
+lauf "@performance(max_heap: 0) fn f(): int64 { return 0; }"$'\n'"$MAIN" --target=arm64
 [ $? != 0 ] && grep -q 'LYX-PERF-001.*Ziel nicht unterstuetzt' "$TMP/log" && ok || no "arm64" "$(grep -m2 error "$TMP/log")"
 
 # ein Name, der wie das Attribut heisst, bleibt ein gewoehnlicher Name

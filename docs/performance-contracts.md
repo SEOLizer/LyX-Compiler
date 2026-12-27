@@ -23,6 +23,7 @@ Mit `scope: "local"` zählt bei Code und Daten nur die Funktion selbst.
 ## Voraussetzungen
 
 - Sie bauen ein statisches Programm für x86-64 Linux.
+- Auf AArch64 und RISC-V Linux prüft `lyxc` nur `max_stack` und `max_code_size`, siehe [Zielmatrix](#zielmatrix).
 - Andere Ziele, `--compile-unit`, `--emit=obj` und `--shared` weist `lyxc` ab.
 
 ## Grenze festlegen und prüfen
@@ -202,8 +203,11 @@ Test: `tests/pc_cache_3744_test.sh`.
 
 ## Zielmatrix
 
-`lyxc` prüft Verträge nur für statische Programme auf Linux x86-64.
-Jedes andere Ziel, `--format=pe` und `--format=macho` brechen mit `LYX-PERF-001` ab.
+`lyxc` prüft alle Verträge nur für statische Programme auf Linux x86-64.
+Auf AArch64 und RISC-V Linux prüft es `max_stack` und `max_code_size`, jede andere Angabe bricht mit `LYX-PERF-001` ab.
+Ein Ruf in Laufzeit- oder Fremdcode, ein Sprung über ein Register und Rekursion lassen den Vertrag scheitern (`LYX-PERF-003`).
+Jedes weitere Ziel, `--format=pe` und `--format=macho` brechen mit `LYX-PERF-001` ab.
+Die angenommenen Programme laufen im Test unter `qemu`, eine Messung auf echter Hardware gibt es nicht.
 `tools/perf_matrix.sh` baut mehrere Ziele, je mit eigenem Image und Bericht.
 Ein abgewiesenes Ziel sperrt die Matrix.
 
@@ -214,9 +218,8 @@ tools/perf_matrix.sh ./lyxc prog.lyx aus x86_64 arm64
 Funktionen importierter Units zählen im Image des Verbrauchers mit.
 Eine `.lyu` trägt noch keinen Vertrag. Ohne Objektcode ist ihr Code nicht aufrufbar.
 Mit Objektcode (`--with-objcode`) ist er aufrufbar, ein Vertrag darüber besteht aber nie.
-AArch64 und RISC-V prüft `lyxc` noch nicht (offen in #3745).
 
-Test: `tests/pc_matrix_3745_test.sh`.
+Tests: `tests/pc_matrix_3745_test.sh`, `tests/pc_fremd_3745_test.sh`.
 
 ## Messen
 
