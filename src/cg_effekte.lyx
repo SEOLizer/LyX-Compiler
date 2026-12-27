@@ -28,6 +28,9 @@ con EFX_NF_FN:      int64 := 64;  // Funktion mit Rumpf (auch innere)
 con EFX_NF_VTR:     int64 := 128; // extern fn aus dem vertrauten Baum (ASSUMED)
 con EFX_NF_VTR_NA:  int64 := 256; // ... ohne jede Angabe
 
+// #3755: Marke nur in efxDirekt (nie in E): Lesen oder Schreiben auf einem
+// Deskriptor, der weder 0/1/2 ist noch nachweislich aus `open` stammt.
+pub con EFX_FD_FREMD: int64 := 576460752303423488;  // 1 << 59
 con EFX_W: int64 := 9;            // Wertemenge: [0] = Anzahl (-1 unbekannt), bis 8 Werte
 con EFX_MAXOFFEN: int64 := 200;   // im --effects-Bericht gedruckte UNPROVEN-Stellen
 
@@ -557,6 +560,22 @@ fn _efxFdAusOpen(a: int64): int64 {
   return ok;
 }
 
+// Ist der Deskriptor konstant 0/1/2 oder aus `open`?
+fn _efxFdBekannt(a: int64): int64 {
+  var w: int64 := alloc(EFX_W * 8);
+  _efxWerte(a, 0, w);
+  var ok: int64 := peek64(w) > 0;
+  var i: int64 := 0;
+  while (i < peek64(w)) {
+    var v: int64 := peek64(w + 8 + i * 8);
+    if (v < 0 || v > 2) { ok := 0; }
+    i := i + 1;
+  }
+  free(w, EFX_W * 8);
+  if (ok != 0) { return 1; }
+  return _efxFdAusOpen(a);
+}
+
 // Definiert die Unit des laufenden Rumpfs selbst eine Funktion dieses Namens?
 // Dann verdeckt sie den Builtin (#2082, wie cg_genCall).
 fn _efxEigene(nm: int64, nl: int64): int64 {
@@ -696,6 +715,11 @@ fn _efxRuf(n: int64) {
     _efxNimm(e, n, nm, nl);
     if (nl == 15 && _efxGleich(nm, "sys_pidfd_getfd"c as int64, 15) != 0) { efxFdGeraet := 1; }
     var fd: int64 := erNc(efxNodes, n, 0);
+    // #3755: je Funktion vermerkt, ohne Obergrenze.
+    if ((art == EFA_WRITE || EffektLeseFd(nm, nl) != 0) && _efxFdBekannt(fd) == 0) {
+      var dm: int64 := efxDirekt + efxEintrag * 8;
+      poke64(dm, peek64(dm) | EFX_FD_FREMD);
+    }
     if (art == EFA_WRITE && (e & (1 << CAP_FS_WRITE)) != 0 && _efxFdAusOpen(fd) == 0) {
       if (efxFdN >= EFX_MAXOFFEN) { efxFdMehr := 1; }
       else {
@@ -931,6 +955,36 @@ fn _efxStrKopie(p: int64, l: int64): pchar {
   memcpy(z, p, l);
   poke8(z + l, 0);
   return z as pchar;
+}
+
+// #3755: "f -> g -> h" von Eintrag i bis zum ersten mit einem Effekt aus
+// `maske`, ueber dieselben Kanten wie BilanzVon; "" = keiner.
+fn _efxSuchPfad(i: int64, maske: int64, farbe: int64): pchar {
+  poke64(farbe + i * 8, 1);
+  var len: int64 := alloc(8);
+  var m: int64 := _efxEintragName(i, len);
+  var name: pchar := "?"c;
+  if (m != 0) { name := _efxStrKopie(m, peek64(len)); }
+  if ((peek64(efxDirekt + i * 8) & maske) != 0) { return name; }
+  var k: int64 := 0;
+  while (k < efxKantenN) {
+    if (peek64(efxKanten + k * 16) == i) {
+      var z: int64 := peek64(efxKanten + k * 16 + 8);
+      if (peek64(farbe + z * 8) == 0) {
+        var r: pchar := _efxSuchPfad(z, maske, farbe);
+        if (StrLen(r) > 0) { return StrConcat(StrConcat(name, " -> "c), r); }
+      }
+    }
+    k := k + 1;
+  }
+  return ""c;
+}
+
+pub fn BilanzPfad(i: int64, maske: int64): pchar {
+  if (i < 0) { return ""c; }
+  var farbe: int64 := alloc(erAnz * 8 + 8);
+  memset(farbe, 0, erAnz * 8 + 8);
+  return _efxSuchPfad(i, maske, farbe);
 }
 
 // Die erste offene Kante (bzw. die Rekursion) der zuletzt gezogenen Bilanz.
@@ -1192,7 +1246,7 @@ pub fn EffektImport(name: int64, len: int64): int64 {
     i := i + 1;
   }
   free(marke, pcAnz + 1);
-  return e;
+  return e & (~EFX_FD_FREMD);
 }
 pub fn EffektUnbekannt(): int64 { return EFF_UNBEKANNT; }
 pub fn EffektAusgabe(fd: int64) { efxAus := fd; }
@@ -1203,3 +1257,12 @@ pub fn EffektAnnahmen(): int64 {
 }
 // Aufrufkette bis zur Stelle, an der Effekt `b` entsteht.
 pub fn EffektKette(b: int64) { _efxZeile(b); }
+// #3755: Kann ein fremder Deskriptor dieser Huelle ein Socket des Programms
+// sein? `maske` = efxBilMaske. Liefert die Bits, deren Pfad zu nennen ist.
+pub fn EffektFdNetz(maske: int64): int64 {
+  if ((efxE & (EffektNetzAlle() | EFF_UNBEKANNT)) == 0 && efxFdGeraet == 0) { return 0; }
+  var bits: int64 := maske & EFX_FD_FREMD;
+  // dup2 kann einen Socket auf 0/1/2 legen.
+  if ((efxE & EFF_UMBIEGEN) != 0) { bits := bits | (maske & (EFF_KONSOLE | (1 << CAP_FS_READ))); }
+  return bits;
+}

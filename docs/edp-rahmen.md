@@ -105,7 +105,11 @@ Eine pauschale Ablehnung machte `std.fs` unbrauchbar.
 | `@stack_limit` gegen den Schlüssel `max_stack` von `@performance` (#3732) | beide gelten; die kleinere Zahl wirkt, gegen die neue Bilanz | beide sind Zusagen des Entwicklers | Nutzer |
 | `@stack_limit` als Beleg | die heutige Prüfung liefert nie `STATIC_BOUND` | sie ist eine Untergrenze (`docs/pc-bestand.md`, #3820) | Entwurf |
 
-Heutiger Stand: `@no_network` und `@performance` weist lyxc als unbekanntes Attribut ab (gemessen).
+Stand #3755: `lyxc` prüft `@no_heap`, `@no_network` und `@performance`.
+Rekursion macht beide Effektverträge zu `UNPROVEN` (Vorgabe aus #3755), auch wenn Abschnitt 7 die Effekte für prüfbar hält.
+`@no_network` meldet `LYX-PERF-002` (verletzt) und `LYX-PERF-003` (nicht beweisbar), wie `@no_heap`.
+`UNPROVEN` ist auch `read` oder `write` auf einem Deskriptor, der weder 0, 1, 2 ist noch aus `open` stammt, wenn das Programm einen Socket erzeugt oder eine offene Stelle hat.
+Nachweis: `tests/edp_effektvertraege_3755_test.sh`.
 
 ## 5. Diagnosecodes
 

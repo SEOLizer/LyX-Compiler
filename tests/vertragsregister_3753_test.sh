@@ -35,6 +35,8 @@ prog() { # zielart attribut
 TABELLE='stack_limit|@stack_limit(4096)|fn nested
 wcet|@wcet(100)|fn methode nested
 performance|@performance(max_stack: 64)|fn methode nested
+no_heap|@no_heap|fn methode nested
+no_network|@no_network|fn methode nested
 flight_crit|@flight_crit|fn methode nested
 integrity|@integrity(mode: software_lockstep)|fn methode nested
 critical|@critical|fn methode
@@ -94,7 +96,7 @@ for o in "" "-O2"; do
   [ $? != 0 ] && grep -q 'unbekanntes Attribut' "$TMP/log" && ok || no "unbekannt $o" "angenommen"
 done
 grep -q '@performance' "$TMP/log" && grep -q '@must_use' "$TMP/log" && ok || no "Hilfetext aus Register" "Namen fehlen"
-for n in forbid no_heap local_only safety_guard; do
+for n in forbid local_only safety_guard; do
   lauf "$(prog fn "@$n")"; [ $? != 0 ] && ok || no "@$n" "nicht durchgesetzt, also abweisen"
 done
 

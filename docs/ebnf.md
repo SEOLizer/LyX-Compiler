@@ -515,6 +515,14 @@ PerfBound           = "max_stack" | "max_heap" | "max_code_size" | "max_rodata"
 PerfMetric          = '"cycles"' | '"code_size"' | '"stack"' | '"heap"'
                     | '"rodata"' | '"static"' ;
 
+(* #3755: Effektvertraege, ueber die ganze Aufrufhuelle, am fertigen Code wie
+   @performance geprueft. @no_heap ist dieselbe Pruefung wie max_heap: 0.
+   @no_network verbietet Socket-Systemaufrufe (network@1); FAIL nur mit einem
+   solchen Aufruf im erzeugten Code, sonst UNPROVEN, wenn die Huelle offen ist
+   (extern, Funktionszeiger, virtuell, asm, Rekursion, execve, unbekannte
+   Systemaufrufnummer) oder nur die Effekttabelle Netz nennt. *)
+EffectAttr          = "@no_heap" | "@no_network" ;
+
 FlightCritAttr      = "@flight_crit" ;
 
 (* #3436: nur an einer freien Funktion (fn) auf oberster Ebene, vor oder
@@ -665,7 +673,8 @@ Abschnitt 20.1.
 
 Doppelung (#3753): `@performance`, `@stack_limit`, `@wcet`, `@dal`, `@integrity`,
 `@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`,
-`@operation`, `@confidential`, `@no_log`, `@local_only` und `@flow_sink` stehen
+`@operation`, `@confidential`, `@no_log`, `@local_only`, `@flow_sink`,
+`@no_heap` und `@no_network` stehen
 je Deklaration hoechstens einmal (Codes CDC005, LYX-PERF-001, LYX-IFC-001,
 sonst LYX-EVID-001). Alle Attribute stehen im Register
 `src/frontend/vertraege.lyx`.
@@ -680,7 +689,7 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@critical` | freie Funktion, Methode |
 | `@fp_reassoc` `@fp_contract` | freie Funktion |
 | `@energy` `@stack_limit` | freie und geschachtelte Funktion |
-| `@wcet` `@flight_crit` `@performance` | freie und geschachtelte Funktion, Methode |
+| `@wcet` `@flight_crit` `@performance` `@no_heap` `@no_network` | freie und geschachtelte Funktion, Methode |
 | `@integrity` | wie `@wcet`, dazu `unit` (`scrubbed`) |
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
 | `@confidential` `@no_log` `@local_only` | `type`-Alias, `struct` |
