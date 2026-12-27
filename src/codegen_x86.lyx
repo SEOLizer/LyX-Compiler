@@ -29998,6 +29998,8 @@ pub type Codegen = class {
       self.cg_e8(0xF3); self.cg_e8(0x0F); self.cg_e8(0x7F); self.cg_e8(0x07);    // movdqu [rdi], xmm0
       self.cg_zeroRax();
 
+    } else if (self.cg_seq(fname, fnlen, "cap_drop", 8)) {
+      self.cg_emitCapDrop(self.cg_nc0(ni));   // #3687
     } else if (self.cg_seq(fname, fnlen, "ghash_blocks", 12)) {
       // #2390: GHASH mit PCLMULQDQ. rdi = Z (16 Byte, GCM-Ordnung),
       // rsi = H (16 Byte, GCM-Ordnung), rdx = Datenbloecke (roh),
@@ -50064,11 +50066,110 @@ pub type Codegen = class {
     self.cg_e8(0x0F); self.cg_e8(0x05);
   }
 
+  // #3687: cap_drop("recht") -- zweiter, engerer seccomp-Filter fuer alle Faeden
+  // (TSYNC). Filter stapeln sich, ein Rueckweg besteht nicht. Abgewiesen wird,
+  // was der Filter nicht vollstaendig entziehen kann.
+  fn cg_capDropFehler(msg: pchar) {
+    EPrintStr("error: CDC005: cap_drop: "c); EPrintStrLn(msg);
+    exit(1);
+  }
+
+  fn cg_emitCapDrop(arg: int64): void {
+    if (self.lcbsEnabled == 0 || self.lcbsCompatMode != 0 || self.lcbsBpfDataOff < 0) {
+      self.cg_capDropFehler("ohne @capabilities gibt es keinen Filter zum Verengen"c);
+    }
+    if (self.lcbsProxyEnabled != 0) {
+      self.cg_capDropFehler("der Netzwerk-/Exec-Proxy behielte die Rechte"c);
+    }
+    if (arg < 0 || self.cg_nkind(arg) != CGN_LIT_STR || self.cg_nnext(arg) >= 0) {
+      self.cg_capDropFehler("erwartet genau ein Zeichenkettenliteral"c);
+    }
+    var p: int64 := self.cg_nsval(arg) as int64;
+    var l: int64 := self.cg_nslen(arg);
+    if (l >= 3 && peek8(p + l - 1) == 99 && peek8(p + l - 2) == 34) { l := l - 1; }
+    if (l >= 2 && peek8(p) == 34) { p := p + 1; l := l - 2; }
+    var id: int64 := seccomp_cap_id_from_path(p as pchar, l);
+    var rest: int64 := alloc(64 * 8);
+    var m: int64 := 0;
+    var i: int64 := 0;
+    while (i < self.lcbsCapCount) {
+      if (peek64(self.lcbsCapBuf + i * 8) != id) { poke64(rest + m * 8, peek64(self.lcbsCapBuf + i * 8)); m := m + 1; }
+      i := i + 1;
+    }
+    if (id < 0 || m == self.lcbsCapCount) { self.cg_capDropFehler("das Recht ist nicht in @capabilities erklaert"c); }
+
+    // Jede Nummer, die allein dieses Recht oeffnet, muss im neuen Filter fehlen.
+    var nur: int64 := alloc(8);
+    poke64(nur, id);
+    var bpf: int64 := alloc(1024 * 8);
+    var setR: int64 := alloc(1024 * 8);
+    var setBasis: int64 := alloc(1024 * 8);
+    var setNeu: int64 := alloc(1024 * 8);
+    var n: int64 := seccomp_build_filter(nur, 1, bpf);
+    var aR: int64 := self.cg_capFilterNummern(bpf, n, setR, 1024);
+    n := seccomp_build_filter(nur, 0, bpf);
+    var aB: int64 := self.cg_capFilterNummern(bpf, n, setBasis, 1024);
+    n := seccomp_build_filter(rest, m, bpf);
+    var aN: int64 := self.cg_capFilterNummern(bpf, n, setNeu, 1024);
+    var eigene: int64 := 0;
+    i := 0;
+    while (i < aR) {
+      var nr: int64 := peek64(setR + i * 8);
+      var j: int64 := 0;
+      var basis: int64 := 0;
+      while (j < aB) { if (peek64(setBasis + j * 8) == nr) { basis := 1; } j := j + 1; }
+      if (basis == 0) {
+        eigene := eigene + 1;
+        j := 0;
+        while (j < aN) {
+          if (peek64(setNeu + j * 8) == nr) {
+            self.cg_capDropFehler("ein anderes erklaertes Recht oeffnet dieselben Aufrufe"c);
+          }
+          j := j + 1;
+        }
+      }
+      i := i + 1;
+    }
+    if (eigene == 0) { self.cg_capDropFehler("seccomp trennt dieses Recht nicht (Pfade regelt Landlock)"c); }
+
+    var off: int64 := self.dataLen;
+    i := 0;
+    while (i < n * 8) { self.cg_edata(peek8(bpf + i)); i := i + 1; }
+
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x10);  // sub rsp, 16
+    self.cg_e8(0x66); self.cg_e8(0xC7); self.cg_e8(0x04); self.cg_e8(0x24);  // mov word [rsp], n
+    self.cg_e8(n & 0xFF); self.cg_e8((n >> 8) & 0xFF);
+    self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x05);                    // lea rax, [rip+filter]
+    var pp: int64 := self.codeLen;
+    self.cg_e32(0);
+    self.cg_addPatch(pp, off, 0, CG_PATCH_STR);
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0x44); self.cg_e8(0x24); self.cg_e8(0x08);  // mov [rsp+8], rax
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE2);                    // mov rdx, rsp
+    self.cg_e8(0xBE); self.cg_e32(1);    // mov esi, SECCOMP_FILTER_FLAG_TSYNC
+    self.cg_e8(0xBF); self.cg_e32(1);    // mov edi, SECCOMP_SET_MODE_FILTER
+    self.cg_e8(0xB8); self.cg_e32(317);  // mov eax, SYS_seccomp
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x48); self.cg_e8(0x85); self.cg_e8(0xC0);                    // test rax, rax
+    self.cg_e8(0x74); self.cg_e8(0x0C);                                      // jz ok
+    // ungleich 0 (Fehler oder TID eines Fadens ohne Gleichlauf): Abbruch
+    self.cg_e8(0xBF); self.cg_e32(126);  // mov edi, 126
+    self.cg_e8(0xB8); self.cg_e32(231);  // mov eax, SYS_exit_group
+    self.cg_e8(0x0F); self.cg_e8(0x05);
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x10);  // add rsp, 16
+    self.cg_zeroRax();
+  }
+
   // WP-R9: BPF-Programm in Datensektion schreiben; setzt lcbsBpfDataOff + lcbsBpfCount
   // Nur aufgerufen wenn lcbsEnabled == 1.
   fn cg_genBpfSection(): void {
     if self.lcbsEnabled == 0 { return; }
     if self.lcbsCompatMode != 0 { return; }  // WP-T14: Compat-Modus überspringt seccomp
+    var pi: int64 := 0;   // #3687: der Startfilter muss seccomp() zulassen
+    while (pi < self.pNodeCount) {
+      if (self.cg_nkind(pi) == CGN_CALL && self.cg_nslen(pi) == 8
+          && self.cg_seq(self.cg_nsval(pi), 8, "cap_drop"c, 8) != 0) { seccomp_set_phase(1); }
+      pi := pi + 1;
+    }
     seccomp_set_trap_mode(self.lcbsSeccompTrap);   // #1348
     var bpfBuf: int64 := alloc(1024 * 8);   // #1276: siehe SC_BPF_CAP
     var bpfCount: int64 := seccomp_build_filter(self.lcbsCapBuf, self.lcbsCapCount, bpfBuf);

@@ -883,6 +883,28 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 
 Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.
 
+### 14.3a Rechte nach der Initialisierung abgeben: `cap_drop`
+
+`cap_drop("fs.delete"c);` entzieht dem Prozess ein Recht aus `@capabilities`. Der Aufruf lädt
+einen engeren seccomp-Filter für alle Fäden (`TSYNC`), auch für bereits gestartete. Ein Rückweg
+besteht nicht. Wer das Recht danach nutzt, wird vom Kernel beendet (`SIGSYS`). Scheitert das Laden,
+endet das Programm mit Code 126.
+
+`lyxc` weist den Aufruf mit `CDC005` ab, wenn:
+
+- `@capabilities` fehlt oder das Recht dort nicht steht,
+- das Argument kein Zeichenkettenliteral ist,
+- ein anderes erklärtes Recht dieselben Systemaufrufe öffnet,
+- seccomp das Recht nicht trennt, etwa weil Landlock die Pfade regelt (`fs.read`),
+- das Programm den Netzwerk- oder Exec-Proxy braucht.
+
+Grenzen:
+
+- Nur linux-x86_64.
+- Bereits geöffnete Deskriptoren bleiben nutzbar.
+- Der Compiler prüft nicht, ob der Code nach dem Aufruf mit den restlichen Rechten auskommt.
+  Die Rechtemenge im Bericht gilt für den ganzen Lauf.
+
 ### 14.4 Messwerte
 
 Die Zahlen erzeugt `tools/cdc_bench.sh -n 10`.
