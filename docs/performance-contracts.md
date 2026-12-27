@@ -12,7 +12,7 @@ Ohne Beleg für eine Grenze entsteht kein Programm.
 | Schlüssel | Grenze für | Einheit |
 |---|---|---|
 | `max_stack` | Stapel ab dem Aufruf, mit Helfern und Rücksprungadressen | Byte |
-| `max_heap` | Speicheranforderungen; nur `0` ist erlaubt | Byte |
+| `max_heap` | Summe der angeforderten Bytes entlang eines Pfades | Byte |
 | `max_code_size` | Maschinencode | Byte |
 | `max_rodata` | Konstanten (`con`, `let`, Literale) | Byte |
 | `max_static` | beschreibbare Daten (`var`, Laufzeitzellen) | Byte |
@@ -81,6 +81,20 @@ lyxc programm.lyx -o programm --explain-performance
 ```
 
 `--perf-report` schreibt dieselben Zeilen in den Bericht.
+
+## Heapgrenze größer 0
+
+`max_heap: N` zählt die angeforderten Nutzbytes je Aufruf, entlang des teuersten Pfades.
+Freigeben verringert die Summe nicht. Bei `realloc_mem` zählt die ganze neue Größe.
+`lyxc` zählt Allokatoraufrufe aus `std.alloc`, `mmap` und lokale Felder auf dem Heap.
+`MemPoolCreate` zählt; `MemPoolAlloc` liegt darin.
+
+`lyxc` meldet `LYX-PERF-003` (unbekannt) bei:
+nicht konstanter Größe, Schleife ohne Schranke, Rekursion, Methodenaufruf,
+Funktionszeiger und jeder Anforderung, die `lyxc` selbst erzeugt, etwa bei Zeichenketten.
+Spitzenbelegung und Verwaltungsaufwand zählen nicht.
+
+Test: `tests/pc_heap_3749_test.sh`.
 
 ## Variante suchen lassen
 

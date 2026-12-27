@@ -44,7 +44,8 @@ gate() { # name, argumente, code, issue
   if [ $? != 0 ] && [ ! -f "$TMP/c" ] && grep -F "$3" "$TMP/log" | grep -qF "($4)"; then ok
   else no "$1" "$(grep -m3 -E 'error' "$TMP/log")"; fi
 }
-gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
+lauf '@performance(max_heap: 80) fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && ok || no max_heapN "$(grep -m2 error "$TMP/log")"
 lauf '@performance(target_cycles: 5, evidence: "estimate") fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && grep -q "TARGET_UNKNOWN" "$TMP/log" && ok || no target "$(grep -m2 -E "error|LYX" "$TMP/log")"
 gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'

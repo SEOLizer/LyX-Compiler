@@ -155,8 +155,8 @@ fehler "new"              "$(hp 'var k: K := new K(); return k.x;' 'type K = cla
 fehler "im Helfer"        "$(hp 'return g(x);' 'fn g(x: int64): int64 { var a: int64[512]; a[0] := x; return a[0]; }')" "Pfad f -> g"
 fehler "nie gerufen"      "@performance(max_heap: 0) fn tot(): int64 { var c: pchar := \"a\"c + \"b\"c; return StrLen(c); }
 fn main(): int64 { return 0; }" "LYX-PERF-002: tot"
-fehler "positive Grenze"  "@performance(max_heap: 80) fn f(x: int64): int64 { return x; }
-$M" "#3749"
+gut    "positive Grenze"  "@performance(max_heap: 80) fn f(x: int64): int64 { return x; }
+$M"
 gut    "Lesen erlaubt"    "@performance(max_heap: 0) fn f(x: int64): int64 { return StrLen(\"abc\"c) + peek8(\"abc\"c as int64); }
 $M"
 gut    "Feld im Rahmen"   "$(hp 'var a: int64[8]; a[0] := x; return a[0];')"
