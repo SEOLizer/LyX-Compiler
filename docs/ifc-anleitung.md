@@ -68,12 +68,26 @@ Eine vorübersetzte Unit (`.lyu`) trägt ihre Angaben nur in diesen Fällen:
 
 Sonst meldet `lyxc` die Unit als unbekannt.
 
+## Verträge, Ausnahmen und Freigaben
+
+Die Datei `--flow-trust=<Datei>` nennt, wem der Build vertraut.
+Ein Vertrag für eine fremde Bibliothek sieht so aus:
+
+```text
+contract puts link=libc.so.6 lib=libc.so.6 sha256=<hex> abi=sysv64 params=1 owner=team-a log=0
+```
+
+Legen Sie die Bibliothek neben die Datei und tragen Sie ihre Prüfsumme ein (`sha256sum libc.so.6`).
+Ändert sich die Bibliothek, bricht der Build mit `LYX-IFC-016` ab.
+
+Alle Eintragsarten beschreibt `docs/ifc-spezifikation.md`, Abschnitte 8c bis 8f.
+
 ## Nicht abgedeckt
 
 - Zeitverhalten, Speicheradressen und Mikroarchitektur
 - ob eine Schleife endet
 - Fehler im Compiler oder im Betriebssystem
-- Verträge und befristete Ausnahmen für fremde Bibliotheken (#3720)
+- ob der Lader zur Laufzeit die Bibliothek aus dem Vertrag nimmt
 - Aussagen zum Datenschutzrecht
 
 ## Meldungen ohne Geheimnis
