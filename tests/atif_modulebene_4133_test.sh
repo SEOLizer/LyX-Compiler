@@ -23,6 +23,15 @@ for w in if else nested; do
   if bau --effects $w.lyx -o $w && grep -aqF "Effektergebnis: PASS" log && grep -aqF "PrintLn" log; then ok effekte_$w; else nok effekte_$w; fi
 done
 
+# Vertraege an Funktionen im @if: vorher still ohne Pruefung bzw. DEC002.
+A='var p: int64 := alloc(8); return a;'
+for k in '@no_heap' '@performance(max_heap: 0)'; do
+  printf "import std.alloc;\n@if (TARGET_LINUX) {\n$k\nfn f(a: int64): int64 { $A }\n}\n$M\n" > h.lyx
+  if ! bau h.lyx -o h && grep -aqF 'LYX-PERF-002' log; then ok "vertrag $k"; else nok "vertrag $k: $(head -2 log)"; fi
+done
+printf 'type Raw = int64 range -1000..1000;\n@if (TARGET_LINUX) {\n@accuracy(abs: 0.000001, rel: 0.0)\n@numeric(mode: precision, bits: 53)\nfn d(raw: Raw): f64 { var x: num := raw as num; return (x / 10) as f64; }\nfn f(raw: Raw): int64 {\n  @decision(exact) if (d(raw) >= 20.3) { return 1; }\n  return 0; }\n}\nfn main(): int64 { return f(1); }\n' > dc.lyx
+if bau dc.lyx -o dc; then ok decision_atif; else nok "decision_atif: $(grep -a DEC log | head -2)"; fi
+
 # SpawnWithPipes ruft Funktionen aus dem @if-Block von std/process.lyx.
 CAPS='system.exit, system.memory.heap, fs.write, network.tcp.bind, network.tcp.connect, network.udp.bind, network.udp.connect, network.unix, network.raw, process.fork, process.exec, io.fd'
 printf 'import std.process;\n@capabilities([%s])\nfn main(): int64 {\n  var a: int64 := alloc(8); var b: int64 := alloc(8);\n  SpawnWithPipes("/bin/cat"c, a, b);\n  return 0;\n}\n' "$CAPS" > sp.lyx
