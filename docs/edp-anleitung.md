@@ -66,6 +66,29 @@ Auch das gebaute Profil bleibt `UNPROVEN`: Übersetzen belegt kein gleiches Verh
 
 Ein Architekturname wie `arm64` ist ein Fehler (`LYX-EVID-011`).
 
+## Verhalten vergleichen
+
+```bash
+tools/behaviour_compare.py app.lyx referenzen.json
+tools/evidence_check.py bericht.json app --release richtlinie.json --behaviour referenzen.json -- ./lyxc app.lyx
+```
+
+Das Format der Referenzen und die Grenzfälle stehen in `docs/edp-preserve-behaviour.md`.
+Mit `--behaviour` führt der Prüfer den Vergleich selbst aus.
+Ohne ihn bleiben die Verpflichtungen `UNPROVEN`.
+
+| Fall | Urteil |
+|---|---|
+| Abweichung | `FAIL` mit Eingabe |
+| höchstens 65536 Eingaben, alle ausgeführt, keine Modulvariable | `PASS`, `EXHAUSTIVE` |
+| sonst ohne Abweichung | `UNPROVEN`, `TESTED` |
+| nicht vergleichbar | `UNPROVEN` mit Grund |
+
+Vergleichbar sind freie Funktionen mit Ganzzahl- oder `bool`-Parametern und -Rückgabe.
+Für `@portable` vergleicht das Werkzeug den x86-64-Bau mit dem Bau unter `qemu`.
+Die x86-64-Zeile ist belegt, wenn jedes andere genannte Profil belegt ist.
+Ein Profil unter `qemu` belegt keine echte Hardware.
+
 ## Freigeben
 
 Den Ablauf beschreibt `docs/edp-freigabe.md`.

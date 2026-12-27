@@ -52,6 +52,8 @@ Die Verpflichtung bleibt dann offen.
 ## 3. Nichtdeterminismus
 
 Lyx lehnt ihn ab. Der Vergleich prüft die Effekte aus `lyxc --effects`.
+Er lehnt auch Aufrufe ab, deren Wert vom Lauf abhängt (`Random`, `getpid`, `sys_get*`).
+Die Bezugsseite läuft zweimal. Weichen die Läufe ab, gibt es kein Urteil.
 Zulässig sind nur Konsolenausgabe und Speicheranforderung.
 Zeit, Zufall, Dateien, Netz, Threads, Prozesse und unbekannte Effekte sperren den Vergleich.
 
@@ -60,7 +62,7 @@ Zeit, Zufall, Dateien, Netz, Threads, Prozesse und unbekannte Effekte sperren de
 | Fall | Entscheidung |
 |---|---|
 | Ganzzahlüberlauf | Der umgebrochene Wert ist die Beobachtung. Ein anderer Wert ist eine Abweichung. |
-| Gleitkomma | Vergleich der Bitmuster. `-0.0` und `0.0` sind verschieden. Verschiedene `NaN`-Muster sind verschieden. |
+| Gleitkomma | Vergleich der Bitmuster. `-0.0` und `0.0` sind verschieden. Verschiedene `NaN`-Muster sind verschieden. **Noch nicht umgesetzt:** `tools/behaviour_compare.py` lehnt `f32`- und `f64`-Signaturen ab. |
 | Rundung | keine Toleranz. Eine gewollte Änderung braucht eine neue Referenz. |
 | Fehlerpfad | Ein Abbruch ist eine Beobachtung. Exit-Code oder Signal müssen gleich sein. |
 | Division durch 0 | wie der Fehlerpfad |
