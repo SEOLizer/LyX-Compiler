@@ -51,7 +51,9 @@ Sie sehen je Grenze den Wert, die Grenze, den Status und die Nachweisklasse.
 | `LYX-PERF-001` | Vertrag ungültig oder Ziel nicht unterstützt | Schlüssel, Wert und Ziel prüfen |
 | `LYX-PERF-002` | Grenze nicht eingehalten | Die Funktion ändern oder die Grenze anheben |
 | `LYX-PERF-003` | Ressourcenbedarf unbekannt | Die genannte Aufrufkante entfernen |
-| `LYX-PERF-006` | Geschriebene Datei weicht vom geprüften Code ab | Erneut bauen und den Fehler melden |
+| `LYX-PERF-006` | Geschriebene Datei weicht in Code oder Daten ab | Erneut bauen und den Fehler melden |
+
+Methodentabellen und in den Code eingebettete Meldetexte zählen als `max_rodata`.
 
 Unbekannt bleibt der Bedarf unter anderem bei: `extern fn`, Funktionszeigern,
 virtuellen Aufrufen, `asm`, Rekursion, geschachtelten Funktionen und `throw` über `try`.
@@ -60,6 +62,8 @@ Meldet `lyxc` „UNPROVEN“, dann liegt die obere Schranke über der Grenze.
 Die Schranke belegt nicht, dass das Programm die Grenze verletzt.
 
 ## Freigabe prüfen
+
+Ein Bericht ohne Verpflichtung wird gesperrt.
 
 1. Schreiben Sie den Bericht beim Bauen.
 
@@ -98,6 +102,8 @@ Bei Datenobjekten unbekannter Art zählt `lyxc` die Bytes in beiden Grenzen.
 | Zwei Verträge mit gemeinsamem Helfer: je Vertrag einmal | `tests/pc_bilanz_3732_test.sh` |
 | Verändertes Abbild und geänderte Bibliothek ungültig | `tests/pc_bericht_3736_test.sh` |
 | Offene Aufrufkante ist nie `PASS` | `tests/aufrufgraph_3731_test.sh` |
+| Restlängen ohne zusätzliche Zugriffe | offen |
+| Protokoll je Variantenregel | offen |
 | Gemessener Stapel (gdb) bleibt unter der Bilanz | `tests/pc_schritt_3731_test.sh` |
 
 ## Aufwand beim Übersetzen

@@ -51,6 +51,8 @@ fn main(): int64 {
   fall(14, 0x663DFFFF, 4, 0, 4, 0, u, u);          // cmp ax, imm16
   fall(15, 0x66C7000100, 5, 0, 5, 0, u, u);        // mov word [rax], imm16
   fall(16, 0x6681C00100, 5, 0, 5, 0, u, u);        // add ax, imm16
+  fall(17, 0x4889E5, 3, 8, 3, 8, u, u);             // mov rbp, rsp im Prolog
+  fall(18, 0x4889E5, 3, 24, 0 - 1, 0, u, u);       // mov rbp, rsp tiefer: offen
   fall(13, 0xE900FFFFFF, 5, 0, 0 - 1, 0, u, u);    // jmp vor den Codeanfang
   return fehler;
 }

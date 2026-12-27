@@ -3,6 +3,7 @@
 # Varianten je Funktion (pc-spezifikation §4). Belegt: verschiedener Code,
 # gleiche Ergebnisse ueber Restlaengen, gepruefte Summe bleibt auf jeder Stufe
 # skalar, ohne --target-cpu keine Befehle ueber SSE2.
+# Die ISA-Liste nennt nur uebliche Befehle; vollstaendig prueft erst qemu64.
 # NICHT belegt: kein Zugriff hinter das Feld (Schutzseite), Regelprotokoll.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -24,8 +25,8 @@ rumpf() { awk '/^summe:/{p=1;next} /^main:/{p=0} p' "$1.asm"; }
 L="0 1 2 3 4 5 63 64"
 for e in 1 3 5; do
   prog $e "" "$L" > p.lyx; baue e$e || no "Stufe $e" "$(grep -m2 error log)"
-  ./e$e > e$e.out; rumpf e$e | sed 's/^ *[0-9a-f]*//' > e$e.asm.txt
-  grep -qE 'ymm|zmm' e$e.asm.txt && no "ISA Stufe $e" "Befehle ueber SSE2" || ok
+  ./e$e > e$e.out; rumpf e$e | sed -E 's/^ *[0-9a-f]+  ([0-9a-f]{2} )+ *//' | awk '{print $1}' > e$e.asm.txt   # nur Mnemonics
+  rumpf e$e | grep -qE 'ymm|zmm|pmulld|pmulq|pcmpgtq|pcmpeqq|popcnt|pshufb' && no "ISA Stufe $e" "Befehl ueber SSE2" || ok
 done
 [ "$(wc -l < e1.out)" = 8 ] && ok || no Ausgabe "$(cat e1.out)"
 cmp -s e1.out e3.out && cmp -s e1.out e5.out && ok || no "Differenz" "$(paste e1.out e3.out e5.out)"

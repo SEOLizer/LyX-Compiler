@@ -279,5 +279,13 @@ printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > 
 rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
 [ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
 
+# gemeinsamer Helfer: der Wert je Vertrag haengt nicht an der Reihenfolge
+H='fn h(x: int64): int64 { var a: int64[4]; a[0] := x; return a[0]; }'
+A='@performance(max_stack: 4096) fn p(x: int64): int64 { return h(x); }'
+B='@performance(max_stack: 4096) fn q(x: int64): int64 { var b: int64[20]; b[0] := h(x); return b[0]; }'
+werte() { printf '%s\n%s\n%s\nfn main(): int64 { return p(0) + q(0); }\n' "$1" "$2" "$H" > o.lyx; "$LYXC" --std-path="$ROOT" o.lyx -o o --explain-performance 2>&1 | grep '^performance:' | sed 's/,.*B, Grenze/ G/' | sort; }
+AB="$(werte "$A" "$B")"; BA="$(werte "$B" "$A")"
+[ "$(printf '%s\n' "$AB" | grep -c performance)" = 2 ] && [ "$AB" = "$BA" ] && ok || no "Reihenfolge" "$AB / $BA"
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

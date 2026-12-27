@@ -57,5 +57,9 @@ sed -i 's/max_stack: 8, max_heap: 0, max_code_size: 4096/max_code_size: 1, scope
 [ $? != 0 ] && grep -q 'max_code_size Wert [0-9]* B, Grenze 1 B, FAIL' log && ok || no "explain FAIL" "$(grep -m3 perf log)"
 bau z --perf-raport=x; [ $? != 0 ] && ok || no "vertippter Schalter" "angenommen"
 
+# dynamisch gelinkt: der Schreiber patcht die GOT-Aufrufe, das ist kein Befund
+printf '@cap(system.exit)\nextern fn abs(x: int64): int64 link "libc.so.6";\n@performance(max_stack: 4096) fn f(x: int64): int64 { return x; }\nfn main(): int64 { return f(abs(0)); }\n' > dyn.lyx
+"$LYXC" --std-path="$ROOT" dyn.lyx -o dyn > dyn.log 2>&1 && ./dyn && ok || no "dynamisches Abbild" "$(grep -m1 error dyn.log)"
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

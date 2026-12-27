@@ -101,6 +101,12 @@ Eine Seitentabelle wäre eine zweite Zuordnung, die jeder Durchlauf mitpflegen m
 
 Gemessen mit lyxc 1.3.9A (`docs/pc-bestand.md`, nicht mit 1.3.15A wiederholt): `calculate` hat mit `@energy(1)` 143 Byte, mit `@energy(5)` 409 Byte.
 `--target-cpu`, `@cpu` und `-O3` ändern die Befehle der Demo nicht.
+Methodentabellen (`new K`) und in den Code eingebettete Meldetexte zählen als `rodata`.
+LYX-PERF-006 vergleicht Code und Datenbereich der Datei. `evidence_check.py --freigabe` sperrt auch einen Bericht ohne Verpflichtung.
+`@energy(N)` ohne `;` vor einer Deklaration, die keine Funktion ist, ist ein Fehler.
+
+**Offen zu #3738:** kein Regelprotokoll (Annahme/Ablehnung je Transformation), keine Schalter je Familie, kein Überlese-Nachweis für die Restlängen.
+
 Neue Varianten brauchen je Familie eine Vorbedingung und einen Wirkungsnachweis (#3738).
 
 ## 5. Konfliktregeln
