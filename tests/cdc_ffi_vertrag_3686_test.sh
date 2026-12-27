@@ -47,5 +47,6 @@ bau --flow-trust=policy; faellt ohne_verbraucher "LYX-IFC-009"
 # @no_heap: die Annahme ist kein Beweis
 src '@no_heap\n'; bau --capability-profile=audit --flow-trust=policy
 if grep -aqF 'LYX-PERF-003' p.log; then ok no_heap_kein_beweis; else nok no_heap_kein_beweis; fi
+# JSON-Bericht nennt Eigentuemer und Hash src; mit --capability-report=b.json if grep -q "\"owner\": \"team-a\"" b.json && grep -q "lib_sha256=$SHA" b.json; then ok bericht; else nok bericht; fi # --effects liest den Vertrag auch ohne Profil bau --effects --flow-trust=policy if grep -aqF "Effektergebnis: PASS (ASSUMED)" p.log && grep -aqF "nach Vertrag owner=team-a" p.log; then ok effects; else nok effects; fi # @no_network: auch mit effects=none nicht bewiesen src "@no_network\\n"; bau --capability-profile=audit --flow-trust=policy if grep -aqF "LYX-PERF-003" p.log; then ok no_network_kein_beweis; else nok no_network_kein_beweis; fi
 [ "$FAIL" = 0 ] && echo "ALL PASS"
 exit $FAIL

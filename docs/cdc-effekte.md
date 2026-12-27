@@ -173,6 +173,8 @@ Ungeprüfte Annahmen:
 ## Fremder Code im Worker-Prozess (#3686)
 
 Ohne Vertrag läuft die fremde Bibliothek in einem eigenen Programm, dem Worker.
+`strict` weist den Worker dann mit `CDC004` ab. Übersetzen Sie ihn mit `@capabilities`, `--capability-profile=audit` und `--capability-report=<Datei>`.
+Ein `audit`-Programm bricht nicht ab, wenn der Kern den Filter ablehnt.
 Der Elternprozess bindet die Bibliothek nicht. Beide reden über `std.worker`:
 
 - Elternprozess: `WorkerStart`, `WorkerCall` mit Frist, `WorkerStop`.
@@ -191,16 +193,16 @@ Der Elternprozess braucht diese Rechte:
 `strict` lässt `process.exec` sonst nicht zu. Die Ausnahme gilt, wenn alles zutrifft:
 
 - Jede Angabe `process.exec` hat nur `path:`.
-- Zu jedem Pfad steht in `--flow-trust` ein Eintrag `worker <Pfad> sha256=<hex> owner=<wer>`.
+- Zu jedem Pfad steht in `--flow-trust` ein Eintrag `worker <Pfad> sha256=<hex> report=<Datei> owner=<wer>`.
 - Der Hash passt zur Datei.
+- `report` ist der Capability-Bericht dieses Erzeugnisses und nennt einen installierten Filter.
 - `fs.exec` ist nicht angegeben.
 
 Das Ergebnis ist höchstens `PASS (ASSUMED)`.
 
 Ungeprüfte Annahmen und Grenzen:
 
-- Den Worker begrenzt nur sein eigener Filter. `lyxc` prüft diesen Filter beim Übersetzen des Elternprogramms nicht.
-- Übersetzen Sie den Worker selbst mit `--capability-profile=strict`.
+- Den Worker begrenzt nur sein eigener Filter. Beleg ist der Bericht; `lyxc` prüft den Filter im Erzeugnis nicht selbst.
 - Konstruktoren der Bibliothek laufen vor dem Filter des Workers. Der Filter begrenzt sie nicht.
 - Der Hash wird beim Übersetzen geprüft, nicht beim Start.
 - Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.

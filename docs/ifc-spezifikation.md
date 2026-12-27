@@ -170,7 +170,7 @@ release <policy> fn=<name> returns=<Typ> lifts=<Dimensionen> sinks=<Senken> purp
 purpose <name>
 region <name>
 sink <fn> [purpose=<p>] [region=<r>]
-worker <absoluter Pfad> sha256=<hex> owner=<wer>
+worker <absoluter Pfad> sha256=<hex> report=<Datei> owner=<wer>
 ```
 
 Ein unbekanntes Wort, ein unbekannter oder fehlender Schlüssel und ein doppelter Eintrag sind Fehler.
