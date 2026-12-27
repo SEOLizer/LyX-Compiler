@@ -1574,9 +1574,12 @@ gelesen wird sie über `/proc/self/exe`, nicht über eine Adresse.
   gefüllt — vorher stehen die Sprungziele noch nicht im Code.
 - **Tests**: `tests/integrity_test.sh` (37 Prüfungen), `tests/meta_safe_test.lyx`.
 
-**Nur x86-64.** Die IR-Backends (lyxos, arm64, riscv, arm-cm4, xtensa) tragen weder
-Lockstep noch Sweep; dort ist `@integrity` weiterhin wirkungslos — und das ist die
-nächste Lücke derselben Art.
+**Nur x86-64.** Auf den anderen Zielen (lyxos, arm64, riscv) bricht die Übersetzung
+mit einer Meldung ab (`tests/fdc/matrix.tsv` IN08). Die Fähigkeiten je Ziel stehen in
+`docs/fdc.md`.
+
+`software_lockstep` rechnet nur den Rückgabeausdruck zweimal. Zwischenwerte,
+Steuerfluss und Eingaben bleiben einfach.
 
 ## Entscheidungen zu #3431 und #3432 (Stand 1.3.6B)
 
