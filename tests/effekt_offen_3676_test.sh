@@ -16,7 +16,7 @@ fall() { # NAME PASS|UNPROVEN [Grund]  -- Quelle von stdin
   else echo "FAIL $1: erwartet $2 ${3:-}: $(grep -E 'UNPROVEN|Effekt|error' "$1.eff" | head -5)"; FAIL=1; fi
 }
 
-fall zeiger_nein UNPROVEN "Aufruf ueber Funktionszeiger/Callback 'f'" <<'LYX'
+fall zeiger_zu PASS <<'LYX'
 fn eins(): int64 { return 1; }
 fn main(): int64 { var f: fn(): int64 := eins; return f(); }
 LYX
@@ -24,12 +24,12 @@ fall zeiger_ja PASS <<'LYX'
 fn eins(): int64 { return 1; }
 fn main(): int64 { return eins(); }
 LYX
-fall callback_nein UNPROVEN "Aufruf ueber Funktionszeiger/Callback 'cb'" <<'LYX'
+fall callback_zu PASS <<'LYX'
 fn eins(): int64 { return 1; }
 fn starte(cb: fn(): int64): int64 { return cb(); }
 fn main(): int64 { return starte(eins); }
 LYX
-fall feld_nein UNPROVEN "Aufruf ueber Funktionszeiger/Callback 'tu'" <<'LYX'
+fall feld_zu PASS <<'LYX'
 type S = struct { tu: fn(): int64; };
 fn eins(): int64 { return 1; }
 fn main(): int64 { var s: S; s.tu := eins; return s.tu(); }
@@ -38,7 +38,7 @@ fall tabelle_nein UNPROVEN "Aufruf ueber berechneten Zeiger" <<'LYX'
 fn eins(): int64 { return 1; }
 fn main(): int64 { var t: fn(): int64[2]; t[0] := eins; return t[0](); }
 LYX
-fall virtuell_nein UNPROVEN "virtueller oder Interface-Aufruf 'w'" <<'LYX'
+fall virtuell_zu PASS <<'LYX'
 type A = class { virtual fn w(): int64 { return 1; } };
 type B = class extends A { override fn w(): int64 { return 2; } };
 fn main(): int64 { var a: A := new B(); var r: int64 := a.w(); dispose a; return r; }
@@ -47,7 +47,7 @@ fall methode_ja PASS <<'LYX'
 type A = class { fn w(): int64 { return 1; } };
 fn main(): int64 { var a: A := new A(); var r: int64 := a.w(); dispose a; return r; }
 LYX
-fall interface_nein UNPROVEN "virtueller oder Interface-Aufruf 'w'" <<'LYX'
+fall interface_zu PASS <<'LYX'
 type I = interface { fn w(): int64; };
 type A = class implements I { fn w(): int64 { return 1; } };
 fn tu(i: I): int64 { return i.w(); }
@@ -72,12 +72,12 @@ printf '@cap(system.exit)\nextern fn dlopen(p: pchar, f: int64): int64 link "lib
 if ! timeout 120 "$LYXC" dl.lyx --std-path="$ROOT" --effects -o dl > dl.eff 2>&1 && grep -q 'FFI-Blacklist' dl.eff; then
   echo "PASS dlopen: Build abgewiesen"; else echo "FAIL dlopen: $(tail -3 dl.eff)"; FAIL=1; fi
 # Echter Thread-Einstieg der stdlib: Effekt des Einstiegs zaehlt, Aufruf offen.
-fall thread_nein UNPROVEN "Aufruf ueber Funktionszeiger/Callback '_indirect_call_1'" <<'LYX'
+fall thread_zu "PASS (ASSUMED)" <<'LYX'
 import std.thread;
 fn arbeit(a: int64): int64 { return sys_unlink("x"c); }
 fn main(): int64 { var t: Thread := ThreadCreate(arbeit as int64, 0); ThreadJoin(t); return 0; }
 LYX
-if grep -q 'fs.delete: main .*arbeit' thread_nein.eff; then echo "PASS thread: fs.delete ueber den Einstieg"; else echo "FAIL thread: fs.delete fehlt"; FAIL=1; fi
+if grep -q 'fs.delete: main .*arbeit' thread_zu.eff; then echo "PASS thread: fs.delete ueber den Einstieg"; else echo "FAIL thread: fs.delete fehlt"; FAIL=1; fi
 # Unit nur als .lyu: Ziel unbekannt.
 mkdir lyu; printf 'unit nurlyu;\npub fn L(): int64 { return sys_unlink("x"c); }\n' > lyu/nurlyu.lyx
 ( cd lyu && timeout 120 "$LYXC" nurlyu.lyx --std-path="$ROOT" --compile-unit -o nurlyu.lyu >/dev/null 2>&1 && rm nurlyu.lyx )

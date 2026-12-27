@@ -875,11 +875,35 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 - Es gibt keinen Schutz für den Informationsfluss. Ein erlaubtes Lesen kann erlaubt ausgegeben werden.
 - Es gibt keine Trennung zwischen Units. Alle Rechte gelten für den ganzen Prozess.
 - Mounts und harte Verweise in einem erlaubten Pfad zählen zu diesem Pfad.
-- Ein wörtlicher Pfad außerhalb von `path:` ist kein Buildfehler. Erst der Kernel verweigert den Zugriff.
+- Unter `strict` ist ein wörtlicher absoluter Pfad außerhalb von `path:` ein Buildfehler (`CDC003`). `audit` meldet ihn.
+- Berechnete Pfade, relative Pfade und Pfade mit `..` prüft erst der Kernel.
+- Die Pfadprüfung folgt nur Parametern, die eine Funktion direkt weiterreicht.
 - `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu.
 - Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
 
 Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.
+
+### 14.3a Rechte nach der Initialisierung abgeben: `cap_drop`
+
+`cap_drop("fs.delete"c);` entzieht dem Prozess ein Recht aus `@capabilities`. Der Aufruf lädt
+einen engeren seccomp-Filter für alle Fäden (`TSYNC`), auch für bereits gestartete. Ein Rückweg
+besteht nicht. Wer das Recht danach nutzt, wird vom Kernel beendet (`SIGSYS`). Scheitert das Laden,
+endet das Programm mit Code 126.
+
+`lyxc` weist den Aufruf mit `CDC005` ab, wenn:
+
+- `@capabilities` fehlt oder das Recht dort nicht steht,
+- das Argument kein Zeichenkettenliteral ist,
+- ein anderes erklärtes Recht dieselben Systemaufrufe öffnet,
+- seccomp das Recht nicht trennt, etwa weil Landlock die Pfade regelt (`fs.read`),
+- das Programm den Netzwerk- oder Exec-Proxy braucht.
+
+Grenzen:
+
+- Nur linux-x86_64.
+- Bereits geöffnete Deskriptoren bleiben nutzbar.
+- Der Compiler prüft nicht, ob der Code nach dem Aufruf mit den restlichen Rechten auskommt.
+  Die Rechtemenge im Bericht gilt für den ganzen Lauf.
 
 ### 14.4 Messwerte
 

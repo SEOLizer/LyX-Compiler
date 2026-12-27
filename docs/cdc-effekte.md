@@ -58,7 +58,7 @@ Callback) macht die Funktion erreichbar.
 
 **Konservativ, mit Folgen:**
 
-- Jede Methode wird erzeugt, also zählen die Effekte aller Methoden aller
+- Ohne `--gc-functions` wird jede Methode erzeugt, also zählen die Effekte aller Methoden aller
   importierten Units zu E.
 - Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
   macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
@@ -92,16 +92,37 @@ außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` u
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
 - Aufruf einer fremden `extern fn` (vertraute siehe unten; ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
-- Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
-- virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
-  Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
-  Methodenaufruf dieses Namens als offen)
+- Aufruf über einen berechneten Zeiger (`tabelle[i](x)`), `method`-Zeiger oder `_indirect_call_N`
+- Aufruf über Funktionszeiger oder virtueller Aufruf, dessen Zielmenge nicht abgeschlossen ist (nächster Abschnitt)
 - Inline-Assembler
 - unbekanntes Ziel, etwa eine Funktion nur aus einer `.lyu`
 - `mmap` mit `PROT_EXEC` (JIT, nachgeladener Code)
 
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
+
+## Abgeschlossene Zielmengen (#3684)
+
+`src/frontend/cdc_ziele.lyx` prüft, ob in Funktionszeiger nur Funktionsnamen gelangen. Erlaubt sind
+ein Funktionsname, ein anderer Zeigerplatz, das Ergebnis einer Funktion mit Zeigerrückgabe und `null`.
+Ein Verstoß an einer Stelle lässt alle Zeigeraufrufe offen. Der Bericht nennt die Stelle.
+
+| Aufruf | abgeschlossen, wenn |
+|---|---|
+| Funktionszeiger, Callback, Funktionsfeld | die Regel oben hält; Zielmenge sind alle Funktionen, deren Name als Wert vorkommt |
+| virtuell, Interface | jede Methode des Namens hat einen Rumpf im Quelltext oder ist abstrakt |
+| Einstieg von `ThreadCreate`, `ThreadCreateMitStack` | jeder Aufruf übergibt einen Funktionsnamen |
+
+Die Effekte aller Ziele stehen schon in E. Der Bericht führt je Aufruf eine Zeile `Ziele abgeschlossen`.
+Bei `--compile-unit`, `--shared` und `--emit=obj` bleibt alles offen: Fremde Aufrufer reichen beliebige Werte.
+Generische Funktionen werden einmal über alle Typargumente bewertet, nicht je Spezialisierung.
+
+Grenzen:
+
+- Annahme: `poke` und `memcpy` überschreiben keinen Funktionszeiger.
+- Die Hülle je Vertragsfunktion (`@wcet`, `@stack_limit`, `@performance`) bleibt bei solchen Aufrufen offen.
+- `std.result` und `std.rt` rufen über `_indirect_call_N` und bleiben offen.
+- `lyxc-capcheck` lehnt jeden indirekten Aufruf im Erzeugnis ab, auch einen abgeschlossenen.
 
 ## `extern fn` aus dem vertrauten Baum
 
@@ -117,6 +138,43 @@ Annahme mit einer Zeile `ASSUMED` und Pfad.
 | mindestens eine ohne Angabe | `UNPROVEN` |
 
 Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
+
+## LyxOS: Abbildung der Rechte (#3685)
+
+`--target=lyxos` nimmt weder ein Profil noch `@forbid` an (`CDC006`). Für kein Recht ist die
+Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je deklariertem Recht.
+
+| Recht | CAPS-Bit | Kernrecht | Befund |
+|---|---|---|---|
+| `fs.read`, `fs.write` | 1, 2 | VFS | ein Bit erlaubt Lesen und Schreiben |
+| andere `fs.*` | keines | keines | nicht durchgesetzt |
+| `network.*` | 4 | NET | ein Bit für alle Netzrechte |
+| `process.exec`, `process.fork` | 8 | EXEC, PROC | grob |
+| andere `process.*` | keines | keines | nicht durchgesetzt |
+| `ki.embed`, `ki.graph` | 16, 32 | keines | `lbf_map_caps` bildet die Bits nicht ab |
+| `system.config` | 128 | CONFIG | Vollständigkeit nicht nachgewiesen |
+| `hardware.block` | 64 | BLOCK | Vollständigkeit nicht nachgewiesen |
+| `hardware.gpio`, `.i2c`, `.spi`, `.usb` | 256 | DEVICE | ein Bit für vier Rechte |
+| `audio.mic` | 512 (`0x200`) | TOAST | falsch abgebildet |
+| `audio.play` | 1024 | AUDIO | Vollständigkeit nicht nachgewiesen |
+| `ui.notify` | 2048 | TOAST | Vollständigkeit nicht nachgewiesen |
+| alle anderen | keines | keines | nicht durchgesetzt |
+
+`syscall_capability_class` in `kernel/ring3.lyx` (LyxOS) verlangt für diese Aufrufe kein Recht:
+unlink 97, rename 96, mkdir 139, spawn 91, UDP 321 und 322. Unlink, rename und mkdir begrenzt
+nur `unveil`, und das muss der Prozess selbst einschalten.
+
+Messung im Gast (QEMU ohne KVM): Ein Programm mit `@capabilities([system.exit])` bekam für `open`
+eine `cap-violation` (Nr. 2). `mkdir` lieferte 0 und `unlink` erzeugte keine Meldung.
+Spawn, rename und UDP sind nur am Kernquelltext belegt, nicht gemessen.
+
+Für ein strenges Profil muss LyxOS:
+
+1. jeder Nummer mit Wirkung ein Recht zuordnen,
+2. VFS nach Lesen, Schreiben, Anlegen und Löschen teilen,
+3. das CAPS-Bit `0x200` und `audio.mic` in Übereinstimmung bringen.
+
+`--target=lyxos-kernel` nimmt ebenfalls weder Profil noch `@forbid` an: Ein Kernel hat keinen Filter.
 
 ## Freigaberegel und Profile (#3669, #3672, #3677)
 
@@ -163,7 +221,8 @@ Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
 | sonst | `CDC003` (`strict` Fehler, `audit` Bericht) |
 | Nummer nicht lesbar, `int 0x80`, `sysenter` | `CDC004`, `UNPROVEN` |
 
-Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc` ruft es für große Blöcke.
+`std.alloc` ruft für große Blöcke `madvise(MADV_HUGEPAGE)`. Diesen einen Hinweis erlaubt jeder Filter.
+Unter `strict` und `audit` erlaubt er `madvise` mit jedem Hinweis.
 
 ## Laufzeit unter `strict` (#3678)
 
@@ -183,8 +242,13 @@ Threads erben Filter und Landlock-Regeln.
 ## Pfade und geerbte Deskriptoren (#3679)
 
 Jedes `path:` wird eine eigene Landlock-Regel. Gibt ein Recht ohne Pfad dieselben Zugriffe frei,
-ist das unter `strict` ein Fehler. Die Pfade der Aufrufe prüft der Compiler nicht; der Bericht nennt
-die Prüfung „statisch ungeklärt“. Die Grenze setzt der Kern.
+ist das unter `strict` ein Fehler.
+
+Der Compiler prüft nur wörtliche Pfade (`src/frontend/cdc_pfad.lyx`, #3682): absolut, ohne `..` und ohne
+Escape, direkt oder über Parameter an den Systemaufruf gereicht. Liegt ein solcher Pfad außerhalb jedes
+`path:` des Rechts, meldet `strict` den Fehler `CDC003` und `audit` eine Zeile. Verglichen wird je
+Pfadkomponente: `/etc/myapp2` liegt nicht in `/etc/myapp`. Alle anderen Pfade nennt der Bericht
+„statisch ungeklärt“. Die Grenze setzt der Kern.
 
 Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
 
@@ -200,7 +264,10 @@ Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
 Erzeugnis unverändert. Entfernt werden freie Funktionen samt ihren
-Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Eine Modulvariable
+Zeichenkettenliteralen, dazu Methoden, deren Name nirgends genannt wird (#3684).
+Der VMT-Platz einer entfernten Methode zeigt auf einen Rumpf, der meldet und abbricht.
+Immer behalten: `Create`, `Destroy`, die Operatormethoden, `Get`, `Set`, Zugriffsmethoden von
+Eigenschaften, annotierte Methoden und beim Bibliotheksbau `pub`-Methoden. Eine Modulvariable
 fällt weg, wenn ihr Anlegen ohne Wirkung ist und kein erreichbarer Rumpf sie
 nennt; beim Bibliotheks- und Objektbau bleibt sie. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
 Rumpf doch, bricht der Build mit `undefined function` ab.

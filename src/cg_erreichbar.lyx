@@ -99,6 +99,13 @@ pub var erCap:   int64 := 0;
 pub var erAktiv: int64 := 0;   // 0 = Analyse aus, Verhalten unveraendert
 pub var erFertig: int64 := 0;  // Fixpunkt gelaufen?
 pub var erUnsicher: int64 := 0; // #3671: Baumlauf abgeschnitten
+pub var erBibliothek: int64 := 0; // #3684: Exporte sind Einstiege (offene Welt)
+// #3684: unter --gc-functions faellt auch eine Methode weg, deren Name nirgends
+// genannt wird. {name, len, Eintrag} je Methode; der Eintrag selbst behaelt die
+// Namenslaenge 0, damit ihn keine Abfrage nach freien Funktionen findet.
+var erMeth:  int64 := 0;
+var erMethN: int64 := 0;
+var erMethC: int64 := 0;
 var erAktuell: int64 := 0 - 1;  // Eintrag, dessen Rumpf gerade laeuft
 // --effects: Funktionsruempfe (Knotenadressen), in denen der Codegen eine
 // Speicheranforderung erzeugt hat. Aus dem AST allein nicht bestimmbar
@@ -249,7 +256,59 @@ pub var erGeaendert: int64 := 0;
 // Markiert JEDEN Eintrag dieses Namens. #3671: nur der erste Treffer machte
 // die gleichnamige private Funktion einer zweiten Unit unsichtbar -- ihr Rumpf
 // lief nie, und --gc-functions verwarf, was sie ruft.
+fn _erMethGleich(q: int64, nm: int64, nl: int64): int64 {
+  if (peek64(q + 8) != nl) { return 0; }
+  var p: int64 := peek64(q);
+  var i: int64 := 0;
+  while (i < nl) {
+    if (peek8(p + i) != peek8(nm + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+// Namen, die der Codegen ruft, ohne dass sie im Baum stehen: new/dispose,
+// Operatoren (cg_opMethodName) und der Index-Operator. Eine neue implizite
+// Rufstelle gehoert hierher.
+fn _erImplizit(nm: int64, nl: int64): int64 {
+  var liste: pchar := " Create Destroy Add Sub Mul Div Mod Eq Ne Lt Le Gt Ge Get Set "c;
+  var p: int64 := liste as int64;
+  var i: int64 := 0;
+  while (peek8(p + i) != 0) {
+    if (peek8(p + i) == 32) {
+      var k: int64 := 0;
+      while (k < nl && peek8(p + i + 1 + k) == peek8(nm + k)) { k := k + 1; }
+      if (k == nl && peek8(p + i + 1 + nl) == 32) { return 1; }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+fn _erMethode(nm: int64, nl: int64, eintrag: int64) {
+  if (erMethN >= erMethC) {
+    var nc: int64 := erMethC * 2 + 256;
+    var nb: int64 := alloc(nc * 24);
+    memcpy(nb, erMeth, erMethN * 24);
+    erMeth := nb; erMethC := nc;
+  }
+  var q: int64 := erMeth + erMethN * 24;
+  poke64(q, nm); poke64(q + 8, nl); poke64(q + 16, eintrag);
+  erMethN := erMethN + 1;
+}
+
 fn _erMarkiere(nm: int64, nl: int64) {
+  var m: int64 := 0;
+  while (erAktiv != 0 && m < erMethN) {
+    var q: int64 := erMeth + m * 24;
+    var me: int64 := erTab + peek64(q + 16) * ER_SZ;
+    if (peek64(me + ER_OFF_ERR) == 0 && _erMethGleich(q, nm, nl) != 0) {
+      poke64(me + ER_OFF_ERR, 1);
+      poke64(me + ER_OFF_HERKUNFT, erAktuell);
+      erGeaendert := 1;
+    }
+    m := m + 1;
+  }
   var i: int64 := 0;
   while (i < erAnz) {
     var e: int64 := erTab + i * ER_SZ;
@@ -308,6 +367,9 @@ fn _erWalk(nodes: int64, src: int64, nc: int64, ni: int64, tiefe: int64, stamp: 
     // dessen c1/c2 noch die TOTEN Zweige haengen (#3671).
     var cmax: int64 := 4;
     if (_nk(nodes, cur) == NK_BLOCK) { cmax := 1; }
+    // #3684: beim Entfernen sind Methoden eigene Eintraege; die Typdeklaration
+    // als Aufrufquelle liefert dann nur ihre Feldvorgaben.
+    if (tiefe == 0 && erAktiv != 0 && (_nk(nodes, cur) == NK_TYPE_DECL || _nk(nodes, cur) == NK_CLASS_DECL)) { cmax := 1; }
     var c: int64 := 0;
     while (c < cmax) {
       _erWalk(nodes, src, nc, _nc(nodes, cur, c), tiefe + 1, stamp, gen);
@@ -453,9 +515,18 @@ fn _erSammelnRoh(nodes: int64, src: int64, nc: int64, head: int64,
           if (_nk(nodes, m) == NK_FUNC_DECL && ((_nival(nodes, m) >> 3) & 1) == 0) {
             var mRumpf: int64 := _nc(nodes, m, 2);
             if (mRumpf >= 0 && mRumpf < nc) {
-              _erEintrag(0, 0, u, mRumpf, ER_F_METHODE, 1, m);
+              var mnm: int64 := src + _nsval(nodes, m);
+              var mnl: int64 := _nslen(nodes, m);
+              var lebt: int64 := 1;
+              // Bits 1..3 sind hier virtual/override/abstract, keine Annotation.
+              if (erAktiv != 0 && (_nival(nodes, m) & (~14)) == 0 && _erImplizit(mnm, mnl) == 0
+                  && (istCompileUnit == 0 || _nispub(nodes, m) == 0)) { lebt := 0; }
+              _erMethode(mnm, mnl, erAnz);
+              _erEintrag(0, 0, u, mRumpf, ER_F_METHODE, lebt, m);
             }
           }
+          // property: die Zugriffsmethoden werden ueber den Feldnamen gerufen.
+          if (erAktiv != 0 && _nk(nodes, m) == NK_PROPERTY_DECL) { _erEintrag(0, 0, u, m, ER_F_WURZELKNOTEN, 1, m); }
           m := _nnext(nodes, m);
         }
       }
@@ -528,6 +599,8 @@ pub fn ErVorpass(istCompileUnit: int64, wNodes: int64, wSrc: int64,
                  wNc: int64, wHead: int64) {
   _erInit();
   erAnz := 0;
+  erMethN := 0;
+  erBibliothek := istCompileUnit;
   erUnsicher := 0;
   erVerworfen := 0;
   erBehalten  := 0;
@@ -571,6 +644,23 @@ pub fn ErErreichbar(nm: pchar, nl: int64): int64 {
     i := i + 1;
   }
   return 0;
+}
+
+// #3684: darf der Rumpf der Methode wegbleiben? Am Namen ueber alle Klassen:
+// ein genannter Name haelt jede gleichnamige Methode.
+pub fn ErMethodeWeg(nm: pchar, nl: int64): int64 {
+  if (erAktiv == 0 || erFertig == 0 || erUnsicher != 0) { return 0; }
+  var gefunden: int64 := 0;
+  var m: int64 := 0;
+  while (m < erMethN) {
+    var q: int64 := erMeth + m * 24;
+    if (_erMethGleich(q, nm as int64, nl) != 0) {
+      if (peek64(erTab + peek64(q + 16) * ER_SZ + ER_OFF_ERR) != 0) { return 0; }
+      gefunden := 1;
+    }
+    m := m + 1;
+  }
+  return gefunden;
 }
 
 // Wie viele der erfassten Funktionen gelten als unerreichbar? Ohne diese

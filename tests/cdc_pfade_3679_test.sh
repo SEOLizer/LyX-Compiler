@@ -16,7 +16,7 @@ echo innen > "$TMP/in/a"; echo geheim > "$TMP/aus/g"; ln -s "$TMP/aus/g" "$TMP/i
 
 # z <nr> <pfad>: eine Ziffer je Zugriff, 1 = gelesen, 0 = verweigert
 P='import std.io;\nfn z(p: pchar) { var fd: int64 := open(p, 0, 0); if (fd < 0) { PrintStr("0"c); } else { PrintStr("1"c); close(fd); } }\n'
-M="fn main(): int64 { z(\"$TMP/in/a\"c); z(\"$TMP/aus/g\"c); z(\"$TMP/in/hinaus\"c); var b: int64 := alloc(8); if (read(7, b as pchar, 4) > 0) { PrintStr(\"1\"c); } else { PrintStr(\"0\"c); } return 0; }"
+M="fn d(p: pchar): pchar { return p; }\nfn main(): int64 { z(d(\"$TMP/in/a\"c)); z(d(\"$TMP/aus/g\"c)); z(d(\"$TMP/in/hinaus\"c)); var b: int64 := alloc(8); if (read(7, b as pchar, 4) > 0) { PrintStr(\"1\"c); } else { PrintStr(\"0\"c); } return 0; }"
 C="@capabilities([fs.read(path: \"$TMP/in\")])\n"
 if bau pf "$C$P$M" $S; then
   out=$(cd "$TMP" && timeout 30 ./pf 7< aus/g)
@@ -31,7 +31,7 @@ else nok "bau legacy: $(grep -a error "$TMP/alt.o" | head -3)"; fi
 # Zwei Pfade: die Rechte bleiben je Pfad getrennt
 mkdir -p "$TMP/w"; echo alt > "$TMP/w/x"
 W="@capabilities([fs.read(path: \"$TMP/in\"), fs.write(path: \"$TMP/w\")])\n"
-M2="fn s(p: pchar) { var fd: int64 := open(p, 1, 0); if (fd < 0) { PrintStr(\"0\"c); } else { PrintStr(\"1\"c); close(fd); } }\nfn main(): int64 { s(\"$TMP/w/x\"c); s(\"$TMP/in/a\"c); return 0; }"
+M2="fn d(p: pchar): pchar { return p; }\nfn s(p: pchar) { var fd: int64 := open(p, 1, 0); if (fd < 0) { PrintStr(\"0\"c); } else { PrintStr(\"1\"c); close(fd); } }\nfn main(): int64 { s(d(\"$TMP/w/x\"c)); s(d(\"$TMP/in/a\"c)); return 0; }"
 if bau zw "$W$P$M2" $S; then
   out=$(cd "$TMP" && timeout 30 ./zw)
   if [ "$out" = 10 ]; then ok "Schreiben nur im Schreibpfad"; else nok "zwei Pfade: $out (soll 10)"; fi

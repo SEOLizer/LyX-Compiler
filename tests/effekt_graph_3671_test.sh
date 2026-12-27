@@ -86,7 +86,7 @@ fehlt grenze 'fs.create'
 effekte uw --emit=obj
 hat uw 'fs.create: Ungenutzt'
 
-# Funktion als Wert (Thread-Einstieg, Callback): erreichbar, Aufruf offen.
+# Funktion als Wert (Thread-Einstieg, Callback): erreichbar.
 cat > rueckruf.lyx <<'LYX'
 fn arbeit(x: int64): int64 { return sys_unlink("x"c) + x; }
 fn starte(f: fn(int64): int64): int64 { return f(1); }
@@ -94,7 +94,7 @@ fn main(): int64 { return starte(arbeit); }
 LYX
 effekte rueckruf
 hat rueckruf 'fs.delete: main .*arbeit'
-hat rueckruf 'Effektergebnis: UNPROVEN'
+hat rueckruf 'Effektergebnis: PASS'   # #3684: Zielmenge abgeschlossen
 
 # Methodenrumpf zaehlt (jede Methode wird erzeugt).
 cat > methode.lyx <<'LYX'
