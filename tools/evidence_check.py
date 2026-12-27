@@ -13,6 +13,10 @@ import sys
 STATUS = {"PASS", "FAIL", "UNPROVEN", "UNSUPPORTED", "ERROR", "STALE"}
 ARTEN = {None, "STATIC_PROOF", "STATIC_BOUND", "EXACT_ARTIFACT", "EXHAUSTIVE",
          "TESTED", "MEASURED", "ESTIMATED", "ASSUMED"}
+ZUSATZ = {"capability"}   # #3680, nur an der Verpflichtung dieser Art
+CAPABILITY = {"schema_version", "registry", "abi", "profile", "result", "roots", "declared",
+              "forbidden", "required", "unknown_targets", "assumed", "gc_functions",
+              "removed_symbols", "static_check", "runtime_policy", "tests_executed"}
 KOPF = {"schema", "compiler", "checker", "target_profile", "options", "subject",
         "sources", "obligations", "open_obligations"}
 PFLICHT = {"id", "kind", "unit", "symbol", "origin", "model_version", "domain",
@@ -26,7 +30,9 @@ def schema(b):
         raise ValueError("Kopffelder oder Schemaname")
     ids = []
     for p in b["obligations"]:
-        if set(p) != PFLICHT:
+        if p.get("kind") == "capability" and set(p.get("capability", ())) != CAPABILITY:
+            raise ValueError("Capability-Zusatz von " + p["id"])
+        if set(p) - (ZUSATZ if p.get("kind") == "capability" else set()) != PFLICHT:
             raise ValueError("Felder der Verpflichtung %s: %s" % (p.get("id"), sorted(set(p) ^ PFLICHT)))
         if p["status"] not in STATUS or p["evidence_kind"] not in ARTEN:
             raise ValueError("Status/Nachweisart von " + p["id"])

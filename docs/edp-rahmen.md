@@ -200,6 +200,27 @@ Ein fehlender Wert ist `null`. Der Bericht trägt keine Zeitstempel.
 
 Nicht enthalten: Signaturen, Freigabeentscheidung, Werte `value` aus Messungen.
 
+### Capability-Teil (#3680)
+
+`--capability-report=<f>` schreibt denselben Bericht und verlangt `strict` oder `audit`.
+Unter `strict` entsteht er auch ohne Angabe als `<erzeugnis>.caps.json`.
+Er enthält eine Verpflichtung `kind: capability`. Nur sie trägt das Feld `capability`:
+
+| Feld | Inhalt |
+| --- | --- |
+| `schema_version`, `registry`, `abi`, `profile`, `result` | Version, Rechtezahl und Gruppen, Ziel-ABI, Profil, Ergebnis |
+| `roots`, `declared`, `forbidden`, `required` | Wurzeln, A, F, E |
+| `unknown_targets`, `assumed` | offene Stellen und angenommene `extern fn` |
+| `gc_functions`, `removed_symbols` | entfernte Funktionen, nur mit `--gc-functions` |
+| `static_check` | Ergebnis der Quelltextprüfung und Systemaufrufe des fertigen Codes |
+| `runtime_policy` | installierte Regeln und ihre Grenzen |
+| `tests_executed` | leer: `lyxc` führt keine Tests aus |
+
+Hash und Signatur: `lyxc` bildet den Hash über die fertigen Bytes des Erzeugnisses.
+Reihenfolge: erst das Erzeugnis, dann der Bericht, dann die Signatur.
+Die Signatur liegt getrennt neben beiden und ändert keines von beiden.
+Ein in das Erzeugnis eingebettetes Signieren macht den Bericht ungültig.
+
 ## 9. Abnahme von #3752
 
 | Abnahmepunkt | Erfüllt durch |
