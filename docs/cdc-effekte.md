@@ -281,6 +281,10 @@ Escape, direkt oder über Parameter an den Systemaufruf gereicht. Liegt ein solc
 Pfadkomponente: `/etc/myapp2` liegt nicht in `/etc/myapp`. Alle anderen Pfade nennt der Bericht
 „statisch ungeklärt“. Die Grenze setzt der Kern.
 
+Liegt ein `path:` unter einem anderen `path:` desselben Rechts, ist er wirkungslos (#3686).
+Landlock vereinigt die Regeln, die breite Regel gilt also auch dort.
+`strict` meldet dafür `CDC005`, `audit` eine Zeile und das Ergebnis `FAIL`.
+
 Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
 
 | Fall | Stand |
