@@ -34,8 +34,12 @@ for _n, _b in (("8", 8), ("16", 16), ("32", 32), ("64", 64)):
     TYPEN["int" + _n] = (-(1 << (_b - 1)), (1 << (_b - 1)) - 1)
     TYPEN["uint" + _n] = (0, (1 << (_b - 1)) - 1 if _b == 64 else (1 << _b) - 1)
 ERLAUBTE_EFFEKTE = {"konsole", "system.memory.heap", "system.exit"}
-ZIELE = {"linux-arm64-aapcs64-v1": ("arm64", "qemu-aarch64"),
-         "linux-riscv64-lp64d-v1": ("riscv64", "qemu-riscv64")}
+def _qemu(n):
+    return n + "-static" if shutil.which(n + "-static") else n
+
+
+ZIELE = {"linux-arm64-aapcs64-v1": ("arm64", _qemu("qemu-aarch64")),
+         "linux-riscv64-lp64d-v1": ("riscv64", _qemu("qemu-riscv64"))}
 X86 = "linux-x86_64-sysv-v1"
 # Die Effekttabelle fuehrt diese als wirkungsfrei, ihr Wert haengt aber am Lauf.
 LAUFABHAENGIG = r"\b(Random|RandomSeed|rdrand64|rdseed64|getpid|sys_get\w+|sys_uname)\s*\("

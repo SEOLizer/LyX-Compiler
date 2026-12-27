@@ -5,6 +5,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$(dirname "$0")/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 cd "$TMP" || exit 1
 PASS=0; FAIL=0; N=0
@@ -29,7 +30,7 @@ nein() {
 }
 
 for z in arm64 riscv64; do
-  q=qemu-aarch64; [ $z = riscv64 ] && q=qemu-riscv64
+  q=$QEMU_ARM64; [ $z = riscv64 ] && q=$QEMU_RISCV64
   for art in max_stack max_code_size; do
     bau $z "$G
 @performance($art: 100000)
@@ -88,8 +89,8 @@ done
 H='fn h(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, i: int64, k: int64, l: int64): int64 { return a+b+c+d+e+f+g+i+k+l; }'
 viele="$(i=0; while [ $i -lt 320 ]; do printf 'var v%d: int64 := %d; ' $i $i; i=$((i+1)); done)"
 for z in arm64 riscv64; do
-  q=qemu-aarch64; re=' SP=[0-9a-f]+'; [ $z = riscv64 ] && { q=qemu-riscv64; re='x2/sp +[0-9a-f]+'; }
-  command -v $q >/dev/null || { echo "HINWEIS: $q fehlt, keine Gegenprobe $z"; continue; }
+  q=$QEMU_ARM64; re=' SP=[0-9a-f]+'; [ $z = riscv64 ] && { q=$QEMU_RISCV64; re='x2/sp +[0-9a-f]+'; }
+  [ -n "$q" ] || { echo "HINWEIS: qemu fehlt, keine Gegenprobe $z"; continue; }
   for fall in "blatt|return 0;|" "kette|return g(1) - 39;|$H fn g(x: int64): int64 { var v: int64 := x + 1; return h(x,1,2,3,4,5,6,7,8,v); }" "rahmen|$viele return v319 - 319;|"; do
     IFS='|' read -r name rumpf vor <<<"$fall"
     bau $z "$vor

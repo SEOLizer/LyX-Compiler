@@ -6,7 +6,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 command -v python3 >/dev/null || { echo "HINWEIS: python3 fehlt, Zielvergleich nicht gelaufen"; exit 0; }
-command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null || { echo "HINWEIS: qemu fehlt, Zielvergleich nicht gelaufen"; exit 0; }
+. "$(dirname "$0")/lib/qemu.sh"
+[ -n "$QEMU_ARM64" ] && [ -n "$QEMU_RISCV64" ] || { echo "HINWEIS: qemu fehlt, Zielvergleich nicht gelaufen"; exit 0; }
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 PASS=0; FAIL=0
 ok() { PASS=$((PASS+1)); }
@@ -37,7 +38,7 @@ head -100 kap.jsonl > k100.jsonl
 z 1 "inputs_sha256" "Eingaben" pruefe kap.arm64.json kap.lyx k100.jsonl --ziel arm64 --lyxc "$LYXC"
 z 1 "UNGUELTIG" "Optimierungsgrad" pruefe kap.arm64.json kap.lyx kap.jsonl --ziel arm64 --lyxc "$LYXC" -- -O0
 z 1 "target" "Beleg eines anderen Ziels" pruefe kap.arm64.json kap.lyx kap.jsonl --ziel riscv64 --lyxc "$LYXC"
-mkdir bin; printf '#!/bin/sh\n[ "$1" = --version ] && { echo "qemu-aarch64 version 0.0"; exit 0; }\nexec %s "$@"\n' "$(command -v qemu-aarch64)" > bin/qemu-aarch64; chmod +x bin/qemu-aarch64
+mkdir bin; printf '#!/bin/sh\n[ "$1" = --version ] && { echo "qemu-aarch64 version 0.0"; exit 0; }\nexec %s "$@"\n' "$(command -v "$QEMU_ARM64")" > "bin/$QEMU_ARM64"; chmod +x "bin/$QEMU_ARM64"
 PATH="$TMP/bin:$PATH" z 1 "runtime" "Laufzeit" pruefe kap.arm64.json kap.lyx kap.jsonl --ziel arm64 --lyxc "$LYXC"
 python3 -I -c 'import json;b=json.load(open("kap.arm64.json"));b["candidate"]["compiler"]["build_id"]="0"*64;json.dump(b,open("alt.json","w"))'
 z 1 "candidate" "Toolchain" pruefe alt.json kap.lyx kap.jsonl --ziel arm64 --lyxc "$LYXC"

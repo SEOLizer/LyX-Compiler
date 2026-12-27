@@ -5,6 +5,7 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
+. "$(dirname "$0")/lib/qemu.sh"
 command -v python3 >/dev/null && command -v git >/dev/null || { echo "HINWEIS: python3/git fehlt, Vergleich nicht geprueft"; exit 0; }
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 C="$ROOT/tools/behaviour_compare.py"; P="$ROOT/tools/evidence_check.py"
@@ -106,7 +107,7 @@ cmp "$TMP/x.json"; hat "importierter Zustand nur TESTED" '^UNPROVEN TESTED p.n/'
 cd "$TMP/f" || exit 1
 BAU=("$LYXC" "--std-path=$ROOT" p.lyx)
 # @portable: x86-64 gegen arm64 und riscv64 unter qemu
-if command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null; then
+if [ -n "$QEMU_ARM64" ] && [ -n "$QEMU_RISCV64" ]; then
   printf '@portable(["linux-x86_64-sysv-v1", "linux-arm64-aapcs64-v1", "linux-riscv64-lp64d-v1"])\nfn m(a: uint8, b: uint8): int64 { var s: uint8 := a * b; return s as int64; }\nfn main(): int64 { return m(0, 0); }\n' > p.lyx
   printf '{"references":{}}' > "$TMP/leer.json"
   printf '{"target_profile":"linux-x86_64","required":["p.m/portable:linux-arm64-aapcs64-v1"]}' > "$TMP/pol.json"

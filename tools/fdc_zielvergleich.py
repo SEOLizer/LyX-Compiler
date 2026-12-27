@@ -21,7 +21,8 @@ import sys
 import tempfile
 
 WURZEL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-QEMU = {"arm64": "qemu-aarch64", "riscv64": "qemu-riscv64"}
+QEMU = {z: n + "-static" if shutil.which(n + "-static") else n
+        for z, n in (("arm64", "qemu-aarch64"), ("riscv64", "qemu-riscv64"))}
 FRIST = 120
 
 
