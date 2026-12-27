@@ -163,7 +163,7 @@ Der Build gibt die Datei vor. Der Quelltext kann sie weder ergänzen noch ersetz
 Eine Zeile ist ein Eintrag. `#` leitet einen Kommentar ein. Werte enthalten keine Leerzeichen.
 
 ```text
-contract <fn> link=<soname> lib=<Datei> sha256=<hex> abi=sysv64 params=<n> owner=<wer> [log=0,1] [net=0] [write=1] [ret=args|unknown]
+contract <fn> link=<soname> lib=<Datei> sha256=<hex> abi=sysv64 params=<n> owner=<wer> [log=0,1] [net=0] [write=1] [ret=args|unknown] [effects=none|<Rechte>]
 trust <Unit-Pfad> sha256=<hex> owner=<wer>
 exception <Datei>[:<fn>] code=LYX-FLOW-004 owner=<wer> until=JJJJ-MM-TT reason=<Text>
 release <policy> fn=<name> returns=<Typ> lifts=<Dimensionen> sinks=<Senken> purpose=<p> owner=<wer> [sha256=<hex>]
@@ -179,6 +179,8 @@ Ein unbekanntes Wort, ein unbekannter oder fehlender Schlüssel und ein doppelte
 | `contract` | Ein Aufruf der `extern fn` ist keine offene Grenze. `log` und `net` nennen die Parameter, die eine Senke sind. `write` nennt Parameter, in die die Funktion schreibt. | Der Vertrag gilt nur bei passendem Hash der Bibliothek, `link` und `params`. Rückrufe sind nicht erlaubt. |
 | `trust` | `lyxc` meldet in der Unit kein `LYX-FLOW-004`. | Nur bei passendem Hash der Quelldatei. `LYX-FLOW-001` bis `003` bleiben. |
 | `exception` | Ein `LYX-FLOW-004` in Datei oder Funktion bricht den Build nicht. | Nur `004`. Nach `until` bricht jeder Build ab, auch ohne betroffene Stelle. |
+
+`effects=` liest nur die Effektanalyse (`docs/cdc-effekte.md`, #3686). Die Datei wirkt darum auch mit `--capability-profile`, `@forbid` oder `--effects`.
 
 `lib=` gilt ab dem Verzeichnis der Policy-Datei.
 `lyxc` prüft die genannte Datei.

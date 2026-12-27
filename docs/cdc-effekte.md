@@ -139,6 +139,37 @@ Annahme mit einer Zeile `ASSUMED` und Pfad.
 
 Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
 
+## Fremde `extern fn` mit Vertrag (#3686)
+
+Eine fremde Bibliothek zählt erst mit einem Vertrag als beschrieben.
+Der Vertrag steht in der Datei `--flow-trust=<Datei>` (`ifc-spezifikation.md` Abschnitt 10):
+
+```
+contract foo_add link=libfoo.so lib=libfoo.so sha256=<hex> abi=sysv64 params=2 owner=team-a effects=none
+```
+
+`effects=` nennt die Rechte, die der Aufruf braucht, als Liste genauer Rechtenamen.
+`effects=none` heißt: kein Effekt. Ohne `effects=` bleibt der Aufruf `unbekannt`.
+
+Der Vertrag gilt nur, wenn alles zutrifft:
+
+- `link` und `params` passen zur Deklaration.
+- Der Dateiname von `lib` beginnt mit `link`.
+- Der SHA-256-Wert der Datei `lib` stimmt mit `sha256` überein.
+
+Sonst bleibt der Aufruf `unbekannt`. Bei falschem Hash warnt `lyxc` mit `LYX-IFC-016`.
+Unter `--flow` bricht ein falscher Hash weiterhin ab.
+
+Die Rechte aus `effects=` zählen wie eigene Effekte: `@capabilities` muss sie nennen, `@forbid` gilt.
+Das beste Ergebnis ist `PASS (ASSUMED)`. Der Bericht nennt Eigentümer und Hash.
+`@no_heap` und `@no_network` gelten mit Vertrag nicht als bewiesen.
+
+Ungeprüfte Annahmen:
+
+- Die Bibliothek tut nur, was `effects=` nennt. Das gilt auch für ihre Konstruktoren und ihre eigenen Abhängigkeiten.
+- Die Laufzeit lädt dieselbe Datei. `lyxc` prüft den Hash nur beim Übersetzen.
+- Konstruktoren laufen beim Laden, also vor dem seccomp-Filter.
+
 ## LyxOS: Abbildung der Rechte (#3685)
 
 `--target=lyxos` nimmt weder ein Profil noch `@forbid` an (`CDC006`). Für kein Recht ist die
