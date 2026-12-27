@@ -426,7 +426,8 @@ FuncAttr            = EnergyAttr
                     | NumericAttr
                     | FpAttr
                     | EffectAttr
-                    | FlowSinkAttr ;
+                    | FlowSinkAttr
+                    | VerifiedAttr ;
 
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
    strikt IEEE 754. Funktionsannotation OHNE ';', nur an freien Funktionen
