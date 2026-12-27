@@ -48,7 +48,7 @@ gut r_ungenutzt "@capabilities([fs.read, fs.delete])\n$Q" $S; hat r_ungenutzt "u
 gut r_konsole 'import std.io;\nfn main(): int64 { PrintStrLn("x"c); return 0; }' $S
 
 # CDC004: Funktionszeiger
-Z='fn g(): int64 { return 0; }\nfn main(): int64 { var f: fn(): int64 := g; return f(); }'
+Z='fn h(f: fn(): int64, k: int64): int64 { if (k > 0) { return f(); } return 0; }\nfn main(): int64 { var n: int64 := 4096; return h(n, 0); }'
 gut z_legacy "$Z"
 schlecht z_strict "CDC004" "$Z" $S
 gut z_verbot "@forbid([fs.write])\n$Z"; hat z_verbot "warning: CDC004"; hat z_verbot "UNPROVEN"

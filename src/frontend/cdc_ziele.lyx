@@ -1,0 +1,486 @@
+// src/frontend/cdc_ziele.lyx -- #3684 (CDC Stufe 2): sind die Ziele eines
+// indirekten Aufrufs abgeschlossen?
+//
+// Kein eigener Aufrufgraph: die erreichbaren Ruempfe kommen aus
+// src/cg_erreichbar.lyx. Hier entsteht nur der Beweis, dass in einen
+// Funktionszeiger nichts anderes gelangt als Funktionsnamen.
+//
+// Regel (namensbasiert, programmweit, im Zweifel offen): In jeden Speicherplatz
+// mit Funktionszeigertyp (Variable, Parameter, Feld, Rueckgabewert) gelangt nur
+// ein Funktionsname, ein anderer solcher Platz, der Aufruf einer Funktion mit
+// Funktionszeiger-Rueckgabe oder null. Ein einziger Verstoss oeffnet ALLE
+// Zeigeraufrufe (ZielOffen).
+//
+// Annahme wie fuer Ruecksprungadressen und VMT-Zeiger: poke/memcpy
+// ueberschreiben keinen Funktionszeiger (Speichersicherheit).
+
+unit src.frontend.cdc_ziele;
+
+import src.std.alloc;
+import src.parser;
+import src.parse_cache;
+import src.cg_erreichbar;
+
+con CZ_FN:     int64 := 1;    // freie Funktion mit Rumpf
+con CZ_GSLOT:  int64 := 2;    // Modulvariable mit Funktionszeigertyp
+con CZ_GNON:   int64 := 4;    // Modulvariable/Konstante anderen Typs
+con CZ_FSLOT:  int64 := 8;    // Feld mit Funktionszeigertyp
+con CZ_FNON:   int64 := 16;   // Feld anderen Typs
+con CZ_RETFN:  int64 := 32;   // Funktion mit Funktionszeiger-Rueckgabe
+con CZ_RETNON: int64 := 64;   // ... ohne (oder ohne Rumpf)
+con CZ_PARFN:  int64 := 128;  // Funktion/Methode mit Funktionszeiger-Parameter
+con CZ_METH:   int64 := 256;  // Methode mit Rumpf oder abstrakt
+con CZ_METHOHNE: int64 := 512; // Methode ohne Rumpf, die einen haben muesste (.lyu)
+con CZ_ALIAS:  int64 := 1024; // Typ-Alias auf einen Funktionszeigertyp
+con CZ_WERT:   int64 := 2048; // Funktionsname als Wert benutzt
+
+con CZ_SZ: int64 := 40;       // {name, len, flags, deklListe, naechster}
+
+var czTab:  int64 := 0;
+var czAnz:  int64 := 0;
+var czCap:  int64 := 0;
+var czHash: int64 := 0;       // 4096 Ketten
+var czWerte: int64 := 0;      // Eintragsnummern mit CZ_WERT
+var czWerteN: int64 := 0;
+
+var czNodes: int64 := 0;
+var czSrc:   int64 := 0;
+var czNc:    int64 := 0;
+var czUnit:  int64 := 0;
+
+var czOffen: int64 := 0;          // ein Zeigerplatz bekommt fremde Werte
+var czFadenOffen: int64 := 0;     // ein Thread-Einstieg ist kein Funktionsname
+pub var czGrund: int64 := 0;      // Name an der ersten Verletzung
+pub var czGrundLen: int64 := 0;
+
+var czLokal:  int64 := 0;     // {name, len, istSlot} des laufenden Rumpfs
+var czLokalN: int64 := 0;
+var czLokalC: int64 := 0;
+
+fn _czBaum(u: int64) {
+  czUnit := u;
+  if (u < 0) { czNodes := erWNodes; czSrc := erWSrc; czNc := erWNc; }
+  else { czNodes := pcNodes(u); czSrc := pcSrc(u) as int64; czNc := pcNodeCount(u); }
+}
+
+fn _czGleich(a: int64, b: int64, l: int64): int64 {
+  var i: int64 := 0;
+  while (i < l) {
+    if (peek8(a + i) != peek8(b + i)) { return 0; }
+    i := i + 1;
+  }
+  return 1;
+}
+
+fn _czH(nm: int64, nl: int64): int64 {
+  var h: int64 := 5381;
+  var i: int64 := 0;
+  while (i < nl) { h := (h * 33 + peek8(nm + i)) & 16777215; i := i + 1; }
+  return h & 4095;
+}
+
+fn _czSuch(nm: int64, nl: int64): int64 {
+  var i: int64 := peek64(czHash + _czH(nm, nl) * 8) - 1;
+  while (i >= 0) {
+    var e: int64 := czTab + i * CZ_SZ;
+    if (peek64(e + 8) == nl && _czGleich(peek64(e), nm, nl) != 0) { return e; }
+    i := peek64(e + 32) - 1;
+  }
+  return 0;
+}
+
+fn _czName(nm: int64, nl: int64, fl: int64): int64 {
+  var e: int64 := _czSuch(nm, nl);
+  if (e == 0) {
+    if (czAnz >= czCap) {
+      var nt: int64 := alloc(czCap * 2 * CZ_SZ);
+      memcpy(nt, czTab, czAnz * CZ_SZ);
+      czTab := nt; czCap := czCap * 2;
+    }
+    e := czTab + czAnz * CZ_SZ;
+    var h: int64 := _czH(nm, nl);
+    poke64(e, nm); poke64(e + 8, nl); poke64(e + 16, 0); poke64(e + 24, 0);
+    poke64(e + 32, peek64(czHash + h * 8));
+    poke64(czHash + h * 8, czAnz + 1);
+    czAnz := czAnz + 1;
+  }
+  poke64(e + 16, peek64(e + 16) | fl);
+  return e;
+}
+
+fn _czFlags(nm: int64, nl: int64): int64 {
+  var e: int64 := _czSuch(nm, nl);
+  if (e == 0) { return 0; }
+  return peek64(e + 16);
+}
+
+fn _czNm(n: int64): int64 { return czSrc + erNsval(czNodes, n); }
+fn _czLen(n: int64): int64 { return erNslen(czNodes, n); }
+fn _czKind(n: int64): int64 {
+  if (n < 0 || n >= czNc) { return 0 - 1; }
+  return erNk(czNodes, n);
+}
+
+// Ist der Typknoten ein Funktionszeiger (auch ueber einen Alias)?
+fn _czIstFnTyp(t: int64): int64 {
+  var k: int64 := _czKind(t);
+  if (k == NK_FN_PTR) { return 1; }
+  if (k == NK_TYPE_NAME && (_czFlags(_czNm(t), _czLen(t)) & CZ_ALIAS) != 0) { return 1; }
+  return 0;
+}
+
+fn _czVerletzt(nm: int64, nl: int64) {
+  if (czOffen == 0) { czGrund := nm; czGrundLen := nl; }
+  czOffen := 1;
+}
+
+// Funktion/Methode an ihren Namen haengen: {unit, knoten, naechster}.
+fn _czDekl(e: int64, n: int64) {
+  var z: int64 := alloc(24);
+  poke64(z, czUnit); poke64(z + 8, n); poke64(z + 16, peek64(e + 24));
+  poke64(e + 24, z);
+}
+
+fn _czRueckFlag(n: int64): int64 {
+  if (_czIstFnTyp(erNc(czNodes, n, 1)) != 0) { return CZ_RETFN; }
+  return CZ_RETNON;
+}
+
+fn _czParFlag(n: int64): int64 {
+  var p: int64 := erNc(czNodes, n, 0);
+  var z: int64 := 0;
+  while (p >= 0 && p < czNc && z < 1000) {
+    if (_czIstFnTyp(erNc(czNodes, p, 0)) != 0) { return CZ_PARFN; }
+    p := erNnext(czNodes, p);
+    z := z + 1;
+  }
+  return 0;
+}
+
+fn _czAliase(u: int64) {
+  _czBaum(u);
+  if (czNodes == 0 || czSrc == 0) { return; }
+  var n: int64 := 0;
+  while (n < czNc) {
+    if (erNk(czNodes, n) == NK_TYPE_DECL && _czLen(n) > 0 && _czKind(erNc(czNodes, n, 0)) == NK_FN_PTR) {
+      _czName(_czNm(n), _czLen(n), CZ_ALIAS);
+    }
+    n := n + 1;
+  }
+}
+
+fn _czSammeln(u: int64, kopf: int64) {
+  _czBaum(u);
+  if (czNodes == 0 || czSrc == 0) { return; }
+  var n: int64 := 0;
+  while (n < czNc) {
+    var k: int64 := erNk(czNodes, n);
+    var nl: int64 := _czLen(n);
+    if (k == NK_FIELD_DECL && nl > 0) {
+      var f: int64 := CZ_FNON;
+      if (_czIstFnTyp(erNc(czNodes, n, 0)) != 0) { f := CZ_FSLOT; }
+      _czName(_czNm(n), nl, f);
+    } else if ((k == NK_TYPE_DECL || k == NK_CLASS_DECL) && nl > 0 && (erNival(czNodes, n) & 2) == 0) {
+      var iface: int64 := erNival(czNodes, n) & TYPE_FLAG_INTERFACE;
+      var m: int64 := erNc(czNodes, n, 1);
+      var z: int64 := 0;
+      while (m >= 0 && m < czNc && z < 10000) {
+        if (erNk(czNodes, m) == NK_FUNC_DECL && _czLen(m) > 0) {
+          var abstrakt: int64 := (erNival(czNodes, m) >> 3) & 1;
+          var fl: int64 := _czParFlag(m);
+          if (_czKind(erNc(czNodes, m, 2)) == NK_BLOCK || abstrakt != 0) { fl := fl | CZ_METH; }
+          else if (iface == 0) { fl := fl | CZ_METHOHNE; }
+          _czDekl(_czName(_czNm(m), _czLen(m), fl), m);
+        }
+        m := erNnext(czNodes, m);
+        z := z + 1;
+      }
+    }
+    n := n + 1;
+  }
+  // Oberste Ebene: freie Funktionen, Modulvariablen, Konstanten.
+  var cur: int64 := kopf;
+  if (u >= 0) { cur := pcHead(u); }
+  var z2: int64 := 0;
+  while (cur >= 0 && cur < czNc && z2 < 100000) {
+    var k2: int64 := erNk(czNodes, cur);
+    var l2: int64 := _czLen(cur);
+    if (k2 == NK_FUNC_DECL && l2 > 0) {
+      var r: int64 := erNc(czNodes, cur, 2);
+      var fl2: int64 := _czParFlag(cur);
+      if (_czKind(r) == NK_BLOCK) { fl2 := fl2 | CZ_FN | _czRueckFlag(cur); }
+      else { fl2 := fl2 | CZ_RETNON; }
+      _czDekl(_czName(_czNm(cur), l2, fl2), cur);
+    } else if ((k2 == NK_VAR_DECL || k2 == NK_CON_DECL) && l2 > 0) {
+      var f2: int64 := CZ_GNON;
+      if (_czIstFnTyp(erNc(czNodes, cur, 0)) != 0) { f2 := CZ_GSLOT; }
+      _czName(_czNm(cur), l2, f2);
+    }
+    cur := erNnext(czNodes, cur);
+    z2 := z2 + 1;
+  }
+}
+
+fn _czLokalSlot(nm: int64, nl: int64): int64 {
+  // -1 = kein lokaler Name, 0 = lokal ohne Funktionstyp (oder gemischt), 1 = Slot
+  var r: int64 := 0 - 1;
+  var i: int64 := 0;
+  while (i < czLokalN) {
+    var q: int64 := czLokal + i * 24;
+    if (peek64(q + 8) == nl && _czGleich(peek64(q), nm, nl) != 0) {
+      if (peek64(q + 16) == 0) { return 0; }
+      r := 1;
+    }
+    i := i + 1;
+  }
+  return r;
+}
+
+// Ist `nm` im laufenden Rumpf ein Zeigerplatz (lokal, sonst global)?
+fn _czSlotName(nm: int64, nl: int64): int64 {
+  var l: int64 := _czLokalSlot(nm, nl);
+  if (l >= 0) { return l; }
+  var f: int64 := _czFlags(nm, nl);
+  return (f & CZ_GSLOT) != 0 && (f & (CZ_GNON | CZ_FN)) == 0;
+}
+
+fn _czFeldSlot(nm: int64, nl: int64): int64 {
+  var f: int64 := _czFlags(nm, nl);
+  return (f & CZ_FSLOT) != 0 && (f & (CZ_FNON | CZ_METH | CZ_METHOHNE)) == 0;
+}
+
+fn _czIstFunktionsname(nm: int64, nl: int64): int64 {
+  var f: int64 := _czFlags(nm, nl);
+  return _czLokalSlot(nm, nl) < 0 && (f & CZ_FN) != 0 && (f & (CZ_GSLOT | CZ_GNON)) == 0;
+}
+
+// Darf der Ausdruck in einen Zeigerplatz fliessen?
+fn _czZu(a: int64): int64 {
+  var k: int64 := _czKind(a);
+  if (k == NK_LIT_NULL) { return 1; }
+  if (k == NK_LIT_INT) { return erNival(czNodes, a) == 0; }
+  if (k == NK_IDENT) {
+    return _czIstFunktionsname(_czNm(a), _czLen(a)) != 0 || _czSlotName(_czNm(a), _czLen(a)) != 0;
+  }
+  if (k == NK_FIELD) { return _czFeldSlot(_czNm(a), _czLen(a)); }
+  if (k == NK_CALL && erNival(czNodes, a) == 0 && _czLokalSlot(_czNm(a), _czLen(a)) < 0) {
+    var f: int64 := _czFlags(_czNm(a), _czLen(a));
+    return (f & CZ_RETFN) != 0 && (f & CZ_RETNON) == 0;
+  }
+  return 0;
+}
+
+// Thread-Einstieg: ein Funktionsname, auch als `name as int64`.
+fn _czEinstieg(a: int64): int64 {
+  var k: int64 := _czKind(a);
+  while (k == NK_CAST) { a := erNc(czNodes, a, 0); k := _czKind(a); }
+  if (k == NK_IDENT && _czIstFunktionsname(_czNm(a), _czLen(a)) != 0) { return 1; }
+  return 0;
+}
+
+fn _czIstFadenUnit(u: int64): int64 {
+  if (u < 0) { return 0; }
+  var l: int64 := pcNameLen(u);
+  var p: int64 := pcName(u) as int64;
+  if (l == 10 && _czGleich(p, "std.thread"c as int64, 10) != 0) { return 1; }
+  return l == 14 && _czGleich(p, "src.std.thread"c as int64, 14) != 0;
+}
+
+// Argumente gegen die Funktionszeiger-Parameter aller Deklarationen des Namens.
+fn _czArgumente(e: int64, args: int64, nm: int64, nl: int64) {
+  var benannt: int64 := 0;
+  var a: int64 := args;
+  while (a >= 0 && a < czNc) {
+    if (erNk(czNodes, a) == NK_NAMED_ARG) { benannt := 1; }
+    a := erNnext(czNodes, a);
+  }
+  var d: int64 := peek64(e + 24);
+  while (d != 0) {
+    var nodes: int64 := erWNodes;
+    var u: int64 := peek64(d);
+    var nc: int64 := erWNc;
+    if (u >= 0) { nodes := pcNodes(u); nc := pcNodeCount(u); }
+    var p: int64 := erNc(nodes, peek64(d + 8), 0);
+    var x: int64 := args;
+    var z: int64 := 0;
+    while (p >= 0 && p < nc && z < 1000) {
+      var t: int64 := erNc(nodes, p, 0);
+      var istFn: int64 := 0;
+      if (t >= 0 && t < nc) {
+        var tk: int64 := erNk(nodes, t);
+        if (tk == NK_FN_PTR) { istFn := 1; }
+        else if (tk == NK_TYPE_NAME) {
+          var tsrc: int64 := erWSrc;
+          if (u >= 0) { tsrc := pcSrc(u) as int64; }
+          if ((_czFlags(tsrc + erNsval(nodes, t), erNslen(nodes, t)) & CZ_ALIAS) != 0) { istFn := 1; }
+        }
+      }
+      if (istFn != 0 && x >= 0 && (benannt != 0 || _czZu(x) == 0)) { _czVerletzt(nm, nl); }
+      if (x >= 0) { x := erNnext(czNodes, x); }
+      p := erNnext(nodes, p);
+      z := z + 1;
+    }
+    d := peek64(d + 16);
+  }
+}
+
+fn _czWert(nm: int64, nl: int64) {
+  var e: int64 := _czSuch(nm, nl);
+  if (e == 0 || (peek64(e + 16) & CZ_WERT) != 0) { return; }
+  poke64(e + 16, peek64(e + 16) | CZ_WERT);
+  // Ein Zeigeraufruf kennt seine Argumente nicht: Callbacks mit eigenen
+  // Funktionszeiger-Parametern oeffnen die Menge.
+  if ((peek64(e + 16) & CZ_PARFN) != 0) { _czVerletzt(nm, nl); }
+  poke64(czWerte + czWerteN * 8, e);
+  czWerteN := czWerteN + 1;
+}
+
+fn _czPruef(n: int64, retFn: int64) {
+  var k: int64 := erNk(czNodes, n);
+  var nl: int64 := _czLen(n);
+  if (k == NK_IDENT) {
+    if (_czIstFunktionsname(_czNm(n), nl) != 0) { _czWert(_czNm(n), nl); }
+  } else if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+    if (_czIstFnTyp(erNc(czNodes, n, 0)) != 0) {
+      var init: int64 := erNc(czNodes, n, 1);
+      // Ohne Anfangswert liegt in einem Local, was zufaellig dort stand.
+      if ((init < 0 && _czLokalSlot(_czNm(n), nl) >= 0) || (init >= 0 && _czZu(init) == 0)) { _czVerletzt(_czNm(n), nl); }
+    }
+  } else if (k == NK_ASSIGN) {
+    var z: int64 := erNc(czNodes, n, 0);
+    var zk: int64 := _czKind(z);
+    var slot: int64 := 0;
+    if (zk == NK_IDENT) { slot := _czSlotName(_czNm(z), _czLen(z)); }
+    else if (zk == NK_FIELD) { slot := (_czFlags(_czNm(z), _czLen(z)) & CZ_FSLOT) != 0; }
+    if (slot != 0 && _czZu(erNc(czNodes, n, 1)) == 0) { _czVerletzt(_czNm(z), _czLen(z)); }
+  } else if (k == NK_RETURN) {
+    var w: int64 := erNc(czNodes, n, 0);
+    if (retFn != 0 && w >= 0 && _czZu(w) == 0) { _czVerletzt("return"c as int64, 6); }
+  } else if (k == NK_UNOP) {
+    // @platz gibt die Adresse heraus: danach schreibt, wer will.
+    var c0: int64 := erNc(czNodes, n, 0);
+    if ((_czKind(c0) == NK_IDENT && _czSlotName(_czNm(c0), _czLen(c0)) != 0)
+        || (_czKind(c0) == NK_FIELD && _czFeldSlot(_czNm(c0), _czLen(c0)) != 0)) {
+      _czVerletzt(_czNm(c0), _czLen(c0));
+    }
+  } else if (k == NK_CALL && nl > 0) {
+    var iv: int64 := erNival(czNodes, n) & 255;
+    if (iv == 7) { return; }
+    var e: int64 := _czSuch(_czNm(n), nl);
+    if (e == 0) { return; }
+    var args: int64 := erNc(czNodes, n, 0);
+    if (iv != 0) { args := erNc(czNodes, n, 1); }
+    if ((peek64(e + 16) & CZ_PARFN) != 0) { _czArgumente(e, args, _czNm(n), nl); }
+    if (args >= 0 && _czIstFadenUnit(czUnit) == 0
+        && ((nl == 12 && _czGleich(_czNm(n), "ThreadCreate"c as int64, 12) != 0)
+            || (nl == 20 && _czGleich(_czNm(n), "ThreadCreateMitStack"c as int64, 20) != 0))) {
+      if (_czEinstieg(args) == 0) { czFadenOffen := 1; }
+    }
+  }
+}
+
+fn _czLauf(ni: int64, tiefe: int64, sammeln: int64, retFn: int64) {
+  var cur: int64 := ni;
+  while (cur >= 0 && cur < czNc) {
+    if (tiefe >= 1024) { _czVerletzt("?"c as int64, 1); return; }
+    var k: int64 := erNk(czNodes, cur);
+    if (sammeln != 0) {
+      if ((k == NK_PARAM || k == NK_VAR_DECL || k == NK_CON_DECL || k == NK_PATTERN_BIND
+           || k == NK_FOR || k == NK_FOR_RANGE) && _czLen(cur) > 0) {
+        if (czLokalN >= czLokalC) {
+          var nb: int64 := alloc(czLokalC * 2 * 24);
+          memcpy(nb, czLokal, czLokalN * 24);
+          czLokal := nb; czLokalC := czLokalC * 2;
+        }
+        var q: int64 := czLokal + czLokalN * 24;
+        var ist: int64 := 0;
+        if (k == NK_PARAM || k == NK_VAR_DECL || k == NK_CON_DECL) { ist := _czIstFnTyp(erNc(czNodes, cur, 0)); }
+        poke64(q, _czNm(cur)); poke64(q + 8, _czLen(cur)); poke64(q + 16, ist);
+        czLokalN := czLokalN + 1;
+      }
+    } else {
+      _czPruef(cur, retFn);
+    }
+    var cmax: int64 := 4;
+    if (k == NK_BLOCK) { cmax := 1; }   // wie _erWalk: tote @if-Zweige
+    var c: int64 := 0;
+    while (c < cmax) {
+      _czLauf(erNc(czNodes, cur, c), tiefe + 1, sammeln, retFn);
+      c := c + 1;
+    }
+    if (tiefe == 0) { return; }
+    cur := erNnext(czNodes, cur);
+  }
+}
+
+// Lokale Namen des Eintrags i einsammeln (Baum gewaehlt).
+fn _czLokale(i: int64) {
+  var e: int64 := erTab + i * ER_SZ;
+  _czBaum(peek64(e + ER_OFF_UNIT));
+  czLokalN := 0;
+  if ((peek64(e + ER_OFF_FLAGS) & ER_F_WURZELKNOTEN) == 0) {
+    _czLauf(peek64(e + ER_OFF_DEKL), 0, 1, 0);
+  }
+}
+
+// Alle erreichbaren Ruempfe pruefen. Vor ZielZeigerZu/ZielMethodeZu.
+pub fn ZielePruefen(kopf: int64) {
+  czCap := 4096; czAnz := 0;
+  czTab := alloc(czCap * CZ_SZ);
+  czHash := alloc(4096 * 8);
+  czOffen := 0; czFadenOffen := 0; czGrund := 0; czGrundLen := 0;
+  czLokalC := 256;
+  czLokal := alloc(czLokalC * 24);
+  var u: int64 := 0 - 1;
+  while (u < pcAnz) { _czAliase(u); u := u + 1; }
+  u := 0 - 1;
+  while (u < pcAnz) { _czSammeln(u, kopf); u := u + 1; }
+  czWerte := alloc(czAnz * 8 + 8);
+  czWerteN := 0;
+  // Bibliothek: fremde Rufer reichen beliebige Zeiger herein (offene Welt).
+  if (erBibliothek != 0) { _czVerletzt("Bibliotheksexport"c as int64, 17); czFadenOffen := 1; }
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    if (peek64(e + ER_OFF_ERR) != 0) {
+      _czLokale(i);
+      var fl: int64 := peek64(e + ER_OFF_FLAGS);
+      var retFn: int64 := 0;
+      var d: int64 := peek64(e + ER_OFF_DEKL);
+      if ((fl & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) == 0) { retFn := _czIstFnTyp(erNc(czNodes, d, 1)); }
+      var start: int64 := peek64(e + ER_OFF_RUMPF);
+      var k: int64 := _czKind(start);
+      if ((fl & ER_F_WURZELKNOTEN) != 0 && (k == NK_TYPE_DECL || k == NK_CLASS_DECL)) {
+        _czLauf(erNc(czNodes, start, 0), 1, 0, 0);
+      } else {
+        _czLauf(start, 0, 0, retFn);
+      }
+    }
+    i := i + 1;
+  }
+}
+
+// Ist `nm` im Eintrag i ein Zeigerplatz und jede Zuweisung im Programm geprueft?
+pub fn ZielZeigerZu(i: int64, nm: int64, nl: int64): int64 {
+  if (czOffen != 0) { return 0; }
+  _czLokale(i);
+  return _czSlotName(nm, nl);
+}
+
+// Dasselbe fuer `obj.nm(...)` auf einem Funktionsfeld.
+pub fn ZielFeldZu(nm: int64, nl: int64): int64 {
+  return czOffen == 0 && _czFeldSlot(nm, nl) != 0;
+}
+
+// Virtueller/Interface-Aufruf: jede Umsetzung des Namens ist bekannt.
+pub fn ZielMethodeZu(nm: int64, nl: int64): int64 {
+  var f: int64 := _czFlags(nm, nl);
+  return erBibliothek == 0 && (f & CZ_METH) != 0 && (f & (CZ_METHOHNE | CZ_FSLOT)) == 0;
+}
+
+pub fn ZielFadenZu(): int64 { return czFadenOffen == 0; }
+
+// Die Funktionen, deren Name als Wert vorkommt: die Zielmenge der Zeigeraufrufe.
+pub fn ZielWertZahl(): int64 { return czWerteN; }
+pub fn ZielWertName(i: int64): int64 { return peek64(peek64(czWerte + i * 8)); }
+pub fn ZielWertLen(i: int64): int64 { return peek64(peek64(czWerte + i * 8) + 8); }

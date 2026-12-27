@@ -58,7 +58,7 @@ Callback) macht die Funktion erreichbar.
 
 **Konservativ, mit Folgen:**
 
-- Jede Methode wird erzeugt, also zählen die Effekte aller Methoden aller
+- Ohne `--gc-functions` wird jede Methode erzeugt, also zählen die Effekte aller Methoden aller
   importierten Units zu E.
 - Ein Name zählt, gleich wo er steht: Ein Feld, das wie eine freie Funktion heißt,
   macht sie erreichbar. Gleichnamige Funktionen verschiedener Units gelten gemeinsam.
@@ -92,16 +92,37 @@ außerhalb einer erfassten Funktion zählt immer. Deshalb stehen `Effektmenge` u
 E enthält `unbekannt`, und der Bericht nennt Herkunft und Pfad, bei:
 
 - Aufruf einer fremden `extern fn` (vertraute siehe unten; ein direktes `dlopen` weist `lyxc` schon als gesperrtes FFI-Symbol ab)
-- Aufruf über Funktionszeiger, Callback-Parameter, Funktionsfeld oder berechneten Zeiger
-- virtueller oder Interface-Aufruf (entschieden am Methodennamen: heißt irgendwo eine
-  Methode `virtual`, `override`, `abstract` oder steht im Interface, gilt jeder
-  Methodenaufruf dieses Namens als offen)
+- Aufruf über einen berechneten Zeiger (`tabelle[i](x)`), `method`-Zeiger oder `_indirect_call_N`
+- Aufruf über Funktionszeiger oder virtueller Aufruf, dessen Zielmenge nicht abgeschlossen ist (nächster Abschnitt)
 - Inline-Assembler
 - unbekanntes Ziel, etwa eine Funktion nur aus einer `.lyu`
 - `mmap` mit `PROT_EXEC` (JIT, nachgeladener Code)
 
 `UNPROVEN` ist hier ein Analyseergebnis. Ob es den Build bricht, bestimmt das
 Profil (#3669, #3672).
+
+## Abgeschlossene Zielmengen (#3684)
+
+`src/frontend/cdc_ziele.lyx` prüft, ob in Funktionszeiger nur Funktionsnamen gelangen. Erlaubt sind
+ein Funktionsname, ein anderer Zeigerplatz, das Ergebnis einer Funktion mit Zeigerrückgabe und `null`.
+Ein Verstoß an einer Stelle lässt alle Zeigeraufrufe offen. Der Bericht nennt die Stelle.
+
+| Aufruf | abgeschlossen, wenn |
+|---|---|
+| Funktionszeiger, Callback, Funktionsfeld | die Regel oben hält; Zielmenge sind alle Funktionen, deren Name als Wert vorkommt |
+| virtuell, Interface | jede Methode des Namens hat einen Rumpf im Quelltext oder ist abstrakt |
+| Einstieg von `ThreadCreate`, `ThreadCreateMitStack` | jeder Aufruf übergibt einen Funktionsnamen |
+
+Die Effekte aller Ziele stehen schon in E. Der Bericht führt je Aufruf eine Zeile `Ziele abgeschlossen`.
+Bei `--compile-unit`, `--shared` und `--emit=obj` bleibt alles offen: Fremde Aufrufer reichen beliebige Werte.
+Generische Funktionen werden einmal über alle Typargumente bewertet, nicht je Spezialisierung.
+
+Grenzen:
+
+- Annahme: `poke` und `memcpy` überschreiben keinen Funktionszeiger.
+- Die Hülle je Vertragsfunktion (`@wcet`, `@stack_limit`, `@performance`) bleibt bei solchen Aufrufen offen.
+- `std.result` und `std.rt` rufen über `_indirect_call_N` und bleiben offen.
+- `lyxc-capcheck` lehnt jeden indirekten Aufruf im Erzeugnis ab, auch einen abgeschlossenen.
 
 ## `extern fn` aus dem vertrauten Baum
 
@@ -201,7 +222,10 @@ Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
 Erzeugnis unverändert. Entfernt werden freie Funktionen samt ihren
-Zeichenkettenliteralen. Methoden und VMTs bleiben (Stufe 2). Eine Modulvariable
+Zeichenkettenliteralen, dazu Methoden, deren Name nirgends genannt wird (#3684).
+Der VMT-Platz einer entfernten Methode zeigt auf einen Rumpf, der meldet und abbricht.
+Immer behalten: `Create`, `Destroy`, die Operatormethoden, `Get`, `Set`, Zugriffsmethoden von
+Eigenschaften, annotierte Methoden und beim Bibliotheksbau `pub`-Methoden. Eine Modulvariable
 fällt weg, wenn ihr Anlegen ohne Wirkung ist und kein erreichbarer Rumpf sie
 nennt; beim Bibliotheks- und Objektbau bleibt sie. Ein erreichbarer Aufruf wird nie entfernt: Fehlte der
 Rumpf doch, bricht der Build mit `undefined function` ab.

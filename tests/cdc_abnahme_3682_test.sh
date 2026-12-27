@@ -59,7 +59,7 @@ assert not [s for s in c["static_check"]["finished_code"]["sites"] if s["symbol"
 else nok "bau unbenutzt: $(grep -a 'error\|CDC' log | head -3)"; fi
 
 # 5 unbekannter Funktionszeiger
-if bau fz 'fn g(): int64 { return 0; }\nfn main(): int64 { var f: fn(): int64 := g; return f(); }' $S; then nok "Funktionszeiger: Freigabe"
+if bau fz 'fn h(f: fn(): int64): int64 { return f(); }\nfn main(): int64 { var n: int64 := 4096; return h(n); }' $S; then nok "Funktionszeiger: Freigabe"
 elif grep -aq CDC004 log && [ ! -e fz ]; then ok "Funktionszeiger: keine strenge Freigabe"; else nok "Funktionszeiger: $(head -5 log)"; fi
 
 # 6 fehlendes Landlock: Startabbruch
@@ -106,7 +106,7 @@ ops = [("", "PrintStr(\"x\"c);"),
        ("fs.write", "var h%d: int64 := open(\"in/a\"c, 1, 0); close(h%d);"),
        ("fs.delete", "DeleteFile(\"gibtsnicht\"c);"),
        ("system.time", "var t%d: int64 := clock_gettime(0, b);"),
-       ("fp", "var f%d: fn(): int64 := g; f%d();")]
+       ("fp", "var n%d: int64 := 4096; var f%d: fn(): int64 := n%d; f%d();")]
 for k in range(12):
     r = random.Random(3682 + k)
     nimm = [r.choice(ops) for _ in range(r.randint(1, 4))]
