@@ -52,8 +52,10 @@ if command -v strace >/dev/null && strace -o /dev/null true 2>/dev/null; then
     cp "$ROOT/$2" "$TMP/baum/$2"
     ersetze "$TMP/baum/$2" "$3" "$4" || { no "Mutant $1" "Ersetzung griff nicht"; return; }
     rm -f "$TMP/mut"
-    if ! (cd "$TMP/baum" && ulimit -v 8000000 && timeout 600 "$LYXC" src/lyxc.lyx -o "$TMP/mut" > "$TMP/m.log" 2>&1) || [ ! -x "$TMP/mut" ]; then
-      no "Mutant $1" "baut nicht: $(grep -m2 -i error "$TMP/m.log")"
+    local brc=0
+    (cd "$TMP/baum" && ulimit -v 8000000 && timeout 600 "$LYXC" src/lyxc.lyx -o "$TMP/mut" > "$TMP/m.log" 2>&1) || brc=$?
+    if [ "$brc" -ne 0 ] || [ ! -x "$TMP/mut" ]; then
+      no "Mutant $1" "baut nicht (rc=$brc): $(grep -v '^warning' "$TMP/m.log" | grep -m2 -i -A2 'error'; tail -3 "$TMP/m.log")"
     else
       rm -rf "$TMP/auf"; mkdir "$TMP/auf"
       if timeout 900 python3 -I "$ROOT/tests/lib/edp_aufzaehlung.py" "$TMP/mut" "$ROOT" "$TMP/auf" > "$TMP/m.log" 2>&1; then no "Mutant $1" "nicht erkannt"
