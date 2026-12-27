@@ -1,0 +1,295 @@
+// #3749 (PC-22): kumulierte Nutzbytes je Pfad fuer `max_heap > 0`.
+//
+// Summe ueber den AST der Huelle: Folge addiert, `if` nimmt das Maximum,
+// Schleife rechnet Schranke (src/frontend/wcet.lyx) mal Rumpf, Freigeben zaehlt
+// nichts ab. Anforderung: Allokator aus std.alloc, Builtin `mmap`, lokales
+// Feld auf dem Heap (Groesse meldet der Codegen). Alles andere, was am Code
+// Speicher anfordert, meldet pc_maschine als unerklaerte Stelle; unbekannte
+// Groesse, Schleife ohne Schranke, Methode oder Funktionszeiger ergeben
+// ebenfalls "unbekannt" -- nie 0. MemPoolCreate zaehlt, MemPoolAlloc liegt
+// darin (keine Doppelzaehlung).
+
+unit src.frontend.pc_heap;
+
+import src.std.alloc;
+import src.parser;
+import src.lexer;
+import src.parse_cache;
+import src.security.effekte;
+import src.frontend.vertraege_pruefen;
+import src.frontend.wcet;
+import src.frontend.pc_maschine;
+
+con PH_UNBEKANNT: int64 := 0 - 1;
+con PH_MAX: int64 := 9223372036854775807;
+
+var phWarum: pchar := ""c;
+var phPfad:  int64 := 0;      // Rekursionsstapel: Deklarationsadressen
+var phTiefe: int64 := 0;
+var phVerzweigt: bool := false;   // if/Schleife im Pfad: nur UNPROVEN
+
+// Funktionen des Codes, den die Huelle erreicht, und Ruempfe, die die
+// AST-Summe gesehen hat. Was erreicht, aber nie gesehen ist (etwa eine
+// geschachtelte Funktion, die eine obere verdeckt), macht die Summe unbekannt.
+var phFn:  int64 := 0;  var phFnN:  int64 := 0;  var phFnC:  int64 := 0;
+var phBes: int64 := 0;  var phBesN: int64 := 0;  var phBesC: int64 := 0;
+
+pub fn PhHuelleLeeren() { phFnN := 0; }
+
+// Nach PcHuelle: die erreichten Funktionen merken.
+pub fn PhHuelleMerken() {
+  var g: int64 := 0;
+  while (g < PcFnAnz()) {
+    if (PcInHuelle(PcFnStart(g))) {
+      if (phFnN >= phFnC) {
+        var nc: int64 := phFnC * 2 + 64;
+        var nb: int64 := alloc(nc * 8);
+        if (phFnN > 0) { memcpy(nb, phFn, phFnN * 8); }
+        phFn := nb; phFnC := nc;
+      }
+      poke64(phFn + phFnN * 8, g); phFnN := phFnN + 1;
+    }
+    g := g + 1;
+  }
+}
+
+fn _phDrin(liste: int64, n: int64, w: int64): bool {
+  var i: int64 := 0;
+  while (i < n) { if (peek64(liste + i * 8) == w) { return true; } i := i + 1; }
+  return false;
+}
+
+// Name der ersten erreichten, aber nie gesehenen Funktion ausserhalb der
+// Allokatoren, "" = keine.
+pub fn PhUnbesucht(allokRuempfe: int64, n: int64): pchar {
+  var i: int64 := 0;
+  while (i < phFnN) {
+    var g: int64 := peek64(phFn + i * 8);
+    var r: int64 := PcFnRumpf(g);
+    if (r != 0 && !_phDrin(phBes, phBesN, r) && !_phDrin(allokRuempfe, n, r)) { return PcName(PcFnMarke(g)); }
+    i := i + 1;
+  }
+  return ""c;
+}
+
+pub fn PhGrund(): pchar { return phWarum; }
+pub fn PhGeradlinig(): bool { return !phVerzweigt; }
+
+fn _phUnbekannt(was: pchar): int64 {
+  if (StrLen(phWarum) == 0) { phWarum := was; }
+  return PH_UNBEKANNT;
+}
+
+fn _phPlus(a: int64, b: int64): int64 {
+  if (a < 0 || b < 0) { return PH_UNBEKANNT; }
+  if (a > PH_MAX - b) { return PH_MAX; }   // saettigen, nie umlaufen
+  return a + b;
+}
+
+fn _phMal(a: int64, b: int64): int64 {
+  if (a < 0 || b < 0) { return PH_UNBEKANNT; }
+  if (a == 0 || b == 0) { return 0; }
+  if (a > PH_MAX / b) { return PH_MAX; }
+  return a * b;
+}
+
+fn _phUnitName(u: int64): pchar {
+  if (u < 0) { return ""c; }
+  var n: int64 := pcNameLen(u);
+  var p: int64 := alloc(n + 1);
+  memcpy(p, pcName(u), n);
+  poke8(p + n, 0);
+  return p as pchar;
+}
+
+fn _phIstAllocUnit(u: int64): bool {
+  var n: pchar := _phUnitName(u);
+  return StrEquals(n, "std.alloc"c) || StrEquals(n, "src.std.alloc"c);
+}
+
+// Argument i eines Aufrufs als Ganzzahlliteral.
+fn _phLiteral(call: int64, i: int64): int64 {
+  var a: int64 := VpKind_(call, 0);
+  while (VpGueltigK(a) && i > 0) { a := VpNach(a); i := i - 1; }
+  if (!VpGueltigK(a) || VpArt(a) != NK_LIT_INT || VpWertVon(a) < 0) { return _phUnbekannt("Groesse der Anforderung nicht konstant"c); }
+  return VpWertVon(a);
+}
+
+// Freie Funktion `name`: Unit nach uaus, Knoten als Ergebnis; -1 keine,
+// -2 mehrdeutig.
+fn _phSuche(name: pchar, uaus: int64): int64 {
+  var u: int64 := 0 - 1;
+  var gef: int64 := 0 - 1;
+  var gu: int64 := 0 - 1;
+  while (u < pcAnz) {
+    var n: int64 := VpUnitKopf(u);
+    while (n >= 0 && VpGueltigK(n)) {
+      if (VpArt(n) == NK_FUNC_DECL && StrEquals(VpNameVon(n), name)) {
+        if (gef >= 0) { return 0 - 2; }
+        gef := n; gu := u;
+      }
+      n := VpNach(n);
+    }
+    u := u + 1;
+  }
+  poke64(uaus, gu);
+  return gef;
+}
+
+fn _phAufruf(u: int64, rumpf: int64, n: int64): int64 {
+  var name: pchar := VpNameVon(n);
+  if (VpWertVon(n) != 0) { return _phUnbekannt(StrConcat("Methoden- oder super-Aufruf "c, name)); }
+  var uaus: int64 := alloc(8);
+  var ziel: int64 := _phSuche(name, uaus);
+  if (ziel == 0 - 2) { VpUnitKopf(u); return _phUnbekannt(StrConcat("mehrdeutiger Name "c, name)); }
+  if (ziel >= 0) {
+    var zu: int64 := peek64(uaus);
+    var r: int64 := 0;
+    if (_phIstAllocUnit(zu)) {
+      VpUnitKopf(u);
+      if (StrEquals(name, "alloc"c) || StrEquals(name, "allocZeroed"c) || StrEquals(name, "malloc"c) || StrEquals(name, "MemPoolCreate"c)) { return _phLiteral(n, 0); }
+      if (StrEquals(name, "realloc_mem"c)) { return _phLiteral(n, 1); }   // ganze neue Groesse
+      if (StrEquals(name, "calloc"c)) { return _phMal(_phLiteral(n, 0), _phLiteral(n, 1)); }
+      if (StrEquals(name, "free"c) || StrEquals(name, "free_mem"c) || StrEquals(name, "MemPoolAlloc"c)
+          || StrEquals(name, "MemPoolReset"c) || StrEquals(name, "MemPoolAvail"c) || StrEquals(name, "MemPoolRelease"c)) { return 0; }
+      return _phUnbekannt(StrConcat("unbekannter Allokator "c, name));
+    }
+    r := _phFunktion(zu, ziel);
+    VpUnitKopf(u);
+    return r;
+  }
+  VpUnitKopf(u);
+  if (StrEquals(name, "mmap"c)) { return _phLiteral(n, 1); }
+  var m: int64 := EffektBuiltin(name as int64, StrLen(name));
+  // Anforderungen anderer Builtins stehen als unerklaerte Stelle im Code.
+  if (m != EFF_KEIN_EINTRAG && (m & EFF_UNBEKANNT) == 0) { return 0; }
+  return _phUnbekannt(StrConcat("Ziel unbekannt: "c, name));
+}
+
+// Kosten der Kette ab `n` (Unit u aktiv, rumpf = Rumpf der Funktion).
+fn _phKette(u: int64, rumpf: int64, n: int64): int64 {
+  var s: int64 := 0;
+  while (VpGueltigK(n)) {
+    s := _phPlus(s, _phKnoten(u, rumpf, n));
+    n := VpNach(n);
+  }
+  return s;
+}
+
+fn _phKind(u: int64, rumpf: int64, n: int64, c: int64): int64 {
+  var k: int64 := VpKind_(n, c);
+  if (!VpGueltigK(k)) { return 0; }
+  return _phKette(u, rumpf, k);
+}
+
+fn _phSchleife(u: int64, rumpf: int64, n: int64, kopf: int64, koerper: int64): int64 {
+  phVerzweigt := true;
+  if (kopf == 0 && koerper == 0) { return 0; }   // ohne Anforderung zaehlt die Zahl nicht
+  var b: int64 := WcetSchleife(VpNodesAktiv(), VpSrcAktiv(), n, rumpf);
+  if (b < 0) { return _phUnbekannt("Schleife ohne Schranke"c); }
+  return _phPlus(_phMal(b + 1, kopf), _phMal(b, koerper));
+}
+
+fn _phKnoten(u: int64, rumpf: int64, n: int64): int64 {
+  var k: int64 := VpArt(n);
+  if (k == NK_FUNC_DECL) { return 0; }   // nur ihr Aufruf zaehlt
+  if (k == NK_CALL_PTR) { return _phUnbekannt("Aufruf ueber Zeiger"c); }
+  if (k == NK_CALL) { return _phPlus(_phKind(u, rumpf, n, 0), _phAufruf(u, rumpf, n)); }
+  if (k == NK_IF) {
+    phVerzweigt := true;
+    var t: int64 := _phKind(u, rumpf, n, 1);
+    var e: int64 := _phKind(u, rumpf, n, 2);
+    if (t < 0 || e < 0) { return PH_UNBEKANNT; }
+    if (e > t) { t := e; }
+    return _phPlus(_phKind(u, rumpf, n, 0), t);
+  }
+  if (k == NK_WHILE) { return _phSchleife(u, rumpf, n, _phKind(u, rumpf, n, 0), _phKind(u, rumpf, n, 1)); }
+  if (k == NK_REPEAT_UNTIL) {
+    phVerzweigt := true;
+    var r: int64 := _phPlus(_phKind(u, rumpf, n, 0), _phKind(u, rumpf, n, 1));
+    if (r != 0) { return _phUnbekannt("repeat ohne Schranke"c); }
+    return 0;
+  }
+  if (k == NK_FOR || k == NK_FOR_RANGE) {
+    var koerper: int64 := _phKind(u, rumpf, n, 2);
+    var kopf: int64 := _phPlus(_phKind(u, rumpf, n, 0), _phKind(u, rumpf, n, 1));
+    return _phSchleife(u, rumpf, n, kopf, koerper);
+  }
+  if (k == NK_FOR_C) {
+    var alles: int64 := _phPlus(_phKind(u, rumpf, n, 1), _phPlus(_phKind(u, rumpf, n, 2), _phKind(u, rumpf, n, 3)));
+    phVerzweigt := true;
+    if (alles != 0) { return _phUnbekannt("for (;;) ohne Schranke"c); }
+    return _phKind(u, rumpf, n, 0);
+  }
+  if (k == NK_SWITCH || k == NK_MATCH) { phVerzweigt := true; }
+  var s: int64 := 0;
+  if (k == NK_VAR_DECL) {
+    var b: int64 := PcDeklBytes(VpNodesAktiv() + n * PARSER_NODE_SIZE);
+    if (b > 0) { s := b; }
+  }
+  var cmax: int64 := 4;
+  if (k == NK_BLOCK) { cmax := 1; }
+  if (k == NK_AT_DIRECTIVE) { cmax := 0; }
+  var c: int64 := 0;
+  while (c < cmax) { s := _phPlus(s, _phKind(u, rumpf, n, c)); c := c + 1; }
+  return s;
+}
+
+fn _phFunktion(u: int64, n: int64): int64 {
+  VpUnitKopf(u);
+  var adr: int64 := VpNodesAktiv() + n * PARSER_NODE_SIZE;
+  var i: int64 := 0;
+  while (i < phTiefe) {
+    if (peek64(phPfad + i * 8) == adr) { return _phUnbekannt("Rekursion"c); }
+    i := i + 1;
+  }
+  if (phTiefe >= 64) { return _phUnbekannt("Aufrufkette zu tief"c); }
+  poke64(phPfad + phTiefe * 8, adr);
+  phTiefe := phTiefe + 1;
+  var rumpf: int64 := VpKind_(n, 2);
+  var r: int64 := 0;
+  if (VpGueltigK(rumpf)) {
+    if (phBesN >= phBesC) {
+      var nc: int64 := phBesC * 2 + 64;
+      var nb: int64 := alloc(nc * 8);
+      if (phBesN > 0) { memcpy(nb, phBes, phBesN * 8); }
+      phBes := nb; phBesC := nc;
+    }
+    poke64(phBes + phBesN * 8, VpNodesAktiv() + rumpf * PARSER_NODE_SIZE); phBesN := phBesN + 1;
+  }
+  if (VpGueltigK(rumpf)) { r := _phKind(u, rumpf, rumpf, 0); }
+  else { r := _phUnbekannt("Funktion ohne Rumpf"c); }
+  phTiefe := phTiefe - 1;
+  return r;
+}
+
+// Summe der Vertragsfunktion j in Byte, -1 = unbekannt (PhGrund).
+pub fn PhSumme(j: int64): int64 {
+  phWarum := ""c;
+  phVerzweigt := false;
+  phTiefe := 0;
+  phBesN := 0;
+  if (phPfad == 0) { phPfad := alloc(64 * 8); }
+  return _phFunktion(VpFnUnitNr(j), VpFnKnoten(j));
+}
+
+// Ruempfe aller Funktionen der Allokator-Units (ihre Anforderungen sind die
+// einmalige Unterlegung). Ergebnis: Anzahl, Liste nach aus (je 8 Byte).
+pub fn PhAllokatorRuempfe(aus: int64, max: int64): int64 {
+  var z: int64 := 0;
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    if (_phIstAllocUnit(u)) {
+      var n: int64 := VpUnitKopf(u);
+      while (n >= 0 && VpGueltigK(n)) {
+        if (VpArt(n) == NK_FUNC_DECL && z < max && VpGueltigK(VpKind_(n, 2))) {
+          poke64(aus + z * 8, VpNodesAktiv() + VpKind_(n, 2) * PARSER_NODE_SIZE);
+          z := z + 1;
+        }
+        n := VpNach(n);
+      }
+    }
+    u := u + 1;
+  }
+  return z;
+}

@@ -14,6 +14,7 @@ import src.parse_cache;
 import src.frontend.vertraege;
 import src.frontend.pflichten;
 import src.frontend.extern_summe;
+import src.frontend.pc_messen;
 import src.cg_effekte;
 
 con VP_MAXTIEFE: int64 := 1024;
@@ -27,7 +28,7 @@ var vpKopf:  int64 := 0;
 var vpWurzelName: pchar := 0 as pchar;
 var vpParser: Parser;
 var vpWurzel: int64 := 0;       // 1: Wurzeldatei (numTab/DAL gibt es nur dort)
-var vpZielOk: int64 := 0;       // 1: x86-64 Linux
+var vpZielOk: int64 := 0;       // 1: x86-64 Linux, 2: arm64/riscv64 Linux (#3745)
 var vpLib:    int64 := 0;       // 1: --compile-unit
 var vpFehler: int64 := 0;
 var vpHatAsm: bool := false;
@@ -102,7 +103,7 @@ fn _vpNeu(n: int64, symbol: pchar, art: pchar): int64 {
   }
   PfText(i, PF_URSPRUNG, _vpOrt(n));
   PfText(i, PF_ZIELPROFIL, "x86_64-linux-sysv"c);
-  if (vpZielOk == 0) { PfText(i, PF_ZIELPROFIL, "nicht x86_64-linux"c); }
+  if (vpZielOk != 1) { PfText(i, PF_ZIELPROFIL, VpZielProfil()); }
   return i;
 }
 
@@ -159,12 +160,17 @@ fn _vpPerf(fnN: int64, symbol: pchar, perf: int64) {
       }
     }
     var paket: pchar := VtPerfPaket(k, wert);
-    if (vpZielOk == 0) {
-      _vpPerfMeld(a, symbol, "LYX-PERF-001"c, name, "Ziel nicht unterstuetzt (nur x86-64 Linux)"c, ""c);
+    // #3745: auf arm64/riscv64 sind nur Code und Stapel am Code belegbar.
+    var fremdOk: bool := vpZielOk >= 2 &&(k == VT_PERF_MAX_CODE_SIZE || k == VT_PERF_MAX_STACK || k == VT_PERF_SCOPE);
+    // #3742: mit Messauftrag oder Messergebnis zaehlt dort auch das Zyklenziel.
+    if (vpZielOk >= 2 && PmAktiv() && (k == VT_PERF_TARGET_CYCLES || k == VT_PERF_EVIDENCE)) { fremdOk := true; }
+    if (vpZielOk != 1 && !fremdOk) {
+      _vpPerfMeld(a, symbol, "LYX-PERF-001"c, name, "Ziel nicht unterstuetzt (nur x86-64 Linux; arm64/riscv64 pruefen max_stack und max_code_size)"c, ""c);
       _vpOffen(i, "Ziel nicht unterstuetzt"c);
       if (i >= 0) { PfErgebnis(i, PF_UNSUPPORTED, PF_KEINE_ART, ""c); }
     } else if (k == VT_PERF_MAX_CYCLES) {
-      _vpPerfMeld(a, symbol, "LYX-PERF-004"c, name, "keine Zyklenschranke vorhanden: es gibt kein Maschinenmodell"c, "#3747, #3748"c);
+      _vpPerfMeld(a, symbol, "LYX-PERF-004"c, name, "UNPROVEN: keine Zyklenschranke vorhanden, es gibt kein Maschinenmodell; Schaetzung und Messung belegen keine harte Grenze"c, "#3747, #3748"c);
+      if (i >= 0) { PfErgebnis(i, PF_UNPROVEN, PF_KEINE_ART, ""c); }   // Konzept 13.1
       _vpOffen(i, "kein Maschinenmodell"c);
     } else if (StrLen(paket) > 0) {
       _vpPerfMeld(a, symbol, "LYX-PERF-001"c, name, "noch nicht unterstuetzt"c, paket);
@@ -650,6 +656,61 @@ pub fn VpRueckTyp(): pchar {
 }
 
 pub fn VpZielProfil(): pchar {
-  if (vpZielOk != 0) { return "x86_64-linux-sysv"c; }
+  if (vpZielOk == 1) { return "x86_64-linux-sysv"c; }
+  if (vpZielOk == 2) { return "aarch64-linux"c; }
+  if (vpZielOk == 3) { return "riscv64-linux"c; }
   return "nicht x86_64-linux"c;
 }
+
+// ── #3739: Angaben fuer die Variantensuche ────────────────────────────────
+// Wert des @performance-Schluessels k an Funktion j, -1 = nicht angegeben.
+pub fn VpFnPerfWert(j: int64, k: int64): int64 {
+  var e: int64 := vpFn + j * 40;
+  _vpUnitStellen(peek64(e));
+  var rumpf: int64 := _vpC(peek64(e + 8), 2);
+  if (!_vpGueltig(rumpf)) { return 0 - 1; }
+  var p: int64 := _vpC(rumpf, 3);
+  if (!_vpGueltig(p) || _vpKind(p) != NK_PERFORMANCE) { return 0 - 1; }
+  var a: int64 := _vpC(p, 0);
+  while (_vpGueltig(a)) {
+    if (_vpF(a, NODE_OFF_IVAL) == k) { return _vpF(_vpC(a, 0), NODE_OFF_IVAL); }
+    a := _vpNext(a);
+  }
+  return 0 - 1;
+}
+
+fn _vpHatSchleife(n: int64, tiefe: int64): bool {
+  var cur: int64 := n;
+  while (_vpGueltig(cur) && tiefe < VP_MAXTIEFE) {
+    var k: int64 := _vpKind(cur);
+    if (k == NK_WHILE || k == NK_FOR || k == NK_FOR_RANGE || k == NK_FOR_C) { return true; }
+    var cmax: int64 := 4;
+    if (k == NK_BLOCK) { cmax := 1; }
+    if (k == NK_AT_DIRECTIVE || k == NK_FUNC_DECL) { cmax := 0; }
+    var c: int64 := 0;
+    while (c < cmax) {
+      if (_vpHatSchleife(_vpC(cur, c), tiefe + 1)) { return true; }
+      c := c + 1;
+    }
+    cur := _vpNext(cur);
+  }
+  return false;
+}
+
+// Darf die Suche eine Variante waehlen? Nicht bei eigenem `variant`,
+// `@energy` oder `@flight_crit`; ohne Schleife gibt es nichts zu waehlen.
+pub fn VpFnSuchbar(j: int64): bool {
+  if (!VpFnIstPerf(j) || VpFnPerfWert(j, VT_PERF_VARIANT) >= 0) { return false; }
+  var e: int64 := vpFn + j * 40;
+  _vpUnitStellen(peek64(e));
+  var n: int64 := peek64(e + 8);
+  var iv: int64 := _vpF(n, NODE_OFF_IVAL);
+  if ((iv & ANNO_FLIGHTCRIT) != 0 || ((iv >> ANNO_ENERGY_SHIFT) & 7) != 0) { return false; }
+  return _vpHatSchleife(_vpC(_vpC(n, 2), 0), 0);
+}
+
+// #3749: Zugriff auf Deklaration und aktive Unit (nach VpUnitKopf).
+pub fn VpFnKnoten(j: int64): int64 { return peek64(vpFn + j * 40 + 8); }
+pub fn VpFnUnitNr(j: int64): int64 { return peek64(vpFn + j * 40); }
+pub fn VpNodesAktiv(): int64 { return vpNodes; }
+pub fn VpSrcAktiv(): pchar { return vpSrc as pchar; }

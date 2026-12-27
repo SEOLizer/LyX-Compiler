@@ -44,11 +44,15 @@ gate() { # name, argumente, code, issue
   if [ $? != 0 ] && [ ! -f "$TMP/c" ] && grep -F "$3" "$TMP/log" | grep -qF "($4)"; then ok
   else no "$1" "$(grep -m3 -E 'error' "$TMP/log")"; fi
 }
-gate max_heapN     'max_heap: 80'          "max_heap noch nicht unterstuetzt" '#3749'
-gate target        'target_cycles: 5, evidence: "estimate"' "target_cycles noch nicht" '#3739, #3740'
-gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
-gate prefer        'prefer: ["stack"]'     "prefer noch nicht" '#3739, #3740'
-gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles keine Zyklenschranke" '#3747, #3748'
+lauf '@performance(max_heap: 80) fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && ok || no max_heapN "$(grep -m2 error "$TMP/log")"
+lauf '@performance(target_cycles: 5, evidence: "estimate") fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && grep -q "TARGET_UNKNOWN" "$TMP/log" && ok || no target "$(grep -m2 -E "error|LYX" "$TMP/log")"
+lauf '@performance(target_cycles: 5, evidence: "measured") fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && grep -q 'TARGET_UNKNOWN' "$TMP/log" && ok || no measured "$(grep -m2 -E 'error|LYX' "$TMP/log")"
+lauf '@performance(prefer: ["stack"]) fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && ok || no prefer "$(grep -m2 error "$TMP/log")"
+gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles UNPROVEN: keine Zyklenschranke" '#3747, #3748'
 
 # hex_max: die groesste Grenze 2^63-1 wird angenommen und geprueft
 lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'\n'"$MAIN"
@@ -57,23 +61,23 @@ lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'
 # Methode, geschachtelte Funktion, generische Funktion, importierte Unit
 lauf 'type K = class { x: int64; @performance(target_cycles: 8, evidence: "estimate") fn m(): int64 { return 0; } };
 fn main(): int64 { return 0; }'
-grep -q 'an K.m: target_cycles noch nicht' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
+grep -q 'K.m: TARGET_UNKNOWN' "$TMP/log" && ok || no Methode "$(grep -m2 error "$TMP/log")"
 lauf 'fn main(): int64 { @performance(target_cycles: 8, evidence: "estimate") fn g(): int64 { return 0; } return g(); }'
-grep -q 'an main.g: target_cycles noch nicht' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
+grep -q 'main.g: TARGET_UNKNOWN' "$TMP/log" && ok || no geschachtelt "$(grep -m2 error "$TMP/log")"
 lauf '@performance(target_cycles: 8, evidence: "estimate") fn id<T>(x: T): T { return x; }
 fn main(): int64 { return id<int64>(0); }'
-grep -q 'an id: target_cycles noch nicht' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
+grep -q 'id: TARGET_UNKNOWN' "$TMP/log" && ok || no generisch "$(grep -m2 error "$TMP/log")"
 printf 'unit u;\n@performance(target_cycles: 0, evidence: "estimate") pub fn h(): int64 { return 0; }\n' > "$TMP/u.lyx"
 lauf 'import u;
 fn main(): int64 { return h(); }' "-I $TMP"
-grep -q 'u.lyx:2: LYX-PERF-001: @performance an h' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 error "$TMP/log")"
+grep -q 'h: TARGET_UNKNOWN' "$TMP/log" && ok || no "importierte Unit" "$(grep -m2 -E 'error|LYX' "$TMP/log")"
 # ohne Rumpf
 lauf 'type K = abstract class { abstract @performance(max_stack: 8) fn m(): int64; };
 fn main(): int64 { return 0; }'
 [ $? != 0 ] && grep -q 'verlangt eine Funktion mit Rumpf' "$TMP/log" && ok || no "abstrakt" "$(grep -m2 error "$TMP/log")"
 
 # anderes Ziel: laut
-lauf "@performance(max_stack: 8) fn f(): int64 { return 0; }"$'\n'"$MAIN" --target=arm64
+lauf "@performance(max_heap: 0) fn f(): int64 { return 0; }"$'\n'"$MAIN" --target=arm64
 [ $? != 0 ] && grep -q 'LYX-PERF-001.*Ziel nicht unterstuetzt' "$TMP/log" && ok || no "arm64" "$(grep -m2 error "$TMP/log")"
 
 # ein Name, der wie das Attribut heisst, bleibt ein gewoehnlicher Name

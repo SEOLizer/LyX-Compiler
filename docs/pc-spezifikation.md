@@ -45,7 +45,7 @@ Die Namen des Konzepts entsprechen den Werten aus `docs/edp-rahmen.md`, Abschnit
 | Grenzwerte | 0 bis 2^63-1; größer ist `LYX-PERF-001` | `int64` trägt das Vorzeichen | Nutzer |
 | `max_*: 0` | gültig | `max_heap: 0` ist der Kernfall | Entwurf |
 | `@stack_limit` und `@wcet` | Bereich 1 bis 16777215 bleibt | heutiger Stand (Meldung gemessen) | Entwurf |
-| `max_heap` größer 0 | Stufe 1: `LYX-PERF-001` „noch nicht unterstützt“ | Zählregel folgt in #3749 | Entwurf |
+| `max_heap` größer 0 | kumulierte Nutzbytes je Pfad (#3749) | Konzept, Abschnitt 3.3 | Entwurf |
 | Generics | je Spezialisierung geprüft | Konzept, Abschnitt 2.3 | Entwurf |
 | unbekannter oder doppelter Schlüssel | `LYX-PERF-001` | kein stiller Default | Entwurf |
 
@@ -54,7 +54,7 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 | Schlüssel | Vorgabe bei Auslassung | ab Paket |
 |---|---|---|
 | `max_stack` | keine Grenze | #3732 |
-| `max_heap` (nur 0) | keine Grenze | #3733 |
+| `max_heap` | keine Grenze | #3733 (0), #3749 (größer 0) |
 | `max_code_size` | keine Grenze | #3734 |
 | `max_rodata`, `max_static` | keine Grenze | #3735 |
 | `scope` (`"closure"` oder `"local"`) | `"closure"` | #3734 |
@@ -67,7 +67,7 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 Stand: `max_stack`, `max_heap: 0`, `max_code_size`, `max_rodata`, `max_static` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
 Grenzen dieser Prüfung:
 - Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
-- Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
+- Die Prüfung läuft nur beim Bau eines statischen Programms. `--emit-obj` und `--shared` weisen Verträge ab. `--compile-unit` schreibt den Vertrag einer öffentlichen freien Funktion in die `.lyu`; aus der `.lyu` allein ist er nicht nachweisbar (`LYX-PERF-003`).
 - Der Stack von Signalbehandlern zählt nicht mit.
 - `max_rodata` und `max_static` zählen die Datenobjekte, auf die der Code verweist, als obere Schranke.
   `con`, `let` und Literale sind rodata, `var` und Laufzeitzellen static. Objekte unbekannter Herkunft zählen in beiden.
@@ -152,7 +152,10 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | `--explain-performance` | zeigt Auswahl und Ablehnungsgründe | der Entwickler muss die Wahl nachvollziehen | Entwurf |
 | unbekannter Wert | Fehler | kein stiller Default | Entwurf |
 
-Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut. `--perf-search` folgt mit #3739.
+Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut.
+Stand (#3739, #3740): `--perf-search` und `--target-profile` sind gebaut.
+Ein Plan hat heute eine Transformation je Funktion (`variant`); die Grenze von zwei Transformationen ist damit eingehalten.
+Kombinationen wie Vektor plus Entrollen gibt es nicht.
 `tools/evidence_check.py <bericht> <erzeugnis> --freigabe <version>` gibt nur frei, wenn Hash und Compiler-Version stimmen und jede Verpflichtung `PASS` ist.
 
 ## 8. Andere Ziele
