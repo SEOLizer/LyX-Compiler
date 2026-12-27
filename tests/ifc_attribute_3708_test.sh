@@ -89,8 +89,4 @@ bau "@confidential
 $P"
 if cmp -s "$TMP/ohne" "$TMP/p"; then ok bytegleich; else nok bytegleich; fi
 
-# Eine .lyu traegt die Kennzeichnung nicht: ablehnen statt still verlieren.
-printf '%s\n' 'unit geheim;' '@confidential' 'pub type Password = pchar;' > "$TMP/geheim.lyx"
-(cd "$TMP" && timeout 120 "$LYXC" geheim.lyx --std-path="$ROOT" --compile-unit -o geheim.lyu > cu.log 2>&1); RC=$?
-if [ $RC != 0 ] && grep -q "LYX-IFC-007" "$TMP/cu.log" && [ ! -e "$TMP/geheim.lyu" ]; then ok compile_unit; else nok "compile_unit: rc $RC $(tail -3 "$TMP/cu.log")"; fi
 exit $FAIL

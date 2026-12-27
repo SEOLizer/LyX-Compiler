@@ -7,8 +7,9 @@ Capability-Driven Compilation (CDC) regelt die Rechte. Sie steht in `docs/cdc-sp
 Zwei Kurzformen: Aufrufe fremder Bibliotheken (FFI) und die Schnittstelle zwischen Programmteilen (ABI).
 
 Status: Entwurf, Fachprüfung offen.
-Umgesetzt sind die Attribute, die Typidentität, die Flüsse innerhalb einer Funktion,
-das Senkenregister und `--flow=report|explicit` (#3708 bis #3712). Abschnitt 8a nennt die Grenzen.
+Umgesetzt sind die Attribute, die Typidentität, das Senkenregister und `--flow=report|explicit|strict`.
+Dazu kommen Zusammenfassungen je Funktion, die `.lyu`-Angaben, implizite Flüsse und Aliase (#3708 bis #3719).
+Abschnitt 8a nennt die Grenzen.
 
 Gemessen mit lyxc 1.3.15A, Quellstand d0e43ca96, Linux x86-64.
 Den Bestand zu Senken und Typidentität beschreibt `docs/ifc-bestand.md` (Stand lyxc 1.3.9A).
@@ -136,29 +137,51 @@ Diagnosen nennen nie Werte.
 | `report` | listet Befunde, der Build läuft weiter; die Ausgabe nennt das Profil | ein Bericht ist kein Nachweis | Entwurf |
 | `explicit` | verbotene explizite Flüsse sind Fehler | erster nutzbarer Fehler | Entwurf |
 | `strict` | zusätzlich Kontrollfluss und geschlossene Grenzen (#3720) | ab Stufe 2 | Entwurf |
-| `strict` vor Stufe 2 | Fehler „nicht unterstützt“ | kein stiller Ersatz durch `explicit` | Entwurf |
+| `strict` heute | `explicit`, dazu Kontrollfluss; `LYX-FLOW-004` bricht den Build (#3717) | Verträge und Ausnahmen folgen mit #3720 | Entwurf |
 | zwei verschiedene Angaben oder unbekannter Wert | Fehler | keine Herabstufung | Entwurf |
 | Verhältnis zu `--capability-profile` | unabhängige Achsen; kein Profil schaltet das andere ein | Rechte und Datenfluss sind zwei Fragen | Entwurf |
 | Freigabe | verlangt beide in ihrem strengen Profil (#3756) | ein erlaubter Socket erlaubt keine Daten | Entwurf |
 
 Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 
-## 8a. Stand der Umsetzung (#3708 bis #3712)
+### 8b. Regeln für Kontrollfluss und Terminierung (#3717, nur `strict`)
+
+| Punkt | Regel |
+|---|---|
+| Verzweigung, Schleife, `switch`, `match`, `catch` | alles darin trägt die Kennzeichnung der Bedingung |
+| `&&`, `\|\|`, `??` | die rechte Seite trägt die Kennzeichnung der linken |
+| `return`, `break`, `continue`, `throw`, `panic`, `exit` unter einer Bedingung | alles Folgende derselben Funktion trägt sie, bei einer Schleife auch ihr Anfang |
+| `throw`, `panic`, `exit` in einer aufgerufenen Funktion | gilt ebenso für den Aufrufer |
+| `defer` | trägt die Kennzeichnung jedes bedingten Abbruchs der Funktion |
+| Terminierung | nicht erfasst: ob eine Schleife endet, gilt nicht als Kennzeichnung |
+| Laufzeit, Mikroarchitektur | nicht erfasst |
+
+## 8a. Stand der Umsetzung (#3708 bis #3719)
 
 | Punkt | Verhalten |
 |---|---|
 | Ziel | nur x86-64 Linux; jedes andere Ziel: `LYX-IFC-008` |
 | Geprüft | die Wurzel-Unit und jede Quelltext-Unit außerhalb des `std`-Baums |
 | Genauigkeit | ohne Ablaufreihenfolge: eine Variable trägt alle je zugewiesenen Kennzeichnungen |
-| Felder | ein Typ trägt die Kennzeichnungen aller seiner Felder; ein gekennzeichnetes Feld kennzeichnet das ganze Objekt |
-| Funktionsgrenze | Parameter- oder Rückgabetyp muss die Kennzeichnung tragen, sonst `LYX-FLOW-004` |
-| `LYX-FLOW-004` | Hinweis, der Build läuft weiter; das Ergebnis heißt `UNPROVEN` |
-| Nicht erfasst | Aliasing zweier Namen auf denselben Speicher (#3718), implizite Flüsse (#3717) |
-| `std` | registrierte Funktionen sind Senken: Ausgaben aus `std.log`, Netzfunktionen aus `std.net`, Funktionen, die Dateien schreiben oder anlegen |
-| Andere `std`-Aufrufe | mit gekennzeichneten Daten ungeprüft (`LYX-FLOW-004`), auch Klassenmethoden |
-| Exitcode | nur `LYX-FLOW-001`, `002` und `003` brechen ab; `004` allein endet mit 0 |
-| `.lyu` | trägt keine Kennzeichnungen; `--compile-unit` weist sie ab (`LYX-IFC-007`, Export: #3715) |
-| Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur in `explicit` ohne Befund und ohne Hinweis |
+| Felder | nach Feldnamen; ein gekennzeichnetes Feld kennzeichnet das ganze Objekt |
+| Funktionsgrenze | Zusammenfassung je Funktionsname; gleiche Namen werden vereinigt |
+| Funktionszeiger | die Senken aller Funktionen mit genommener Adresse; das Ziel bleibt `LYX-FLOW-004` |
+| Alias | zwei Namen für denselben Speicher: ein Schreiben trifft beide |
+| Vertrauensgrenze | FFI, `asm`, Funktionszeiger, Rohspeicher: Zeile `IFC-Vertrauensannahme`; keine Ausnahme |
+| `LYX-FLOW-004` | in `explicit` Hinweis (`UNPROVEN`, rc 0), in `strict` Fehler |
+| `std` | nicht zusammengefasst: registrierte Funktionen sind Senken, jede andere ist unbekannt |
+| `.lyu` | `--compile-unit` schreibt die Angaben, wenn die Unit IFC-Attribute hat oder `--flow` gesetzt ist |
+| Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
+| Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur ohne Befund und ohne Hinweis, nie in `report` |
+
+Nicht erfasst:
+
+- Schreibt eine `std`-Funktion in einen Puffer, gilt er nur bei bekannten Lesefunktionen (Datei, Socket, Warteschlange) als unbekannt.
+- Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
+- Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
+
+Bekannte Überschreitung: Werte aus `std`-Funktionen erreichen eine Senke als `LYX-FLOW-004`,
+auch wenn kein Geheimnis im Programm fließt.
 
 | Code | Bedeutung |
 |---|---|
@@ -166,9 +189,9 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | `LYX-IFC-002` | falsches Ziel |
 | `LYX-IFC-003` | Form von `@flow_sink` |
 | `LYX-IFC-004` | Parameterindex von `@flow_sink` außerhalb der Funktion |
-| `LYX-IFC-005` | Wert von `--flow` unbekannt oder `strict` |
+| `LYX-IFC-005` | Wert von `--flow` unbekannt |
 | `LYX-IFC-006` | zwei verschiedene `--flow`-Angaben |
-| `LYX-IFC-007` | `--compile-unit` mit IFC-Attributen |
+| `LYX-IFC-010` | IFC-Angaben in einer `.lyu` unlesbar |
 | `LYX-IFC-008` | Ziel ohne IFC |
 | `LYX-IFC-009` | `--flow` mit `--lint-only` |
 
@@ -177,7 +200,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Berührungspunkt | Entscheidung | Grund | Herkunft |
 |---|---|---|---|
 | Effekt- und Senkentabelle (#3670) | eine Tabelle; IFC ergänzt je Parameter die Senkenklasse | keine zweite Aufzählung | Nutzer |
-| Aufrufgraph (#3671) | ein Graph; IFC ergänzt Label-Zusammenfassungen (#3714) | wie oben | Nutzer |
+| Aufrufgraph (#3671) | Entscheidung: ein Graph. Abweichung in #3714: IFC löst Aufrufe über den Namen in einem eigenen Fixpunkt auf | offen | Nutzer |
 | FFI-Regeln (#3677) | gleiche Erkennung der Grenze, getrennte Vertrauensregeln | Rechte und Daten sind verschiedene Verträge | Entwurf |
 | Bericht (#3680) | ein Schema `lyx.evidence/1.0` | `docs/edp-rahmen.md`, Abschnitt 8 | Entwurf |
 

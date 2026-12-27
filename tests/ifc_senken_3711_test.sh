@@ -74,8 +74,8 @@ done
 eigen() { bau "$T
 fn $1(s: pchar) { }
 fn main(): int64 { var p: Geheim := \"g\"c; $1(p); return 0; }"
-  if ! grep -q '^  Senke:' "$TMP/p.log" && grep -q '^LYX-FLOW-004' "$TMP/p.log"; then ok "eigen $1"; else nok "eigen $1: $(cat "$TMP/p.log" | head -5)"; fi; }
-# Nachbarnamen der Senken als eigene Funktionen: ungeprueft, nicht Senke.
+  if ! grep -q '^  Senke:' "$TMP/p.log" && ! grep -q '^LYX-FLOW' "$TMP/p.log"; then ok "eigen $1"; else nok "eigen $1: $(cat "$TMP/p.log" | head -5)"; fi; }
+# Nachbarnamen der Senken als eigene (leere) Funktionen: keine Senke.
 eigen PrintLnX
 eigen Prin
 eigen send_
@@ -153,14 +153,14 @@ echo "INFO Waechter: $N Builtins gemessen; ohne Meldung:$STILL"
 STILL="$(for s in $STILL; do case " $NUR_DATEN " in *" $s "*) ;; *) printf ' %s' "$s" ;; esac; done)"
 if [ "$N" -ge 100 ] && [ -z "$STILL" ]; then ok "waechter effekttabelle ($N)"; else nok "waechter effekttabelle ($N):$STILL"; fi
 
-# @flow_sink: verschaerft, ersetzt die Grenzpruefung nicht; Index zaehlt.
+# @flow_sink: verschaerft; Index zaehlt.
 S='@local_only
 type Lokal = pchar;
 @flow_sink(kind: "network", data: [1])
 fn raus(a: pchar, b: pchar) { }'
 bau "$S
 fn main(): int64 { var p: Lokal := \"g\"c; raus(\"x\"c, p); return 0; }"
-if [ $RC != 0 ] && grep -q '^LYX-FLOW-002' "$TMP/p.log" && grep -q '^LYX-FLOW-004' "$TMP/p.log"; then ok flow_sink; else nok "flow_sink: $(head -12 "$TMP/p.log")"; fi
+if [ $RC != 0 ] && grep -q '^LYX-FLOW-002' "$TMP/p.log"; then ok flow_sink; else nok "flow_sink: $(head -12 "$TMP/p.log")"; fi
 bau "$S
 fn main(): int64 { var p: Lokal := \"g\"c; raus(p, \"x\"c); return 0; }"
 if [ $RC = 0 ] && ! grep -q '^LYX-FLOW-002' "$TMP/p.log"; then ok flow_sink_index; else nok "flow_sink_index: $(head -12 "$TMP/p.log")"; fi
@@ -169,4 +169,13 @@ bau "$L
 fn main(): int64 { var p: Lokal := "g"c; var c: C := new C(); c.raus(p); return 0; }'
 if [ $RC != 0 ] && grep -q '^LYX-FLOW-002' "$TMP/p.log"; then ok flow_sink_methode; else nok "flow_sink_methode: $(head -12 "$TMP/p.log")"; fi
 
+# Ausgabefunktionen der std aus docs/ifc-bestand.md: abgewiesen, nicht nur offen.
+for c in 'std.fs|StdoutWrite(p, 1)' 'std.fs|StderrWrite(p, 1)' 'std.fs|PutChar(p as int64)' 'std.fs|Chmod(p, 1)' \
+         'std.fs_ext|PWrite(3, p as int64, 1, 0)' 'std.fs_ext|WriteV(3, p as int64, 1)' 'std.io|PrintStrLn(p)' \
+         'std.io|PrintIntLn(p as int64)' 'std.io|PrintfS("%s"c, p)' 'std.io|PrintfSS("%s"c, "a"c, p)' 'std.log|log_app_end(p as int64)'; do
+  bau "import ${c%%|*};
+$T
+fn main(): int64 { var p: Geheim := \"g\"c; ${c#*|}; return 0; }"
+  if [ $RC != 0 ] && grep -q '^LYX-FLOW-001' "$TMP/p.log"; then ok "std ${c#*|}"; else nok "std ${c#*|}: rc $RC $(grep -m2 -e LYX -e rror "$TMP/p.log")"; fi
+done
 exit $FAIL

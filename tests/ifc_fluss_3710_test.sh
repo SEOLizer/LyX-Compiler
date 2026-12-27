@@ -94,17 +94,19 @@ fn main(): int64 { return 0; }'
 leck geschachtelt "$(m 'fn innen(s: Geheim) { PrintLn(s); }')"
 leck pipe       'fn main(): int64 { var p: Geheim := "g"c; p |> PrintLn(); return 0; }'
 
-offen aufruf     'fn send(s: pchar) { PrintLn(s); }
+# #3714: die Zusammenfassung traegt den Parameter bis zur Senke.
+leck aufruf      'fn send(s: pchar) { PrintLn(s); }
 fn main(): int64 { var p: Geheim := "g"c; send(p); return 0; }'
-offen rueckgabe  'fn weg(p: Geheim): pchar { return p; }
+rein rueckgabe   'fn weg(p: Geheim): pchar { return p; }
 fn main(): int64 { return 0; }'
-offen ref_param  'type W = struct { s: pchar; };
+rein ref_param   'type W = struct { s: pchar; };
 fn f(ref w: W, p: Geheim) { w.s := p; }
 fn main(): int64 { return 0; }'
 offen fnzeiger   'fn s(x: pchar) { }
 fn main(): int64 { var p: Geheim := "g"c; var h: fn(pchar): void := s; h(p); return 0; }'
 offen rohspeicher "$(m 'var buf: int64 := 0; poke64(buf, z);')"
-offen unbekannt  'fn holen(): pchar { return "x"c; }
+offen unbekannt  '@cap(system.exit)
+extern fn holen(): pchar link "libc.so.6";
 fn main(): int64 { var p: Geheim := "g"c; PrintLn(holen()); return 0; }'
 # Parametertyp traegt die Kennzeichnung: nichts geht an der Grenze verloren.
 rein typisiert   'fn f(s: Geheim) { }
