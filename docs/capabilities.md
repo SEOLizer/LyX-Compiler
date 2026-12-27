@@ -869,7 +869,7 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 - Funktionen in `std/` und `src/` mit `extern fn` tun, was sie angeben. Der Bericht nennt sie.
 - Die Deskriptoren 0, 1 und 2 gehören zur Umgebung.
 - Der Prüfer liest eine Richtlinie aus einer Quelle, der Sie vertrauen.
-- Der Prüfer nimmt nur statisch gebundene Erzeugnisse an. Vor der Installation des Filters lässt er nur die Systemaufrufe zu, die Start und Installation brauchen (#4132). Dazu gehören `open`, `openat` und `write`. Ihre Argumente prüft er an dieser Stelle nicht.
+- Der Prüfer nimmt statisch gebundene Erzeugnisse an. Dynamisch gebundene nimmt er nur mit der Zeile `fremdcode` in der Richtlinie an (`docs/cdc-effekte.md`, „Worker prüfen“). Vor der Installation des Filters lässt er nur die Systemaufrufe zu, die Start und Installation brauchen (#4132). Dazu gehören `open`, `openat` und `write`. Ihre Argumente prüft er an dieser Stelle nicht.
 
 ### 14.3 Grenzen
 
@@ -881,7 +881,7 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 - Die Pfadprüfung folgt nur Parametern, die eine Funktion direkt weiterreicht.
 - `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu. Ausnahme: ein registrierter Worker (`docs/cdc-effekte.md`, #3686).
 - Unter `strict` ist ein `path:` unter einem anderen `path:` desselben Rechts ein Buildfehler (`CDC005`).
-- Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
+- Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab. Ausnahme: Aufrufe über die GOT bei `fremdcode`.
 
 Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.
 

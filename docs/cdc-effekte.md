@@ -234,7 +234,7 @@ Ungeprüfte Annahmen und Grenzen:
 - Konstruktoren der Bibliothek laufen unter dem Filter des Workers (#4132).
 - Den Hash des Worker-Programms prüft `lyxc` beim Übersetzen, nicht `WorkerStart`. Die Bibliotheken des Workers prüft der Worker selbst beim Start, wenn er mit `contract`-Einträgen gebaut ist.
 - Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.
-- `lyxc-capcheck` kennt die Ausnahme nicht. Er weist dynamisch gebundene Erzeugnisse ab, also auch den Worker.
+- `lyxc-capcheck` prüft Elternprozess und Worker getrennt (siehe „Worker prüfen“ unten).
 - Nur Linux x86-64.
 
 ## LyxOS: Abbildung der Rechte (#3685)
@@ -411,3 +411,32 @@ Grenzen:
 - Er kennt die Rechte `system.exit`, `system.memory.heap`, `system.memory.stack`, `system.time` und `fs.read|write|create|delete|meta`. Jedes andere Recht lehnt er ab.
 - Er verfolgt Sprünge und direkte Aufrufe. Bei einem indirekten Aufruf lehnt er ab, auch wenn der Compiler ihn auflösen konnte.
 - Er prüft keine Signatur.
+
+### Worker prüfen (#4132)
+
+Prüfen Sie Worker und Elternprozess in zwei Läufen.
+
+1. Bauen Sie den Worker mit `--capability-profile=strict` und `contract`-Einträgen für seine Bibliothek.
+2. Schreiben Sie die Richtlinie des Workers. Sie enthält die Zeile `fremdcode` und die Rechte des Workers.
+3. Schreiben Sie die Richtlinie des Elternprozesses:
+
+```
+process.exec /opt/app/worker
+worker /opt/app/worker sha256=<hex>
+io.fd
+io.wait
+```
+
+Die Zeile `worker` steht nach der Zeile `process.exec` mit demselben Pfad.
+
+Bei `fremdcode` verlangt der Prüfer:
+
+- `DT_PREINIT_ARRAY`, damit der Filter vor den Konstruktoren steht.
+- Keine `DT_INIT`, `DT_INIT_ARRAY`, `DT_FINI`, `DT_JMPREL`, `DT_REL` und `DT_TEXTREL`.
+- Nur Relokationen vom Typ `GLOB_DAT`.
+- Den Programmlader `/lib64/ld-linux-x86-64.so.2`.
+
+Der Prüfer nimmt an und gibt aus oder setzt voraus:
+
+- Der Proxy-Kindprozess läuft ohne Filter. Der Prüfer begrenzt nur die Nummern seiner Systemaufrufe. Er prüft nicht, welchen Pfad der Proxy startet.
+- Die Bibliotheken des Workers prüft er nicht. Sie begrenzt nur der Filter des Workers.
