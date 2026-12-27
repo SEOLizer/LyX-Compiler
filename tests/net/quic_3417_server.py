@@ -88,6 +88,10 @@ if MODUS == "retrykaputt":
 class Echo(QuicConnectionProtocol):
     def quic_event_received(self, ev):
         if isinstance(ev, events.HandshakeCompleted):
+            if MODUS == "uni":
+                # #4128: die Bestaetigung kommt sicher NACH den Daten -- so
+                # entsteht die CI-Reihenfolge jedes Mal statt nur unter Last.
+                self._quic._ack_delay = 0.05
             melde("handshake alpn", ev.alpn_protocol, "resumed", int(ev.session_resumed),
                   "early", int(ev.early_data_accepted),
                   "suite", hex(int(self._quic.tls.key_schedule.cipher_suite)),
