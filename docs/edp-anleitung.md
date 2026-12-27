@@ -43,6 +43,29 @@ Das Zielprofil ist `linux-x86_64`. Die Richtlinie ist `examples/edp/demo/richtli
 Liegt die Schranke über der Grenze, meldet `lyxc` `UNPROVEN` und bricht den Bau ab.
 Ein Überschreiten ist damit kein Gegenbeispiel.
 
+## Zielprofile (`@portable`)
+
+```lyx
+@portable(["linux-x86_64-sysv-v1", "linux-arm64-aapcs64-v1", "linux-riscv64-lp64d-v1"])
+fn f(a: int64): int64 { return a + 1; }
+```
+
+| Profil | ISA | ABI |
+|---|---|---|
+| `linux-x86_64-sysv-v1` | x86-64 mit SSE2 | SysV AMD64 |
+| `linux-arm64-aapcs64-v1` | ARMv8.0-A | AAPCS64 |
+| `linux-riscv64-lp64d-v1` | RV64GC | LP64D |
+
+Alle drei nutzen LP64 little-endian und ein statisches ELF ohne libc, ohne Erweiterungen.
+Ein eigenes Profil laden Sie mit `--target-profile=<Datei>`.
+
+Der Bericht führt je Profil eine Verpflichtung. Das ist die Zielmatrix.
+Ein Bau prüft nur sein eigenes Ziel. Die übrigen Zeilen bleiben `UNPROVEN`.
+Ein unbekanntes Profil ist `UNSUPPORTED`.
+Auch das gebaute Profil bleibt `UNPROVEN`: Übersetzen belegt kein gleiches Verhalten.
+
+Ein Architekturname wie `arm64` ist ein Fehler (`LYX-EVID-011`).
+
 ## Freigeben
 
 Den Ablauf beschreibt `docs/edp-freigabe.md`.
