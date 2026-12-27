@@ -142,8 +142,7 @@ SIGSEGV ab. Die Region belegt dafür ganze Seiten. Auf lyxos, wasm32, arm-cm und
 weist der Übersetzer ab.
 
 Auf arm64 beginnt ein `ro`-Block auf einer 64-KiB-Grenze und füllt 64 KiB (#4115). So nimmt auch
-ein Kernel mit 16- oder 64-KiB-Seiten `mprotect` an. Eine Region mit `base=` richten Sie selbst
-auf die Seitengröße des Kernels aus. Der Übersetzer verlangt nur 4096.
+ein Kernel mit 16- oder 64-KiB-Seiten `mprotect` an. Für `base=` gilt dieselbe Grenze (#4125).
 
 **Lokale Variablen (#4021).** Eine lokale Variable mit `region` wird zu einer privaten
 Modulvariablen in der Region; an der Stelle der Deklaration steht eine Zuweisung. Das
@@ -161,12 +160,12 @@ genullte Blöcke in den Modulvariablen. `@align` über 8 Byte wird abgewiesen.
 hat 8 Byte Abstand und wird als `int64` in zwei 32-Bit-Zugriffen gelesen und geschrieben
 (#4026), auch das obere Wort. `main` setzt
 beim Start die Anfangswerte, auch die Nullen. Auf arm-cm ist das SRAM des Compilers
-(0x20000000 bis 0x20001FFF) als Basis verboten.
+(0x20000000 bis 0x20001FFF, mit `--mcdc-laufzeit` bis 0x20009FFF) als Basis verboten.
 
 Ein Linux-Programm (x86-64, arm64, riscv64) nimmt `base=` als **virtuelle Adresse**, nicht als
 Zugriff auf Hardware: `main` legt die Region mit `mmap(MAP_FIXED_NOREPLACE)` an und kopiert die
 Anfangswerte hinein. Ist die Adresse belegt, endet das Programm. Die Adresse ist
-seitenausgerichtet und liegt zwischen 0x10000 und 0x70000000; `ro` gilt auch dort per
+seitenausgerichtet (arm64: 65536, x86-64 und riscv64: 4096) und liegt zwischen 0x10000 und 0x70000000; `ro` gilt auch dort per
 `mprotect`. Nicht umgesetzt und abgewiesen: `--shared`, `--emit=obj`, Kernel, `@redundant`
 in der Region, auf x86-64 außerdem Programme mit `extern`. Ein zweiter Aufruf von `main`
 bricht ab, weil die Adresse dann belegt ist.

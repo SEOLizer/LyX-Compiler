@@ -33,5 +33,13 @@ printf '%s\nfn main(): int64 { PrintInt(r(10)); PrintLn(""); PrintInt(r(100000))
 lauf tief "10,error: arm-cm: Stapelueberlauf"
 printf '%s\nfn main(): int64 { PrintInt(r(3)); PrintLn(""); PrintInt(r(100000)); PrintLn(""); return 0; }\n' "$R" > "$TMP/tiefm.lyx"
 lauf tiefm "3,error: arm-cm: Stapelueberlauf" --mcdc-laufzeit
+# #4125: Ausnahmevektoren. Vorher endete jeder Fehler im Lockup (qemu bricht ab, keine Meldung).
+F="error: arm-cm: HardFault"
+printf 'fn main(): int64 { PrintLn("vor"c); var p: int64 := 0x60000000; poke32(p, 1); PrintLn("nach"c); return 0; }\n' > "$TMP/busfehler.lyx"
+lauf busfehler "vor,$F"
+printf 'fn main(): int64 { panic("x"c); return 0; }\n' > "$TMP/panik.lyx"
+lauf panik "$F"
+printf 'fn main(): int64 { PrintLn("ok"c); exit(0); return 0; }\n' > "$TMP/still.lyx"
+lauf still "ok"
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

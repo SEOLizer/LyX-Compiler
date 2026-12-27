@@ -86,6 +86,15 @@ printf 'var a: int64 region A := 1;\nfn main(): int64 { return a; }\n' > "$TMP/w
 weg lyxos lyxos 'region A size=64 base=0x10000000' "auf diesem Ziel nicht umgesetzt"
 weg wasm32 wasm32 'region A size=64 base=0x10000000' "auf diesem Ziel nicht umgesetzt"
 weg linux-unausgerichtet linux 'region A size=64 base=0x10000008' "seitenausgerichtete"
+# #4125: arm64-Kerne mit 16/64-KiB-Seiten lehnen mmap an einer nur 4096-ausgerichteten Adresse ab.
+weg arm64-4k arm64 'region A size=64 base=0x20001000' "arm64: 65536"
+weg arm64-16k arm64 'region A size=64 base=0x20004000' "arm64: 65536"
+# Gegenseite: x86-64 und riscv64 haben 4-KiB-Seiten, dort bleibt 0x20001000 erlaubt.
+printf 'region A size=64 base=0x20001000\n' > "$TMP/w.txt"
+for z in linux linux-riscv64; do
+  if "$LYXC" --std-path="$ROOT" --speicherprofil="$TMP/w.txt" --target="$z" "$TMP/w.lyx" -o "$TMP/w.bin" >"$TMP/cc" 2>&1; then ok "4k.$z"
+  else no "4k.$z" "$(grep -i error "$TMP/cc" | head -2)"; fi
+done
 weg linux-hoch arm64 'region A size=64 base=0x80000000' "seitenausgerichtete"
 weg sram arm-cm4 'region A size=64 base=0x20001000' "SRAM des Compilers"
 weg schief arm-cm4 'region A size=64 base=0x10000004' "durch 8 teilbare"

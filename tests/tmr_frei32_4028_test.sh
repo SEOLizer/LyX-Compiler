@@ -55,7 +55,7 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
   for m in "" --tmr-sweep=schleife; do
     if "$LYXC" --std-path="$ROOT" --speicherprofil=p.txt --target=arm-cm4 $m m.lyx -o m.elf >cc 2>&1; then
       got="$( (timeout 6 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel m.elf 2>&1) 2>/dev/null | sed -n '1,/^qemu/p' | grep -v '^qemu' | tr -d '\r' | paste -sd,)"
-      [ "$got" = "42,42,42,42,8" ] && ok "arm-cm heilt-und-haelt $m" || no "arm-cm $m" "Ausgabe '$got'"
+      [ "$got" = "42,42,42,42,8,error: arm-cm: HardFault" ] && ok "arm-cm heilt-und-haelt $m" || no "arm-cm $m" "Ausgabe '$got'"
     else no "arm-cm $m" "$(grep -i error cc | head -2)"; fi
   done
 else echo "HINWEIS: qemu-system-arm fehlt"; fi

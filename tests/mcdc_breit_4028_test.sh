@@ -49,9 +49,10 @@ for fall in "31 30" "32 31" "33 32" "64 40" "100 99" "255 200"; do
   done
 done
 
+# #4125: 255 Bedingungen auf arm-cm -- die Arena zieht nach 0x20002000.
 # #4117: arm-cm ab 32 Bedingungen mit Paarabdeckung (n+1 Zeilen), Bericht wie x86-64.
 if command -v qemu-system-arm >/dev/null 2>&1; then
-  for fall in "32 31" "33 32" "40 20"; do
+  for fall in "32 31" "33 32" "40 20" "255 200"; do
     set -- $fall; n=$1; aus=$2
     programm $n $aus
     "$LYXC" --std-path="$ROOT" --mcdc-laufzeit p.lyx -o p.bin >cc 2>&1; timeout 60 ./p.bin
@@ -59,6 +60,9 @@ if command -v qemu-system-arm >/dev/null 2>&1; then
     sed 's/return McdcWahr(0);/PrintInt(McdcWahr(0)); PrintLn(""); return 0;/' p.lyx > q.lyx
     rm -f q.elf.mcdc b.cm
     "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit q.lyx -o q.elf >cc 2>&1
+    if [ $n = 255 ]; then
+      grep -q "Arena ab 0x20002000" cc && ok "arm-cm n=$n: SRAM-Bedarf genannt" || no "arm-cm n=$n Hinweis" "$(head -3 cc)"
+    else ! grep -q "Arena ab 0x20002000" cc && ok "arm-cm n=$n: bleibt in 8 KiB" || no "arm-cm n=$n klein" "$(head -3 cc)"; fi
     timeout 20 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel q.elf >aus 2>&1
     "$LYXC" --mcdc-bericht=b.cm q.elf.mcdc >r 2>&1
     da="$(grep -c 'Bedingung [0-9]*: abgedeckt' b.cm 2>/dev/null)"

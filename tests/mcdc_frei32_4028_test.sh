@@ -65,8 +65,10 @@ PY
   (timeout 8 qemu-system-arm -M olimex-stm32-h405 -nographic -semihosting -kernel v2.elf >/dev/null 2>&1) 2>/dev/null
   "$LYXC" --mcdc-bericht=v2.txt v2.elf.mcdc >r 2>&1
   grep -q "32 verschiedene Zeilen" v2.txt && grep -q "Zeilenliste voll" v2.txt && ok arm-cm-zeilenliste-voll || no arm-cm-liste "$(head -3 v2.txt r cc)"
+  # Zwei Bloecke zu je rund 19 KiB: der zweite passt nicht mehr in die 32-KiB-Arena (#4125).
   python3 > g.lyx <<'PY'
-print("fn main(): int64 {\n  var a: int64 := 1;\n  if (%s) { a := 2; }\n  return a;\n}" % " && ".join(["a == 1"] * 120))
+c = " && ".join(["a == 1"] * 255)
+print("fn main(): int64 {\n  var a: int64 := 1;\n  if (%s) { a := 2; }\n  if (%s) { a := 3; }\n  return a;\n}" % (c, c))
 PY
   "$LYXC" --std-path="$ROOT" --target=arm-cm4 --mcdc-laufzeit g.lyx -o g.elf >cc 2>&1
   grep -q "ohne Platz in der Arena" cc && ok arm-cm-arena-voll-warnt || no arm-cm-arena "$(head -c 160 cc)"
