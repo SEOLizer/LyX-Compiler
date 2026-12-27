@@ -7,12 +7,14 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
 . "$(dirname "$0")/lib/ifc_sonden.sh"
 # paar NAME IMPORT RUMPF CODE: @Q@ ist einmal das Geheimnis, einmal ein Literal.
+# Mit Literal nie 001..003. Ein 004 bleibt moeglich: std-Helfer lesen Speicher.
 paar() {
   for PROFIL in explicit strict; do
     leck "${1}_geheim_$PROFIL" "$2
 $(m "${3//@Q@/p}")" "$4"
-    rein "${1}_offen_$PROFIL" "$2
+    bau "$2
 $(m "${3//@Q@/'"x"c'}")"
+    if grep -q '^IFC-Profil' "$TMP/p.log" && ! grep -q '^LYX-FLOW-00[123]' "$TMP/p.log"; then ok "${1}_offen_$PROFIL"; else nok "${1}_offen_$PROFIL: rc $RC $(zeig)"; fi
   done
 }
 paar reverse 'import std.string;' 'PrintLn(StrReverse(@Q@));' 001

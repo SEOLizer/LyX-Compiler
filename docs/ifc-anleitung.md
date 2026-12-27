@@ -79,7 +79,7 @@ Sonst meldet `lyxc` die Unit als unbekannt.
 ## Meldungen ohne Geheimnis
 
 `lyxc` liest auch die Standardbibliothek und verfolgt Kennzeichnungen durch ihre Funktionen.
-Daten von außen bleiben trotzdem unbekannt: aus dem Netz, aus Dateien, aus Kindprozessen und aus rohem Speicher.
+Speicherinhalte und Daten von außen bleiben trotzdem unbekannt: aus Puffern, dem Netz, Dateien und Kindprozessen.
 Geben Sie solche Daten aus, erscheint `LYX-FLOW-004`, auch ohne Geheimnis.
 Unter `strict` bricht der Build dann ab.
 

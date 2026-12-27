@@ -171,28 +171,33 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | `LYX-FLOW-004` | in `explicit` Hinweis (`UNPROVEN`, rc 0), in `strict` Fehler |
 | `std` | aus dem Quelltext zusammengefasst; registrierte Funktionen behalten die Senkenklasse aus dem Register |
 | Meldungen in `std` | `LYX-FLOW-004` ohne Kennzeichnung schweigt dort; `001` bis `003` und Befunde mit Kennzeichnung bleiben |
-| `peek*` | trägt die Kennzeichnung der Basis; eine Adresse nur aus Zahlen bleibt unbekannt |
-| Anonymes `mmap`, `alloc` | frischer Speicher, nicht unbekannt |
+| Speicher lesen (`peek*`, `atomic_*`, `mmap`) | immer unbekannt: nicht jeder Schreibweg in einen Puffer wird verfolgt |
+| Eingaben (`ArgvGet`, `GetArg*`, `Random`, `rdrand64`, `rdseed64`) | unbekannt |
 | `.lyu` | `--compile-unit` schreibt die Angaben, wenn die Unit IFC-Attribute hat oder `--flow` gesetzt ist |
 | Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
 | Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur ohne Befund und ohne Hinweis, nie in `report` |
 
 Nicht erfasst:
 
-- Füllt ein nicht modellierter Weg einen Speicher, den die Analyse nicht sieht, gilt er als öffentlich. Modelliert sind fremde Funktionen, nicht modellierte Builtins und die Lesefunktionen für Datei, Socket und Warteschlange.
+- Puffer aus `alloc` eingebauter Zeichenkettenfunktionen und feste Felder gelten als öffentlich, bis ein verfolgter Schreibweg sie erreicht.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
 - Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
-Verbleibende Meldungen ohne Geheimnis: Daten von außen (Netz, Datei, Kindprozess, roher Speicher) bleiben unbekannt.
+Verbleibende Meldungen ohne Geheimnis: Speicherinhalte und Daten von außen bleiben unbekannt.
 Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
-Auch ein Verbindungsobjekt wie `RedisConn` gilt als unbekannt, weil sein Puffer Netzdaten empfängt.
-Ein Aufruf mit diesem Objekt und sonst nur Literalen wird deshalb gemeldet.
-Messung an `examples/` (207 Programme mit einem ungenutzten gekennzeichneten Typ):
+Messung an `examples/` (207 Programme), gegen den Stand ohne Zusammenfassung der `std` (175a4c7b6):
 
-| Profil | Programme mit `LYX-FLOW-004` | davon mit Import aus `std.net` oder `std.db` | Befunde `001` bis `003` |
+| Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Befunde `001` bis `003` |
 |---|---:|---:|---:|
-| `explicit` | 156 | 134 | 0 |
-| `strict` | 157 | 134 | 0 |
+| `explicit` | 197 | 189 | 0 |
+| `strict` | 199 | 190 | 0 |
+
+Gemessen wurde mit einem ungenutzten gekennzeichneten Typ.
+Ohne gekennzeichneten Typ prüft `lyxc` nichts und meldet das.
+
+`LYX-FLOW-004` entfällt nicht, wenn kein gekennzeichneter Wert entstehen kann.
+Grund: Das Konzept, Abschnitt 6.1, sagt: „Ein Typ allein genügt nicht, wenn ein Wert aus einer unmodellierten Quelle kommt.“
+Abschnitt 15.3 verlangt, unmodellierte Grenzen im strikten Profil sichtbar abzuweisen.
 
 | Code | Bedeutung |
 |---|---|
