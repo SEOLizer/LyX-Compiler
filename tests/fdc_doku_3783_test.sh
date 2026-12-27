@@ -21,8 +21,8 @@ for t in $(grep -o 'tests/[a-z0-9_/]*\.\(sh\|tsv\)' "$D" | sort -u); do
   [ -f "$ROOT/$t" ] && ok || no "Beleg fehlt" "$t"
 done
 # Jede genannte Matrix-Kennung steht in der Matrix.
-for id in TM01 TM11riscv TM13 TM15riscv IN01 IN08riscv; do
-  grep -q "^$id	" "$ROOT/tests/fdc/matrix.tsv" && ok || no "Matrixzeile fehlt" "$id"
+for z in TM01:wirksam TM11riscv:wirksam TM13:wirksam TM15riscv:abgewiesen IN01:wirksam IN08riscv:abgewiesen IN08lyxos:abgewiesen; do
+  awk -F'\t' -v i="${z%:*}" -v s="${z#*:}" '$1==i && $8==s{g=1} END{exit !g}' "$ROOT/tests/fdc/matrix.tsv" && ok || no "Matrixzeile fehlt oder anderer Stand" "$z"
 done
 
 echo "== $PASS PASS, $FAIL FAIL"

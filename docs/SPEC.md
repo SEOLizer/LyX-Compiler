@@ -1504,13 +1504,13 @@ Der Unterschied folgt aus dem, was die Modi tun, nicht aus einer Lücke:
 - `scrubbed` ist ein **Sweep über das geladene Programm**, getaktet von einem
   Zeitgeber je Prozess. Eine Angabe an der Unit ist dafür die natürliche
   Stelle — es gibt nichts, worauf sie sich sonst beziehen könnte.
-- `software_lockstep` rechnet **dieselbe Funktion zweimal** und vergleicht die
+- `software_lockstep` rechnet den **Rückgabeausdruck derselben Funktion zweimal** und vergleicht die
   beiden Ergebnisse in einem Register. Eine Unit hat kein Ergebnis; die
   Annotation wäre dort ohne Gegenstand. Deshalb die Meldung statt eines
   stillen Durchfalls — und aus demselben Grund weist der Codegen sie auch an
   einer Funktion mit Struct- oder Tupel-Rückgabe ab.
 
-Wer eine einzelne Funktion doppelt rechnen lassen will, annotiert die Funktion.
+Wer den Rückgabeausdruck einer Funktion doppelt rechnen lassen will, annotiert die Funktion.
 Wer das ganze Programm überwachen will, annotiert die Unit.
 
 ### Träger der Referenzhashes
@@ -1579,7 +1579,8 @@ mit einer Meldung ab (`tests/fdc/matrix.tsv` IN08). Die Fähigkeiten je Ziel ste
 `docs/fdc.md`.
 
 `software_lockstep` rechnet nur den Rückgabeausdruck zweimal. Zwischenwerte,
-Steuerfluss und Eingaben bleiben einfach.
+Steuerfluss und Eingaben bleiben einfach. Ausnahme: adaptive `num`-Funktionen rechnen den
+ganzen Rumpf zweimal (`docs/ebnf.md`).
 
 ## Entscheidungen zu #3431 und #3432 (Stand 1.3.6B)
 

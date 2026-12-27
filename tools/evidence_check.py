@@ -308,6 +308,8 @@ def freigabe(bericht, erzeugnis, politik, befehl, frist):
     alt = [k for k in ("schema", "compiler", "checker", "target_profile", "options", "sources") if b[k] != neu[k]]
     if sha(erzeugnis) != b["subject"]["artifact_sha256"]:
         alt.append("Erzeugnis")
+    if not b["compiler"].get("build_id"):
+        alt.append("Compilerkennung fehlt")
     if alt:
         gruende.append("LYX-EVID-005: veralteter Bericht (STALE), anderer Stand: " + ", ".join(alt))
     else:

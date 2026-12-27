@@ -65,6 +65,7 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `stack <id> local <n> B` | `fdc_stack_local_<id>`: eigener Rahmen der Funktion am x86-64-Erzeugnis |
 
 `@wcet` zählt Iterationen, keine Zeit. Der transitive Stack kommt aus `@performance(max_stack: …)`.
+Erklärt die Beschreibung einen `interrupt`, ergänzen `time` und `stack` die offene Pflicht `fdc_interrupt_depth`.
 Beispiele: `tests/fdc_lockstep_3779_test.sh` und `tests/fdc_zeitbericht_3781_test.sh`.
 
 ## Ausdrücke

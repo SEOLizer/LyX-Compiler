@@ -56,6 +56,17 @@ pruefe "lokaler Stack" s.json s.summe/fdc_stack_local_rahmen 'PASS|EXACT_ARTIFAC
 sed 's/local 4096 B/local 8 B/' s.fdc > e.fdc; baue s.lyx e --fdc-model e.fdc --evidence-report e.json
 pruefe "Rahmen zu gross" e.json s.summe/fdc_stack_local_rahmen 'FAIL|EXACT_ARTIFACT|*|8|B|*'
 pruefe "transitiver Stack" k.json k.kette/max_stack 'PASS|STATIC_BOUND|*|4096|B|*|*transitiver Stack*'
+# Diagnose folgt dem Urteil am Erzeugnis, auch ohne Bericht.
+baue s.lyx e --fdc-model e.fdc && grep -q 'LYX-FDC-007: s.summe/fdc_stack_local_rahmen: Rahmen .* ueber der Grenze 8 B' e.log && ok || no "Stack-Meldung" "$(grep FDC e.log | head -3)"
+sed '/^time/d' s.fdc > g.fdc; baue s.lyx g --fdc-model g.fdc && ! grep -q 'LYX-FDC-007: s.summe/fdc_stack' g.log && ok || no "keine Meldung bei PASS" "$(grep FDC g.log | head -3)"
+python3 -I "$ROOT/tools/evidence_check.py" e.json e > p.log 2>&1 && ok || no "Pruefer stack" "$(head -3 p.log)"
+python3 -I "$ROOT/tools/evidence_check.py" s.json s > p.log 2>&1 && ok || no "Pruefer time" "$(head -3 p.log)"
+# Erklaerter Interrupt: die Tiefe ist unbekannt und bleibt offen.
+printf 'fn gross(a: u32): u32 { return a + 1; }\nfn isr() { }\nfn main(): int64 { return gross(1) as int64; }\n' > i.lyx
+printf 'model i version 1\nsymbol i.gross\ninput a: u32 [0 .. 9]\ninterrupt isr\nstack r local 4096 B\n' > i.fdc
+baue i.lyx i --fdc-model i.fdc --evidence-report i.json || no "Bau i" "$(tail -3 i.log)"
+pruefe "Interrupttiefe offen" i.json i.gross/fdc_interrupt_depth 'UNPROVEN|*Interrupttiefe*'
+
 cat > r.lyx <<'LYX'
 @performance(max_stack: 4096)
 fn tief(a: int64): int64 { if (a <= 0) { return 0; } return 1 + tief(a - 1); }

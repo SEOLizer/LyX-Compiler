@@ -88,6 +88,20 @@ fall "unbekannter externer Knoten" '@cap(system.exit)
 extern fn abs(x: int64): int64 link "c";
 fn primaer(a: u32): u32 { return a + 1; }
 fn waechter(a: u32): u32 { return abs(a as int64) as u32; }' UNPROVEN ""
+# Importierte Modulvariable als gemeinsamer Knoten: nie PASS.
+printf 'unit cfg;\npub var schwelle: u32 := 3;\n' > cfg.lyx
+fall "importierte Variable" 'import cfg;
+fn primaer(a: u32): u32 { return a + schwelle; }
+fn waechter(a: u32): u32 { return a + schwelle; }' UNPROVEN "schwelle"
+# Mehrere return: je einer ein Vergleich; Pruefer liest den Bericht.
+printf '@integrity(mode: software_lockstep)\nfn f(a: int64): int64 { if (a > 5) { return 7; } if (a > 2) { return a; } return a * 3; }\nfn main(): int64 { return f(1); }\n' > r.lyx
+baue r.lyx r --evidence-report r.json || no "Bau r" "$(tail -3 r.log)"
+python3 -I -c 'import json,sys
+p=[p for p in json.load(open("r.json"))["obligations"] if p["id"]=="r.f/integrity_return"][0]
+sys.exit(0 if (p["limit"],p["value"],p["status"])==(3,3,"PASS") else 1)' && ok || no "je return ein Vergleich" "$(grep integrity_return r.json)"
+python3 -I "$ROOT/tools/evidence_check.py" r.json r > p.log 2>&1 && ok || no "Pruefer integrity" "$(head -3 p.log)"
+python3 -I "$ROOT/tools/evidence_check.py" m.json m > p.log 2>&1 && ok || no "Pruefer monitor" "$(head -3 p.log)"
+
 printf 'model wache version 1\nsymbol m.primaer\ninput a: u32\nmonitor wd primary primaer check primaer\n' > s.fdc
 ! baue m.lyx m --fdc-model s.fdc && grep -q 'LYX-FDC-004' m.log && ok || no "gleiche Funktion" "$(tail -3 m.log)"
 

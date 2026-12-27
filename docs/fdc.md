@@ -14,7 +14,7 @@ Die Eingabesprache steht in `docs/fdc-testbeschreibung.md`. Der Belegbericht ste
 | --- | --- | --- | --- | --- |
 | `@redundant`, Modulvariable und Lokale | wirksam | wirksam | siehe unten | Matrix `TM01`–`TM11riscv` |
 | `--verify-tmr` | wirksam | abgewiesen | offen | Matrix `TM13`–`TM15riscv` |
-| `@integrity(mode: software_lockstep)` | wirksam | Übersetzung bricht ab | Übersetzung bricht ab (lyxos) | Matrix `IN01`–`IN08riscv` |
+| `@integrity(mode: software_lockstep)` | wirksam | Übersetzung bricht ab | Übersetzung bricht ab (lyxos) | Matrix `IN01`–`IN08lyxos` |
 | Pflichten D1–D5 im Belegbericht | D1 und D2 belegbar, D3–D5 offen | offen | offen | `tests/fdc_redundant_3778_test.sh` |
 | Lockstep-Pflichten, `monitor` | geprüft | nicht geprüft | nicht geprüft | `tests/fdc_lockstep_3779_test.sh` |
 | `stack … local` | am Erzeugnis geprüft | offen | offen | `tests/fdc_zeitbericht_3781_test.sh` |
@@ -22,8 +22,8 @@ Die Eingabesprache steht in `docs/fdc-testbeschreibung.md`. Der Belegbericht ste
 | Störungsversuche | Modell unter Linux | nicht geprüft | Prüfstand: offen | `tests/fdc_stoerung_3780_test.sh` |
 
 `@redundant` übersetzt auch für `lyxos`, `wasm32`, `arm-cm` und `xtensa`.
-Für diese Ziele enthält die Matrix keine Zeile. Einzeltests sind `tests/tmr_frei32_4028_test.sh`
-und `tests/speicherregionen_2908_test.sh`. Für `win64` bricht die Übersetzung ab.
+Für diese Ziele enthält die Matrix keine Zeile zu `@redundant`. Einzeltests sind `tests/tmr_frei32_4028_test.sh`
+und `tests/speicherregionen_2908_test.sh`. Andere Ziele wie `win64` haben keinen Beleg in der Matrix.
 
 ## Grenzen von `@redundant`
 
@@ -35,7 +35,8 @@ und `tests/speicherregionen_2908_test.sh`. Für `win64` bricht die Übersetzung 
 
 ## Grenzen von `software_lockstep`
 
-- Nur der Rückgabeausdruck wird zweimal gerechnet.
+- Nur der Rückgabeausdruck wird zweimal gerechnet. Adaptive `num`-Funktionen rechnen laut `docs/ebnf.md` den ganzen Rumpf zweimal; der Bericht belegt das nicht.
+- `integrity_return` ist nur belegt, wenn jede `return`-Anweisung einen Vergleich im Erzeugnis hat.
 - Zwischenwerte, Steuerfluss und Eingaben bleiben einfach. Der Bericht führt sie als eigene, offene Pflichten.
 - Beide Rechnungen nutzen dieselben Eingaben, Formel, Zeitbasis, Speicher und Übersetzer.
 
