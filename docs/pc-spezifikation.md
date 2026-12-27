@@ -67,7 +67,7 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 Stand: `max_stack`, `max_heap: 0`, `max_code_size`, `max_rodata`, `max_static` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
 Grenzen dieser Prüfung:
 - Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
-- Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
+- Die Prüfung läuft nur beim Bau eines statischen Programms. `--emit-obj` und `--shared` weisen Verträge ab. `--compile-unit` schreibt den Vertrag einer öffentlichen freien Funktion in die `.lyu`; aus der `.lyu` allein ist er nicht nachweisbar (`LYX-PERF-003`).
 - Der Stack von Signalbehandlern zählt nicht mit.
 - `max_rodata` und `max_static` zählen die Datenobjekte, auf die der Code verweist, als obere Schranke.
   `con`, `let` und Literale sind rodata, `var` und Laufzeitzellen static. Objekte unbekannter Herkunft zählen in beiden.

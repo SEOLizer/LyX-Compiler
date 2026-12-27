@@ -24,7 +24,7 @@ Mit `scope: "local"` zählt bei Code und Daten nur die Funktion selbst.
 
 - Sie bauen ein statisches Programm für x86-64 Linux.
 - Auf AArch64 und RISC-V Linux prüft `lyxc` nur `max_stack` und `max_code_size`, siehe [Zielmatrix](#zielmatrix).
-- Andere Ziele, `--compile-unit`, `--emit=obj` und `--shared` weist `lyxc` ab.
+- Andere Ziele, `--emit=obj` und `--shared` weist `lyxc` ab. Zu `--compile-unit` siehe [Zielmatrix](#zielmatrix).
 
 ## Grenze festlegen und prüfen
 
@@ -216,8 +216,10 @@ tools/perf_matrix.sh ./lyxc prog.lyx aus x86_64 arm64
 ```
 
 Funktionen importierter Units zählen im Image des Verbrauchers mit.
-Eine `.lyu` trägt noch keinen Vertrag. Ohne Objektcode ist ihr Code nicht aufrufbar.
-Mit Objektcode (`--with-objcode`) ist er aufrufbar, ein Vertrag darüber besteht aber nie.
+`--compile-unit` schreibt Verträge an öffentlichen freien, nicht generischen Funktionen in die `.lyu`.
+Verträge an anderen Funktionen brechen mit `LYX-PERF-001` ab.
+Einen Nachweis aus der `.lyu` gibt es nicht: Wer eine solche `.lyu` ohne Quelle importiert, erhält `LYX-PERF-003` (Status unbekannt).
+Bauen Sie den Verbraucher gegen die `.lyx`. Dann prüft `lyxc` den Vertrag im fertigen Programm.
 
 Tests: `tests/pc_matrix_3745_test.sh`, `tests/pc_fremd_3745_test.sh`.
 

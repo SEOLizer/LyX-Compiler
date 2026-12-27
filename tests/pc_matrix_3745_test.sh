@@ -32,5 +32,21 @@ rm -f x; timeout 120 "$LYXC" --std-path="$ROOT" -I "$TMP" u.lyx -o x > log 2>&1;
 mkdir lib; timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit gross.lyx -o lib/gross.lyu > log 2>&1; mv gross.lyx gross.weg
 rm -f x; timeout 120 "$LYXC" --std-path="$ROOT" -I "$TMP/lib" u.lyx -o x > log 2>&1; [ $? != 0 ] && [ ! -e x ] && ok || no "lyu" "Image ohne Code der Unit"
 
+# die .lyu traegt den Vertrag; der Verbraucher hat ohne Quelle keinen Nachweis
+printf 'unit vlib;\n@no_heap @performance(max_stack: 256, scope: "local")\npub fn g(x: int64): int64 { return x + 1; }\n' > vlib.lyx
+printf 'import vlib;\nfn main(): int64 { return g(0) - 1; }\n' > v.lyx
+mkdir ohne mit
+for a in "ohne" "mit --with-objcode"; do
+  set -- $a; d=$1; shift
+  timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit "$@" vlib.lyx -o $d/vlib.lyu > log 2>&1 && [ -f $d/vlib.lyu ] && ok || no "lyu-Vertrag $d" "$(grep -m2 error log)"
+done
+mv vlib.lyx vlib.weg
+for d in ohne mit; do
+  for z in x86_64 arm64; do
+    timeout 120 "$LYXC" --std-path="$ROOT" --target=$z -I "$TMP/$d" v.lyx -o v_${d}_$z > log 2>&1
+    [ $? != 0 ] && [ ! -e v_${d}_$z ] && grep -q 'LYX-PERF-003: Vertrag aus .lyu' log && ok || no "Verbraucher $d $z" "$(grep -m2 -E 'LYX|rror' log)"
+  done
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

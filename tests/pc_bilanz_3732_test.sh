@@ -275,9 +275,11 @@ for s in --emit=obj --shared; do
   rm -f w.out; "$LYXC" --std-path="$ROOT" $s w.lyx -o w.out > log 2>&1
   [ $? != 0 ] && [ ! -e w.out ] && grep -q 'LYX-PERF-001' log && ok || no "$s" "$(grep -m2 -E 'PERF|rror' log)"
 done
-printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
-rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
-[ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
+# #3745: eine oeffentliche Funktion darf den Vertrag in die .lyu tragen, eine
+# private nicht (er ginge verloren).
+printf 'unit u;\n@performance(max_heap: 0) fn p(): int64 { return 0; }\npub fn h(): int64 { return p(); }\n' > u.lyx
+"$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u_priv.lyu > log 2>&1
+[ $? != 0 ] && [ ! -e u_priv.lyu ] && grep -q 'LYX-PERF-001.*compile-unit' log && ok || no "compile-unit privat" "$(grep -m2 error log)"
 
 # gemeinsamer Helfer: der Wert je Vertrag haengt nicht an der Reihenfolge
 H='fn h(x: int64): int64 { var a: int64[4]; a[0] := x; return a[0]; }'
