@@ -165,6 +165,21 @@ Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
 
 Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc` ruft es für große Blöcke.
 
+## Laufzeit unter `strict` (#3678)
+
+Das Programm bricht vor `main` mit 126 ab, wenn die Installation der Sandbox scheitert:
+Landlock-ABI unter 3, `landlock_add_rule`, `landlock_restrict_self`, `prctl` (seccomp) oder ein
+deklarierter `path:`, den es nicht gibt. Fehlt ein Gerät eines Hardwarerechts, entfällt nur dessen Regel.
+
+`strict` lehnt ab, was der Kern nicht durchsetzt (`CDC005`):
+
+- `process.exec`: gestartete Programme sind nicht begrenzt.
+- `host:` und `port:`: Diese Grenzen prüft ein Hilfsprozess ohne Filter.
+
+Der Bericht nennt die deklarierten, die benötigten und die durchgesetzten Rechte getrennt.
+Der Filter trägt die deklarierten Rechte; ein engerer Filter aus den benötigten entsteht nicht.
+Threads erben Filter und Landlock-Regeln.
+
 ## Entfernen (#3673)
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
