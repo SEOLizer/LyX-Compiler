@@ -42,7 +42,7 @@ fn main(): int64 {
 EOF
 
 echo "--- .lyu erzeugen ---"
-if ( cd "$ROOT" && timeout 120 "$LYXC" --compile-unit --std-path="$ROOT" "$TMP/demo/mathe.lyx" -o "$TMP/demo/mathe.lyu" ) >"$TMP/cu.log" 2>&1; then
+if ( cd "$ROOT" && timeout 120 "$LYXC" --compile-unit --without-objcode --std-path="$ROOT" "$TMP/demo/mathe.lyx" -o "$TMP/demo/mathe.lyu" ) >"$TMP/cu.log" 2>&1; then
     ok "--compile-unit erzeugt die .lyu"
 else
     nok "--compile-unit schlaegt fehl"; sed -n '1,4p' "$TMP/cu.log"

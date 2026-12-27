@@ -121,7 +121,7 @@ SOLL_A="7 6 20 15 24 1 42 2"
 # --- .lyu je Ziel aus der Quelle, dann liegt die Quelle NICHT im Suchpfad ---
 for t in x86_64 arm64; do
   mkdir -p "$TMP/lyu_$t/demo"
-  if ! ( cd "$ROOT" && timeout 120 "$LYXC" --compile-unit --target="$t" --std-path="$ROOT" \
+  if ! ( cd "$ROOT" && timeout 120 "$LYXC" --compile-unit --without-objcode --target="$t" --std-path="$ROOT" \
           "$TMP/quelle/demo/bib.lyx" -o "$TMP/lyu_$t/demo/bib.lyu" ) >"$TMP/cu_$t.log" 2>&1; then
     nok "--compile-unit fuer $t schlaegt fehl"; grep -v Copyright "$TMP/cu_$t.log" | head -3
   fi

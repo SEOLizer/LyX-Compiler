@@ -145,7 +145,7 @@ import std.io;
 import bib.mitfn;
 fn main(): int64 { PrintLn(IntToStr(W)); PrintLn(IntToStr(Doppel(4))); return 0; }
 EOF
-( cd "$TMP/f" && timeout 120 "$LYXC" --compile-unit bib/mitfn.lyx -o bib/mitfn.lyu ) >/dev/null 2>&1
+( cd "$TMP/f" && timeout 120 "$LYXC" --compile-unit --without-objcode bib/mitfn.lyx -o bib/mitfn.lyu ) >/dev/null 2>&1
 mv "$TMP/f/bib/mitfn.lyx" "$TMP/mitfn.weg"
 if ( cd "$TMP/f" && timeout 120 "$LYXC" --std-path="$ROOT" haupt.lyx -o hx ) >"$TMP/hx.log" 2>&1; then
   nok "eine Unit MIT Funktion ging ohne Quelle durch — der Code fehlt, das Ergebnis waere still falsch"

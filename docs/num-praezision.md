@@ -80,7 +80,7 @@ Importierte Units dürfen `num` benutzen.
 Eine Unit-Direktive gilt nur in ihrer Unit.
 Die Kommandozeile gilt auch für Funktionen importierter Units ohne eigenes Profil.
 `--compile-unit` übersetzt `num`-Units für x86-64, arm64, riscv64 und lyxos.
-Für x86-64 braucht die vorkompilierte Unit (`.lyu`) `--with-objcode`.
+Für x86-64 darf die vorkompilierte Unit (`.lyu`) nicht mit `--without-objcode` gebaut sein.
 Die `.lyu` vermerkt je Funktion Profil, Vertrag, Ziel und Compilerstand.
 `--unit-info` zeigt diese Vermerke.
 Das Einbinden bricht in drei Fällen mit NUM005 ab:

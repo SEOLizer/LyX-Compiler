@@ -58,7 +58,7 @@ LYU_TARGET ?=
 # aus #2146 Stufe C2b waeren es 101 MB im Baum gewesen; DANN war die
 # Voreinstellung "aus" richtig, jetzt nicht mehr.
 #
-# Ueberschreibbar: `make package LYU_OBJCODE=` baut ohne Abbilder.
+# Ueberschreibbar: `make package LYU_OBJCODE=--without-objcode` baut ohne Abbilder.
 LYU_OBJCODE ?= --with-objcode
 
 # #2536: WELCHE Baeume `deb` und `package` ausliefern. Ein Name je Architektur,
