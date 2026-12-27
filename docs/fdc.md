@@ -84,6 +84,40 @@ Quellen und Pflichtliste stehen in `tests/fdc/pilot/`. Der Test ist `tests/fdc_p
 
 Die Zahlen sind Messungen, keine Zusagen.
 
+## Zielbindung
+
+```bash
+tools/fdc_zielvergleich.py beleg  kap.lyx kap.jsonl --ziel arm64 --out kap.arm64.json
+tools/fdc_zielvergleich.py pruefe kap.arm64.json kap.lyx kap.jsonl --ziel arm64
+```
+
+Referenz ist der x86-64-Bau, Kandidat der Bau für das Ziel. Beide lesen dieselben Eingabezeilen.
+Beobachtet werden die Ausgabe mit ihrer Reihenfolge und der Exit-Code.
+Fristen, Hardwareeffekte und Wirkungen außerhalb der Ausgabe bleiben **offen**.
+
+Der Beleg nennt Ziel, Laufzeit, Compiler-Build, Schalter, Quellen, Eingaben und beide Artefakthashes.
+`pruefe` baut und läuft erneut. Jede Änderung eines dieser Werte macht den Beleg ungültig.
+Vor jeder Aussage zu arm64 oder riscv64 läuft die Probe zu #3638. Schlägt sie fehl, ist der Pfad gesperrt.
+
+| Ergebnis | Bedeutung |
+| --- | --- |
+| `EXAKT` | Referenz und Kandidat sind bytegleich |
+| `STICHPROBE` | die gegebenen Eingaben verhalten sich gleich |
+| `abweichend` | der Lauf meldet den kleinsten gefundenen Ablauf |
+| `OFFEN` | kein Vergleich möglich |
+
+Einen vollständigen endlichen Vergleich einzelner Funktionen liefert `tools/behaviour_compare.py` mit `@portable`.
+
+Zielmatrix des Piloten, gemessen am 2026-12-27:
+
+| Vertrag | Backend, ABI | Laufzeit | Ergebnis |
+| --- | --- | --- | --- |
+| Kapazität, Timeout | x86-64, SysV | Linux | Pflichten nach `tests/fdc/pilot/pflichten.tsv` |
+| Kapazität (2176 Ereignisse), Timeout (288) | arm64, AAPCS64 | `qemu-aarch64` | `STICHPROBE`, gleich |
+| Kapazität (2176 Ereignisse), Timeout (288) | riscv64, LP64D | `qemu-riscv64` | `STICHPROBE`, gleich |
+
+Die Pflichten des x86-64-Piloten gelten nicht für arm64 oder riscv64. Läufe auf echter Hardware sind offen.
+
 ## Störungsversuche
 
 `bash tools/fdc_stoerung.sh <vertrag.fdc> <programm>` erzeugt Versuche aus Vertragsgrenzen.
