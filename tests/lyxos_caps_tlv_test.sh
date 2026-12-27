@@ -67,5 +67,13 @@ fn main(): int64 { return 0; }' 130
 check "write_ohne_config"  '@capabilities([fs.write])
 fn main(): int64 { return 0; }' 2
 
+# #4132: eigene Bits fuer Anlegen und Loeschen; fs.write setzt keines davon.
+check "fs_create"      '@capabilities([fs.create])
+fn main(): int64 { return 0; }' 4096
+check "fs_delete"      '@capabilities([fs.delete])
+fn main(): int64 { return 0; }' 8192
+check "fs_alle_vier"   '@capabilities([fs.read, fs.write, fs.create, fs.delete])
+fn main(): int64 { return 0; }' 12291
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

@@ -53,18 +53,18 @@ ok()   { echo "PASS $1"; PASS=$((PASS+1)); }
 nok()  { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 
 echo "--- 1. Union != 0: Erzeugnis traegt ein Manifest, Meldung darf es nicht leugnen ---"
-# Der Fall aus #2534: fs.create setzt kein Bit, fs.read/fs.write schon.
-build mixed '@capabilities([fs.read, fs.write, fs.create])'
+# Der Fall aus #2534: ein Name ohne Bit (seit #4132 fs.meta statt fs.create), zwei mit.
+build mixed '@capabilities([fs.read, fs.write, fs.meta])'
 if [ "$BITS" != "3" ]; then
   nok "mixed_bits" "CAPS am Erzeugnis = $BITS, erwartet 3 (fs.read=1 | fs.write=2)"
 else
   ok "mixed_bits (CAPS=3 am Erzeugnis)"
 fi
-# Die Warnung zu fs.create SOLL kommen -- der Name bewirkt wirklich nichts.
-if grep -q "@capabilities(fs.create) setzt kein Bit" "$LOG"; then
+# Die Warnung zu fs.meta SOLL kommen -- der Name bewirkt wirklich nichts.
+if grep -q "@capabilities(fs.meta) setzt kein Bit" "$LOG"; then
   ok "mixed_warnung_kommt"
 else
-  nok "mixed_warnung_kommt" "keine Warnung zu fs.create"
+  nok "mixed_warnung_kommt" "keine Warnung zu fs.meta"
 fi
 # ... aber sie darf NICHT behaupten, das Manifest sei verloren. Das ist der Fix.
 if grep -q "wie eines" "$LOG"; then
@@ -79,7 +79,7 @@ else
 fi
 
 echo "--- 2. Union == 0: dann ist die alte Aussage richtig und muss stehen ---"
-build leer '@capabilities([fs.create])'
+build leer '@capabilities([fs.meta])'
 if [ "$BITS" != "0" ]; then
   nok "leer_bits" "CAPS am Erzeugnis = $BITS, erwartet 0"
 else
@@ -99,7 +99,7 @@ fi
 echo "--- 3. Die Aufzaehlung der tragenden Namen stimmt, je Name am Erzeugnis ---"
 # Jeder Name, den die Meldung als bit-setzend nennt, MUSS einzeln ein Bit
 # setzen (#1823: der Tabelle nicht glauben, am Erzeugnis lesen).
-for n in fs.read fs.write network.tcp.bind network.tcp.connect network.udp.bind \
+for n in fs.read fs.write fs.create fs.delete network.tcp.bind network.tcp.connect network.udp.bind \
          network.udp.connect network.unix network.raw process.exec process.fork \
          ki.embed ki.graph audio.mic audio.play ui.notify system.config \
          hardware.block hardware.gpio hardware.i2c hardware.spi hardware.usb; do
@@ -115,7 +115,7 @@ done
 # Formel `process.*` mitversprochen, setzen aber kein Bit. Dieselbe Praefix-
 # Falle wie #1823, nur in der Meldung statt in der Zuordnung.
 for n in process.exit process.signal process.sched process.privileges \
-         fs.create fs.delete fs.meta fs.perm memory.mmap memory.lock; do
+         fs.meta fs.perm memory.mmap memory.lock; do
   build "neg_${n//./_}" "@capabilities([$n])"
   if [ "$BITS" != "0" ]; then
     nok "nicht_genannt_setzt_kein_bit_$n" "setzt $BITS, gehoert dann in die Aufzaehlung"

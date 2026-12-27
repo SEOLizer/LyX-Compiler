@@ -217,32 +217,37 @@ Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je 
 | Recht | CAPS-Bit | Kernrecht | Befund |
 |---|---|---|---|
 | `fs.read`, `fs.write` | 1, 2 | VFS | ein Bit erlaubt Lesen und Schreiben |
+| `fs.create` | 4096 (`0x1000`) | FSCREATE | mkdir 139, rename 96, Name binden 176 |
+| `fs.delete` | 8192 (`0x2000`) | FSDELETE | unlink 97, rename 96, Name lösen 177 |
 | andere `fs.*` | keines | keines | nicht durchgesetzt |
-| `network.*` | 4 | NET | ein Bit für alle Netzrechte |
-| `process.exec`, `process.fork` | 8 | EXEC, PROC | grob |
+| `network.*` | 4 | NET | ein Bit für alle Netzrechte, UDP 321 bis 326 eingeschlossen |
+| `process.exec`, `process.fork` | 8 | EXEC, PROC | grob; Start über 91, 200, 215, 217 |
 | andere `process.*` | keines | keines | nicht durchgesetzt |
-| `ki.embed`, `ki.graph` | 16, 32 | keines | `lbf_map_caps` bildet die Bits nicht ab |
+| `ki.graph` | 32 | KIGRAPH | schreibende Graph-Aufrufe 2063 bis 2065 |
+| `ki.embed` | 16 | keines | der Kern hat keinen Aufruf dafür |
 | `system.config` | 128 | CONFIG | Vollständigkeit nicht nachgewiesen |
 | `hardware.block` | 64 | BLOCK | Vollständigkeit nicht nachgewiesen |
 | `hardware.gpio`, `.i2c`, `.spi`, `.usb` | 256 | DEVICE | ein Bit für vier Rechte |
-| `audio.mic` | 512 (`0x200`) | TOAST | falsch abgebildet |
+| `audio.mic` | 512 (`0x200`) | keines | der Kern hat keinen Aufruf für Aufnahme |
 | `audio.play` | 1024 | AUDIO | Vollständigkeit nicht nachgewiesen |
 | `ui.notify` | 2048 | TOAST | Vollständigkeit nicht nachgewiesen |
 | alle anderen | keines | keines | nicht durchgesetzt |
 
-`syscall_capability_class` in `kernel/ring3.lyx` (LyxOS) verlangt für diese Aufrufe kein Recht:
-unlink 97, rename 96, mkdir 139, spawn 91, UDP 321 und 322. Unlink, rename und mkdir begrenzt
-nur `unveil`, und das muss der Prozess selbst einschalten.
+`rename` braucht `fs.create` und `fs.delete` zusammen, wie unter Linux.
+`open` mit `O_CREAT` verlangt weiterhin nur VFS, nicht `fs.create`.
+Programme ohne Manifest (ELF) sind unbeschränkt.
+Ein LBF, das mit einem älteren `lyxc` gebaut wurde, trägt die Bits 4096 und 8192 nicht.
+Übersetzen Sie es neu und deklarieren Sie `fs.create` oder `fs.delete`.
 
-Messung im Gast (QEMU ohne KVM): Ein Programm mit `@capabilities([system.exit])` bekam für `open`
-eine `cap-violation` (Nr. 2). `mkdir` lieferte 0 und `unlink` erzeugte keine Meldung.
-Spawn, rename und UDP sind nur am Kernquelltext belegt, nicht gemessen.
+Die Kernseite steht in LyxOS in `kernel/ring3.lyx` und `kernel/lbf_exec.lyx`.
+Ihre Wirkung prüft `tools/abnahme/rechte.sh` im LyxOS-Repository.
+Der Lauf misst 96, 97, 139, 91, 215, 321 und 2063 im Gast.
+Die übrigen Nummern sind nur am Kernquelltext belegt.
 
 Für ein strenges Profil muss LyxOS:
 
 1. jeder Nummer mit Wirkung ein Recht zuordnen,
-2. VFS nach Lesen, Schreiben, Anlegen und Löschen teilen,
-3. das CAPS-Bit `0x200` und `audio.mic` in Übereinstimmung bringen.
+2. VFS nach Lesen und Schreiben teilen und `O_CREAT` an `fs.create` binden.
 
 `--target=lyxos-kernel` nimmt ebenfalls weder Profil noch `@forbid` an: Ein Kernel hat keinen Filter.
 
