@@ -241,12 +241,15 @@ fn _tu(db: int64, sql: pchar, p: int64, n: int64): bool {
   return rc == SQLITE_DONE || rc == SQLITE_ROW;
 }
 
-// Erste Zeile als Feld von `spalten` Texten; 0 = keine.
+// Erste Zeile als Feld von `spalten` Texten; 0 = keine Zeile, -1 = Fehler.
+// "Nicht lesbar" darf nie wie "kein Eintrag" aussehen (Sperre, Loeschmarke).
 fn _eine(db: int64, sql: pchar, p: int64, n: int64, spalten: int64): int64 {
   var s: int64 := _stmt(db, sql, p, n);
-  if (s == 0) { return 0; }
+  if (s == 0) { return 0 - 1; }
   var r: int64 := 0;
-  if (SQLiteStmtStep(s) == SQLITE_ROW) {
+  var rc: int64 := SQLiteStmtStep(s);
+  if (rc != SQLITE_ROW && rc != SQLITE_DONE) { r := 0 - 1; }
+  if (rc == SQLITE_ROW) {
     r := alloc(spalten * 8);
     var i: int64 := 0;
     while (i < spalten) {
@@ -268,10 +271,10 @@ fn _buchMac(h: int64, art: pchar, id: pchar, v: pchar): pchar {
   return _mac(peek64(h + BH_KEY), peek64(h + BH_KEYL), _feld(_feld(_feld("buch"c, art), id), v));
 }
 
-// Wert oder 0 (kein Satz); -1 = Satz manipuliert.
+// Wert oder 0 (kein Satz); -1 = Satz manipuliert oder nicht lesbar.
 fn _buch(h: int64, art: pchar, id: pchar): int64 {
   var r: int64 := _eine(peek64(h + BH_BUCH), "SELECT v, mac FROM buch WHERE art=?1 AND id=?2"c, _p(art, id, ""c, ""c), 2, 2);
-  if (r == 0) { return 0; }
+  if (r == 0 || r == 0 - 1) { return r; }
   if (!_gleich(_buchMac(h, art, id, _f(r, 0)), _f(r, 1))) { return 0 - 1; }
   return _f(r, 0) as int64;
 }
@@ -322,6 +325,8 @@ pub fn BrokerOpen(policyPfad: pchar, dbPfad: pchar, buchPfad: pchar, key: int64,
   var db: int64 := SQLiteOpen(dbPfad);
   var buch: int64 := SQLiteOpen(buchPfad);
   if (db == 0 || buch == 0) { return 0; }
+  // Geloeschte Nutzdaten auch in den freien Seiten ueberschreiben.
+  if (!SQLiteExec(db, "PRAGMA secure_delete=ON"c)) { return 0; }
   if (!SQLiteExec(db, "CREATE TABLE IF NOT EXISTS rec (id TEXT PRIMARY KEY, pol TEXT, region TEXT, purpose TEXT, anchor TEXT, days TEXT, data TEXT, mac TEXT)"c)) { return 0; }
   if (!SQLiteExec(buch, "CREATE TABLE IF NOT EXISTS buch (art TEXT, id TEXT, v TEXT, mac TEXT, PRIMARY KEY (art, id))"c)) { return 0; }
   if (!SQLiteExec(buch, "CREATE TABLE IF NOT EXISTS entscheidung (zeit TEXT, id TEXT, aktion TEXT, wer TEXT, grund TEXT)"c)) { return 0; }
@@ -359,6 +364,13 @@ fn _recMac(h: int64, id: pchar, r: int64): pchar {
 pub fn BrokerStore(h: int64, kontext: pchar, id: pchar, polId: pchar, daten: pchar): int64 {
   var pol: int64 := _vor(h, "store"c);
   if (pol == 0) { return BrokerCode(h); }
+  // "" ist in _zeile der Platzhalter, ein Leerzeichen griffe in die Zeile.
+  var i: int64 := 0;
+  while (StrCharAt(polId, i) != 0) {
+    if (StrCharAt(polId, i) <= 32) { return _ab(h, "store"c, BROKER_DIENST); }
+    i := i + 1;
+  }
+  if (i == 0) { return _ab(h, "store"c, BROKER_DIENST); }
   var z: int64 := _zeile(pol, "policy"c, polId);
   if (z == 0) { return _ab(h, "store"c, BROKER_DIENST); }
   var region: pchar := _wert(z, "region"c);
@@ -385,6 +397,8 @@ pub fn BrokerStore(h: int64, kontext: pchar, id: pchar, polId: pchar, daten: pch
     return _ab(h, "store"c, BROKER_LABEL);
   }
   if (_jetzt(h) >= _zahl(anker as pchar) + tage * 86400) { return _ab(h, "store"c, BROKER_ABGELAUFEN); }
+  // Die Frist steht im Kontenbuch: Loeschlauf und Laden glauben nur diesem.
+  if (!_buchSetze(h, "tage"c, id, IntToStr(tage) as pchar)) { return _ab(h, "store"c, BROKER_SPEICHER); }
   var r: int64 := alloc(64);
   poke64(r, polId as int64); poke64(r + 8, region as int64); poke64(r + 16, zweck as int64);
   poke64(r + 24, anker); poke64(r + 32, IntToStr(tage)); poke64(r + 40, daten as int64);
@@ -410,7 +424,7 @@ pub fn BrokerLoad(h: int64, kontext: pchar, id: pchar): pchar {
   if (tot == 0 - 1) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
   if (tot != 0) { _ab(h, "load"c, BROKER_ABGELAUFEN); return 0 as pchar; }
   var r: int64 := _satz(h, id);
-  if (r == 0) { _ab(h, "load"c, BROKER_SPEICHER); return 0 as pchar; }
+  if (r == 0 || r == 0 - 1) { _ab(h, "load"c, BROKER_SPEICHER); return 0 as pchar; }
   if (!_gleich(_recMac(h, id, r), _f(r, 6))) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
   var anker: int64 := _buch(h, "anker"c, id);
   if (anker == 0 || anker == 0 - 1 || !StrEquals(anker as pchar, _f(r, 3))) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
@@ -419,7 +433,9 @@ pub fn BrokerLoad(h: int64, kontext: pchar, id: pchar): pchar {
   if (!StrEquals(_wert(z, "region"c), _f(r, 1)) || !_ortBelegt(h, pol, _f(r, 1))) { _ab(h, "load"c, BROKER_REGION); return 0 as pchar; }
   if (!_kontextGilt(h, kontext, _f(r, 2), _jetzt(h))) { _ab(h, "load"c, BROKER_KONTEXT); return 0 as pchar; }
   // Auch ein gesperrter oder wiederhergestellter Satz ist nach Ablauf zu.
-  if (_jetzt(h) >= _zahl(_f(r, 3)) + _zahl(_f(r, 4)) * 86400) { _ab(h, "load"c, BROKER_ABGELAUFEN); return 0 as pchar; }
+  var tage: int64 := _buch(h, "tage"c, id);
+  if (tage == 0 || tage == 0 - 1) { _ab(h, "load"c, BROKER_LABEL); return 0 as pchar; }
+  if (_jetzt(h) >= _zahl(anker as pchar) + _zahl(tage as pchar) * 86400) { _ab(h, "load"c, BROKER_ABGELAUFEN); return 0 as pchar; }
   return _f(r, 5);
 }
 
@@ -444,9 +460,12 @@ pub fn BrokerSperre(h: int64, id: pchar, an: bool, wer: pchar, grund: pchar): in
 
 // Loeschlauf: faellige und bereits geloeschte (wiederhergestellte) Saetze
 // entfernen. Liefert die Zahl geloeschter Saetze, -Code bei Ablehnung.
+// Frist und Anker kommen nur aus dem Kontenbuch. Laesst sich ein Satz nicht
+// beurteilen, bleibt er stehen, und der Lauf gilt nicht als erfolgt (Alarm).
 pub fn BrokerSweep(h: int64): int64 {
   if (_vor(h, "sweep"c) == 0) { return 0 - BrokerCode(h); }
-  var s: int64 := _stmt(peek64(h + BH_DB), "SELECT id, anchor, days FROM rec"c, 0, 0);
+  var unklar: bool := false;
+  var s: int64 := _stmt(peek64(h + BH_DB), "SELECT id FROM rec"c, 0, 0);
   if (s == 0) { return 0 - _ab(h, "sweep"c, BROKER_SPEICHER); }
   var cap: int64 := 64;
   var faellig: int64 := alloc(cap * 8);
@@ -454,15 +473,19 @@ pub fn BrokerSweep(h: int64): int64 {
   var rc: int64 := SQLiteStmtStep(s);
   while (rc == SQLITE_ROW) {
     var t: pchar := SQLiteColumnText(s, 0);
-    var id: pchar := _kopie(t as int64, StrLen(t));
-    var a: pchar := SQLiteColumnText(s, 1);
-    var anker: int64 := _zahl(a);
-    var d: pchar := SQLiteColumnText(s, 2);
-    var tage: int64 := _zahl(d);
-    // Das Kontenbuch zaehlt: ein veraenderter Satz verlaengert keine Frist.
-    var ba: int64 := _buch(h, "anker"c, id);
-    if (ba != 0 && ba != 0 - 1) { anker := _zahl(ba as pchar); }
-    if (_buch(h, "tot"c, id) != 0 || anker < 0 || tage < 0 || _jetzt(h) >= anker + tage * 86400) {
+    var id: pchar := ""c;
+    if (t as int64 != 0) { id := _kopie(t as int64, StrLen(t)); }
+    var tot: int64 := _buch(h, "tot"c, id);
+    var weil: bool := false;
+    if (t as int64 == 0 || tot == 0 - 1) { unklar := true; }
+    else if (tot != 0) { weil := true; }
+    else {
+      var a: int64 := _buch(h, "anker"c, id);
+      var d: int64 := _buch(h, "tage"c, id);
+      if (a == 0 || a == 0 - 1 || d == 0 || d == 0 - 1) { unklar := true; }
+      else { weil := _jetzt(h) >= _zahl(a as pchar) + _zahl(d as pchar) * 86400; }
+    }
+    if (weil) {
       if (n >= cap) {
         var neu: int64 := alloc(cap * 16);
         memcpy(neu, faellig, n * 8);
@@ -482,7 +505,8 @@ pub fn BrokerSweep(h: int64): int64 {
     i := i + 1;
     var sp: int64 := _buch(h, "sperre"c, id2);
     // Eine unlesbare Sperre haelt den Satz: Loeschen ist nicht umkehrbar.
-    if (sp == 0 - 1 || (sp != 0 && StrEquals(sp as pchar, "1"c))) { continue; }
+    if (sp == 0 - 1) { unklar := true; continue; }
+    if (sp != 0 && StrEquals(sp as pchar, "1"c)) { continue; }
     // Erst die Marke, dann loeschen: ein Abbruch dazwischen laesst ihn zu.
     if (!_buchSetze(h, "tot"c, id2, IntToStr(_jetzt(h)) as pchar)
         || !_tu(peek64(h + BH_DB), "DELETE FROM rec WHERE id=?1"c, _p(id2, ""c, ""c, ""c), 1)
@@ -491,6 +515,7 @@ pub fn BrokerSweep(h: int64): int64 {
     }
     weg := weg + 1;
   }
+  if (unklar) { return 0 - _ab(h, "sweep"c, BROKER_LABEL); }
   if (!_buchSetze(h, "lauf"c, "-"c, IntToStr(_jetzt(h)) as pchar)) { return 0 - _ab(h, "sweep"c, BROKER_SPEICHER); }
   return weg;
 }

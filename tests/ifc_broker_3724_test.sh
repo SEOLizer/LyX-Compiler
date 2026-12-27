@@ -82,6 +82,20 @@ pub fn main(argc: int64, argv: pchar): int64 {
   }
   if (StrEquals(phase, "uhr"c)) { lade(h, ctx, "r1"c, "uhr_zurueck"c); }
   if (StrEquals(phase, "lesen"c)) { lade(h, ctx, "r1"c, "lesen"c); }
+  if (StrEquals(phase, "leere_policy"c)) {
+    zeig("sweep_x"c, BrokerSweep(h));
+    zeig("leer"c, BrokerStore(h, ctx, "l1"c, ""c, "x"c));
+    zeig("mit_leerzeichen"c, BrokerStore(h, ctx, "l1"c, "kunde region=eu"c, "x"c));
+  }
+  if (StrEquals(phase, "manip_tage"c) || StrEquals(phase, "manip_null"c) || StrEquals(phase, "manip_buch"c)) {
+    db := SQLiteOpen(peek64(a + 24) as pchar);
+    if (StrEquals(phase, "manip_tage"c)) { SQLiteExec(db, "UPDATE rec SET days='99999', anchor='9999999999'"c); }
+    if (StrEquals(phase, "manip_null"c)) { SQLiteExec(db, "UPDATE rec SET days=NULL, anchor=NULL; INSERT INTO rec (id) VALUES (NULL)"c); }
+    if (StrEquals(phase, "manip_buch"c)) { SQLiteExec(db, "INSERT INTO rec (id) VALUES ('fremd')"c); }
+    SQLiteClose(db);
+    zeig(phase, BrokerSweep(h));
+    zeig("status"c, BrokerStatus(h));
+  }
   if (StrEquals(phase, "manip_daten"c) || StrEquals(phase, "manip_region"c) || StrEquals(phase, "manip_anker"c)) {
     db := SQLiteOpen(peek64(a + 24) as pchar);
     if (StrEquals(phase, "manip_daten"c)) { SQLiteExec(db, "UPDATE rec SET data='gefaelscht' WHERE id='r1'"c); }
@@ -159,6 +173,26 @@ for m in manip_daten manip_region manip_anker; do
   hat "$m" "$m 104"
 done
 cp "$TMP/vor_manip.db" "$TMP/daten.db"
+
+# Leere oder zusammengesetzte Policy-ID trifft keine Policy.
+lauf leere_policy $T0 p.db pb.db
+hat policy_id "leer 102" "mit_leerzeichen 102"
+
+# Verlaengerte Frist im Datensatz aendert nichts: das Kontenbuch zaehlt.
+cp "$TMP/vor_manip.db" "$TMP/daten.db"; cp "$TMP/buch.db" "$TMP/buch.vor"
+lauf manip_tage $((T0 + 11 * TAG))
+hat manip_tage "manip_tage 1" "status 0"
+if grep -aq 'synth-1' "$TMP/daten.db"; then echo "FAIL nutzdaten_weg"; FAIL=1; else echo "PASS nutzdaten_weg"; fi
+
+# NULL-Spalten bringen den Lauf nicht zum Absturz; eine Zeile ohne
+# Kontenbuch bleibt stehen und loest Alarm aus.
+cp "$TMP/buch.vor" "$TMP/buch.db"; cp "$TMP/vor_manip.db" "$TMP/daten.db"
+lauf manip_null $((T0 + 11 * TAG))
+hat manip_null "manip_null -104" "status 108" "rc=0"
+cp "$TMP/buch.vor" "$TMP/buch.db"; cp "$TMP/vor_manip.db" "$TMP/daten.db"
+lauf manip_buch $((T0 + 11 * TAG))
+hat manip_buch "manip_buch -104" "status 108"
+cp "$TMP/buch.vor" "$TMP/buch.db"; cp "$TMP/vor_manip.db" "$TMP/daten.db"
 
 # Frist zaehlt ab der ERSTEN Erfassung: Tag 11 ist abgelaufen, obwohl am
 # Tag 9 neu gespeichert wurde.
