@@ -424,7 +424,9 @@ FuncAttr            = EnergyAttr
                     | MustUseAttr
                     | AccuracyAttr
                     | NumericAttr
-                    | FpAttr ;
+                    | FpAttr
+                    | EffectAttr
+                    | FlowSinkAttr ;
 
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
    strikt IEEE 754. Funktionsannotation OHNE ';', nur an freien Funktionen
@@ -844,7 +846,8 @@ NestedFnDecl        = "fn"
                       [ ":" ReturnType ]
                       Block ;
 
-ExternFnDecl        = [ "@cap" "(" CapabilityPath ")"
+ExternFnDecl        = [ FlowSinkAttr ]
+                      [ "@cap" "(" CapabilityPath ")"
                       | CapabilityAttr ]
                       "extern"
                       "fn"
@@ -949,7 +952,7 @@ ReturnType          = Type | TupleType ;
 # 7. Type Grammar
 
 ```ebnf
-TypeDecl            = [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
+TypeDecl            = [ FlowLabelAttr ] [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
 
 (* #2134: generische Typen. Mit TypeParamClause ist TypeDef nur StructDef,
    FlatStructDef, PackedStructDef oder ClassDef -- kein Interface, kein

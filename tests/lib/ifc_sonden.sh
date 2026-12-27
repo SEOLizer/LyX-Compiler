@@ -1,4 +1,5 @@
 # Gemeinsame Helfer der IFC-Tests (#3713..#3719). Vorher: ROOT, LYXC gesetzt.
+. "$ROOT/tests/lib/lyxc_guard.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 FAIL=0
 PROFIL="${PROFIL:-explicit}"
