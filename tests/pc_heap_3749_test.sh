@@ -72,6 +72,18 @@ pruefe "Zeichenkette" 100000 'LYX-PERF-003' "$C
 fn f(n: int64): int64 { var t: pchar := StrConcat(\"a\"c, \"b\"c); var a: int64 := alloc(8); return StrLen(t) + a * 0; }
 $M"
 
+# geschachtelte Funktion verdeckt eine obere: nie die falsche zaehlen
+pruefe "verdeckte Funktion" 10 'LYX-PERF-003.*ohne Zuordnung' "fn h(): int64 { return 0; }
+$C
+fn f(n: int64): int64 { fn h(): int64 { return alloc(80) * 0; } return h() + n * 0; }
+fn main(): int64 { return f(1) + h(); }"
+# zwei Instanzen einer generischen Vertragsfunktion
+G='@performance(max_heap: LIMIT)
+fn h<T>(x: T): int64 { var a: T[600]; a[0] := x; return a[0] as int64; }
+fn main(): int64 { return h<int16>(1 as int16) + h<int64>(1) - 2; }'
+pruefe "generisch zwei Groessen" 4800 pass "$G"
+pruefe "generisch darunter" 4799 'LYX-PERF-002' "$G"
+
 # max_heap: 0 unveraendert
 pruefe "0 verletzt" 0 'max_heap 0 verletzt' "$Z"
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"

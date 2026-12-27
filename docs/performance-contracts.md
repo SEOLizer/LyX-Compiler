@@ -212,7 +212,8 @@ tools/perf_matrix.sh ./lyxc prog.lyx aus x86_64 arm64
 ```
 
 Funktionen importierter Units zählen im Image des Verbrauchers mit.
-Eine `.lyu` ohne Quelle trägt keinen Vertrag und keinen aufrufbaren Code; der Bau bricht ab.
+Eine `.lyu` trägt noch keinen Vertrag. Ohne Objektcode ist ihr Code nicht aufrufbar.
+Mit Objektcode (`--with-objcode`) ist er aufrufbar, ein Vertrag darüber besteht aber nie.
 AArch64 und RISC-V prüft `lyxc` noch nicht (offen in #3745).
 
 Test: `tests/pc_matrix_3745_test.sh`.
@@ -265,7 +266,8 @@ Gemessener Lauf (Intel i5-8250U, Kern 2, Governor `powersave`, Last etwa 3,5, 30
 
 `lyxc` wählt `scalar`. Die p99-Werte liegen innerhalb des Rauschens; ein Tempovorteil ist nicht belegt.
 An denselben Daten ist das Verhältnis zum schnellsten p99 zwangsläufig 1,00.
-Die Zahl an zurückgehaltenen Daten steht in `docs/pc-abnahme.md`.
+Die Zahl aus einer unabhängigen Wiederholungsmessung steht in `docs/pc-abnahme.md`.
+Einen zurückgehaltenen Eingabekorpus gibt es noch nicht (offen in #3742).
 
 ### Modell kalibrieren
 

@@ -52,7 +52,8 @@ for r in 1 2 3 4 5; do
   echo "$w" >> "$tmp/gew"
   echo "$sh" > "$tmp/sh$r"
 done
-# Bewertung an ZURUECKGEHALTENEN Daten: der Gewinner aus Runde r gegen die
+# Wiederholungsmessung (gleiche Eingabeklassen, kein zurueckgehaltener
+# Korpus): der Gewinner aus Runde r gegen die
 # Messung der Runde r+1 (groesstes p99 je Kandidat, gewaehlt / kleinstes).
 for r in 1 2 3 4; do
   v="$(awk -v s="code=$(cat "$tmp/sh$r")" '/^code=/ { p=""; for (i=1;i<=NF;i++) if ($i ~ /^p99=/) p=substr($i,5)+0; if (p>g[$1]) g[$1]=p }

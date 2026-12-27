@@ -54,6 +54,11 @@ sed -i '1s/^/import nur;\n/' p.lyx
 lyu n_; rm c; baue -I "$TMP/bib"; erwarte "lyu kalt" verfehlt
 baue -I "$TMP/bib"; erwarte "lyu warm" Treffer
 lyu m_; baue -I "$TMP/bib"; erwarte "lyu geaendert" verfehlt
+# Ohne --with-objcode traegt eine .lyu keine Ruempfe (ein geaenderter Rumpf
+# ergibt dieselbe Datei, also zu Recht Treffer). Mit Objektcode zaehlt er.
+obj() { printf 'unit nur;\npub fn m_(): int64 { return %s; }\n' "$1" > nur.lyx; timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit --with-objcode nur.lyx -o bib/nur.lyu > lyu.log 2>&1; mv nur.lyx nur.weg; }
+obj 1; baue -I "$TMP/bib"; baue -I "$TMP/bib"; erwarte "Objektcode warm" Treffer
+obj 2; baue -I "$TMP/bib"; erwarte "Objektcode geaendert" verfehlt
 for s in --perf-kandidaten=. --perf-auftrag=auf; do
   baue -I "$TMP/bib" $s; [ $? != 0 ] && grep -q 'LYX-PERF-001.*vertraegt sich nicht' log && ok || no "$s" "$(grep -m2 error log)"
 done
