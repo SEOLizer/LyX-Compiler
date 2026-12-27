@@ -103,6 +103,40 @@ Sie hebt keinen veralteten, veränderten oder synthetischen Bericht auf.
 | `LYX-EVID-009` | Ausnahme ungültig oder abgelaufen | Ausnahme neu entscheiden |
 | `LYX-EVID-010` | verlangte Verpflichtung fehlt | Vertrag in der Quelle prüfen |
 
+## `--explain-contract` (#3758)
+
+```bash
+lyxc app.lyx -o app --explain-contract calculate
+```
+
+Der Name ist `calculate` oder `app.calculate`, bei Methoden `Klasse.methode`.
+`lyxc` nennt je Vertrag Kennung, Status, Grund, Aufrufpfad, Abhilfe und Annahmen.
+Offene Verpflichtungen tragen `LYX-EVID-004`.
+Die Ausgabe erscheint auch, wenn der Bau an einem Vertrag scheitert.
+Bricht der Bau früher ab, nennt `lyxc` als Grund, dass keine Prüfung gelaufen ist.
+
+Sind mehrere harte Verpflichtungen offen, listet `lyxc` sie gemeinsam.
+Die Liste ist nicht als minimale Konfliktmenge nachgewiesen.
+Eine Zahl ohne `PASS` heißt „gefordert“ oder „ermittelter Wert, keine garantierte Grenze“.
+
+## `@verified` (#3758)
+
+```lyx
+@verified("lyx.effekte@1")
+fn calculate(a: int64): int64 { return a + 1; }
+```
+
+`@verified` gilt an Funktionen und Methoden und verlangt ein benanntes Profil.
+Ohne Profil oder mit unbekanntem Profil meldet `lyxc` `LYX-EVID-003`.
+
+| Profil | Ausgelöste Verpflichtungen |
+|---|---|
+| `lyx.effekte@1` | `no_heap`, `no_network` |
+
+Das Profil löst keine neuen Prüfarten aus. Der Bericht enthält je ausgelöster Prüfung eine eigene Verpflichtung.
+Dazu kommt ein Eintrag `verified`. Sein Feld `domain` nennt Profil und Kennungen.
+Er hat den Status `UNPROVEN` und die Durchsetzung `information`. Er ist kein Gesamtnachweis.
+
 ## Grenzen
 
 - Es gibt keine Signaturkette. Wer Quellen, Compiler und Richtlinie ändern darf, bestimmt das Ergebnis.

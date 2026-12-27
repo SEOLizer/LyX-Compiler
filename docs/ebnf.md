@@ -523,6 +523,12 @@ PerfMetric          = '"cycles"' | '"code_size"' | '"stack"' | '"heap"'
    Systemaufrufnummer) oder nur die Effekttabelle Netz nennt. *)
 EffectAttr          = "@no_heap" | "@no_network" ;
 
+(* #3758: Sammelauftrag ueber ein versioniertes Pruefprofil, an Funktionen und
+   Methoden. "lyx.effekte@1" stellt @no_heap und @no_network. Ohne benanntes,
+   bekanntes Profil LYX-EVID-003. Der Belegbericht fuehrt je ausgeloester
+   Pruefung eine Verpflichtung und dazu `verified` (Information, nie PASS). *)
+VerifiedAttr        = "@verified" "(" '"lyx.effekte@1"' ")" ;
+
 FlightCritAttr      = "@flight_crit" ;
 
 (* #3436: nur an einer freien Funktion (fn) auf oberster Ebene, vor oder
