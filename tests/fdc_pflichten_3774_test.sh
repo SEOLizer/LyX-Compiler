@@ -68,7 +68,7 @@ r="$(python3 "$P" a.json c --freigabe "$(python3 -I -c 'import json;print(json.l
 case "$r" in "GESPERRT FDC-Pflichten"*) ok;; *) no "--freigabe ohne Liste" "$r";; esac
 veraendert() { python3 -I -c 'import json,sys;b=json.load(open("a.json"));exec(sys.argv[1]);json.dump(b,open("s.json","w"))' "$1"; frei s.json; }
 veraendert 'b["synthetic"]=True';                      erwarte "synthetisch" 1 "LYX-EVID-007"
-veraendert 'b["compiler"]["sha256"]="0"*64';           erwarte "anderer Build, gleiche Version" 1 "STALE"
+veraendert 'b["compiler"]["build_id"]="0:0"';           erwarte "anderer Build, gleiche Version" 1 "STALE"
 veraendert 'b["obligations"][0]["fdc"]["witness"]["used"]=7'; erwarte "Zeuge veraendert" 1 "LYX-EVID-006"
 veraendert 'del b["obligations"][0]["fdc"]';           erwarte "Block fdc entfernt" 2 "fdc-Zusatz"
 

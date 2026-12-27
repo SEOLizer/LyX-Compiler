@@ -131,7 +131,7 @@ Der Prüfer rechnet `fdc_domain`, `fdc_trigger_<n>` und `fdc_reactions` selbst n
 Alle anderen FDC-Pflichten brauchen den Funktionsrumpf. Für sie rechnet nur `lyxc`.
 Der Prüfer nennt diese Kennungen als gemeinsame Abhängigkeit.
 
-Der Kopf `compiler` nennt den SHA-256 von `lyxc`. Ein anderer Build gleicher Version macht den Bericht `STALE`.
+Der Kopf `compiler` nennt in `build_id` eine Kennung des laufenden `lyxc`. Ein anderer Build gleicher Version macht den Bericht `STALE`.
 `lyxc` hält keinen Zwischenspeicher für Nachweise. Den Schlüssel aus dem Konzept 7.3 ersetzt der Vergleich mit dem Neubau:
 Compiler, Schalter, Zielprofil, Quellen, Testbeschreibung und Erzeugnis.
 Eine `.lyu` ohne Objektcode baut auf x86-64 nicht. Dann entsteht kein Bericht.
