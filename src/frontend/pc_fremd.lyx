@@ -1,0 +1,229 @@
+// #3745 (PC-18): Codegroesse und Stapel am fertigen Code fuer arm64 und riscv64.
+//
+// Nur was aus dem Code belegbar ist: direkte Spruenge und Rufe (BL/B, JAL,
+// AUIPC+JALR) in die Funktionstabelle des Emitters. Ein Ruf ueber ein Register,
+// ein Ziel ausserhalb der Tabelle (Laufzeithelfer, PLT), Rekursion oder eine
+// nicht messbare sp-Aenderung (src/backend/sl_tiefe.lyx) ergeben "offen" --
+// nie eine kleinere Zahl. Heap, Daten und Zyklen prueft nur x86-64.
+
+unit src.frontend.pc_fremd;
+
+import src.std.alloc;
+import src.ir;
+import src.backend.sl_tiefe;
+
+var pfCode:  int64 := 0;
+var pfInfo:  int64 := 0;   // je funcId {Rumpfanfang, Ende, Tiefe nach Prolog, Rahmen}
+var pfAddr:  int64 := 0;   // je funcId Anfang, -1 = nicht erzeugt
+var pfN:     int64 := 0;
+var pfStr:   int64 := 0;
+var pfFunc:  int64 := 0;
+var pfRiscv: bool := false;
+var pfZust:  int64 := 0;   // 0 offen, 1 auf dem Weg, 2 fertig
+var pfTief:  int64 := 0;
+var pfOffen: pchar := ""c;
+var pfBytes: int64 := 0;
+var pfEigen: int64 := 0;
+var pfStapel: int64 := 0;
+
+pub fn PfrEinrichten(code: int64, info: int64, addr: int64, n: int64, strBuf: int64, funcBuf: int64, riscv: bool) {
+  pfCode := code; pfInfo := info; pfAddr := addr; pfN := n; pfStr := strBuf; pfFunc := funcBuf; pfRiscv := riscv;
+  pfZust := alloc(n * 8 + 8);
+  pfTief := alloc(n * 8 + 8);
+}
+pub fn PfrOffen(): pchar { return pfOffen; }
+pub fn PfrBytes(): int64 { return pfBytes; }
+pub fn PfrEigen(): int64 { return pfEigen; }
+pub fn PfrStapel(): int64 { return pfStapel; }
+
+fn _pfName(f: int64): pchar {
+  var n: int64 := peek64(pfFunc + f * IR_FUNC_SIZE + IR_FUNC_OFF_NAMELEN);
+  var r: int64 := alloc(n + 1);
+  memcpy(r, pfStr + peek64(pfFunc + f * IR_FUNC_SIZE), n);
+  poke8(r + n, 0);
+  return r as pchar;
+}
+
+fn _pfMeld(f: int64, was: pchar) {
+  if (StrLen(pfOffen) == 0) { pfOffen := StrConcat(StrConcat(_pfName(f), ": "c), was); }
+}
+
+fn _pfStart(f: int64): int64 { return peek64(pfAddr + f * 8); }
+fn _pfEnde(f: int64): int64 { return peek64(pfInfo + f * 32 + 8); }
+
+fn _pfFunktionBei(off: int64): int64 {
+  var f: int64 := 0;
+  while (f < pfN) { if (_pfStart(f) == off) { return f; } f := f + 1; }
+  return 0 - 1;
+}
+
+fn _pfVz(v: int64, bits: int64): int64 {
+  if ((v & (1 << (bits - 1))) != 0) { return v - (1 << bits); }
+  return v;
+}
+
+// Schreibt w den Stapelzeiger in einer Form, die sl_tiefe NICHT verrechnet?
+// Erlaubt sind nur die Formen beider Emitter: Direktwert, Paar-/Einzelzugriff
+// mit Rueckschreiben (64 bit), Ruecksetzen aus x29 bzw. s0, Rahmen ueber
+// Register (riscv).
+fn _pfSpUnbekannt(w: int64): bool {
+  if (pfRiscv) {
+    var op: int64 := w & 127;
+    if (((w >> 7) & 31) != 2) { return false; }
+    var rs1: int64 := (w >> 15) & 31;
+    if (op == 19) { return ((w >> 12) & 7) != 0 || (rs1 != 2 && rs1 != 8); }
+    if (op == 51) { return (w & 4261441663) != 1073741875 || rs1 != 2; }
+    return op == 27 || op == 59 || op == 3 || op == 55 || op == 23 || op == 103 || op == 111;
+  }
+  var rd: int64 := w & 31;
+  var rn: int64 := (w >> 5) & 31;
+  if ((w & 520093696) == 285212672 && rd == 31 && (w & 536870912) == 0) { return rn != 31 && w != 2432697279; }   // ADD/SUB imm
+  if ((w & 534773760) == 186646528 && rd == 31 && (w & 536870912) == 0) { return true; }                          // ADD/SUB Register
+  if ((w & 528482304) == 301989888 && rd == 31 && (w & 1610612736) != 1610612736) { return true; }                // AND/ORR imm
+  if (rn != 31) { return false; }
+  if ((w & 981467136) == 679477248) { return (w & 4290772992) != 2843738112 && (w & 4290772992) != 2831155200; }  // Paar
+  if ((w & 992969728) == 939525120) { return (w & 4292873216) != 4160752640 && (w & 4292873216) != 4164944896; }  // einzeln
+  return false;
+}
+
+// Stapeltiefe der Huelle ab f; zaehlt jede erreichte Funktion einmal in pfBytes.
+fn _pfBesuche(f: int64): int64 {
+  if (peek64(pfZust + f * 8) == 2) { return peek64(pfTief + f * 8); }
+  if (peek64(pfZust + f * 8) == 1) { _pfMeld(f, "Rekursion"c); return 0; }
+  var von: int64 := _pfStart(f);
+  var bis: int64 := _pfEnde(f);
+  if (von < 0 || bis <= von) { _pfMeld(f, "nicht im Abbild"c); return 0; }
+  poke64(pfZust + f * 8, 1);
+  pfBytes := pfBytes + (bis - von);
+  var tief: int64 := 0;
+  var ab: int64 := peek64(pfInfo + f * 32);
+  if (pfRiscv) { tief := SlTiefeRiscv(pfCode, ab, bis, peek64(pfInfo + f * 32 + 16), peek64(pfInfo + f * 32 + 24)); }
+  else { tief := SlTiefeArm64(pfCode, ab, bis, peek64(pfInfo + f * 32 + 16)); }
+  if (tief < 0) { _pfMeld(f, "Stapelaenderung ohne Direktwert"c); tief := 0; }
+  var max: int64 := 0;
+  // Nur erreichbare Befehle: Textliterale liegen mitten im Rumpf (hinter
+  // exit) und duerfen nicht als Befehle gelesen werden.
+  var worte: int64 := (bis - von) / 4;
+  var da: int64 := alloc(worte + 1);
+  var liste: int64 := alloc(worte * 8 + 8);
+  memset(da, 0, worte + 1);
+  var n: int64 := 1;
+  poke64(liste, von);
+  poke8(da, 1);
+  while (n > 0) {
+    n := n - 1;
+    var o: int64 := peek64(liste + n * 8);
+    var w: int64 := peek32(pfCode + o) & 4294967295;
+    var vor: int64 := 0;
+    if (o >= von + 4) { vor := peek32(pfCode + o - 4) & 4294967295; }
+    var weiter: bool := true;          // faellt auf o+4 durch
+    var sprung: int64 := 0 - 1;        // Sprungziel in der Funktion
+    var ruf: int64 := 0 - 1;           // Ziel ausserhalb (Ruf oder Sprung)
+    if (_pfSpUnbekannt(w)) { _pfMeld(f, "Stapelzeiger in unbekannter Form geschrieben"c); }
+    if (pfRiscv) {
+      var op: int64 := w & 127;
+      if (op == 99) {                  // Verzweigung
+        var bimm: int64 := (((w >> 31) & 1) << 12) | (((w >> 7) & 1) << 11) | (((w >> 25) & 63) << 5) | (((w >> 8) & 15) << 1);
+        sprung := o + _pfVz(bimm, 13);
+      } else if (op == 111) {          // JAL
+        var imm: int64 := (((w >> 31) & 1) << 20) | (((w >> 12) & 255) << 12) | (((w >> 20) & 1) << 11) | (((w >> 21) & 1023) << 1);
+        var z: int64 := o + _pfVz(imm, 21);
+        if (z > von && z < bis) { sprung := z; } else { ruf := z; }
+        weiter := ((w >> 7) & 31) != 0;
+      } else if (w == 32871) {         // ret
+        weiter := false;
+      } else if (op == 103) {          // JALR
+        if ((vor & 127) == 23 && ((vor >> 7) & 31) == ((w >> 15) & 31)) {   // AUIPC davor
+          var z2: int64 := o - 4 + _pfVz(vor & 4294963200, 32) + _pfVz((w >> 20) & 4095, 12);
+          if (z2 > von && z2 < bis) { sprung := z2; } else { ruf := z2; }
+        } else { _pfMeld(f, "Sprung ueber ein Register"c); }
+        weiter := ((w >> 7) & 31) != 0;
+      } else if (w == 115) {           // ecall; li a7,93|94 davor = Programmende
+        weiter := vor != 97519763 && vor != 98568339;
+      } else if (w == 1048691) {       // ebreak
+        weiter := false;
+      }
+    } else {
+      if ((w & 2080374784) == 335544320) {           // B / BL
+        var zb: int64 := o + _pfVz(w & 67108863, 26) * 4;
+        if (zb > von && zb < bis) { sprung := zb; } else { ruf := zb; }
+        weiter := (w & 2147483648) != 0;             // nur BL kehrt zurueck
+      } else if ((w & 4278190096) == 1409286144 || (w & 2113929216) == 872415232) {   // B.cond, CBZ/CBNZ
+        sprung := o + _pfVz((w >> 5) & 524287, 19) * 4;
+      } else if ((w & 2113929216) == 905969664) {    // TBZ/TBNZ
+        sprung := o + _pfVz((w >> 5) & 16383, 14) * 4;
+      } else if (w == 3596551104) {                  // RET
+        weiter := false;
+      } else if ((w & 4294966303) == 3592355840) {   // BR
+        _pfMeld(f, "Sprung ueber ein Register"c);
+        weiter := false;
+      } else if ((w & 4294966303) == 3594452992) {   // BLR
+        _pfMeld(f, "Sprung ueber ein Register"c);
+      } else if (w == 3556769793) {                  // SVC; mov x8,#93|94 davor = Programmende
+        weiter := vor != 3531606952 && vor != 3531606984 && vor != 1384123304 && vor != 1384123336;
+      } else if ((w & 4292870175) == 3558866944) {   // BRK
+        weiter := false;
+      }
+    }
+    if (ruf >= 0) {
+      var g: int64 := _pfFunktionBei(ruf);
+      if (g < 0) { _pfMeld(f, "Ruf in Code ausserhalb der Funktionstabelle"c); }
+      else {
+        var t: int64 := _pfBesuche(g);
+        if (t > max) { max := t; }
+      }
+    }
+    var k: int64 := 0;
+    while (k < 2) {
+      var z3: int64 := sprung;
+      if (k == 1) { z3 := 0 - 1; if (weiter) { z3 := o + 4; } }
+      if (z3 >= von && z3 + 4 <= bis) {
+        var ix: int64 := (z3 - von) / 4;
+        if (peek8(da + ix) == 0) { poke8(da + ix, 1); poke64(liste + n * 8, z3); n := n + 1; }
+      } else if (k == 0 && sprung != 0 - 1) { _pfMeld(f, "Sprung aus dem Rumpf heraus"c); }
+      else if (k == 1 && weiter) { _pfMeld(f, "Code laeuft ueber das Funktionsende"c); }
+      k := k + 1;
+    }
+  }
+  poke64(pfZust + f * 8, 2);
+  poke64(pfTief + f * 8, tief + max);
+  return tief + max;
+}
+
+// Gehoert funcId f zum Vertragssymbol? Methode "K.m" heisst im IR "K_m",
+// eine generische Instanz "g<...>".
+fn _pfPasst(f: int64, symbol: pchar): bool {
+  var n: pchar := _pfName(f);
+  var i: int64 := 0;
+  while (peek8(symbol as int64 + i) != 0) {
+    var a: int64 := peek8(symbol as int64 + i);
+    if (a == 46) { a := 95; }
+    if (peek8(n as int64 + i) != a) { return false; }
+    i := i + 1;
+  }
+  return peek8(n as int64 + i) == 0 || peek8(n as int64 + i) == 60;
+}
+
+// Misst alle Fassungen des Symbols; je Metrik die groesste.
+pub fn PfrMessen(symbol: pchar) {
+  pfOffen := ""c;
+  pfStapel := 0;
+  pfEigen := 0;
+  var bytes: int64 := 0;
+  var gefunden: bool := false;
+  var f: int64 := 0;
+  while (f < pfN) {
+    if (_pfStart(f) >= 0 && _pfPasst(f, symbol)) {
+      gefunden := true;
+      memset(pfZust, 0, pfN * 8);
+      pfBytes := 0;
+      var t: int64 := _pfBesuche(f);
+      if (t > pfStapel) { pfStapel := t; }
+      if (pfBytes > bytes) { bytes := pfBytes; }
+      if (_pfEnde(f) - _pfStart(f) > pfEigen) { pfEigen := _pfEnde(f) - _pfStart(f); }
+    }
+    f := f + 1;
+  }
+  pfBytes := bytes;
+  if (!gefunden) { pfOffen := "Funktion nicht im Abbild"c; }
+}

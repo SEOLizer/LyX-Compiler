@@ -29,6 +29,7 @@ import src.parse_cache;
 import src.magie;   // #2893: Magiekonstante, EINMAL fuer alle Ziele
 import src.tools.disasm.x86;   // #3820: Befehlslaengen fuer die Stapeltiefe
 import src.frontend.pc_variante;   // #3738
+import src.frontend.wcet;          // #3740: Durchlaufzahl je Schleife
 import src.frontend.vertraege;     // #3738: VT_PERF_VARIANT
 import src.frontend.pc_maschine;   // #3731: Befehlsschritt, Funktionsbereiche, Speicherstellen
 import src.cg_erreichbar;   // #2551   // #2176: Unit einmal lesen und parsen
@@ -2048,6 +2049,8 @@ pub type Codegen = class {
   // #3738: Schalter @performance(variant) der laufenden Funktion (0 = keiner,
   // sonst PvName) und was er bisher bewirkt hat.
   fnVariante:        int64;
+  fnVarSuche:        int64;   // #3739: die Variante stammt aus --perf-search
+  pcZyklen:          int64;   // #3740: 1 = Schleifen fuer das Kostenmodell merken
   fnVarName:         pchar;
   fnVarWirkt:        int64;  // Schleifen in der verlangten Form
   varCpAktiv:        int64;
@@ -29329,7 +29332,9 @@ pub type Codegen = class {
       self.cg_e8(0x48); self.cg_e8(0x0F); self.cg_e8(0xB6); self.cg_e8(0x04); self.cg_e8(0x37); // movzx rax, byte [rdi+rsi]
 
     } else if (self.cg_seq(fname, fnlen, mmapn, 4)) {
+      PcHeapErklaerend(true);   // #3749: Groesse kennt pc_heap aus dem Aufruf
       PcHeapStelle(self.codeLen);   // #3733: nur fuer den Pfad, nicht fuer --effects
+      PcHeapErklaerend(false);
       // mmap(addr,len,prot,flags,fd,offset): Linux syscall 9
       // After generic pop: rdi=addr, rsi=len, rdx=prot, rcx=flags, r8=fd, r9=offset
       // Linux mmap syscall needs r10=flags (not rcx)
@@ -34105,7 +34110,14 @@ pub type Codegen = class {
           self.cg_e8(0x4D); self.cg_e8(0x31); self.cg_e8(0xC9);  // xor r9, r9
           self.cg_movRaxImm(9);
           self.cg_e8(0x0F); self.cg_e8(0x05);
+          // #3749: in eingezogenen Kopien fehlt der Knoten -- dann bleibt die
+          // Stelle unerklaert.
+          if (ni < CG_INL_BASIS) {
+            PcDeklSetzen(self.pNodes + ni * 88, fixedB);
+            PcHeapErklaerend(true);
+          }
           self.cg_emitMmapGeprueft();   // #2144
+          PcHeapErklaerend(false);
           // #1109: {cap,len}-Kopf fuellen. `len(arr)` nimmt bei fester Groesse
           // zwar den Wert aus der Uebersetzungszeit, aber jede Stelle, die den
           // Kopf liest — etwa die Bereichspruefung aus #1156 — findet ihn nun
@@ -40699,6 +40711,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit: patch all condition exits and break jumps
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -41004,6 +41017,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -41095,6 +41109,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, 1);
 
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -41186,6 +41201,7 @@ pub type Codegen = class {
     self.cg_paarAusrichten(self.codeLen, 5);   // #2244: Ruecksprung nicht ueber eine 32-Byte-Grenze
     self.cg_e8(0xE9);
     self.cg_e32(loopTop - self.codeLen - 4);
+    self.cg_pcSchleife(ni, loopTop, U);
     // .exit
     var exitPos: int64 := self.codeLen;
     self.cg_patchList(jzHead, exitPos);
@@ -42350,6 +42366,15 @@ pub type Codegen = class {
     return 4;  // levels 3 and 4
   }
 
+  // #3740: Ruecksprung [top, codeLen) der Schleife `ni` mit U Kopien vermerken.
+  fn cg_pcSchleife(ni: int64, top: int64, U: int64) {
+    if (self.pcZyklen == 0) { return; }
+    var n: int64 := 0 - 1;
+    if (ni < CG_INL_BASIS) { n := WcetSchleife(self.pNodes, self.pSrc, ni, self.curBodyNode); }
+    if (n >= 0) { n := (n + U - 1) / U; }
+    PcSchleife(top, self.codeLen, n);
+  }
+
   // ── #3738: Variantenschalter ─────────────────────────────────────────────
   // Wert von @performance(variant: ...) am Rumpfblock + 1, 0 = keiner.
   fn cg_varianteVon(body: int64): int64 {
@@ -42374,6 +42399,11 @@ pub type Codegen = class {
   fn cg_varianteEin(ni: int64) {
     self.fnVariante := self.cg_varianteVon(self.cg_nc2(ni));
     self.fnVarWirkt := 0;
+    self.fnVarSuche := 0;
+    if (self.fnVariante == 0) {   // #3739: Plan der Suche
+      self.fnVariante := PvPlanVon(self.pNodes + self.cg_nc2(ni) * 88);
+      if (self.fnVariante != 0) { self.fnVarSuche := 1; }
+    }
     if (self.fnVariante == 0) { return; }
     var l: int64 := self.cg_nslen(ni);
     var nm: int64 := alloc(l + 1);
@@ -42391,7 +42421,9 @@ pub type Codegen = class {
 
   fn cg_varianteNotiz(ni: int64, was: pchar) {
     var t: pchar := StrConcat(StrConcat(self.fnVarName, " Zeile "c), IntToStr(self.cg_zeileOder0(ni)));
-    t := StrConcat(StrConcat(StrConcat(t, ": variant "c), PvName(self.fnVariante)), " [Herkunft @performance(variant)] "c);
+    var herkunft: pchar := " [Herkunft @performance(variant)] "c;
+    if (self.fnVarSuche != 0) { herkunft := " [Herkunft --perf-search] "c; }
+    t := StrConcat(StrConcat(StrConcat(t, ": variant "c), PvName(self.fnVariante)), herkunft);
     PvNotiz(self.efxRumpfAdr, StrConcat(t, was));
   }
 
@@ -42445,7 +42477,9 @@ pub type Codegen = class {
   // Funktionsende: eine verlangte Variante ohne eine einzige Schleife in dieser
   // Form ist ein Fehler, kein stiller Rueckfall.
   fn cg_varianteEnde() {
-    if (self.fnVariante < 2 || self.fnVarWirkt > 0) { return; }
+    // Aus der Suche ist eine wirkungslose Variante kein Fehler: sie ergibt
+    // dasselbe Image wie "normal" und verliert dort den Gleichstand.
+    if (self.fnVariante < 2 || self.fnVarWirkt > 0 || self.fnVarSuche != 0) { return; }
     var i: int64 := 0;
     while (i < PvZahl()) {
       if (PvRumpf(i) == self.efxRumpfAdr) { EPrintStrLn(PvText(i)); }

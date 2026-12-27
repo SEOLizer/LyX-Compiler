@@ -155,8 +155,8 @@ fehler "new"              "$(hp 'var k: K := new K(); return k.x;' 'type K = cla
 fehler "im Helfer"        "$(hp 'return g(x);' 'fn g(x: int64): int64 { var a: int64[512]; a[0] := x; return a[0]; }')" "Pfad f -> g"
 fehler "nie gerufen"      "@performance(max_heap: 0) fn tot(): int64 { var c: pchar := \"a\"c + \"b\"c; return StrLen(c); }
 fn main(): int64 { return 0; }" "LYX-PERF-002: tot"
-fehler "positive Grenze"  "@performance(max_heap: 80) fn f(x: int64): int64 { return x; }
-$M" "#3749"
+gut    "positive Grenze"  "@performance(max_heap: 80) fn f(x: int64): int64 { return x; }
+$M"
 gut    "Lesen erlaubt"    "@performance(max_heap: 0) fn f(x: int64): int64 { return StrLen(\"abc\"c) + peek8(\"abc\"c as int64); }
 $M"
 gut    "Feld im Rahmen"   "$(hp 'var a: int64[8]; a[0] := x; return a[0];')"
@@ -275,9 +275,11 @@ for s in --emit=obj --shared; do
   rm -f w.out; "$LYXC" --std-path="$ROOT" $s w.lyx -o w.out > log 2>&1
   [ $? != 0 ] && [ ! -e w.out ] && grep -q 'LYX-PERF-001' log && ok || no "$s" "$(grep -m2 -E 'PERF|rror' log)"
 done
-printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
-rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
-[ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
+# #3745: eine oeffentliche Funktion darf den Vertrag in die .lyu tragen, eine
+# private nicht (er ginge verloren).
+printf 'unit u;\n@performance(max_heap: 0) fn p(): int64 { return 0; }\npub fn h(): int64 { return p(); }\n' > u.lyx
+"$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u_priv.lyu > log 2>&1
+[ $? != 0 ] && [ ! -e u_priv.lyu ] && grep -q 'LYX-PERF-001.*compile-unit' log && ok || no "compile-unit privat" "$(grep -m2 error log)"
 
 # gemeinsamer Helfer: der Wert je Vertrag haengt nicht an der Reihenfolge
 H='fn h(x: int64): int64 { var a: int64[4]; a[0] := x; return a[0]; }'
