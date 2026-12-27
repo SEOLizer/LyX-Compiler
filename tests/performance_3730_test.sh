@@ -48,7 +48,8 @@ lauf '@performance(max_heap: 80) fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && ok || no max_heapN "$(grep -m2 error "$TMP/log")"
 lauf '@performance(target_cycles: 5, evidence: "estimate") fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && grep -q "TARGET_UNKNOWN" "$TMP/log" && ok || no target "$(grep -m2 -E "error|LYX" "$TMP/log")"
-gate measured      'target_cycles: 5, evidence: "measured"' "evidence noch nicht" '#3742'
+lauf '@performance(target_cycles: 5, evidence: "measured") fn f(): int64 { return 0; }'$'\n'"$MAIN"
+[ $? = 0 ] && grep -q 'TARGET_UNKNOWN' "$TMP/log" && ok || no measured "$(grep -m2 -E 'error|LYX' "$TMP/log")"
 lauf '@performance(prefer: ["stack"]) fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && ok || no prefer "$(grep -m2 error "$TMP/log")"
 gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles keine Zyklenschranke" '#3747, #3748'

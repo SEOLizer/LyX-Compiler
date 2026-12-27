@@ -126,7 +126,7 @@ Geben Sie ihm zum Beispiel `@performance(prefer: ["code_size"])`.
 
 ## Zeitziel schätzen
 
-`target_cycles` ist ein weiches Ziel. Es gilt nur mit `evidence: "estimate"` und einem Zielprofil.
+`target_cycles` ist ein weiches Ziel. Mit `evidence: "estimate"` braucht es ein Zielprofil. Zu `"measured"` siehe „Messen“.
 
 ```lyx
 @performance(target_cycles: 1500, evidence: "estimate")
@@ -170,6 +170,67 @@ Die Suche dauerte im Mittel aus sieben Läufen 15 ms, ohne Suche 9 bis 10 ms (Re
 Die Fassung `vector` erzeugt denselben Code wie `scalar`, weil `lyxc` diese Schleife nicht vektorisiert.
 Abweichung zum besten getesteten Kandidaten nach Modell: 0 %.
 Gemessene Zeiten der Demo stehen unter „Messen“.
+
+## Messen
+
+`evidence: "measured"` wertet eine Messung aus. `lyxc` führt kein Programm aus.
+Ihr Programm misst selbst, wenn es mit dem Argument `messen` startet.
+Vorlage ist `examples/performance/xor_mess.lyx`. Es braucht den Kerntaktzähler (`perf_event_open`).
+
+1. Bauen Sie die Kandidaten und den Messauftrag.
+
+```bash
+mkdir -p kand
+lyxc xor_mess.lyx -o xm --perf-search=bounded --perf-kandidaten=kand --perf-auftrag=auftrag
+```
+
+2. Messen Sie auf einem festen Kern.
+
+```bash
+tools/perf_messen.sh auftrag ergebnis kand 2
+```
+
+Die Rohwerte liegen neben der Datei `ergebnis`.
+
+3. Bauen Sie mit dem Ergebnis.
+
+```bash
+lyxc xor_mess.lyx -o xm --perf-search=bounded --perf-messung=ergebnis --explain-performance
+```
+
+Je Eingabeklasse zählt das p99 am Rang `ceil(0,99 × n)`; das Ziel prüft die größte Klasse.
+Gemessene Werte innerhalb von 5 % gelten beim Ranking als gleich.
+Die Messung gilt nur für denselben Code-Hash. Sonst bleibt `TARGET_UNKNOWN`.
+`TARGET_UNKNOWN` gilt auch ohne Kerntaktzähler, bei zu großem Messrahmen und unter 1000 Werten.
+Der Messrahmen (Zählerlesen) steckt in den Werten und steht als `rahmen` im Ergebnis.
+Liegt ein gemessener Stapelwert (`stack=N`) über der Schranke, meldet `lyxc` `LYX-PERF-008`.
+Eine Zyklenschranke gibt es nicht; `max_cycles` erfüllt eine Messung nie.
+
+Gemessener Lauf (Intel i5-8250U, Kern 2, Governor `powersave`, Last etwa 3,5, 30000 Werte je Klasse, Messrahmen etwa 100 Takte):
+
+| Kandidat | größtes p99 | Median |
+|---|---|---|
+| `normal` (`unroll4`) | 544 | 349 bis 353 |
+| `scalar` und `vector` | 531 | 352 bis 356 |
+| `unroll2` | 532 | 349 bis 350 |
+
+`lyxc` wählt `scalar`. Die p99-Werte liegen innerhalb des Rauschens; ein Tempovorteil ist nicht belegt.
+Verhältnis gewählt zu schnellstem gemessenen p99: 1,00.
+
+### Modell kalibrieren
+
+`tools/perf_kalibrieren.sh ./lyxc demo.profile 2` passt einen Faktor an zwei Funktionen an.
+Es prüft ihn an zwei Kontrollfunktionen. Ergebnis auf demselben Rechner:
+
+| Funktion | Rolle | Modell | gemessen (Median ohne Rahmen) | Abweichung nach Faktor 0,176 |
+|---|---|---|---|---|
+| `xor` | anpassen | 1443 | 261 | -3 % |
+| `summe_mul` | anpassen | 1551 | 265 | +3 % |
+| `und_oder` | Kontrolle | 1515 | 270 | -1 % |
+| `zweimal` | Kontrolle | 2667 | 290 | +62 % |
+
+Das Modell rechnet Befehle nacheinander. Ein Prozessor führt unabhängige Zugriffe gleichzeitig aus.
+Nehmen Sie die Schätzung darum nur zum Vergleich ähnlicher Fassungen.
 
 ## Fehlermeldungen
 
