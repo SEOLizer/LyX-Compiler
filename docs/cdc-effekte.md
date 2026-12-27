@@ -164,6 +164,10 @@ Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je 
 unlink 97, rename 96, mkdir 139, spawn 91, UDP 321 und 322. Unlink, rename und mkdir begrenzt
 nur `unveil`, und das muss der Prozess selbst einschalten.
 
+Messung im Gast (QEMU ohne KVM): Ein Programm mit `@capabilities([system.exit])` bekam für `open`
+eine `cap-violation` (Nr. 2). `mkdir` lieferte 0 und `unlink` erzeugte keine Meldung.
+Spawn, rename und UDP sind nur am Kernquelltext belegt, nicht gemessen.
+
 Für ein strenges Profil muss LyxOS:
 
 1. jeder Nummer mit Wirkung ein Recht zuordnen,
