@@ -163,7 +163,8 @@ Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
 | sonst | `CDC003` (`strict` Fehler, `audit` Bericht) |
 | Nummer nicht lesbar, `int 0x80`, `sysenter` | `CDC004`, `UNPROVEN` |
 
-Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc` ruft es für große Blöcke.
+`std.alloc` ruft für große Blöcke `madvise(MADV_HUGEPAGE)`. Diesen einen Hinweis erlaubt jeder Filter.
+Unter `strict` und `audit` erlaubt er `madvise` mit jedem Hinweis.
 
 ## Laufzeit unter `strict` (#3678)
 
