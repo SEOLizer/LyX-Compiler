@@ -31,7 +31,12 @@ baue p.lyx b --target-profile=pb.prof; [ $? != 0 ] && [ ! -f b ] && grep -q 'err
 
 # Schaetzung ist nie ein Nachweis: max_cycles bleibt unbewiesen
 prog 'max_cycles: 500'
-baue p.lyx c --target-profile=p.prof; [ $? != 0 ] && [ ! -f c ] && grep -q 'LYX-PERF-004' log && ok || no max_cycles "$(grep -m2 error log)"
+baue p.lyx c --target-profile=p.prof; [ $? != 0 ] && [ ! -f c ] && grep -q 'LYX-PERF-004.*UNPROVEN' log && ok || no max_cycles "$(grep -m2 error log)"
+# --perf-profile (Name aus dem Issue) laedt dasselbe Profil
+prog 'target_cycles: 500000, evidence: "estimate"'
+baue p.lyx d1 --target-profile=p.prof --explain-performance; grep 'TARGET\|performance:' log > d1.txt
+baue p.lyx d2 --perf-profile=p.prof --explain-performance; grep 'TARGET\|performance:' log > d2.txt
+grep -q 'TARGET_MET' d2.txt && cmp -s d1.txt d2.txt && ok || no perf-profile "$(cat d2.txt)"
 
 # unbeschraenkte Schleife: unbekannt, nie 0
 prog 'target_cycles: 100000, evidence: "estimate"' 'var i: int64 := 0; while (i < data) { s := s + 1; i := i + 1; }'

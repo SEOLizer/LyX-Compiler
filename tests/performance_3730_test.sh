@@ -52,7 +52,7 @@ lauf '@performance(target_cycles: 5, evidence: "measured") fn f(): int64 { retur
 [ $? = 0 ] && grep -q 'TARGET_UNKNOWN' "$TMP/log" && ok || no measured "$(grep -m2 -E 'error|LYX' "$TMP/log")"
 lauf '@performance(prefer: ["stack"]) fn f(): int64 { return 0; }'$'\n'"$MAIN"
 [ $? = 0 ] && ok || no prefer "$(grep -m2 error "$TMP/log")"
-gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles keine Zyklenschranke" '#3747, #3748'
+gate max_cycles    'max_cycles: 500'       "LYX-PERF-004: @performance an f: max_cycles UNPROVEN: keine Zyklenschranke" '#3747, #3748'
 
 # hex_max: die groesste Grenze 2^63-1 wird angenommen und geprueft
 lauf "@performance(max_stack: 0x7fffffffffffffff) fn f(): int64 { return 0; }"$'\n'"$MAIN"
