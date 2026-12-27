@@ -20,7 +20,9 @@ import src.cg_erreichbar;   // #2551
 import src.cg_effekte;      // #3671
 import src.frontend.vertraege_pruefen;
 import src.frontend.evidence;   // #3754
+import src.security.seccomp_gen;
 import src.frontend.cdc_regel;  // #3669/#3672
+import src.frontend.cdc_bericht;
 import src.frontend.ifc;        // #3708
 import src.frontend.ifc_fluss;  // #3710/#3712
 import src.frontend.pc_pruefen;  // #3732: Urteil am Code
@@ -3096,8 +3098,14 @@ pub type CompilerConfig = class {
       return;
     }
 
+    // #3680: --capability-report ist derselbe Bericht (lyx.evidence/1.0).
+    if StrStartsWith(arg, "--capability-report="c) {
+      self.evidenceOut := (arg + 20) as int64;
+      evAktiv := 1;
+      return;
+    }
     // #3754: --evidence-report <datei>
-    if StrCmp(arg, "--evidence-report"c) == 0 {
+    if StrCmp(arg, "--evidence-report"c) == 0 || StrCmp(arg, "--capability-report"c) == 0 {
       self.evidenceOut := 1;   // naechstes Argument ist der Pfad
       evAktiv := 1;
       return;
@@ -3885,6 +3893,7 @@ pub type CompilerConfig = class {
     PrintStrLn("  --evidence-report <f>  Belegbericht lyx.evidence/1.0 zum Erzeugnis (#3754)"c);
     PrintStrLn("  --perf-report <f>      dasselbe fuer @performance (#3736)"c);
     PrintStrLn("  --explain-performance  Wert, Grenze und Status je @performance-Grenze"c);
+    PrintStrLn("  --capability-report=<f> derselbe Bericht; bei strict Vorgabe <ausgabe>.caps.json (#3680)"c);
     PrintStrLn("  --capability-profile=P legacy (Vorgabe) | strict | audit: Freigaberegel und Rechtepruefung (#3669, nur linux-x86_64)"c);
     PrintStrLn("  --effects              Effektmenge E mit Aufrufpfaden, PASS/UNPROVEN (nur linux-x86_64, #3671)"c);
     PrintStrLn("  --gc-functions         Unerreichbare Funktionen importierter Units weglassen (#2551)");
@@ -5171,6 +5180,7 @@ pub type CompilerConfig = class {
       if self.compileUnit {
         self.cdcGeprueft := true;
         if CdcPruefen(parser, astRoot, source as int64, self.capProfil) != 0 { self.exitCode := 1; return self.exitCode; }
+        if self.evidenceOut != 0 { CdcBericht(parser, astRoot, self._evUnitName(parser, source), self.capProfil, self.gcFunctions != 0, false); }
       }
     }
     if self.fdcModell > 1 {
@@ -5960,16 +5970,23 @@ pub type CompilerConfig = class {
       if self.seccompTrap { cg.lcbsSeccompTrap := 1; }  // #1348
       if self.emitObj { cg.objMode := 1; }   // WSP-07: extern "asm" nur im Objektmodus
       if self.capProfil == CDC_STRICT { cg.lcbsStreng := 1; }   // #3669
+      if self.capProfil != CDC_LEGACY { seccomp_set_madvise(1); }   // #3674
       if slAny != 0 || self.staticAnalysis { cg.slMessen := 1; }   // #3820
       cg.Generate(astRoot);
 
       // #3672: VOR dem Schreiben des Erzeugnisses -- ein Verstoss hinterlaesst keines.
       if self.cdcNoetig {
         EffektSpeicher(0);
+        CdcArtefaktLesen(cg.code, cg.codeLen, cg.cg_getLabelBuf(), cg.cg_getLabelCount(),
+                         cg.capSkipVon, cg.capSkipBis, cg.capSkip2Von, cg.capSkip2Bis,
+                         cg.capSkip3Von, cg.capSkip3Bis);
         self.cdcGeprueft := true;
         if CdcPruefen(parser, astRoot, source as int64, self.capProfil) != 0 {
           self.exitCode := 1;
           return self.exitCode;
+        }
+        if self.evidenceOut != 0 {   // #3680
+          CdcBericht(parser, astRoot, self._evUnitName(parser, source), self.capProfil, self.gcFunctions != 0, true);
         }
       }
 
@@ -11798,9 +11815,23 @@ pub fn main(argc: int64, argv: pchar): int64 {
     EPrintStrLn("error: --fdc-model braucht einen Pfad"c);
     return 1;
   }
+  // #3680: ohne Profil gaebe es keinen Capability-Teil -- nicht still weglassen.
+  var cbi: int64 := 1;
+  while cbi < argc {
+    if cfg.capProfil == CDC_LEGACY && StrStartsWith(peek64(argv as int64 + cbi * 8) as pchar, "--capability-report"c) {
+      EPrintStrLn("error: CDC005: --capability-report braucht --capability-profile=strict oder =audit"c);
+      return 1;
+    }
+    cbi += 1;
+  }
   if cfg.capProfil == CDC_STRICT && cfg.capCompat {
     EPrintStrLn("error: CDC005: --capability-profile=strict verlangt Durchsetzung, nicht --capabilities=compat"c);
     return 1;
+  }
+  // #3680: jeder strikte Build erzeugt einen Bericht, ohne Angabe neben dem Erzeugnis.
+  if cfg.capProfil == CDC_STRICT && cfg.evidenceOut == 0 && !cfg.lintOnly {
+    cfg.evidenceOut := StrConcat(outputFile, ".caps.json"c) as int64;
+    evAktiv := 1;
   }
   cfg.Compile(inputFile, outputFile);
   // Ein Uebersetzungsweg, der vor der Pruefung zurueckkehrt, ist kein PASS.
@@ -11830,6 +11861,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
       // shortcut: Schalter mit Pfad im Wert bleiben weg (Ausgabe soll nicht vom
       // Verzeichnis abhaengen); aufnehmen, falls ein Pruefer sie braucht.
       if StrCharAt(a, 0) == 45 && StrFindChar(a, 47, 0) < 0
+         && not StrStartsWith(a, "--capability-report"c)
          && not StrStartsWith(a, "--evidence-report"c) && StrCmp(a, "-o"c) != 0 { EvOption(a); }
       ai += 1;
     }

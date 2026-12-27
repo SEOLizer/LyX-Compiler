@@ -149,6 +149,53 @@ Grenzen: `--compile-unit`, `--emit=obj` und `--shared` werden statisch geprüft,
 Sandbox für den Aufrufer. Bei `--compile-unit` fehlen die Speicheranforderungen des Codegens.
 Alle Methoden importierter Units gelten als erreichbar.
 
+## Prüfung am fertigen Code (#3674)
+
+Nach der Codeerzeugung liest `src/frontend/cdc_artefakt.lyx` die Systemaufrufe des Erzeugnisses.
+Der Lauf folgt Aufrufen und Sprüngen ab dem Programmstart und ab jeder erreichbaren Funktion.
+Die Installationsblöcke der Sandbox bleiben aus.
+Ob ein Recht eine Nummer deckt, beantwortet der seccomp-Filterbauer selbst.
+
+| Stelle | Ergebnis |
+|---|---|
+| Nummer steht in der Grundlinie oder ist durch A oder E gedeckt | kein Befund |
+| nur ein Recht aus `@forbid` deckt sie | `CDC001` |
+| sonst | `CDC003` (`strict` Fehler, `audit` Bericht) |
+| Nummer nicht lesbar, `int 0x80`, `sysenter` | `CDC004`, `UNPROVEN` |
+
+Unter `strict` und `audit` erlaubt der Filter zusätzlich `madvise`: `std.alloc` ruft es für große Blöcke.
+
+## Laufzeit unter `strict` (#3678)
+
+Scheitert die Installation der Sandbox, endet das Programm vor `main` mit 126. Das gilt bei:
+Landlock-ABI unter 3, `landlock_add_rule`, `landlock_restrict_self`, `prctl` (seccomp) oder ein
+deklarierter `path:`, den es nicht gibt. Fehlt ein Gerät eines Hardwarerechts, entfällt nur dessen Regel.
+
+`strict` lehnt ab, was der Kern nicht durchsetzt (`CDC005`):
+
+- `process.exec`: gestartete Programme sind nicht begrenzt.
+- `host:` und `port:`: Diese Grenzen prüft ein Hilfsprozess ohne Filter.
+
+Der Bericht nennt die deklarierten, die benötigten und die durchgesetzten Rechte getrennt.
+Der Filter trägt die deklarierten Rechte; ein engerer Filter aus den benötigten entsteht nicht.
+Threads erben Filter und Landlock-Regeln.
+
+## Pfade und geerbte Deskriptoren (#3679)
+
+Jedes `path:` wird eine eigene Landlock-Regel. Gibt ein Recht ohne Pfad dieselben Zugriffe frei,
+ist das unter `strict` ein Fehler. Die Pfade der Aufrufe prüft der Compiler nicht; der Bericht nennt
+die Prüfung „statisch ungeklärt“. Die Grenze setzt der Kern.
+
+Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
+
+| Fall | Stand |
+|---|---|
+| Symlink aus dem erlaubten Pfad hinaus | verweigert (Landlock prüft das Ziel), getestet |
+| geerbter Deskriptor ab 3 | geschlossen, getestet |
+| Deskriptor 0, 1, 2 | Annahme: Die Umgebung legt fest, worauf sie zeigen |
+| Mount unterhalb eines erlaubten Pfads | gehört zum erlaubten Baum, nicht getestet |
+| harter Verweis im erlaubten Pfad | gehört zum erlaubten Baum, nicht getestet |
+
 ## Entfernen (#3673)
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
@@ -163,3 +210,30 @@ Rumpf doch, bricht der Build mit `undefined function` ab.
 `tools/effekt_artefakt.py` vergleicht die erreichbare Menge mit den Symbolen aus
 `--map-file` und mit den Syscall-Stellen im Code. Ein fehlender Symbolname allein
 beweist nichts, weil Inlining Code verlegt.
+
+## Unabhängiger Prüfer `lyxc-capcheck` (#3681)
+
+`make capcheck` baut den Prüfer. Das mit `make deb` gebaute Debian-Paket liefert ihn mit, `make package` nicht.
+
+```
+lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
+```
+
+Die Richtlinie legt fest, was erlaubt ist. Je Zeile steht ein Recht, wahlweise mit Pfad:
+
+```
+fs.read /etc
+system.time
+```
+
+Exit-Code 0 heißt angenommen, 1 abgelehnt, 2 Aufruf- oder Lesefehler. Ohne Richtlinie prüft er nicht.
+
+Er prüft am Erzeugnis: Hash gegen den Bericht, Systemaufrufe im Code, den installierten seccomp-Filter gegen die Richtlinie und die Landlock-Pfade.
+Er verlangt außerdem, dass ein Installationsfehler den Start abbricht. Ein Build mit `audit` besteht darum nicht.
+Er benutzt keine Analyse des Compilers. Gemeinsam ist nur der Befehlsdekodierer in `src/tools/disasm`.
+
+Grenzen:
+
+- Er kennt die Rechte `system.exit`, `system.memory.heap`, `system.memory.stack`, `system.time` und `fs.read|write|create|delete|meta`. Jedes andere Recht lehnt er ab.
+- Er verfolgt Sprünge und direkte Aufrufe. Bei einem indirekten Aufruf lehnt er ab, auch wenn der Compiler ihn auflösen konnte.
+- Er prüft keine Signatur.

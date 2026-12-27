@@ -1,0 +1,596 @@
+// lyxc-capcheck (#3681, CDC AP7b): prueft Erzeugnis, Bericht und Richtlinie,
+// ohne dem Compilerlauf zu glauben.
+//
+//   lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
+//
+// rc 0 = angenommen, 1 = abgelehnt, 2 = Aufruf- oder Lesefehler.
+//
+// UNABHAENGIG: dieses Programm importiert weder die Effektanalyse noch den
+// Filterbauer noch die Codepruefung des Compilers. Rechte -> Systemaufrufe und
+// die Auswertung des seccomp-Filters stehen hier ein zweites Mal, mit Absicht.
+// Gemeinsam ist nur der Befehlsdekodierer (src/tools/disasm) fuer Laengen.
+// Eigener kleiner JSON-Leser: std.json zieht std.string, das mit src.std.string
+// (Dekodierer) kollidiert.
+//
+// Richtlinie: je Zeile `<recht> [<pfad>]`, `#` = Kommentar.
+
+import src.std.alloc;
+import src.std.io;
+import src.crypto.lic_hmac;
+import src.tools.disasm.x86;
+import src.tools.capcheck.json_lesen;
+
+con R_EXIT: int64 := 1;
+con R_HEAP: int64 := 2;
+con R_STACK: int64 := 4;
+con R_READ: int64 := 8;
+con R_WRITE: int64 := 16;
+con R_CREATE: int64 := 32;
+con R_DELETE: int64 := 64;
+con R_META: int64 := 128;
+con R_TIME: int64 := 256;
+con NR_MAX: int64 := 1024;
+con MAX_REGEL: int64 := 64;
+
+var polRechte: int64 := 0;
+var polPfad: int64 := 0;      // {recht, pfad} je 16 B
+var polPfadN: int64 := 0;
+var fehlerN: int64 := 0;
+
+var elf: int64 := 0;
+var elfLen: int64 := 0;
+var code: int64 := 0;         // ausfuehrbares Segment in der Datei
+var codeN: int64 := 0;
+var codeV: int64 := 0;        // seine Adresse
+
+var bpf: int64 := 0;          // aus dem Erzeugnis gelesener Filter
+var bpfN: int64 := 0;
+var regelPfad: int64[64];
+var regelMaske: int64[64];
+var regelN: int64 := 0;
+var llRestrict: int64 := 0;
+
+fn ab(text: pchar) {
+  EPrintStr("ABGELEHNT: "c); EPrintStrLn(text);
+  fehlerN := fehlerN + 1;
+}
+fn abZahl(text: pchar, z: int64) {
+  EPrintStr("ABGELEHNT: "c); EPrintStr(text); EPrintInt(z); EPrintStrLn(""c);
+  fehlerN := fehlerN + 1;
+}
+fn stirb(text: pchar) {
+  EPrintStr("lyxc-capcheck: "c); EPrintStrLn(text);
+  exit(2);
+}
+
+// Datei ganz lesen, mit angehaengter 0; 0 = nicht lesbar. Laenge nach *len.
+fn lese(pfad: pchar, len: int64): int64 {
+  var fd: int64 := open(pfad, 0, 0);
+  if (fd < 0) { return 0; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n < 0 || n > 268435456) { close(fd); return 0; }
+  lseek(fd, 0, 0);
+  var b: int64 := alloc(n + 16);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (b + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return 0; }
+    da := da + r;
+  }
+  close(fd);
+  poke8(b + n, 0);
+  poke64(len, n);
+  return b;
+}
+
+fn gleich(a: int64, al: int64, b: pchar): bool {
+  if (al != StrLen(b)) { return false; }
+  var i: int64 := 0;
+  while (i < al) {
+    if ((peek8(a + i) & 255) != (StrCharAt(b, i) & 255)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+fn rechtBit(a: int64, l: int64): int64 {
+  if (gleich(a, l, "system.exit"c)) { return R_EXIT; }
+  if (gleich(a, l, "system.memory.heap"c)) { return R_HEAP; }
+  if (gleich(a, l, "system.memory.stack"c)) { return R_STACK; }
+  if (gleich(a, l, "fs.read"c)) { return R_READ; }
+  if (gleich(a, l, "fs.write"c)) { return R_WRITE; }
+  if (gleich(a, l, "fs.create"c)) { return R_CREATE; }
+  if (gleich(a, l, "fs.delete"c)) { return R_DELETE; }
+  if (gleich(a, l, "fs.meta"c)) { return R_META; }
+  if (gleich(a, l, "system.time"c)) { return R_TIME; }
+  return 0;
+}
+
+fn richtlinie(pfad: pchar) {
+  var len: int64 := alloc(8);
+  var t: int64 := lese(pfad, len);
+  if (t == 0) { stirb("Richtlinie nicht lesbar"c); }
+  var n: int64 := peek64(len);
+  polPfad := alloc(MAX_REGEL * 16);
+  var i: int64 := 0;
+  while (i < n) {
+    var a: int64 := i;
+    while (i < n && peek8(t + i) != 10) { i := i + 1; }
+    var e: int64 := i;
+    i := i + 1;
+    poke8(t + e, 0);
+    if (e == a || peek8(t + a) == 35) { continue; }
+    var w: int64 := a;
+    while (w < e && peek8(t + w) != 32) { w := w + 1; }
+    var bit: int64 := rechtBit(t + a, w - a);
+    if (bit == 0) {
+      EPrintStr("lyxc-capcheck: unbekanntes Recht in der Richtlinie: "c); EPrintStrLn((t + a) as pchar);
+      exit(1);
+    }
+    polRechte := polRechte | bit;
+    if (w < e) {
+      if (polPfadN >= MAX_REGEL) { stirb("zu viele Pfadregeln"c); }
+      poke64(polPfad + polPfadN * 16, bit);
+      poke64(polPfad + polPfadN * 16 + 8, t + w + 1);
+      polPfadN := polPfadN + 1;
+    }
+  }
+}
+
+// ── Erzeugnis ─────────────────────────────────────────────────────────────
+
+fn dateiStelle(adr: int64): int64 {
+  var ph: int64 := elf + peek64(elf + 32);
+  var sz: int64 := peek16(elf + 54) & 65535;
+  var i: int64 := 0;
+  while (i < (peek16(elf + 56) & 65535)) {
+    var p: int64 := ph + i * sz;
+    var v: int64 := peek64(p + 16);
+    var f: int64 := peek64(p + 32);
+    if ((peek32(p) & 0xFFFFFFFF) == 1 && adr >= v && adr < v + f) { return elf + peek64(p + 8) + (adr - v); }
+    i := i + 1;
+  }
+  return 0;
+}
+
+fn elfLesen() {
+  if (elfLen < 120 || (peek32(elf) & 0xFFFFFFFF) != 0x464C457F || (peek8(elf + 4) & 255) != 2
+      || (peek16(elf + 18) & 65535) != 62) { stirb("Erzeugnis ist kein x86-64-ELF"c); }
+  var ph: int64 := peek64(elf + 32);
+  var sz: int64 := peek16(elf + 54) & 65535;
+  var i: int64 := 0;
+  var exec: int64 := 0;
+  while (i < (peek16(elf + 56) & 65535)) {
+    var p: int64 := elf + ph + i * sz;
+    if (ph + (i + 1) * sz > elfLen) { stirb("ELF: Kopf ausserhalb der Datei"c); }
+    var t: int64 := peek32(p) & 0xFFFFFFFF;
+    if (t == 2 || t == 3) { ab("dynamisch gebunden: fremder Code ist nicht pruefbar"c); }
+    if (t == 1 && peek64(p + 8) + peek64(p + 32) > elfLen) { stirb("ELF: Segment ausserhalb der Datei"c); }
+    if (t == 1 && (peek32(p + 4) & 1) != 0) {
+      exec := exec + 1;
+      code := elf + peek64(p + 8);
+      codeN := peek64(p + 32);
+      codeV := peek64(p + 16);
+    }
+    i := i + 1;
+  }
+  if (exec != 1) { stirb("ELF: nicht genau ein ausfuehrbares Segment"c); }
+}
+
+// Kontrollfluss ab dem Einsprung. Gelesen werden Systemaufrufe, die Installation
+// des Filters und die Landlock-Regeln.
+var arbeit: int64 := 0;
+var arbeitN: int64 := 0;
+var besucht: int64 := 0;      // je Offset: 0 neu, 1 rax uneinheitlich, sonst rax+2
+// Werte, die ueber einen bedingten Sprung hinweg gebraucht werden
+// (Filteradresse und -laenge, Landlock-Pfad und -Maske).
+var zCnt: int64 := 0 - 1;
+var zLea: int64 := 0;
+var zPfad: int64 := 0;
+var zMaske: int64 := 0;
+var stellen: int64 := 0;      // je Nummer: gesehen
+
+fn ziel(off: int64) {
+  if (off < 0 || off >= codeN) { abZahl("Sprung aus dem Code bei Offset "c, off); return; }
+  if (arbeitN >= 200000) { stirb("Arbeitsliste voll"c); }
+  var q: int64 := arbeit + arbeitN * 40;
+  poke64(q, off);
+  poke64(q + 8, zCnt);
+  poke64(q + 16, zLea);
+  poke64(q + 24, zPfad);
+  poke64(q + 32, zMaske);
+  arbeitN := arbeitN + 1;
+}
+
+fn endetProzess(a: int64): bool {
+  var q: int64 := code + a;
+  return (peek32(q) & 0xFFFFFFFF) == 0x0000E7B8 && (peek32(q + 3) & 0xFFFFFFFF) == 0x050F0000;
+}
+
+// Folgt dem Systemaufruf bei `off` der Abbruch? Entweder `test rax,rax; jns
+// weiter` mit Fehlerzweig, der in exit_group endet, oder `test rax,rax; js`
+// auf einen solchen Zweig. Sonst laeuft das Programm bei einem
+// Installationsfehler ungeschuetzt weiter (Profil audit).
+fn abbruchFolgt(off: int64): bool {
+  if (off + 11 > codeN) { return false; }
+  var q: int64 := code + off + 2;
+  if ((peek32(q) & 0xFFFFFFFF) != 0x0FC08548) { return false; }
+  var z: int64 := off + 11 + peek32(q + 5);
+  var op: int64 := peek8(q + 4) & 255;
+  if (op == 0x89) { return z >= off + 18 && z <= codeN && endetProzess(z - 7); }
+  if (op != 0x88 || z < 0) { return false; }
+  var k: int64 := z;
+  while (k < z + 48 && k + 7 <= codeN) {
+    if (endetProzess(k)) { return true; }
+    k := k + 1;
+  }
+  return false;
+}
+
+fn mussAbbrechen(off: int64, was: pchar) {
+  if (!abbruchFolgt(off)) {
+    EPrintStr("ABGELEHNT: Installationsfehler bricht nicht ab: "c); EPrintStrLn(was);
+    fehlerN := fehlerN + 1;
+  }
+}
+
+fn lauf(start: int64) {
+  arbeit := alloc(200000 * 40);
+  besucht := alloc(codeN * 8 + 8);
+  memset(besucht, 0, codeN * 8 + 8);
+  stellen := alloc(NR_MAX);
+  memset(stellen, 0, NR_MAX);
+  var aus: DisAus := new DisAus();
+  ziel(start);
+  while (arbeitN > 0) {
+    arbeitN := arbeitN - 1;
+    var it: int64 := arbeit + arbeitN * 40;
+    var off: int64 := peek64(it);
+    zCnt := peek64(it + 8);
+    zLea := peek64(it + 16);
+    zPfad := peek64(it + 24);
+    zMaske := peek64(it + 32);
+    var rax: int64 := 0 - 1;
+    var edi: int64 := 0 - 1;
+    while (off >= 0 && off < codeN) {
+      var alt: int64 := peek64(besucht + off * 8);
+      if (alt != 0) {
+        if (alt == 1 || alt == rax + 2) { break; }
+        rax := 0 - 1;
+      }
+      poke64(besucht + off * 8, rax + 2);
+      aus.len := 0;
+      var vorher: int64 := aus.unbekannt;
+      var lg: int64 := dis_befehl(aus, code, off, codeN, off);
+      if (lg <= 0 || aus.unbekannt != vorher) { abZahl("unbekannter Befehl bei Offset "c, off); break; }
+      var q: int64 := code + off;
+      var b0: int64 := peek8(q) & 255;
+      var b1: int64 := peek8(q + 1) & 255;
+      var b2: int64 := peek8(q + 2) & 255;
+      var w3: int64 := b0 * 65536 + b1 * 256 + b2;
+      var rex: int64 := 0;
+      var k: int64 := 0;
+      while (k < 4 && ((peek8(q + k) & 255) == 0x66 || (peek8(q + k) & 255) == 0xF2 || (peek8(q + k) & 255) == 0xF3
+             || ((peek8(q + k) & 240) == 0x40))) {
+        if ((peek8(q + k) & 240) == 0x40) { rex := peek8(q + k) & 255; }
+        k := k + 1;
+      }
+      var o0: int64 := peek8(q + k) & 255;
+      var o1: int64 := peek8(q + k + 1) & 255;
+
+      // Werte, die an einer Stelle gebraucht werden
+      if (b0 == 0x66 && b1 == 0xB8) { zCnt := peek16(q + 2) & 65535; }
+      if (w3 == 0x488D05) { zLea := codeV + off + lg + peek32(q + 3); }
+      if (w3 == 0x488D35) { zPfad := dateiStelle(codeV + off + lg + peek32(q + 3)); }
+      if (w3 == 0x488D74 && (peek8(q + 3) & 255) == 0x24) { zPfad := 1; }   // "/" auf dem Stapel
+      if (b0 == 0xB8 && (peek8(q + 5) & 255) == 0x23 && (peek8(q + 6) & 255) == 0x04) { zMaske := peek32(q + 1) & 0xFFFFFFFF; }
+      if (b0 == 0xBF) { edi := peek32(q + 1); }
+
+      if (b0 == 0xCD && b1 == 0x80) { abZahl("int 0x80 bei Offset "c, off); }
+      if (b0 == 0x0F && b1 == 0x34) { abZahl("sysenter bei Offset "c, off); }
+      if (b0 == 0x0F && b1 == 0x05) {
+        if (rax < 0 || rax >= NR_MAX) { abZahl("Systemaufruf ohne lesbare Nummer bei Offset "c, off); }
+        else {
+          poke8(stellen + rax, 1);
+          if (rax == 157 && edi == 22) {
+            mussAbbrechen(off, "seccomp"c);
+            var f: int64 := dateiStelle(zLea);
+            if (f == 0 || zCnt <= 0 || zCnt > 4096 || f + zCnt * 8 > elf + elfLen) { ab("Filter nicht lesbar"c); }
+            else { bpf := f; bpfN := zCnt; }
+          }
+          if (rax == 445) {
+            mussAbbrechen(off, "Landlock-Regel"c);
+            if (regelN >= MAX_REGEL || zPfad == 0) { ab("Landlock-Regel nicht lesbar"c); }
+            else { regelPfad[regelN] := zPfad; regelMaske[regelN] := zMaske; regelN := regelN + 1; }
+          }
+          if (rax == 446) { mussAbbrechen(off, "Landlock-Aktivierung"c); llRestrict := 1; }
+          if (rax == 60 || rax == 231) { break; }
+        }
+      }
+
+      // rax nach diesem Befehl
+      if (w3 == 0x48C7C0) { rax := peek32(q + 3); }
+      else if (b0 == 0xB8) { rax := peek32(q + 1); }
+      else if (b0 == 0x48 && b1 == 0xB8) { rax := peek64(q + 2); }
+      else if (b0 == 0x31 && b1 == 0xC0) { rax := 0; }
+      else if (!(b0 == 0xBE || b0 == 0xBF || b0 == 0xBA || w3 == 0x488D35 || w3 == 0x488D3D || w3 == 0x488D15
+                 || w3 == 0x4831D2 || (b0 == 0x31 && (b1 == 0xD2 || b1 == 0xFF || b1 == 0xF6))
+                 || w3 == 0x48C7C7 || w3 == 0x48C7C6 || w3 == 0x48C7C2 || b0 == 0x45 || (b0 == 0x49 && b1 == 0x89))) {
+        rax := 0 - 1;
+      }
+
+      // Ablauf
+      if (o0 == 0xC3 || o0 == 0xC2 || (o0 == 0x0F && o1 == 0x0B)) { break; }
+      if (o0 == 0xFF) {
+        var g: int64 := (o1 >> 3) & 7;
+        if (g >= 2 && g <= 5) { abZahl("indirekter Aufruf oder Sprung bei Offset "c, off); if (g >= 4) { break; } }
+      }
+      if (o0 == 0xE8) { ziel(off + lg + peek32(q + k + 1)); rax := 0 - 1; }
+      if (o0 == 0xE9) { ziel(off + lg + peek32(q + k + 1)); break; }
+      if (o0 == 0xEB || (o0 >= 0x70 && o0 <= 0x7F) || (o0 >= 0xE0 && o0 <= 0xE3)) {
+        var r8: int64 := o1;
+        if (r8 >= 128) { r8 := r8 - 256; }
+        ziel(off + lg + r8);
+        if (o0 == 0xEB) { break; }
+      }
+      if (o0 == 0x0F && o1 >= 0x80 && o1 <= 0x8F) { ziel(off + lg + peek32(q + k + 2)); }
+      off := off + lg;
+    }
+  }
+}
+
+// ── Filter auswerten ──────────────────────────────────────────────────────
+
+// 1 = ein Weg erlaubt `nr`. arg >= 0: Argument `arg` hat den Wert `wert`, alle
+// anderen sind unbekannt (beide Zweige).
+fn erlaubt(pc: int64, acc: int64, bekannt: int64, nr: int64, arg: int64, wert: int64, tiefe: int64): int64 {
+  while (pc < bpfN) {
+    if (tiefe > 96) { return 1; }
+    var q: int64 := bpf + pc * 8;
+    var op: int64 := peek16(q) & 65535;
+    var jt: int64 := peek8(q + 2) & 255;
+    var jf: int64 := peek8(q + 3) & 255;
+    var k: int64 := peek32(q + 4) & 0xFFFFFFFF;
+    pc := pc + 1;
+    if (op == 0x20) {
+      bekannt := 1;
+      if (k == 0) { acc := nr; }
+      else if (k == 4) { acc := 0xC000003E; }
+      else if (arg >= 0 && k == 16 + arg * 8) { acc := wert; }
+      else { bekannt := 0; }
+    } else if (op == 0x06) {
+      return k == 0x7FFF0000;
+    } else if (op == 0x05) {
+      pc := pc + k;
+    } else if (op == 0x54) {
+      acc := acc & k;
+    } else if (op == 0x15 || op == 0x25 || op == 0x35 || op == 0x45) {
+      if (bekannt == 0) {
+        if (erlaubt(pc + jt, acc, 0, nr, arg, wert, tiefe + 1) != 0) { return 1; }
+        pc := pc + jf;
+        tiefe := tiefe + 1;
+      } else {
+        var wahr: bool := acc == k;
+        if (op == 0x25) { wahr := acc > k; }
+        if (op == 0x35) { wahr := acc >= k; }
+        if (op == 0x45) { wahr := (acc & k) != 0; }
+        if (wahr) { pc := pc + jt; } else { pc := pc + jf; }
+      }
+    } else {
+      return 1;   // unbekannter Filterbefehl: als erlaubt werten
+    }
+  }
+  return 1;
+}
+
+fn inListe(liste: pchar, nr: int64): bool {
+  var p: int64 := liste as int64;
+  var z: int64 := 0;
+  var da: bool := false;
+  while (true) {
+    var c: int64 := peek8(p) & 255;
+    if (c >= 48 && c <= 57) { z := z * 10 + c - 48; da := true; }
+    else { if (da && z == nr) { return true; } z := 0; da := false; }
+    if (c == 0) { return false; }
+    p := p + 1;
+  }
+  return false;
+}
+
+// Was die Richtlinie an Systemaufrufen im Filter rechtfertigt.
+fn gerechtfertigt(nr: int64): bool {
+  // Grundlinie: Ende, Speicher, Konsole, Selbstinstallation, Auskunft ueber
+  // den eigenen Prozess, Sperren, Signale.
+  if (inListe("231 60 12 9 11 1 157 302 202 13 15 318 39 186 110 102 107 104 108 118 120 63 309 158 449 454 455 456 28"c, nr)) { return true; }
+  var r: int64 := polRechte;
+  if ((r & R_READ) != 0 && inListe("2 257 0 17 19 40 3 8 5 262 89 267 79 72"c, nr)) { return true; }
+  if ((r & R_WRITE) != 0 && inListe("2 257 0 17 3 8 5 262 72 18 20 76 77 74 75 162 285"c, nr)) { return true; }
+  if ((r & R_CREATE) != 0 && inListe("2 257 83 258 85 88 266 72 319"c, nr)) { return true; }
+  if ((r & R_DELETE) != 0 && inListe("87 263 84"c, nr)) { return true; }
+  if ((r & R_CREATE) != 0 && (r & R_DELETE) != 0 && inListe("82 264 316"c, nr)) { return true; }
+  if ((r & R_META) != 0 && inListe("332 217 262 4 6 21 137 138"c, nr)) { return true; }
+  if ((r & R_TIME) != 0 && inListe("228 96 201 35 230 229"c, nr)) { return true; }
+  return false;
+}
+
+fn filterPruefen() {
+  if (bpf == 0) { ab("kein seccomp-Filter im Erzeugnis installiert"c); return; }
+  var nr: int64 := 0;
+  while (nr < NR_MAX) {
+    if (erlaubt(0, 0, 0, nr, 0 - 1, 0, 0) != 0 && !gerechtfertigt(nr)) {
+      abZahl("der Filter erlaubt mehr als die Richtlinie: Systemaufruf "c, nr);
+    }
+    nr := nr + 1;
+  }
+  // open/openat: Schreib- und Anlegeflags nur mit dem Recht.
+  var i: int64 := 0;
+  while (i < 2) {
+    var on: int64 := 2;
+    var ai: int64 := 1;
+    if (i == 1) { on := 257; ai := 2; }
+    if ((polRechte & R_WRITE) == 0 && (erlaubt(0, 0, 0, on, ai, 1, 0) != 0 || erlaubt(0, 0, 0, on, ai, 2, 0) != 0)) {
+      abZahl("der Filter laesst schreibendes Oeffnen zu, Systemaufruf "c, on);
+    }
+    if ((polRechte & R_CREATE) == 0 && erlaubt(0, 0, 0, on, ai, 64, 0) != 0) {
+      abZahl("der Filter laesst Anlegen beim Oeffnen zu, Systemaufruf "c, on);
+    }
+    i := i + 1;
+  }
+  // Aufrufe im Code: im Filter oder Teil der Installation selbst.
+  nr := 0;
+  while (nr < NR_MAX) {
+    if (peek8(stellen + nr) != 0 && erlaubt(0, 0, 0, nr, 0 - 1, 0, 0) == 0 && !inListe("444 445 446 436 257 3"c, nr)) {
+      abZahl("Systemaufruf im Code, den der Filter verweigert: "c, nr);
+    }
+    nr := nr + 1;
+  }
+}
+
+// Liegt `p` gleich oder unter `wurzel`?
+fn unter(p: int64, wurzel: int64): bool {
+  var i: int64 := 0;
+  while (peek8(wurzel + i) != 0) {
+    if (peek8(p + i) != peek8(wurzel + i)) { return false; }
+    i := i + 1;
+  }
+  return peek8(p + i) == 0 || peek8(p + i) == 47 || (i > 0 && peek8(wurzel + i - 1) == 47);
+}
+
+fn pfadePruefen() {
+  if (llRestrict == 0) { ab("Landlock wird nicht aktiviert"c); return; }
+  var i: int64 := 0;
+  while (i < polPfadN) {
+    var recht: int64 := peek64(polPfad + i * 16);
+    var bits: int64 := 0;
+    if (recht == R_READ) { bits := 4; }            // LANDLOCK_ACCESS_FS_READ_FILE
+    else if (recht == R_WRITE) { bits := 2 | 16384; }   // WRITE_FILE, TRUNCATE
+    else { ab("Pfadangabe nur fuer fs.read und fs.write pruefbar"c); }
+    var j: int64 := 0;
+    while (j < regelN) {
+      if ((regelMaske[j] & bits) != 0) {
+        var p: pchar := "/"c;
+        if (regelPfad[j] != 1) { p := regelPfad[j] as pchar; }
+        var passt: bool := false;
+        var k: int64 := 0;
+        while (k < polPfadN) {
+          if (peek64(polPfad + k * 16) == recht && unter(p as int64, peek64(polPfad + k * 16 + 8))) { passt := true; }
+          k := k + 1;
+        }
+        if (!passt) {
+          EPrintStr("ABGELEHNT: Landlock-Regel ausserhalb der Richtlinie: "c); EPrintStrLn(p);
+          fehlerN := fehlerN + 1;
+        }
+      }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+}
+
+// ── Bericht ───────────────────────────────────────────────────────────────
+
+fn feld(d: int64, nd: int64, name: pchar): int64 {
+  var x: int64 := JsonGet(d, nd, name);
+  if (x < 0) {
+    EPrintStr("ABGELEHNT: Berichtsfeld fehlt: "c); EPrintStrLn(name);
+    exit(1);
+  }
+  return x;
+}
+
+fn istText(d: int64, nd: int64, s: pchar): bool {
+  var p: pchar := JsonStr(d, nd);
+  if (p == 0 as pchar) { return false; }
+  return gleich(p as int64, JsonStrLen(d, nd), s);
+}
+
+fn hexGleich(h: int64, s: int64, sl: int64): bool {
+  if (sl != 64) { return false; }
+  var ziffern: pchar := "0123456789abcdef"c;
+  var i: int64 := 0;
+  while (i < 32) {
+    var b: int64 := peek8(h + i) & 255;
+    if ((peek8(s + i * 2) & 255) != (StrCharAt(ziffern, b >> 4) & 255)) { return false; }
+    if ((peek8(s + i * 2 + 1) & 255) != (StrCharAt(ziffern, b & 15) & 255)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+fn berichtPruefen(pfad: pchar, verlangePass: bool) {
+  var len: int64 := alloc(8);
+  var t: int64 := lese(pfad, len);
+  if (t == 0) { ab("Bericht fehlt oder ist nicht lesbar"c); return; }
+  var d: int64 := 0;
+  if (JsonParse(t, peek64(len)) == 0) { ab("Bericht ist kein JSON"c); return; }
+  if (!istText(d, feld(d, 0, "schema"c), "lyx.evidence/1.0"c)) { ab("unbekanntes Berichtsschema"c); }
+  var sub: int64 := feld(d, 0, "subject"c);
+  var h: int64 := feld(d, sub, "artifact_sha256"c);
+  var ist: int64 := alloc(32);
+  lic_sha256(elf, elfLen, ist);
+  var hs: pchar := JsonStr(d, h);
+  if (hs == 0 as pchar || !hexGleich(ist, hs as int64, JsonStrLen(d, h))) { ab("Hash des Erzeugnisses passt nicht zum Bericht"c); }
+  var obl: int64 := feld(d, 0, "obligations"c);
+  var i: int64 := 0;
+  var n: int64 := 0;
+  while (i < JsonCount(d, obl)) {
+    var o: int64 := JsonAt(d, obl, i);
+    if (istText(d, feld(d, o, "kind"c), "capability"c)) {
+      n := n + 1;
+      var c: int64 := feld(d, o, "capability"c);
+      if (verlangePass && !istText(d, feld(d, o, "status"c), "PASS"c)) { ab("Status ist nicht PASS"c); }
+      var res: int64 := feld(d, c, "result"c);
+      if (verlangePass && !istText(d, res, "PASS"c) && !istText(d, res, "PASS (ASSUMED)"c)) { ab("Ergebnis ist nicht PASS"c); }
+      var pol: int64 := feld(d, c, "runtime_policy"c);
+      if (JsonBool(d, feld(d, pol, "installed"c)) != 1) { ab("Bericht nennt keine installierte Durchsetzung"c); }
+      var dec: int64 := feld(d, c, "declared"c);
+      var j: int64 := 0;
+      while (j < JsonCount(d, dec)) {
+        var e: int64 := JsonAt(d, dec, j);
+        var s: pchar := JsonStr(d, e);
+        if (s == 0 as pchar || (rechtBit(s as int64, JsonStrLen(d, e)) & polRechte) == 0) {
+          ab("Bericht deklariert ein Recht ausserhalb der Richtlinie"c);
+        }
+        j := j + 1;
+      }
+    }
+    i := i + 1;
+  }
+  if (n != 1) { ab("Bericht hat nicht genau eine Verpflichtung `capability`"c); }
+}
+
+fn main(argc: int64, argv: pchar): int64 {
+  var art: pchar := 0 as pchar;
+  var ber: pchar := 0 as pchar;
+  var pol: pchar := 0 as pchar;
+  var verlange: bool := false;
+  var i: int64 := 1;
+  while (i < argc) {
+    var a: pchar := peek64(argv as int64 + i * 8) as pchar;
+    var w: pchar := 0 as pchar;
+    if (i + 1 < argc) { w := peek64(argv as int64 + i * 8 + 8) as pchar; }
+    if (StrEquals(a, "--require-pass"c)) { verlange := true; i := i + 1; continue; }
+    if (w == 0 as pchar) { stirb("Aufruf: --artifact <f> --report <f> --policy <f> [--require-pass]"c); }
+    if (StrEquals(a, "--artifact"c)) { art := w; }
+    else if (StrEquals(a, "--report"c)) { ber := w; }
+    else if (StrEquals(a, "--policy"c)) { pol := w; }
+    else { stirb("unbekannter Schalter"c); }
+    i := i + 2;
+  }
+  if (art == 0 as pchar || ber == 0 as pchar || pol == 0 as pchar) {
+    stirb("Aufruf: --artifact <f> --report <f> --policy <f> [--require-pass]"c);
+  }
+  richtlinie(pol);
+  var len: int64 := alloc(8);
+  elf := lese(art, len);
+  if (elf == 0) { stirb("Erzeugnis nicht lesbar"c); }
+  elfLen := peek64(len);
+  elfLesen();
+  berichtPruefen(ber, verlange);
+  lauf(peek64(elf + 24) - codeV);
+  filterPruefen();
+  pfadePruefen();
+  if (fehlerN != 0) { return 1; }
+  PrintStrLn("ANGENOMMEN"c);
+  return 0;
+}

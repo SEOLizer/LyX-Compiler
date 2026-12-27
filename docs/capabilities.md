@@ -840,3 +840,64 @@ Der Compiler gibt eine Warnung aus. Pfad-basierte Einschränkungen sind dann nic
 ---
 
 *Lyx LCBS v3.0 — Stand: Juni 2026*
+
+## 14. Freigabeprofile: Zusage und Grenzen
+
+Dieser Abschnitt richtet sich an Entwickler, die ein Programm mit festen Rechten ausliefern.
+Er gilt für das Ziel Linux x86-64 mit statisch gebundenen Lyx-Units.
+Für andere Ziele gibt `lyxc` keine Freigabe.
+
+### 14.1 Profile
+
+| Profil | Wirkung |
+|---|---|
+| `legacy` (Vorgabe) | Verhalten wie ohne Profil. `@forbid` gilt trotzdem. |
+| `audit` | `lyxc` meldet Effekte ohne Recht und baut das Programm. Ein Verstoß gegen `@forbid` bricht ab. |
+| `strict` | `lyxc` bricht bei einem Verstoß oder einem offenen Ziel ab. |
+
+So bauen und prüfen Sie ein Programm:
+
+1. Bauen Sie es mit `lyxc app.lyx --capability-profile=strict -o app`. Danach liegt der Bericht in `app.caps.json`.
+2. Schreiben Sie die Richtlinie in eine Datei, ein Recht je Zeile.
+3. Prüfen Sie mit `lyxc-capcheck --artifact app --report app.caps.json --policy p.txt --require-pass`. Die Ausgabe ist `ANGENOMMEN`.
+
+Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
+
+### 14.2 Annahmen
+
+- Der Linux-Kernel setzt seccomp und Landlock richtig durch. Landlock braucht mindestens die Schnittstellenversion (ABI) 3.
+- Funktionen in `std/` und `src/` mit `extern fn` tun, was sie angeben. Der Bericht nennt sie.
+- Die Deskriptoren 0, 1 und 2 gehören zur Umgebung.
+- Der Prüfer liest eine Richtlinie aus einer Quelle, der Sie vertrauen.
+
+### 14.3 Grenzen
+
+- Es gibt keinen Schutz für den Informationsfluss. Ein erlaubtes Lesen kann erlaubt ausgegeben werden.
+- Es gibt keine Trennung zwischen Units. Alle Rechte gelten für den ganzen Prozess.
+- Mounts und harte Verweise in einem erlaubten Pfad zählen zu diesem Pfad.
+- Ein wörtlicher Pfad außerhalb von `path:` ist kein Buildfehler. Erst der Kernel verweigert den Zugriff.
+- `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu.
+- Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
+
+Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.
+
+### 14.4 Messwerte
+
+Die Zahlen erzeugt `tools/cdc_bench.sh -n 10`.
+Gemessen wurde am 2026-12-27 mit `lyxc` 1.3.15B, Kernel 7.0.0-56, Intel Core i5-8250U.
+Die Maschine war nicht leer. Zeiten schwanken deshalb.
+Das Programm liest 20000-mal eine Datei mit 4096 Byte.
+
+| Messgröße | `legacy` | `legacy` mit `--gc-functions` | `strict` mit `--gc-functions` |
+|---|---:|---:|---:|
+| Ausführbares Segment (Byte) | 200704 | 12288 | 16384 |
+| Übersetzungszeit (ms) | 85 | 43 | 55 |
+| Spitzen-RAM des Compilers (KiB) | 33320 | 26792 | 30500 |
+| Laufzeit (ms) | 102,5 | 112,8 | 113,5 |
+
+`strict` entfernt nicht von selbst. Die Verkleinerung stammt aus `--gc-functions`.
+Von 300 erfassten Funktionen sind 188 unerreichbar.
+Deklariert ist `fs.read`, benötigt werden `system.exit`, `system.memory.heap` und `fs.read`.
+Der Bericht nennt 0 unbekannte Ziele, 0 angenommene `extern fn` und 0 unlesbare Aufrufstellen.
+
+Aus diesen Werten folgt keine Zusage für die Laufzeit. Ziele werden erst nach dieser Basis festgelegt.

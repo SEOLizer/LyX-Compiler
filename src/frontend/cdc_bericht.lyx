@@ -1,0 +1,170 @@
+// src/frontend/cdc_bericht.lyx -- #3680 (CDC AP7a): der Capability-Teil des
+// Belegberichts (lyx.evidence/1.0, src/frontend/evidence.lyx). Er haengt als
+// Feld `capability` an einer Verpflichtung der Art `capability`.
+// Keine Zeitstempel und keine absoluten Pfade: gleiche Eingabe, gleiche Bytes.
+
+unit src.frontend.cdc_bericht;
+
+import src.std.alloc;
+import src.parser;
+import src.sema;
+import src.cg_effekte;
+import src.security.capabilities;
+import src.frontend.cdc_regel;
+import src.frontend.cdc_artefakt;
+import src.frontend.pc_maschine;
+import src.frontend.pflichten;
+import src.frontend.evidence;
+
+fn _cbStr(s: pchar): pchar { return EvJsonStr(s); }
+fn _cbDazu(a: pchar, b: pchar): pchar {
+  if (StrLen(a) == 0) { return b; }
+  return StrConcat(StrConcat(a, ", "c), b);
+}
+fn _cbListe(a: pchar): pchar { return StrConcat(StrConcat("["c, a), "]"c); }
+fn _cbFeld(name: pchar, wert: pchar): pchar { return StrConcat(StrConcat(_cbStr(name), ": "c), wert); }
+
+fn _cbRechte(bits: int64): pchar {
+  var a: pchar := ""c;
+  var b: int64 := 0;
+  while (b < CAP_COUNT) {
+    if ((bits & (1 << b)) != 0) { a := _cbDazu(a, _cbStr(cap_nameOf(b))); }
+    b := b + 1;
+  }
+  return _cbListe(a);
+}
+
+fn _cbEffekte(art: int64): pchar {
+  var a: pchar := ""c;
+  var i: int64 := 0;
+  var t: pchar := EffektListe(art, 0);
+  while (t != 0 as pchar) {
+    a := _cbDazu(a, _cbStr(t));
+    i := i + 1;
+    t := EffektListe(art, i);
+  }
+  return _cbListe(a);
+}
+
+// path:-Regeln der Wurzeldatei als [{right, path}].
+fn _cbPfade(p: Parser, kopf: int64): pchar {
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var a: pchar := ""c;
+  var n: int64 := kopf;
+  while (n >= 0) {
+    if (p.NKind(n) == NK_CAPABILITY_ATTR) {
+      var d: int64 := p.NChild0(n);
+      while (d >= 0) {
+        var id: int64 := reg.LookupId(p.NSVal(d), p.NSLen(d));
+        var an: int64 := p.NChild0(d);
+        while (id >= 0 && an >= 0) {
+          var k: int64 := p.NSVal(an) as int64;
+          var v: int64 := p.NChild0(an);
+          if (v >= 0 && p.NSLen(an) == 4 && peek8(k) == 'p' && peek8(k + 1) == 'a') {
+            var o: pchar := StrConcat("{"c, _cbFeld("right"c, _cbStr(cap_nameOf(id))));
+            o := StrConcat(StrConcat(o, ", "c), _cbFeld("path"c, _cbStr(PfStrKopie(p.NSVal(v), p.NSLen(v)))));
+            a := _cbDazu(a, StrConcat(o, "}"c));
+          }
+          an := p.NNext(an);
+        }
+        d := p.NNext(d);
+      }
+    }
+    n := p.NNext(n);
+  }
+  return _cbListe(a);
+}
+
+fn _cbStellen(): pchar {
+  var a: pchar := ""c;
+  var i: int64 := 0;
+  while (i < cdaFestN) {
+    var o: pchar := StrConcat("{"c, _cbFeld("symbol"c, _cbStr(PcName(peek64(cdaFest + i * 16 + 8)))));
+    o := StrConcat(StrConcat(o, ", "c), _cbFeld("syscall"c, IntToStr(peek64(cdaFest + i * 16))));
+    a := _cbDazu(a, StrConcat(o, "}"c));
+    i := i + 1;
+  }
+  return _cbListe(a);
+}
+
+fn _cbObj(a: pchar): pchar { return StrConcat(StrConcat("{"c, a), "}"c); }
+
+// Nach CdcPruefen aufrufen. fertig = false: es gibt keinen fertigen Code
+// (--compile-unit), dann nie PASS.
+pub fn CdcBericht(p: Parser, kopf: int64, unitName: pchar, profil: int64, gc: bool, fertig: bool) {
+  var i: int64 := PfNeu(unitName, "program"c, "capability"c);
+  if (i < 0 || cdcUrteil == 0 as pchar) { return; }
+  // Die je Unit angelegten Zeilen sind nicht einzeln bewiesen: E gegen A gilt
+  // nur fuer das ganze Programm. Darum bleiben sie offen und verweisen dorthin.
+  var v: int64 := 0;
+  while (v < PfAnz()) {
+    if (StrEquals(PfTextVon(v, PF_ART), "capabilities"c)) {
+      PfText(v, PF_OFFEN, StrConcat(StrConcat("nicht je Unit bewertet, Ergebnis des Programms: "c, unitName), ".program/capability"c));
+    }
+    v := v + 1;
+  }
+  var streng: bool := profil == CDC_STRICT;
+  var urteil: pchar := cdcUrteil;
+  if (!fertig && StrCharAt(urteil, 0) == 'P') { urteil := "UNPROVEN"c; }
+  var st: int64 := PF_UNPROVEN;
+  var art: int64 := PF_KEINE_ART;
+  if (StrCharAt(urteil, 0) == 'P') { st := PF_PASS; art := PF_STATIC_PROOF; }
+  else if (StrCharAt(urteil, 0) == 'F') { st := PF_FAIL; art := PF_STATIC_PROOF; }
+  PfErgebnis(i, st, art, "src/frontend/cdc_regel.lyx"c);
+  var n: int64 := 0;
+  var t: pchar := EffektListe(3, 0);
+  while (t != 0 as pchar) {
+    PfAnnahme(i, t, "Autor der Bibliothek"c, "vertrauter Baum (std/, src/)"c);
+    n := n + 1;
+    t := EffektListe(3, n);
+  }
+  PfAnnahme(i, "Deskriptoren 0, 1 und 2 gehoeren zur Umgebung"c, "Betrieb"c, "docs/cdc-effekte.md"c);
+
+  var e: int64 := EffektMenge() & ((1 << CAP_COUNT) - 1);
+  var durch: int64 := cdcA;
+  if (streng) { durch := cdcA | (1 << CAP_SYSTEM_EXIT); }
+  var installiert: bool := fertig && (streng || cdcA != 0);
+  var j: pchar := _cbFeld("schema_version"c, "1"c);
+  j := _cbDazu(j, _cbFeld("registry"c, _cbObj(StrConcat(StrConcat(_cbFeld("capabilities"c, IntToStr(CAP_COUNT)), ", "c),
+                _cbFeld("groups"c, "[\"network@1\", \"fs.mutate@1\"]"c)))));
+  j := _cbDazu(j, _cbFeld("abi"c, _cbStr("x86_64-sysv, linux, static ELF"c)));
+  if (streng) { j := _cbDazu(j, _cbFeld("profile"c, _cbStr("strict"c))); }
+  else { j := _cbDazu(j, _cbFeld("profile"c, _cbStr("audit"c))); }
+  j := _cbDazu(j, _cbFeld("result"c, _cbStr(urteil)));
+  j := _cbDazu(j, _cbFeld("roots"c, _cbEffekte(1)));
+  j := _cbDazu(j, _cbFeld("declared"c, _cbRechte(cdcA)));
+  j := _cbDazu(j, _cbFeld("forbidden"c, _cbRechte(semaVerboten)));
+  j := _cbDazu(j, _cbFeld("required"c, _cbRechte(e)));
+  j := _cbDazu(j, _cbFeld("unknown_targets"c, _cbEffekte(2)));
+  j := _cbDazu(j, _cbFeld("assumed"c, _cbEffekte(3)));
+  if (gc) {
+    j := _cbDazu(j, _cbFeld("gc_functions"c, "true"c));
+    j := _cbDazu(j, _cbFeld("removed_symbols"c, _cbEffekte(4)));
+  } else {
+    j := _cbDazu(j, _cbFeld("gc_functions"c, "false"c));
+    j := _cbDazu(j, _cbFeld("removed_symbols"c, "[]"c));
+  }
+  var code: pchar := "null"c;
+  if (fertig) {
+    code := _cbObj(_cbDazu(_cbFeld("sites"c, _cbStellen()), _cbFeld("unreadable"c, IntToStr(cdaUnklar))));
+  }
+  j := _cbDazu(j, _cbFeld("static_check"c, _cbObj(_cbDazu(_cbFeld("source"c, _cbStr(urteil)), _cbFeld("finished_code"c, code)))));
+  var pol: pchar := _cbFeld("installed"c, "false"c);
+  if (installiert) { pol := _cbFeld("installed"c, "true"c); } else { durch := 0; }
+  pol := _cbDazu(pol, _cbFeld("seccomp_rights"c, _cbRechte(durch)));
+  if (installiert && streng) {
+    pol := _cbDazu(pol, _cbFeld("landlock_abi_min"c, "3"c));
+    pol := _cbDazu(pol, _cbFeld("close_inherited_fds"c, "true"c));
+  } else {
+    pol := _cbDazu(pol, _cbFeld("landlock_abi_min"c, "null"c));
+    pol := _cbDazu(pol, _cbFeld("close_inherited_fds"c, "false"c));
+  }
+  var pfade: pchar := "[]"c;
+  if (installiert) { pfade := _cbPfade(p, kopf); }
+  pol := _cbDazu(pol, _cbFeld("path_rules"c, pfade));
+  pol := _cbDazu(pol, _cbFeld("limits"c, "[\"prozessweit, keine Trennung zwischen Units\", \"Deskriptoren 0-2 werden uebernommen\", \"Mounts und harte Verweise im erlaubten Pfad zaehlen dazu\", \"kein Informationsflussschutz\"]"c));
+  j := _cbDazu(j, _cbFeld("runtime_policy"c, _cbObj(pol)));
+  j := _cbDazu(j, _cbFeld("tests_executed"c, "[]"c));
+  EvCapability(_cbObj(j));
+}
