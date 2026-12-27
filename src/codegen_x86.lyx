@@ -1203,6 +1203,12 @@ pub type Codegen = class {
   capSkip2Bis:     int64;
   capSkip3Von:     int64;
   capSkip3Bis:     int64;
+  // #4132: Grenzen der Haertung in main und Codeoffset ihrer Zweitfassung in
+  // DT_PREINIT_ARRAY (nur dynamisches ELF, sonst 0).
+  preVon:          int64;
+  preBis:          int64;
+  preOff:          int64;
+  preEnde:         int64;
   slFrmTab:        int64;
   slFrmCount:      int64;
   slFrmCap:        int64;
@@ -45357,6 +45363,7 @@ pub type Codegen = class {
     if fnlen == 4 {
       if StrCharAt(fname, 0) == 109 && StrCharAt(fname, 1) == 97 &&
          StrCharAt(fname, 2) == 105 && StrCharAt(fname, 3) == 110 {
+        self.preVon := self.codeLen;   // #4132
         self.cg_emitBasis();        // #4021
         self.cg_emitRoSchutz();     // #4021: vor jedem Filter
         self.cg_emitCompatWarn();   // WP-25.2: Laufzeit-Warnung wenn Compat-Modus (noop sonst)
@@ -45371,6 +45378,7 @@ pub type Codegen = class {
           self.capSkip2Bis := self.codeLen;
           self.cg_emitSeccompInit();  // WP-R9: seccomp zuletzt
           self.capSkip3Bis := self.codeLen;
+          self.preBis := self.codeLen;
         }
         // #2136: Anfangswerte der Modulvariablen — NACH der Haertung, damit
         // auch Code in einem Anfangswert unter seccomp/landlock laeuft, und
@@ -49822,6 +49830,7 @@ pub type Codegen = class {
     self.capSkipVon  := 0; self.capSkipBis  := 0;
     self.capSkip2Von := 0; self.capSkip2Bis := 0;
     self.capSkip3Von := 0; self.capSkip3Bis := 0;
+    self.preVon := 0; self.preBis := 0; self.preOff := 0; self.preEnde := 0;
 
     // #2919: Rahmentabelle fuer die Stapel-Kettensumme
     self.slFrmCap    := 64;
@@ -50812,6 +50821,7 @@ pub type Codegen = class {
       if (self.capSkipBis  > self.capSkipVon  && i >= self.capSkipVon  && i < self.capSkipBis)  { i := self.capSkipBis; }
       if (self.capSkip2Bis > self.capSkip2Von && i >= self.capSkip2Von && i < self.capSkip2Bis) { i := self.capSkip2Bis; }
       if (self.capSkip3Bis > self.capSkip3Von && i >= self.capSkip3Von && i < self.capSkip3Bis) { i := self.capSkip3Bis; }
+      if (self.preEnde > self.preOff && i >= self.preOff && i < self.preEnde) { i := self.preEnde; }   // #4132
       if (i + 1 >= self.codeLen) { return anz; }
       if (peek8(self.code + i) == 0x0F && peek8(self.code + i + 1) == 0x05) {
         // Die Nummer steht nicht immer unmittelbar davor: zwischen ihr und dem
@@ -51836,6 +51846,56 @@ pub type Codegen = class {
   // WP-R9: Emittiert seccomp-Installation in den Anfang einer Funktion.
   // Wird von cg_genFuncDecl aufgerufen wenn lcbsEnabled && name=="main".
   // Läuft NACH dem Funktions-Prolog (push rbp etc.) aber VOR dem Body.
+  // #4132: ld.so laesst die Konstruktoren der Bibliotheken VOR dem Einsprung
+  // laufen, also vor der Haertung in main. DT_PREINIT_ARRAY des Programms laeuft
+  // noch davor: dort steht die Haertung ein zweites Mal und setzt eine Marke.
+  // main springt ueber seine Fassung hinweg zu einem Stumpf, der sie nachholt,
+  // wenn die Marke fehlt (Lader ohne PREINIT_ARRAY) -- nie ungeschuetzt.
+  // Aufruf nach SysV, darum die aufgerufen-gesicherten Register.
+  fn cg_emitPreinit(): void {
+    // externEcht, nicht externCount: cg_dynEntscheiden verwirft std-eigene
+    // Externs eines statischen Erzeugnisses erst spaeter.
+    if (self.externEcht == 0 || self.sharedLib != 0 || self.msAbi != 0 || self.objMode != 0) { return; }
+    if (self.lcbsEnabled == 0 || self.lcbsCompatMode != 0 || self.preBis - self.preVon < 5) { return; }
+    PcDatenMarke(self.dataLen, 0);   // #3735
+    var marke: int64 := self.dataLen;
+    var i: int64 := 0;
+    while (i < 8) { self.cg_edata(0); i += 1; }
+    // Die zweite Fassung darf die Zaehlbereiche von main nicht verschieben.
+    var v1: int64 := self.capSkipVon;
+    var v2: int64 := self.capSkip2Von;
+    var v3: int64 := self.capSkip3Von;
+    self.preOff := self.codeLen;
+    self.cg_e8(0x53); self.cg_e8(0x55);                         // push rbx, rbp
+    self.cg_e8(0x41); self.cg_e8(0x54); self.cg_e8(0x41); self.cg_e8(0x55);   // push r12, r13
+    self.cg_e8(0x41); self.cg_e8(0x56); self.cg_e8(0x41); self.cg_e8(0x57);   // push r14, r15
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);   // sub rsp, 8
+    self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE5);       // mov rbp, rsp
+    self.cg_emitBasis();
+    self.cg_emitRoSchutz();
+    self.cg_emitProxyStart();
+    self.cg_emitLandlockInit();
+    self.cg_emitSeccompInit();
+    self.cg_emitLeaRaxData(marke);
+    self.cg_e8(0xC6); self.cg_e8(0x00); self.cg_e8(0x01);       // mov byte [rax], 1
+    self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);   // add rsp, 8
+    self.cg_e8(0x41); self.cg_e8(0x5F); self.cg_e8(0x41); self.cg_e8(0x5E);   // pop r15, r14
+    self.cg_e8(0x41); self.cg_e8(0x5D); self.cg_e8(0x41); self.cg_e8(0x5C);   // pop r13, r12
+    self.cg_e8(0x5D); self.cg_e8(0x5B); self.cg_e8(0xC3);       // pop rbp, rbx; ret
+    var stumpf: int64 := self.codeLen;
+    self.cg_emitLeaRaxData(marke);
+    self.cg_e8(0x80); self.cg_e8(0x38); self.cg_e8(0x00);       // cmp byte [rax], 0
+    self.cg_e8(0x75); self.cg_e8(0x05);                         // jne +5
+    self.cg_e8(0xE8); self.cg_e32(self.preOff - (self.codeLen + 4));   // call preinit
+    self.cg_e8(0xE9); self.cg_e32(self.preBis - (self.codeLen + 4));   // jmp zurueck nach main
+    self.preEnde := self.codeLen;
+    self.capSkipVon := v1; self.capSkip2Von := v2; self.capSkip3Von := v3;
+    var rel: int64 := stumpf - self.preVon - 5;
+    poke8(self.code + self.preVon, 0xE9);                       // jmp zum Stumpf
+    poke32(self.code + self.preVon + 1, rel);
+    PcSpaeterPatch(self.preVon + 1, rel);
+  }
+
   fn cg_emitSeccompInit(): void {
     self.capSkip3Von := self.codeLen;   // #2945
     if self.lcbsBpfDataOff < 0 { return; }
@@ -52144,6 +52204,7 @@ pub type Codegen = class {
     }
     // #3552/#3554: Huellen fuer Funktionsnamen an fn(...)-Parametern extern-Aufrufe
     self.cg_cbEmitAlle(head);
+    self.cg_emitPreinit();   // #4132
     // #2198: Der Erkennungsblock ist CODE und muss deshalb VOR die
     // Seitenauffuellung. Stand er danach, lag er hinter der Codeseite und
     // damit im RW-Segment: die Seite wird NX abgebildet, und der `call` aus
@@ -55874,8 +55935,10 @@ pub type Codegen = class {
     var relaSize: int64 := nExt * 24;
     var gotOff: int64 := relaOff + relaSize;                  // 8-aligned
     var gotSize: int64 := nExt * 8;
-    var dynOff: int64 := gotOff + gotSize;                    // 8-aligned
+    var preSlot: int64 := gotOff + gotSize;                   // #4132: DT_PREINIT_ARRAY
+    var dynOff: int64 := preSlot + 8;                         // 8-aligned
     var dynCount: int64 := uniqCount + 11;                    // NEEDED*u + 11 fixed tags
+    if (self.preOff != 0) { dynCount := dynCount + 2; }
     var dynSize: int64 := dynCount * 16;
     var phdrOff: int64 := ((dynOff + dynSize + 7) >> 3) << 3;
     var phnum: int64 := 4;                           // WP-6b: +1 PT_LOAD for RX/RW split
@@ -55974,6 +56037,11 @@ pub type Codegen = class {
     poke64(dp, 8);  poke64(dp + ELF64_DYN_OFF_VAL, relaSize);                dp := dp + 16;  // DT_RELASZ
     poke64(dp, 9);  poke64(dp + ELF64_DYN_OFF_VAL, 24);                      dp := dp + 16;  // DT_RELAENT
     poke64(dp, 30); poke64(dp + ELF64_DYN_OFF_VAL, 8);                       dp := dp + 16;  // DT_FLAGS = DF_BIND_NOW
+    if (self.preOff != 0) {   // #4132
+      poke64(buf + preSlot, CG_ELF_BASE + codeOff + self.preOff);
+      poke64(dp, 32); poke64(dp + ELF64_DYN_OFF_VAL, CG_ELF_BASE + preSlot); dp := dp + 16;  // DT_PREINIT_ARRAY
+      poke64(dp, 33); poke64(dp + ELF64_DYN_OFF_VAL, 8);                     dp := dp + 16;  // DT_PREINIT_ARRAYSZ
+    }
     poke64(dp, 0);  poke64(dp + ELF64_DYN_OFF_VAL, 0);                       dp := dp + 16;  // DT_NULL
 
     // program headers at end of file

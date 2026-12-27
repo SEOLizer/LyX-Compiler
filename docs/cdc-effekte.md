@@ -168,7 +168,25 @@ Ungeprüfte Annahmen:
 
 - Die Bibliothek tut nur, was `effects=` nennt. Das gilt auch für ihre Konstruktoren und ihre eigenen Abhängigkeiten.
 - Die Laufzeit lädt dieselbe Datei. `lyxc` prüft den Hash nur beim Übersetzen.
-- Konstruktoren laufen beim Laden, also vor dem seccomp-Filter.
+- Konstruktoren laufen unter dem seccomp- und Landlock-Filter des Programms (#4132, siehe unten).
+
+## Zeitpunkt der Installation (#4132)
+
+Ein Programm mit `extern fn` installiert Landlock und seccomp in `DT_PREINIT_ARRAY`.
+Der Lader führt diesen Eintrag vor den Konstruktoren der Bibliotheken aus.
+Ein Konstruktor braucht deshalb dieselben Rechte wie `main`.
+Fehlt ein Recht, beendet der Kernel das Programm mit `SIGSYS`.
+
+Kennt der Lader `DT_PREINIT_ARRAY` nicht, installiert `main` beide Filter selbst.
+Die Konstruktoren laufen dann ohne Filter.
+
+Vor dem Filter laufen weiterhin:
+
+- IFUNC-Auflöser (sie laufen beim Relozieren),
+- Konstruktoren einer Bibliothek, die mit `-z initfirst` gebunden ist.
+
+`lyxc` prüft keinen der beiden Fälle.
+Die Hashes der Bibliotheken prüft `lyxc` nur beim Übersetzen, nicht beim Start.
 
 ## Fremder Code im Worker-Prozess (#3686)
 
@@ -203,10 +221,10 @@ Das Ergebnis ist höchstens `PASS (ASSUMED)`.
 Ungeprüfte Annahmen und Grenzen:
 
 - Den Worker begrenzt nur sein eigener Filter. Beleg ist der Bericht; `lyxc` prüft den Filter im Erzeugnis nicht selbst.
-- Konstruktoren der Bibliothek laufen vor dem Filter des Workers. Der Filter begrenzt sie nicht.
+- Konstruktoren der Bibliothek laufen unter dem Filter des Workers (#4132).
 - Der Hash wird beim Übersetzen geprüft, nicht beim Start.
 - Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.
-- `lyxc-capcheck` kennt die Ausnahme nicht.
+- `lyxc-capcheck` kennt die Ausnahme nicht. Er weist dynamisch gebundene Erzeugnisse ab, also auch den Worker.
 - Nur Linux x86-64.
 
 ## LyxOS: Abbildung der Rechte (#3685)

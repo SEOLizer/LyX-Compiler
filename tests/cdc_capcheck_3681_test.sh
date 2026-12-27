@@ -85,6 +85,20 @@ ly l.lyx -o l
 python3 -I -c 'import json,hashlib; b=json.load(open("a.json")); b["subject"]["artifact_sha256"]=hashlib.sha256(open("l","rb").read()).hexdigest(); json.dump(b,open("l.json","w"))'
 pruefe "Erzeugnis ohne Filter"           1 l l.json 'fs.read /etc\n' "kein seccomp-Filter"
 
+# #4132: ein Systemaufruf, der VOR der Installation des Filters liegt, faellt auf
+# (mov eax, landlock_create_ruleset -> socket; der Hash im Bericht stimmt).
+python3 -I - <<'PY'
+import json, hashlib
+d = open("a","rb").read()
+alt = bytes.fromhex("b8bc010000")
+assert alt in d
+d = d.replace(alt, bytes.fromhex("b829000000"), 1)
+open("f","wb").write(d)
+b = json.load(open("a.json")); b["subject"]["artifact_sha256"] = hashlib.sha256(d).hexdigest()
+json.dump(b, open("f.json","w"))
+PY
+pruefe "Aufruf vor dem Filter"           1 f f.json 'fs.read /etc\n' "vor der Installation des Filters: 41"
+
 # Die Rechtetabelle des Pruefers muss zu den Filtern echter Builds passen.
 i=0
 for r in fs.create fs.delete fs.meta system.time system.memory.heap; do
