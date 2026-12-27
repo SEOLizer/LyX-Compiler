@@ -182,6 +182,9 @@ fi
 
 mkdir -p "$BIN_DST"
 install -m 755 ./lyxc "$BIN_DST/lyxc"
+# #3681: eigenstaendiger Pruefer fuer Capability-Berichte.
+./lyxc src/tools/capcheck/lyxc_capcheck.lyx -I . --std-path=. -o "$BIN_DST/lyxc-capcheck" >/dev/null
+chmod 755 "$BIN_DST/lyxc-capcheck"
 echo "  lyxc           $(du -h ./lyxc | cut -f1) → $BIN_DST/lyxc"
 
 # ── 3b. Handbuchseite ────────────────────────────────────────────────────────

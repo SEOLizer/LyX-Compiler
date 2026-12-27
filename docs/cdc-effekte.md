@@ -210,3 +210,29 @@ Rumpf doch, bricht der Build mit `undefined function` ab.
 `tools/effekt_artefakt.py` vergleicht die erreichbare Menge mit den Symbolen aus
 `--map-file` und mit den Syscall-Stellen im Code. Ein fehlender Symbolname allein
 beweist nichts, weil Inlining Code verlegt.
+
+## Unabhängiger Prüfer `lyxc-capcheck` (#3681)
+
+`make capcheck` baut den Prüfer. Das Debian-Paket liefert ihn mit.
+
+```
+lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
+```
+
+Die Richtlinie legt fest, was erlaubt ist. Je Zeile steht ein Recht, wahlweise mit Pfad:
+
+```
+fs.read /etc
+system.time
+```
+
+Exit-Code 0 heißt angenommen, 1 abgelehnt, 2 Aufruf- oder Lesefehler. Ohne Richtlinie prüft er nicht.
+
+Er prüft am Erzeugnis: Hash gegen den Bericht, Systemaufrufe im Code, den installierten seccomp-Filter gegen die Richtlinie und die Landlock-Pfade.
+Er benutzt keine Analyse des Compilers. Gemeinsam ist nur der Befehlsdekodierer in `src/tools/disasm`.
+
+Grenzen:
+
+- Er kennt die Rechte `system.exit`, `system.memory.heap`, `system.memory.stack`, `system.time` und `fs.read|write|create|delete|meta`. Jedes andere Recht lehnt er ab.
+- Er verfolgt Sprünge und direkte Aufrufe. Bei einem indirekten Aufruf lehnt er ab, auch wenn der Compiler ihn auflösen konnte.
+- Er prüft keine Signatur.
