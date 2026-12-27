@@ -200,6 +200,23 @@ ohne Suche 21 ms, Suche mit leerem Cache 31 ms, Suche mit Treffer 17 ms.
 
 Test: `tests/pc_cache_3744_test.sh`.
 
+## Zielmatrix
+
+`lyxc` prüft Verträge nur für statische Programme auf Linux x86-64.
+Jedes andere Ziel, `--format=pe` und `--format=macho` brechen mit `LYX-PERF-001` ab.
+`tools/perf_matrix.sh` baut mehrere Ziele, je mit eigenem Image und Bericht.
+Ein abgewiesenes Ziel sperrt die Matrix.
+
+```bash
+tools/perf_matrix.sh ./lyxc prog.lyx aus x86_64 arm64
+```
+
+Funktionen importierter Units zählen im Image des Verbrauchers mit.
+Eine `.lyu` ohne Quelle trägt keinen Vertrag und keinen aufrufbaren Code; der Bau bricht ab.
+AArch64 und RISC-V prüft `lyxc` noch nicht (offen in #3745).
+
+Test: `tests/pc_matrix_3745_test.sh`.
+
 ## Messen
 
 `evidence: "measured"` wertet eine Messung aus. `lyxc` führt kein Programm aus.
