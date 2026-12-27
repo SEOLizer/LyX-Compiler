@@ -48,5 +48,17 @@ for d in ohne mit; do
   done
 done
 
+# alle Schluessel ueberleben die .lyu: der Verbraucher sieht immer PERF-003,
+# nie einen Folgefehler ueber einen verlorenen Schluessel
+i=0
+for a in 'target_cycles: 100, evidence: "measured"' 'max_stack: 256, variant: "unroll2"' 'max_stack: 256, prefer: ["code_size", "stack"]'; do
+  i=$((i+1)); mkdir k$i
+  printf 'unit klib;\n@performance(%s)\npub fn g(x: int64): int64 { var s: int64 := 0; for j := 0 to 7 do { s := s ^ x; } return s; }\n' "$a" > klib.lyx
+  printf 'import klib;\nfn main(): int64 { return g(0); }\n' > k.lyx
+  timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit klib.lyx -o k$i/klib.lyu > log 2>&1; mv klib.lyx klib_$i.weg
+  timeout 120 "$LYXC" --std-path="$ROOT" -I "$TMP/k$i" k.lyx -o k$i/x > log 2>&1
+  [ $? != 0 ] && grep -q 'LYX-PERF-003: Vertrag aus .lyu' log && ok || no "lyu Schluessel $a" "$(grep -m2 -E 'LYX|rror' log)"
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

@@ -28,4 +28,7 @@ for i in range(int(os.environ.get("STAPEL_SCHRITTE", "400000"))):
         anforderungen += int(gdb.parse_and_eval("$rax")) in (9, 12, 25, 29)
     gdb.execute("stepi", to_string=True)
     tief = min(tief, rsp())
-print("STAPEL", ein + 8 - tief, anforderungen)
+else:
+    ein = None  # Schrittgrenze erreicht: kein Wert statt eines halben
+if ein is not None:
+    print("STAPEL", ein + 8 - tief, anforderungen)

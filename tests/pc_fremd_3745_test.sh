@@ -83,5 +83,29 @@ $M"
   done
 done
 
+# Unabhaengige Gegenprobe: qemu schreibt nach jedem Befehl den Stapelzeiger.
+# Vertrag an main, gemessen wird (erster sp) - (kleinster sp) <= Schranke.
+H='fn h(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, i: int64, k: int64, l: int64): int64 { return a+b+c+d+e+f+g+i+k+l; }'
+viele="$(i=0; while [ $i -lt 320 ]; do printf 'var v%d: int64 := %d; ' $i $i; i=$((i+1)); done)"
+for z in arm64 riscv64; do
+  q=qemu-aarch64; re=' SP=[0-9a-f]+'; [ $z = riscv64 ] && { q=qemu-riscv64; re='x2/sp +[0-9a-f]+'; }
+  command -v $q >/dev/null || { echo "HINWEIS: $q fehlt, keine Gegenprobe $z"; continue; }
+  for fall in "blatt|return 0;|" "kette|return g(1) - 39;|$H fn g(x: int64): int64 { var v: int64 := x + 1; return h(x,1,2,3,4,5,6,7,8,v); }" "rahmen|$viele return v319 - 319;|"; do
+    IFS='|' read -r name rumpf vor <<<"$fall"
+    bau $z "$vor
+@performance(max_stack: 100000)
+fn main(): int64 { $rumpf }"
+    s="$(sed -n 's/^performance: main max_stack Wert \([0-9]*\) B.*/\1/p' log)"
+    timeout 60 $q -one-insn-per-tb -d cpu,nochain -D "$X.trace" "./$X"; rc=$?
+    erst=""; min=""
+    for h in $(grep -oE "$re" "$X.trace" | grep -oE '[0-9a-f]+$'); do
+      v=$((16#$h)); [ -z "$erst" ] && { erst=$v; min=$v; }; [ $v -lt $min ] && min=$v
+    done
+    m=$((erst - min))
+    echo "  $z $name: Schranke ${s:-?} B, unter qemu gemessen $m B"
+    [ $rc = 0 ] && [ -n "$s" ] && [ $m -gt 0 ] && [ $m -le "$s" ] && ok || no "$z Gegenprobe $name" "rc=$rc Schranke=$s gemessen=$m"
+  done
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

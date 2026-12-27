@@ -82,7 +82,25 @@ if command -v gdb >/dev/null; then
   baue p.lyx s --map-file --perf-auftrag=aufs && bash "$ROOT/tools/perf_stapel.sh" aufs ms s && grep -q ' symbol=calc stack=[1-9][0-9]* heap_anforderungen=0 zaehler=gdb_stepi eingabe=-$' ms && ok || no Stapelwerkzeug "$(cat ms log)"
   W="$(sed -n 's/.* stack=\([0-9]*\).*/\1/p' ms)"
   baue p.lyx s2 --perf-messung=ms --explain-performance && ! grep -q 'LYX-PERF-008' log && ok || no "Stapel widerspricht nicht" "w=$W $(grep LYX log)"
+  # zwei Vertraege in einem Auftrag: beide Zeilen; fremder Hash: Abbruch
+  printf '@performance(target_cycles: 100, evidence: "measured")\nfn a1(n: int64): int64 { return n + 1; }\n@performance(target_cycles: 100, evidence: "measured")\nfn a2(n: int64): int64 { return n + 2; }\nfn main(): int64 { return a1(0) + a2(0) - 3; }\n' > zw.lyx
+  : > mz
+  baue zw.lyx zw --map-file --perf-auftrag=aufz && bash "$ROOT/tools/perf_stapel.sh" aufz mz zw && [ "$(grep -c ' stack=' mz)" = 2 ] && ok || no "zwei Vertraege" "$(cat aufz mz)"
+  echo "code=0000 symbol=a1 ziel=1" >> aufz
+  bash "$ROOT/tools/perf_stapel.sh" aufz mz zw > log 2>&1; [ $? != 0 ] && grep -q 'mehrere Code-Hashes' log && ok || no "zwei Hashes" "$(cat log)"
+  : > mk
+  STAPEL_SCHRITTE=1 bash "$ROOT/tools/perf_stapel.sh" aufs mk s > log 2>&1; [ $? != 0 ] && [ ! -s mk ] && ok || no "Schrittgrenze ohne Wert" "$(cat mk)"
 else echo "HINWEIS: gdb fehlt, Stapelwerkzeug nicht gefahren"; fi
+# 008 auch im Cross-Build
+for z in arm64 riscv64; do
+  printf '@performance(max_stack: 4096)\nfn calc(n: int64): int64 { return n + 1; }\nfn main(): int64 { return calc(0) - 1; }\n' > w.lyx
+  baue w.lyx w_$z --target=$z --evidence-report=w_$z.json
+  baue x.lyx h_$z --target=$z --perf-auftrag=ah_$z
+  printf '@performance(target_cycles: 100, evidence: "measured", max_stack: 4096)\nfn calc(n: int64): int64 { return n + 1; }\nfn main(): int64 { return calc(0) - 1; }\n' > v.lyx
+  baue v.lyx v_$z --target=$z --perf-auftrag=av_$z
+  echo "code=$(sed -n '1s/code=\([0-9a-f]*\).*/\1/p' av_$z) symbol=calc stack=100000" > mv_$z
+  baue v.lyx u_$z --target=$z --perf-messung=mv_$z; [ $? != 0 ] && [ ! -f u_$z ] && grep -q 'LYX-PERF-008' log && ok || no "008 $z" "$(grep -m3 -E 'LYX|rror' log)"
+done
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

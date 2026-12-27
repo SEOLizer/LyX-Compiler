@@ -90,6 +90,9 @@ cpu="$(awk -F': ' '/model name/{print $2; exit}' /proc/cpuinfo)"
   echo "# last: $(cat /proc/loadavg)"
   echo "# kern: $kern"
 } > "$erg"
+if [ ! -d "$ziel" ] && [ "$(awk '{print $1}' "$auftrag" | sort -u | wc -l)" != 1 ]; then
+  echo "Auftrag enthaelt mehrere Code-Hashes: Kandidatenverzeichnis angeben" >&2; exit 1
+fi
 sort -u "$auftrag" | while read -r c s _; do
   hash="${c#code=}"; sym="${s#symbol=}"
   prog="$ziel"
@@ -97,7 +100,7 @@ sort -u "$auftrag" | while read -r c s _; do
   case "$prog" in */*) ;; *) prog="./$prog" ;; esac
   if [ ! -x "$prog" ]; then echo "# kein Programm fuer $hash" >> "$erg"; continue; fi
   roh="$erg.roh.$hash"
-  taskset -c "$kern" "$prog" "$modus" > "$roh"
+  taskset -c "$kern" "$prog" "$modus" < /dev/null > "$roh"
   echo "# sha256 $hash programm: $(sha256sum "$prog" | cut -d' ' -f1)" >> "$erg"
   auswerten "$roh" "$hash" "$sym" | sed "s/\$/$korpus/" >> "$erg"
 done
