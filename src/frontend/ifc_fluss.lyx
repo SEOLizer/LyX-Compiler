@@ -32,6 +32,9 @@ import src.herkunft;
 import src.security.effekte;
 import src.security.capabilities;
 import src.frontend.ifc;
+import src.frontend.ifc_vertrag;
+import src.frontend.evidence;
+import src.frontend.pflichten;
 
 // {name, len, bits, vonName, vonLen, zeile, offen (0 keine Belegung, 1 nur
 // `open`, 2 anderes), ref, typName, typLen, hineingeschrieben, Parameter+1}
@@ -257,7 +260,10 @@ fn _ifZf(feld: int64, maske: int64) {
   if ((peek64(p) | maske) != peek64(p)) { poke64(p, peek64(p) | maske); ifvGNeu := 1; }
 }
 
-fn _ifGrenze(bits: int64) { _ifZf(ZF_UNB, (bits | _ifPc()) & IFC_DEP); }
+fn _ifGrenze(bits: int64) {
+  if (ifvTraut != 0) { return; }   // #3720: vertraute Unit
+  _ifZf(ZF_UNB, (bits | _ifPc()) & IFC_DEP);
+}
 
 fn _ifJoin(e: int64, bits: int64, vonNm: int64, vonL: int64, zeile: int64) {
   bits := bits | _ifPc();
@@ -384,6 +390,8 @@ var ifzRef:   int64 := 0;   // Maske der ref-Parameter
 var ifzRet:   int64 := 0;
 var ifzAdr:   int64 := 0;   // std-Ergebnis kann eine Adresse sein
 var ifzExtern: int64 := 0;   // Deklarationen ohne Rumpf (extern fn)
+var ifzParamN: int64 := 0;   // Parameterzahl und Bibliothek der extern fn
+var ifzLink: pchar := 0 as pchar;
 
 fn _ifVertraut(u: int64): int64 {
   if (u < 0) { return 0; }
@@ -476,6 +484,27 @@ fn _ifRumpflos(n: int64): bool {
          && peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_C0 + 24) != 0 - 1;
 }
 
+// Parameterzahl aus dem Quelltext: eine extern fn traegt keine Parameterknoten.
+fn _ifParamText(p: int64): int64 {
+  while (peek8(p) != 40 && peek8(p) != 0) { p := p + 1; }
+  if (peek8(p) == 0) { return 0 - 1; }
+  p := p + 1;
+  var t: int64 := 0;
+  var kommas: int64 := 0;
+  var inhalt: int64 := 0;
+  while (peek8(p) != 0) {
+    var c: int64 := peek8(p);
+    if (c == 47 && peek8(p + 1) == 47) { while (peek8(p) != 10 && peek8(p) != 0) { p := p + 1; } continue; }
+    if (c == 40 || c == 91 || c == 60) { t := t + 1; }
+    else if (c == 41 && t == 0) { if (inhalt == 0) { return 0; } return kommas + 1; }
+    else if (c == 41 || c == 93 || c == 62) { t := t - 1; }
+    else if (c == 44 && t == 0) { kommas := kommas + 1; }
+    if (c > 32) { inhalt := 1; }
+    p := p + 1;
+  }
+  return 0 - 1;
+}
+
 // Alle Funktionen dieses Namens in allen Quelltext-Units.
 fn _ifSuchFn(nm: int64, nl: int64) {
   var sn: int64 := ifvNodes;
@@ -500,7 +529,12 @@ fn _ifSuchFn(nm: int64, nl: int64) {
       if (rt >= 0 && (_ifK(rt) != NK_TYPE_NAME || !_ifIn(" bool f32 f64 void char int8 int16 int32 uint8 uint16 uint32 "c, _ifNm(rt), _ifNL(rt)))) { ifzAdr := 1; }
     }
     else { ifzAnz := ifzAnz + 1; }
-    if (rumpflos) { ifzExtern := ifzExtern + 1; }
+    if (rumpflos) {
+      ifzExtern := ifzExtern + 1;
+      var lk: int64 := peek64(ifvNodes + n * PARSER_NODE_SIZE + NODE_OFF_C0 + 24);
+      ifzLink := _ifKopie(ifvSrc + (lk & 0xFFFFFFFF), lk >> 32);
+      ifzParamN := _ifParamText(_ifNm(n));
+    }
     ifzRet := ifzRet | _ifTyp(_ifC(n, 1), 0);
     var p: int64 := _ifC(n, 0);
     var z: int64 := 0;
@@ -636,7 +670,7 @@ fn _ifHerk(i: int64): int64 {
 
 // Setzt die Kennzeichnungen des Aufrufers in eine Maske der Funktion ein.
 fn _ifSub(maske: int64, ab: int64): int64 {
-  var out: int64 := maske & 15;
+  var out: int64 := maske & (15 | IFC_INFRA);
   if ((maske & IFC_PC) != 0) { out := out | _ifPc(); }
   if ((maske & IFC_DEP & (0 - 1 - IFC_PC)) == 0) { return out; }
   var i: int64 := 0;
@@ -675,6 +709,15 @@ fn _ifRufWert(n: int64, tiefe: int64): int64 {
   var bits: int64 := _ifKinder(n, tiefe);
   _ifSuchFn(nm, nl);
   var zf: int64 := IfcZfSuch(nm, nl, ifcImplizit);
+  var vertrag: int64 := _ifVertrag(n, nm, nl);
+  if (vertrag >= 0) {
+    var vr: int64 := bits | ifzRet | _ifPc();
+    if (StrEquals(IvKv(vertrag, "ret"c), "unknown"c)) { vr := vr | u; }
+    return vr;
+  }
+  var dr: int64 := ifzRet;
+  var frei_: int64 := _ifFreigabe(n, nm, nl);
+  if (frei_ >= 0) { return _ifFreiBits(frei_, bits) | dr | _ifPc(); }
   var e: int64 := _ifEff(nm, nl);
   // Ein eingebauter Name ohne eigene Funktion wirkt wie das Builtin.
   var eing: int64 := 0;
@@ -825,13 +868,29 @@ fn _ifKopf(code: int64, n: int64, text: pchar): bool {
   if (ifvMelden == 0) { return false; }
   var off: int64 := _ifOff(n, 0);
   if (_ifSchonGemeldet(code, off)) { return false; }
-  if (code == 4) { ifvUngeprueft := ifvUngeprueft + 1; } else { ifvVerstoesse := ifvVerstoesse + 1; }
+  if (code == 4 && ifvTraut != 0) { return false; }
   var zeile: int64 := 0;
   var spalte: int64 := 0;
   if (off >= 0) {
     zeile := _ifZeile(off);
     spalte := off - peek64(ifvZ + (zeile - 1) * 8) + 1;
   }
+  // #3720: befristete Ausnahme -- nur fuer 004, immer sichtbar.
+  if (code == 4) {
+    var x: int64 := IvAusnahme(ifvDatei, ifvFnNm, ifvFnL);
+    if (x >= 0) {
+      IvBenutze(x);
+      ifvAusnahmen := ifvAusnahmen + 1;
+      EPrintStr("IFC-Ausnahme LYX-FLOW-004 "c); EPrintStr(ifvDatei); EPrintStr(":"c); EPrintInt(zeile);
+      EPrintStr(" owner="c); EPrintStr(IvKv(x, "owner"c)); EPrintStr(" until="c); EPrintStr(IvKv(x, "until"c));
+      EPrintStr(" reason="c); EPrintStrLn(IvKv(x, "reason"c));
+      var z: pchar := _ifKette3("exception "c, IvName(x), _ifKette3(" owner="c, IvKv(x, "owner"c), ""c));
+      z := _ifKette3(z, " until="c, IvKv(x, "until"c));
+      IfcBerMerke(2, _ifKette3(z, " reason="c, IvKv(x, "reason"c)));
+      return false;
+    }
+    ifvUngeprueft := ifvUngeprueft + 1;
+  } else { ifvVerstoesse := ifvVerstoesse + 1; }
   EPrintStr("LYX-FLOW-00"c); EPrintInt(code); EPrintStr(" "c);
   EPrintStr(ifvDatei); EPrintStr(":"c); EPrintInt(zeile); EPrintStr(":"c); EPrintInt(spalte);
   EPrintStr(":"c); if (n >= 0) { EPrintInt(_ifNL(n)); } else { EPrintInt(0); }
@@ -876,6 +935,16 @@ fn _ifUngeprueft(n: int64, grund: pchar, senke: int64, senkeL: int64) {
   _ifPfad(senke, senkeL, _ifZeileVon(n));
 }
 
+// Name der Senke fuer die Zusammenfassung. Zwei verschiedene Senken: mit
+// Policy-Datei gilt keine Freigabe von Zweck oder Region (#3723).
+fn _ifSenkeName(s: int64, feld: int64, senke: int64, senkeL: int64) {
+  var alt: int64 := peek64(s + feld * 8);
+  if (alt == 0) { poke64(s + feld * 8, senke); poke64(s + (feld + 1) * 8, senkeL); }
+  else if (ivGeladen != 0 && !_ifGl(alt, peek64(s + (feld + 1) * 8), senke, senkeL)) {
+    poke64(s + feld * 8, "mehrere Senken"c as int64); poke64(s + (feld + 1) * 8, 14);
+  }
+}
+
 // bits an eine Senke der Klasse `klasse` (ESK_-Maske). Vorrang 002, 003, 001.
 fn _ifPruef(bits: int64, klasse: int64, n: int64, senke: int64, senkeL: int64, idx: int64) {
   var code: int64 := 0;
@@ -886,11 +955,11 @@ fn _ifPruef(bits: int64, klasse: int64, n: int64, senke: int64, senkeL: int64, i
     var s: int64 := IfcZfSatz(ifvCur);
     if ((klasse & ESK_LOG) != 0) {
       _ifZf(ZF_LOG, bits & IFC_DEP);
-      if (peek64(s + ZF_SL * 8) == 0) { poke64(s + ZF_SL * 8, senke); poke64(s + (ZF_SL + 1) * 8, senkeL); }
+      _ifSenkeName(s, ZF_SL, senke, senkeL);
     }
     if ((klasse & ESK_NETZ) != 0) {
       _ifZf(ZF_NETZ, bits & IFC_DEP);
-      if (peek64(s + ZF_SN * 8) == 0) { poke64(s + ZF_SN * 8, senke); poke64(s + (ZF_SN + 1) * 8, senkeL); }
+      _ifSenkeName(s, ZF_SN, senke, senkeL);
     }
   }
   if ((klasse & ESK_NETZ) != 0 && (bits & IFC_LOKAL) != 0) {
@@ -899,6 +968,10 @@ fn _ifPruef(bits: int64, klasse: int64, n: int64, senke: int64, senkeL: int64, i
     code := 3; text := "verbotene Logausgabe"c; regel := "@no_log verbietet Log"c;
   } else if ((bits & IFC_CONF) != 0) {
     code := 1; text := "vertrauliche Daten erreichen eine oeffentliche Ausgabe"c; regel := "@confidential verbietet Log und Netz"c;
+  } else if ((bits & IFC_INFRA) != 0) {
+    _ifInfra(bits, n, senke, senkeL, idx);
+    if ((bits & IFC_UNBEK) != 0 && ifvStill == 0) { _ifUngeprueft(n, "Wert unbekannter Herkunft erreicht eine Senke"c, senke, senkeL); }
+    return;
   } else {
     // In std zaehlt nur, was ein Aufrufer mit Kennzeichnung ausloest.
     if ((bits & IFC_UNBEK) != 0 && ifvStill == 0) { _ifUngeprueft(n, "Wert unbekannter Herkunft erreicht eine Senke"c, senke, senkeL); }
@@ -1070,6 +1143,11 @@ fn _ifAnnahme(n: int64, art: pchar, nm: int64, nl: int64) {
   EPrintStr(" "c); EPrintStr(ifvDatei); EPrintStr(":"c);
   if (off >= 0) { EPrintInt(_ifZeile(off)); } else { EPrintInt(0); }
   EPrintStr("\n"c);
+  // #3720: strict weist jede Grenze ohne Vertrag ab. Grenzen in importierten
+  // Quelltext-Funktionen meldet die Stelle selbst; nur ohne Quelle hier.
+  if (ifcImplizit != 0 && (ifvLyuZiel || !_ifIst(art as int64, StrLen(art), "Grenze in importierter Funktion"c))) {
+    if (_ifKopf(4, n, "ungepruefte Grenze ohne Vertrag"c)) { }
+  }
 }
 
 // Funktionen, deren Adresse genommen wird (ein Name als Wert): die moeglichen
@@ -1126,6 +1204,335 @@ fn _ifZeiger(n: int64, args: int64, nm: int64, nl: int64) {
   // ... und jedes kann durch jeden Zeiger schreiben.
   var w: int64 := args;
   while (w >= 0) { _ifSchreib(w, IFC_UNBEK, _ifZeileVon(n)); w := _ifNext(w); }
+}
+
+// ── #3720/#3721/#3723: Policy-Datei, Freigaben, Infrastrukturkennzeichen ──
+var ifvTraut: int64 := 0;        // laufende Unit steht mit Hash in `trust`
+var ifvFnNm: int64 := 0;         // laufende Funktion (Geltungsbereich einer Ausnahme)
+var ifvFnL: int64 := 0;
+var ifvLyuZiel: bool := false;   // angewandte Zusammenfassung hat keine Quelle
+pub var ifvAusnahmen: int64 := 0;
+pub var ifvFehler: int64 := 0;   // Policy passt nicht: auch in `report` ein Fehler
+
+// Zeilen fuer den Belegbericht: {art, text}, ohne Doppelte, je Art sortiert.
+var berTab: int64 := 0;
+var berN: int64 := 0;
+var berC: int64 := 0;
+
+pub fn IfcBerMerke(art: int64, text: pchar) {
+  var i: int64 := 0;
+  while (i < berN) {
+    if (peek64(berTab + i * 16) == art && StrEquals(peek64(berTab + i * 16 + 8) as pchar, text)) { return; }
+    i := i + 1;
+  }
+  if (berN >= berC) {
+    var nc: int64 := berC * 2 + 32;
+    var nb: int64 := alloc(nc * 16);
+    memcpy(nb, berTab, berN * 16);
+    berTab := nb; berC := nc;
+  }
+  poke64(berTab + berN * 16, art); poke64(berTab + berN * 16 + 8, text as int64);
+  berN := berN + 1;
+}
+
+fn _ifKleiner(a: pchar, b: pchar): bool {
+  var i: int64 := 0;
+  while (true) {
+    var x: int64 := peek8(a as int64 + i) & 255;
+    var y: int64 := peek8(b as int64 + i) & 255;
+    if (x != y) { return x < y; }
+    if (x == 0) { return false; }
+    i := i + 1;
+  }
+  return false;
+}
+
+// JSON-Liste der Zeilen einer Art, sortiert.
+pub fn IfcBerListe(art: int64): pchar {
+  var out: pchar := "["c;
+  var letzte: pchar := 0 as pchar;
+  var erst: bool := true;
+  while (true) {
+    var best: pchar := 0 as pchar;
+    var i: int64 := 0;
+    while (i < berN) {
+      var t: pchar := peek64(berTab + i * 16 + 8) as pchar;
+      if (peek64(berTab + i * 16) == art && (letzte == 0 as pchar || _ifKleiner(letzte, t))
+          && (best == 0 as pchar || _ifKleiner(t, best))) { best := t; }
+      i := i + 1;
+    }
+    if (best == 0 as pchar) { break; }
+    if (!erst) { out := StrConcat(out, ", "c); }
+    erst := false;
+    out := StrConcat(out, EvJsonStr(best));
+    letzte := best;
+  }
+  return StrConcat(out, "]"c);
+}
+
+fn _ifKopie(p: int64, l: int64): pchar {
+  var q: int64 := alloc(l + 1);
+  if (l > 0) { memcpy(q, p, l); }
+  poke8(q + l, 0);
+  return q as pchar;
+}
+
+fn _ifKette3(a: pchar, b: pchar, c: pchar): pchar { return StrConcat(StrConcat(a, b), c); }
+
+// Vertrag fuer die extern fn `nm` (nach _ifSuchFn), -1 = keiner. Ein Vertrag,
+// der nicht zur Deklaration passt, ist ein Fehler.
+fn _ifVertrag(n: int64, nm: int64, nl: int64): int64 {
+  if (ivGeladen == 0 || ifzExtern == 0 || ifzAnz != ifzExtern || ifzStd != 0) { return 0 - 1; }
+  var v: int64 := IvSuche(IV_CONTRACT, nm, nl);
+  if (v < 0) { return 0 - 1; }
+  if (!StrEquals(IvKv(v, "link"c), ifzLink) || IfcZahl(IvKv(v, "params"c)) != ifzParamN) {
+    if (ifvMelden != 0 && !_ifSchonGemeldet(11, _ifOff(n, 0))) {
+      EPrintStr("error: LYX-IFC-016: Vertrag passt nicht zur Deklaration (link oder params): "c);
+      EPrintStrLn(IvName(v));
+      ifvFehler := ifvFehler + 1;
+    }
+    return 0 - 1;
+  }
+  return v;
+}
+
+// #3720: Aufruf einer extern fn mit Vertrag.
+fn _ifVertragRuf(n: int64, v: int64, args: int64, nm: int64, nl: int64) {
+  var mLog: int64 := 0;
+  var mNetz: int64 := 0;
+  var mWr: int64 := 0;
+  if (StrLen(IvKv(v, "log"c)) > 0) { mLog := IvBits(IvKv(v, "log"c)); }
+  if (StrLen(IvKv(v, "net"c)) > 0) { mNetz := IvBits(IvKv(v, "net"c)); }
+  if (StrLen(IvKv(v, "write"c)) > 0) { mWr := IvBits(IvKv(v, "write"c)); }
+  if (ifvMelden != 0) {
+    var z: pchar := _ifKette3("contract "c, IvName(v), _ifKette3(" owner="c, IvKv(v, "owner"c), ""c));
+    IfcBerMerke(1, _ifKette3(z, " lib_sha256="c, IvKv(v, "sha256"c)));
+    if (!_ifSchonGemeldet(10, _ifOff(n, 0))) {
+      EPrintStr("IFC-Vertrag: extern fn "c); _ifAus(nm, nl);
+      EPrintStr(" owner="c); EPrintStrLn(IvKv(v, "owner"c));
+    }
+  }
+  var alle: int64 := 0;
+  var a: int64 := args;
+  var i: int64 := 0;
+  while (a >= 0) {
+    var b: int64 := _ifW(a);
+    alle := alle | b;
+    if (((mLog >> i) & 1) != 0) { _ifPruef(b, ESK_LOG, n, nm, nl, i); }
+    if (((mNetz >> i) & 1) != 0) { _ifPruef(b, ESK_NETZ, n, nm, nl, i); }
+    if (_ifK(a) == NK_IDENT && _ifVar(_ifNm(a), _ifNL(a)) == 0 && IfcZfSuch(_ifNm(a), _ifNL(a), ifcImplizit) >= 0) {
+      _ifUngeprueft(n, "Vertrag deckt keine Rueckrufe"c, nm, nl);
+    }
+    a := _ifNext(a);
+    i := i + 1;
+  }
+  a := args;
+  i := 0;
+  while (a >= 0) {
+    if (((mWr >> i) & 1) != 0) { _ifSchreib(a, alle | IFC_UNBEK, _ifZeileVon(n)); }
+    a := _ifNext(a);
+    i := i + 1;
+  }
+}
+
+// ── #3721: Freigaben ──────────────────────────────────────────────────────
+fn _ifNichtFrei(n: int64, grund: pchar, nm: int64, nl: int64): int64 {
+  if (_ifKopf(7, n, grund)) {
+    EPrintStr("  Funktion: "c); _ifAus(nm, nl); EPrintStr("\n"c);
+  }
+  return 0 - 1;
+}
+
+// Nur Rumpf ohne Senke, Grenze, Abbruch und Schreibzugriff gilt ohne Hash als
+// geprueft.
+fn _ifRumpfGeprueft(nm: int64, nl: int64): bool {
+  var zf: int64 := IfcZfSuch(nm, nl, ifcImplizit);
+  if (zf < 0) { return false; }
+  var s: int64 := IfcZfSatz(zf);
+  if ((peek64(s + ZF_LOG * 8) | peek64(s + ZF_NETZ * 8) | peek64(s + ZF_UNB * 8)
+       | peek64(s + ZF_THROW * 8) | peek64(s + ZF_RAUS * 8)) != 0) { return false; }
+  var i: int64 := 0;
+  while (i <= IFC_NPAR) { if (peek64(s + (ZF_WR + i) * 8) != 0) { return false; } i := i + 1; }
+  var g: int64 := IfcZgErster(zf);
+  while (g >= 0) { if (IfcZgMaske(g) != 0) { return false; } g := IfcZgNaechster(g); }
+  return true;
+}
+
+// Freigabe am Aufruf: Eintrag der Policy, -1 = keine oder nicht autorisiert.
+fn _ifFreigabe(n: int64, nm: int64, nl: int64): int64 {
+  var e: int64 := IfcFreigabeVon(nm, nl);
+  if (e < 0) { return 0 - 1; }
+  var p: int64 := IfcEintrag(e);
+  var r: int64 := 0 - 1;
+  if (ivGeladen != 0) { r := IvSuche(IV_RELEASE, peek64(p + 24), peek64(p + 32)); }
+  if (r < 0) { return _ifNichtFrei(n, "Freigabe ohne Policy in --flow-trust"c, nm, nl); }
+  var fnN: pchar := IvKv(r, "fn"c);
+  if (StrLen(fnN) != nl || !_ifGl(fnN as int64, nl, nm, nl)) { return _ifNichtFrei(n, "Policy gehoert zu einer anderen Funktion"c, nm, nl); }
+  var anz: int64 := 0;
+  var du: int64 := 0;
+  var dn: int64 := 0;
+  var x: int64 := _ifKopfX(nm, nl);
+  var sn: int64 := ifvNodes; var ss: int64 := ifvSrc; var sc: int64 := ifvNc;
+  while (x >= 0) {
+    var ie: int64 := ifvX + x * IX_SZ;
+    x := _ifVor1(x);
+    if (peek64(ie + 8) != nl || !_ifGl(peek64(ie), nl, nm, nl)) { continue; }
+    _ifBaum(peek64(ie + 16));
+    if (_ifK(peek64(ie + 24)) != NK_FUNC_DECL) { continue; }
+    anz := anz + 1;
+    du := peek64(ie + 16);
+    dn := peek64(ie + 24);
+  }
+  var schema: bool := false;
+  var dsrc: int64 := 0;
+  if (anz == 1) {
+    _ifBaum(du);
+    dsrc := ifvSrc;
+    var rt: int64 := _ifC(dn, 1);
+    var soll: pchar := IvKv(r, "returns"c);
+    schema := rt >= 0 && _ifK(rt) == NK_TYPE_NAME && _ifNL(rt) == StrLen(soll) && _ifGl(_ifNm(rt), _ifNL(rt), soll as int64, StrLen(soll))
+              && !StrEquals(soll, "pchar"c) && !StrEquals(soll, "string"c);
+  }
+  ifvNodes := sn; ifvSrc := ss; ifvNc := sc;
+  if (anz != 1) { return _ifNichtFrei(n, "Freigabefunktion ist nicht eindeutig"c, nm, nl); }
+  if (!schema) { return _ifNichtFrei(n, "Rueckgabe liegt ausserhalb des Schemas der Policy"c, nm, nl); }
+  if (dsrc == ifvSrc) { return _ifNichtFrei(n, "Selbstautorisierung: Aufrufer und Freigabe im selben Modul"c, nm, nl); }
+  var h: pchar := IvKv(r, "sha256"c);
+  if (StrLen(h) > 0) {
+    if (!StrEquals(IvSha(dsrc, StrLen(dsrc as pchar)), h)) { return _ifNichtFrei(n, "SHA-256 der Unit weicht von der Policy ab"c, nm, nl); }
+  } else if (!_ifRumpfGeprueft(nm, nl)) {
+    return _ifNichtFrei(n, "Rumpf hat Seiteneffekte oder ungepruefte Stellen (sha256= noetig)"c, nm, nl);
+  }
+  if (ifvMelden != 0) {
+    var z: pchar := _ifKette3("release "c, IvName(r), _ifKette3(" fn="c, fnN, ""c));
+    z := _ifKette3(z, " lifts="c, IvKv(r, "lifts"c));
+    z := _ifKette3(z, " sinks="c, IvKv(r, "sinks"c));
+    z := _ifKette3(z, " purpose="c, IvKv(r, "purpose"c));
+    IfcBerMerke(3, _ifKette3(z, " owner="c, IvKv(r, "owner"c)));
+  }
+  return r;
+}
+
+// Kennzeichnung des freigegebenen Ergebnisses aus der der Argumente.
+fn _ifFreiBits(r: int64, u: int64): int64 {
+  var lifts: pchar := IvKv(r, "lifts"c);
+  var weg: int64 := 0;
+  if (IvInListe(lifts, "confidential"c)) { weg := weg | IFC_CONF; }
+  if (IvInListe(lifts, "no_log"c)) { weg := weg | IFC_NOLOG; }
+  if (IvInListe(lifts, "local_only"c)) { weg := weg | IFC_LOKAL; }
+  var herk: int64 := IFC_UNBEK | (IFC_DEP & (0 - 1 - IFC_PC));
+  var out: int64 := u & (0 - 1 - weg) & (0 - 1 - herk);
+  // Herkunft offen (Parameter, unbekannt): jede nicht aufgehobene
+  // Einschraenkung gilt als vorhanden.
+  if ((u & herk) != 0) {
+    out := out | (7 & (0 - 1 - weg));
+    var i: int64 := 0;
+    while (i < ifcLabN) { out := out | IfcLabelBit(i); i := i + 1; }
+  }
+  var sinks: pchar := IvKv(r, "sinks"c);
+  if (!IvInListe(sinks, "log"c)) { out := out | IFC_NOLOG; }
+  if (!IvInListe(sinks, "network"c)) { out := out | IFC_LOKAL; }
+  return out;
+}
+
+// ── #3723: Zweck, Region, Frist an der Senke ─────────────────────────────
+fn _ifInfra(bits: int64, n: int64, senke: int64, senkeL: int64, idx: int64) {
+  var s: int64 := 0 - 1;
+  if (ivGeladen != 0) { s := IvSuche(IV_SINK, senke, senkeL); }
+  var zweck: pchar := ""c;
+  var region: pchar := ""c;
+  if (s >= 0) { zweck := IvKv(s, "purpose"c); region := IvKv(s, "region"c); }
+  var fz: bool := false;
+  var fr: bool := false;
+  var ffrist: bool := false;
+  var anker: pchar := ""c;
+  var tage: int64 := 0 - 1;
+  var i: int64 := 0;
+  while (i < ifcLabN) {
+    if ((bits & IfcLabelBit(i)) != 0) {
+      var p: pchar := IfcLabelPurpose(i);
+      if (StrLen(p) > 0 && (StrLen(zweck) == 0 || !IvInListe(p, zweck))) { fz := true; }
+      var r: pchar := IfcLabelRegion(i);
+      if (StrLen(r) > 0 && (StrLen(region) == 0 || !IvInListe(r, region))) { fr := true; }
+      var d: int64 := IfcLabelDays(i);
+      if (d >= 0) {
+        if (tage >= 0 && !StrEquals(anker, IfcLabelAnchor(i))) { ffrist := true; }
+        anker := IfcLabelAnchor(i);
+        if (tage < 0 || d < tage) { tage := d; }
+      }
+    }
+    i := i + 1;
+  }
+  var code: int64 := 0;
+  var text: pchar := ""c;
+  if (fz) { code := 5; text := "unzulaessiger Zweck oder Zwecke unvereinbar"c; }
+  else if (ffrist) { code := 5; text := "unvergleichbare Fristregeln (verschiedene Anker)"c; }
+  else if (fr) { code := 6; text := "Speicherregion nicht nachgewiesen"c; }
+  if (code != 0) {
+    if (!_ifKopf(code, n, text)) { return; }
+    _ifPfad(senke, senkeL, _ifZeileVon(n));
+    EPrintStr("  Senke:  "c); _ifAus(senke, senkeL);
+    EPrintStr(", Parameter "c); EPrintInt(idx); EPrintStr("\n"c);
+    return;
+  }
+  if (tage >= 0 && ifvMelden != 0) {
+    var z: pchar := _ifKette3("retention."c, anker, "="c);
+    z := _ifKette3(z, IntToStr(tage) as pchar, "@"c);
+    IfcBerMerke(4, StrConcat(z, _ifKopie(senke, senkeL)));
+  }
+}
+
+// Zwecke und Regionen der Typen muessen in der Policy stehen.
+fn _ifRegistriertListe(art: int64, liste: pchar, was: pchar) {
+  var p: int64 := liste as int64;
+  while (peek8(p) != 0) {
+    var k: int64 := 0;
+    while (peek8(p + k) != 0 && peek8(p + k) != 44) { k := k + 1; }
+    if (ivGeladen == 0 || IvSuche(art, p, k) < 0) {
+      EPrintStr("error: LYX-IFC-018: nicht in --flow-trust registriert: "c); EPrintStr(was);
+      EPrintStr(" "c); EPrintStrLn(_ifKopie(p, k));
+      exit(1);
+    }
+    p := p + k;
+    if (peek8(p) == 44) { p := p + 1; }
+  }
+}
+
+fn _ifRegistrierungen() {
+  var i: int64 := 0;
+  while (i < IfcEintraege()) {
+    var p: int64 := IfcEintrag(i);
+    if (peek64(p) == 5) {
+      var f: int64 := peek64(p + 24);
+      if (f == IFC_A_PURPOSE) { _ifRegistriertListe(IV_PURPOSE, peek64(p + 32) as pchar, "purpose"c); }
+      if (f == IFC_A_REGION) { _ifRegistriertListe(IV_REGION, peek64(p + 32) as pchar, "region"c); }
+    }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < ifcLabN) {
+    _ifRegistriertListe(IV_PURPOSE, IfcLabelPurpose(i), "purpose"c);
+    _ifRegistriertListe(IV_REGION, IfcLabelRegion(i), "region"c);
+    i := i + 1;
+  }
+}
+
+// #3720: laufende Unit mit Hash als vertraut gelistet?
+fn _ifTrauen(datei: pchar) {
+  ifvTraut := 0;
+  var i: int64 := 0;
+  while (i < ivN) {
+    if (IvArt(i) == IV_TRUST && IvPfadPasst(datei, IvName(i), StrLen(IvName(i)))) {
+      if (StrEquals(IvSha(ifvSrc, ifvSrcLen), IvKv(i, "sha256"c))) {
+        ifvTraut := 1;
+        if (ifvMelden != 0) { IfcBerMerke(1, _ifKette3("trust "c, IvName(i), _ifKette3(" owner="c, IvKv(i, "owner"c), ""c))); }
+      } else if (ifvMelden != 0) {
+        EPrintStr("error: LYX-IFC-016: SHA-256 der vertrauten Unit weicht ab: "c); EPrintStrLn(IvName(i));
+        ifvFehler := ifvFehler + 1;
+      }
+    }
+    i := i + 1;
+  }
 }
 
 // ── Aufrufe ───────────────────────────────────────────────────────────────
@@ -1373,7 +1780,10 @@ fn _ifRuf(n: int64) {
     _ifBuiltin(n, nm, nl, e);
     if (zf < 0 || ifzStd == 0) { return; }
   }
+  var vertrag: int64 := _ifVertrag(n, nm, nl);
+  if (vertrag >= 0) { _ifVertragRuf(n, vertrag, args, nm, nl); return; }
   if (ifzExtern > 0) { _ifAnnahme(n, "extern fn"c, nm, nl); }
+  if (_ifFreigabe(n, nm, nl) >= 0) { return; }   // #3721: Ruf in die Freigabe
   if (art == 0 && eigen == 0 && ifzStd == 0 && zf < 0 && _ifVar(nm, nl) != 0) { _ifZeiger(n, args, nm, nl); }
   // Eine eigene Funktion gleichen Namens verdraengt den Eintrag nur, wenn keine
   // std-Funktion dieses Namens geladen ist (sonst unentscheidbar: strenger).
@@ -1422,7 +1832,11 @@ fn _ifRuf(n: int64) {
     i := i + 1;
   }
   _ifAbWeg(deckung);
-  if (zf >= 0) { ifvSuper := super_; ifvRegistriert := reg; _ifAnwenden(n, zf, args, empf, nm, nl); ifvRegistriert := false; ifvSuper := false; }
+  if (zf >= 0) {
+    ifvSuper := super_; ifvRegistriert := reg; ifvLyuZiel := eigen == 0 && ifzStd == 0;
+    _ifAnwenden(n, zf, args, empf, nm, nl);
+    ifvRegistriert := false; ifvSuper := false; ifvLyuZiel := false;
+  }
   if (!offen) { return; }
   // Eine fremde oder unaufgeloeste Funktion kann durch jeden Zeiger schreiben.
   if (extern_ > 0 || (zf < 0 && !reg)) {
@@ -1642,6 +2056,7 @@ fn _ifHatRumpf(f: int64): bool {
 }
 
 fn _ifFunktion(f: int64) {
+  ifvFnNm := _ifNm(f); ifvFnL := _ifNL(f);
   var runde: int64 := 0;
   var melden: int64 := ifvMelden;
   ifvLN := 0;
@@ -1759,7 +2174,14 @@ fn _ifUnit(u: int64, kopf: int64, datei: pchar) {
   _ifBaum(u);
   if (ifvNodes == 0 || ifvSrc == 0) { return; }
   ifvDatei := datei;
+  ifvFnNm := 0; ifvFnL := 0;
   ifvSrcLen := StrLen(ifvSrc as pchar);
+  _ifTrauen(datei);
+  if (ifvMelden != 0 && ifvStill == 0) {
+    var bn: int64 := StrLen(datei);
+    while (bn > 0 && StrCharAt(datei, bn - 1) != 47) { bn := bn - 1; }
+    IfcBerMerke(5, _ifKopie(datei as int64 + bn, StrLen(datei) - bn));
+  }
   // Besuchsmarken und Zeilentafel je Unit nur einmal anlegen (Runden).
   var p: int64 := ifvUP + (u + 1) * 24;
   if (peek64(p) == 0) {
@@ -1768,6 +2190,7 @@ fn _ifUnit(u: int64, kopf: int64, datei: pchar) {
   }
   ifvMarke := peek64(p); ifvZ := peek64(p + 8); ifvZN := peek64(p + 16);
   _ifOben(kopf, 0);
+  ifvTraut := 0;
 }
 
 fn _ifAlle(datei: pchar, kopf: int64) {
@@ -1829,6 +2252,8 @@ pub fn IfcPruefen(nodes: int64, src: int64, nc: int64, kopf: int64, datei: pchar
   ifvGN := 0; ifvFN := 0; ifvLN := 0; ifvXN := 0; ifvWurf := 0; ifvGsN := 0;
   ifvAH := alloc(4096 * 8); memset(ifvAH, 0, 4096 * 8);
   ifvAN := 0; ifvAM := 0; ifvMelden := 0; ifvVerstoesse := 0; ifvUngeprueft := 0;
+  ifvAusnahmen := 0;
+  if (melden != 0) { ifvFehler := 0; }
   ifvAdrN := 0 - 1;
   ifzParam := alloc(8 * 62);
   ifvUP := alloc((pcAnz + 1) * 24); memset(ifvUP, 0, (pcAnz + 1) * 24);
@@ -1863,10 +2288,26 @@ pub fn IfcPruefen(nodes: int64, src: int64, nc: int64, kopf: int64, datei: pchar
     runde := runde + 1;
   }
   if (melden == 0) { _ifWerteExport(); return; }
+  _ifRegistrierungen();
+  // #3723: Laufzeitanforderungen der gekennzeichneten Typen.
+  var lr: int64 := 0;
+  while (lr < ifcLabN) {
+    IfcBerMerke(4, StrConcat("label "c, IfcLabelKey(lr)));
+    lr := lr + 1;
+  }
   ifvMelden := 1;
   _ifAlle(datei, kopf);
   if (ifvGNeu != 0 && runde >= 1000) {
     EPrintStrLn("LYX-FLOW-004: Analyse ohne Fixpunkt -- Ergebnis unvollstaendig"c);
     ifvUngeprueft := ifvUngeprueft + 1;
+  }
+}
+
+// #3722: vertraute Grenzen und Ausnahmen sind Annahmen des Belegs.
+pub fn IfcBerAnnahmen(pf: int64) {
+  var i: int64 := 0;
+  while (i < berN) {
+    if (peek64(berTab + i * 16) <= 2) { PfAnnahme(pf, peek64(berTab + i * 16 + 8) as pchar, "--flow-trust"c, "src/frontend/ifc_fluss.lyx"c); }
+    i := i + 1;
   }
 }

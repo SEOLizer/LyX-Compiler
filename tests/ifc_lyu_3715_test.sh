@@ -64,9 +64,9 @@ printf '%s\n' 'unit alt;' 'pub fn nichts(s: pchar) { }' > "$TMP/alt.lyx"; unit_b
 flick() { python3 -I -c 'import sys
 p,wie=sys.argv[1],sys.argv[2]
 d=bytearray(open(p,"rb").read())
-i=d.find(bytes([26,6,0,0,0,0,0,1,0,0,0]))
+i=d.find(bytes([26,6,0,0,0,0,0,2,0,0,0]))
 assert i>=0
-if wie=="version": d[i+7]=2
+if wie=="version": d[i+7]=3
 else: d[i+11+1+4+2+len("nichts")+1]=200   # Zahl der Felder im Satz
 open(p,"wb").write(d)' "$TMP/alt.lyu" "$1"; }
 cp "$TMP/alt.lyu" "$TMP/alt.gut"
