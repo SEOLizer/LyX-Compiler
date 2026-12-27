@@ -2,6 +2,8 @@
 # tests/raise_win64_3532_test.sh -- #3532: std.os raise(sig) win64 (wine) wie Linux.
 # raise ist unit-intern (Weg dahin: abort()); der Test macht es in einer KOPIE von std pub.
 set -uo pipefail
+# Unter nohup ist SIGHUP ignoriert; die Linux-Gegenseite erbt das, wine nicht.
+[ -n "${RAISE_SIG:-}" ] || RAISE_SIG=1 exec env --default-signal=HUP bash "$0" "$@"
 ulimit -c 0
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"

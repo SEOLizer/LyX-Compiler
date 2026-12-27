@@ -70,7 +70,7 @@ for fall in "tls1_3 16384 16384" "tls1_3 4000 16384" "tls1_3 4000 100" \
         -WWW -"$1" -max_send_frag "$2" ) > "$TMP/srv.log" 2>&1 &
     srv=$!
     for _ in $(seq 1 100); do
-      ss -ltn 2>/dev/null | grep -q "127.0.0.1:$p " && break
+      ss -ltn 2>/dev/null | grep "127.0.0.1:$p " >/dev/null && break
       sleep 0.1
     done
     kill -0 "$srv" 2>/dev/null && { port=$p; break; }
@@ -125,7 +125,7 @@ PYEOF
   port=$((20000 + RANDOM % 30000))
   ( cd "$TMP" && exec openssl s_server -quiet -accept "127.0.0.1:$port" -cert cert.pem -key key.pem -WWW -tls1_2 ) > "$TMP/srv.log" 2>&1 &
   srv=$!
-  for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep -q "127.0.0.1:$port " && break; sleep 0.1; done
+  for _ in $(seq 1 100); do ss -ltn 2>/dev/null | grep "127.0.0.1:$port " >/dev/null && break; sleep 0.1; done
   python3 "$TMP/relay.py" "$port" > "$TMP/relay.port" 2>"$TMP/relay.log" &
   relay=$!
   for _ in $(seq 1 100); do [ -s "$TMP/relay.port" ] && break; sleep 0.1; done

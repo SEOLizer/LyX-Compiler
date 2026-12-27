@@ -93,7 +93,7 @@ pub type R = int64 range 0..10;
 LYX
 printf 'import rg_u;\ntype Z = R;\nfn v(): int64 { return 50; }\nfn main(): int64 { var q: Z := v(); PrintLn("DURCH"c); return 0; }\n' > "$TMP/p.lyx"
 for t in x86 arm64 riscv64; do
-  if bau "$t" "$TMP/p.lyx" && ! lauf "$t" | grep -q DURCH; then ok "3 Alias auf importierten Bereich [$t]"; else nok "3 Alias auf importierten Bereich [$t]"; fi
+  if bau "$t" "$TMP/p.lyx" && ! lauf "$t" | grep DURCH >/dev/null; then ok "3 Alias auf importierten Bereich [$t]"; else nok "3 Alias auf importierten Bereich [$t]"; fi
 done
 wert "3 gueltige Werte" "17" <<'LYX'
 type R = int64 range 0..10;

@@ -4,7 +4,8 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"   # #1294
-LYXC="$LYXC" ROOT="$ROOT" timeout 600 python3 - <<'PY'
+export LYXC ROOT
+timeout 600 python3 - <<'PY'
 import os, sys, tempfile
 root = os.environ["ROOT"]; sys.path.insert(0, root + "/tools")
 import behaviour_compare as bc
