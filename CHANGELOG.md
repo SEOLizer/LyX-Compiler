@@ -2,6 +2,52 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.16B — Sammeländerung: Verträge, `.lyu`, Sprache und Standardbibliothek
+
+**Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
+
+- Der Aufruf eines Klassen- oder Struct-Felds ist ein Fehler, auch bei importierten Typen (#4139).
+- `@dal` weist Aufrufe unbewerteter importierter Funktionen ab (#4123).
+- `region base=` verlangt auf arm64 ein Vielfaches von 65536 (#4125).
+- Ein abgeschnittener Syntaxbaum ist in `tools/behaviour_compare.py` ein Fehler (#4136).
+- Ein `static` ohne Typ verlangt ein Literal oder `new` als Anfangswert (#4134).
+
+**Geändertes Verhalten**
+
+- Die Analysen sehen Deklarationen aus `@if` auf Modulebene (#4133).
+- Ein funktionslokales `static` behält seinen Wert. Die Initialisierung läuft einmal beim Programmstart (#4134).
+- `@overflow_check` bricht bei `a >> n` in ein zu schmales Ziel ab (#4123).
+- `@energy` bindet nur an die folgende Funktion (#4135).
+- Bereichstypen werden auch an Array-Elementen und Alias-Namen geprüft (#4122).
+- Ein Literal ab 2^63 erzeugt eine Warnung (#4126).
+- `--compile-unit` legt das Objektabbild in die `.lyu`. `--without-objcode` lässt es weg (#4135).
+- Eine arm-cm-Ausnahme meldet `error: arm-cm: HardFault` (#4125).
+- Nach dem Tausch einer Vertragsbibliothek startet das Programm nicht mehr. Der Abbruchcode ist 126 (#4132).
+- Bibliothekskonstruktoren laufen unter dem Filter und brauchen dieselben Rechte (#4132).
+- LyxOS: `mkdir` braucht `fs.create`, `unlink` braucht `fs.delete`, `rename` braucht beide (#4132).
+- win64: `raise` verhält sich bei ungültigen und ignorierten Signalen wie Linux (#3532).
+
+**Behoben**
+
+- `[N][M]T`-Literale an importierte und generische Parameter (#4121).
+- Speicherreste, Kopien und `[N]S`-Literale (#4122).
+- Private Typen, `dispose`, Interfaces, Generics und `pub var` aus `.lyu` (#4124).
+- Methodenwerte und Funktionstypen über Unit-Grenzen (#4125).
+- Disassembler: SSE-Befehle der 0F-Tabelle (#4135).
+- `TLSRead` verliert keine empfangenen Byte mehr (#4137).
+- Ein gleichnamiger Parameter verdeckt keinen Typ mehr (#4138).
+
+**Neu**
+
+- `std.fs`: `QueryFileTimes` meldet den Status getrennt vom Zeitwert (#4130).
+- `lyxc-capcheck` prüft die Installationsreihenfolge und die Worker-Ausnahme (#4132).
+- Rechte `process.exec`, `process.signal`, `io.fd` und `io.wait` (#4132).
+
+**Nicht enthalten**
+
+- Keine erneute Prüfung von `@wcet`, `@accuracy` und Informationsfluss nach Optimierungen (#4136).
+- `LYX-FLOW-004` ist am Programmkorpus nur wenig seltener geworden (#4131).
+
 ### 1.3.16A — Sammeländerung Verträge und Nachweise (Tanz B und C)
 
 **Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**
