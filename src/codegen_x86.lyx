@@ -379,6 +379,7 @@ con CG_PATCH_HELFER:      int64 := 7;
 // Codebereich mit, weil .ltext dort als Ganzes angehaengt wird.
 // codeOff = Slot im Codepuffer, namePtr/nameLen = Funktionsname.
 con CG_PATCH_CODE_FN64:   int64 := 8;
+con CG_PATCH_SLOT:        int64 := 11;   // #4124: disp32 = 8 * Slot "Klasse:Methode"
 
 // #2146 Stufe C3: lokale Kopie von LYU_ARCH_X86_64 aus src/lyu_writer.lyx --
 // dieselbe Rechnung wie dort, die beiden muessen uebereinstimmen. Lokal, weil
@@ -426,6 +427,7 @@ con CG_PATCH_OFF_KIND:    int64 := 24;
 con CG_PATCH_VORLAGE:     int64 := 65536;
 
 con CGN_TYPE_DECL:  int64 := 10;
+con CGN_TYPE_NAME:  int64 := 60;
 con CGN_METHOD_PTR: int64 := 129;  // B2: method(...): R fat-pointer-Typ-Node
 con CG_MR_PLAETZE: int64 := 4096;   // #4038: Satz-Tabelle der Methodenzeiger (Zweierpotenz)
 con CG_FW_METHODE_INLINE: int64 := -1000000000;  // #4038: Laengenfeld in fnWertFnList
@@ -1439,6 +1441,10 @@ pub type Codegen = class {
   // that needs the absolute vaddr of the VMT table for the named class.
   vmtPatches:    int64;
   vmtPatchCount: int64;
+  // #4124: Objektabbild einer .lyu. VMT-Adressen und Slot-Versaetze haengen am
+  // ganzen Programm (Interface-Selektoren) und bleiben als Symbol offen.
+  abKlassen: int64;  abKlassenN: int64;  abKlassenCap: int64;  // (namePtr, nameLen)
+  slotRel:   int64;  slotRelN:   int64;  slotRelCap:   int64;  // (Codeoffset, KlPtr, KlLen, MPtr, MLen)
   vmtPatchCap:   int64;
 
   // #3897: offene `is`/`as`-Vergleiche: {dispOff, Zielklasse (-1 = Interface),
@@ -1920,6 +1926,7 @@ pub type Codegen = class {
   // danach der IR-Weg, also wird sie nach dem x86-Lauf zurueckgeschrieben.
   cgMarkUndo: int64;
   cgMarkUndoN: int64;
+  cgMarkUndoCap: int64;
   // #3607 (Rest): Private Namen der importierten .lyu-Units (Symbolverzeichnis),
   // je Eintrag 32 Byte: Name, Namenlaenge, Marke, Markenlaenge. Eine Vorlage aus der
   // .lyu (Klasse<T>) wird im Verbraucher in dessen eigenen Baum kopiert und dort
@@ -6386,9 +6393,26 @@ pub type Codegen = class {
         } else {
           self.cg_addPatch(rOff, snm, snl, CG_PATCH_CALL);
         }
+      } else if (rTyp == 10 && snl > 11 && self.cg_seq(snm as pchar, 11, "_lyxs_slot:"c, 11)) {
+        var sp: int64 := snm + 11;
+        var sl: int64 := snl - 11;
+        var sd: int64 := 0;
+        while (sd < sl && peek8(sp + sd) != 58) { sd += 1; }
+        var spv: int64 := self.cg_privIdx(sp as pchar, sd);   // cg_patchAll kennt die Unit nicht mehr
+        if (spv >= 0) {
+          var mp2: int64 := peek64(self.cgUnitPrivVTab + spv * 32 + 16);
+          var ml2: int64 := peek64(self.cgUnitPrivVTab + spv * 32 + 24);
+          var nb2: int64 := alloc(ml2 + sl - sd + 1);
+          memcpy(nb2, mp2, ml2);
+          memcpy(nb2 + ml2, sp + sd, sl - sd);
+          poke8(nb2 + ml2 + sl - sd, 0);
+          sp := nb2; sl := ml2 + sl - sd;
+        }
+        self.cg_addPatch(rOff, sp, sl, CG_PATCH_SLOT);   // #4124
       } else if (rTyp == 1) {
-        // R_X86_64_64
-        if (sshx != 0 && snl == 0) {
+        if (snl > 10 && self.cg_seq(snm as pchar, 10, "_lyxs_vmt:"c, 10)) {
+          self.cg_addVmtPatch(rOff, (snm + 10) as pchar, snl - 10);   // #4124
+        } else if (sshx != 0 && snl == 0) {
           // gegen das .ltext-Sektionssymbol: Ziel liegt im angehaengten Block
           poke64(self.code + rOff, CG_ELF_BASE + CG_CODE_OFF + basis + rAdd);
           self.cg_addBaseReloc(CG_CODE_OFF + rOff);
@@ -7381,8 +7405,9 @@ pub type Codegen = class {
     poke64(base + CG_PATCH_OFF_NAMELEN, nlen);
     // #3607: Aufruf aus einem Vorlagenrumpf (Klasse mit '<' im Namen) traegt das Bit.
     var kindGesp: int64 := kind;
-    if (kind == CG_PATCH_CALL && self.curClassName as int64 != 0
-        && self.cg_nameHatLt(self.curClassName, self.curClassNameLen) != 0) {
+    // #4124: ebenso aus der Spezialisierung einer generischen Funktion (genActN).
+    if (kind == CG_PATCH_CALL && (self.genActN > 0 || (self.curClassName as int64 != 0
+        && self.cg_nameHatLt(self.curClassName, self.curClassNameLen) != 0))) {
       kindGesp := kind + CG_PATCH_VORLAGE;
     }
     poke64(base + CG_PATCH_OFF_KIND, kindGesp);
@@ -8073,6 +8098,8 @@ pub type Codegen = class {
         // Eintrag waere der Zeiger ueberall dort falsch, wo nicht auf
         // 0x400000 geladen wird.
         self.cg_addBaseReloc(CG_CODE_OFF + self.codeLen + slotOff);
+      } else if (kind == CG_PATCH_SLOT) {
+        self.cg_patchSlot(codeOff, namePtr, nlen);
       } else if (kind == CG_PATCH_CODE_FN64) {
         // #2146 Stufe C3: absolute Funktionsadresse in einen Slot IM CODE
         // (VMT eines eingebundenen Abbilds). Dieselbe Rechnung wie
@@ -15459,6 +15486,31 @@ pub type Codegen = class {
     }
   }
 
+  // Aus dem Unit-Register der sema (GvRegistriere: Knoten +16, Quelle +24,
+  // erste Top-Level-Deklaration +104).
+  fn cg_collectIfaceSelectorsAlle() {
+    var u: int64 := 0;
+    while (u < GvAnzahl()) {
+      var r: int64 := GvSatz(u);
+      var nodes: int64 := peek64(r + 16);
+      var src: int64 := peek64(r + 24);
+      var cur: int64 := peek64(r + 104);
+      while (cur >= 0) {
+        var n: int64 := nodes + cur * PARSER_NODE_SIZE;
+        if (peek64(n) == CGN_TYPE_DECL && (peek64(n + NODE_OFF_IVAL) & 32) != 0) {
+          var m: int64 := peek64(n + NODE_OFF_C1);
+          while (m >= 0) {
+            var mn: int64 := nodes + m * PARSER_NODE_SIZE;
+            self.cg_addIfaceSelector((src + peek64(mn + NODE_OFF_SVAL)) as pchar, peek64(mn + NODE_OFF_SLEN));
+            m := peek64(mn + NODE_OFF_NEXT);
+          }
+        }
+        cur := peek64(n + NODE_OFF_NEXT);
+      }
+      u += 1;
+    }
+  }
+
   // #1138: Zahl auf stderr — Fehlermeldungen gehoeren dorthin, PrintInt
   // schreibt nach stdout.
   fn cg_eprintInt(v: int64) {
@@ -16064,6 +16116,7 @@ pub type Codegen = class {
       self.cg_emitNullPruefung(0xC0);
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x00);                    // mov rax,[rax]      (VMT)
       self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(vs * 8);   // mov rax,[rax+slot]
+      self.cg_slotMerke(rcls0, mName, mLen);
     }
     self.cg_pushRax();                                                        // [rsp] = code, [rsp+8] = data
     self.cg_emitMethodSatz();
@@ -19309,6 +19362,117 @@ pub type Codegen = class {
     poke64(base + CG_PATCH_OFF_NAMEPTR,  className as int64);
     poke64(base + CG_VMT_PATCH_OFF_CLASSLEN, classLen);
     self.vmtPatchCount += 1;
+  }
+
+  pub fn cg_abbildKlasse(np: pchar, nl: int64) {
+    var pv: int64 := self.cg_privIdx(np, nl);
+    if (pv >= 0) {
+      np := peek64(self.cgUnitPrivVTab + pv * 32 + 16) as pchar;
+      nl := peek64(self.cgUnitPrivVTab + pv * 32 + 24);
+    }
+    if (self.abKlassenN >= self.abKlassenCap) {
+      var nc: int64 := self.abKlassenCap * 2;
+      var nb: int64 := alloc(nc * 16);
+      memcpy(nb, self.abKlassen, self.abKlassenN * 16);
+      self.abKlassen := nb; self.abKlassenCap := nc;
+    }
+    poke64(self.abKlassen + self.abKlassenN * 16, np as int64);
+    poke64(self.abKlassen + self.abKlassenN * 16 + 8, nl);
+    self.abKlassenN += 1;
+  }
+
+  fn cg_istAbbildKlasse(np: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.abKlassenN) {
+      if (self.cg_seq(peek64(self.abKlassen + i * 16) as pchar, peek64(self.abKlassen + i * 16 + 8), np, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Ist `codeOff` die imm64-Stelle einer VMT-Adresse, die das Abbild offen laesst?
+  fn cg_istVmtExtern(codeOff: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.vmtPatchCount) {
+      var b: int64 := self.vmtPatches + i * CG_VMT_PATCH_SZ;
+      if (peek64(b) == codeOff) {
+        return self.cg_istAbbildKlasse(peek64(b + CG_PATCH_OFF_NAMEPTR) as pchar, peek64(b + CG_VMT_PATCH_OFF_CLASSLEN));
+      }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // #4124: das eben emittierte disp32 ist `8 * Slot(Klasse, Methode)`. Nur beim
+  // --compile-unit gemerkt; der Einbindende setzt seinen eigenen Slot ein.
+  fn cg_slotMerke(ci: int64, mp: pchar, ml: int64) {
+    if (self.cuTagL == 0) { return; }
+    if (self.slotRelN >= self.slotRelCap) {
+      var nc: int64 := self.slotRelCap * 2;
+      var nb: int64 := alloc(nc * 40);
+      memcpy(nb, self.slotRel, self.slotRelN * 40);
+      self.slotRel := nb; self.slotRelCap := nc;
+    }
+    var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+    var e: int64 := self.slotRel + self.slotRelN * 40;
+    poke64(e, self.codeLen - 4);
+    poke64(e + 8, peek64(cb));
+    poke64(e + 16, peek64(cb + CG_CLASS_OFF_NAMELEN));
+    poke64(e + 24, mp as int64);
+    poke64(e + 32, ml);
+    self.slotRelN += 1;
+  }
+
+  // Index des Eintrags mit der Unit-Marke (kp,kl) in cgUnitPrivVTab, -1 = keine.
+  fn cg_markeIdx(kp: int64, kl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.cgUnitPrivVCnt) {
+      var b: int64 := self.cgUnitPrivVTab + i * 32;
+      if (self.cg_seq(peek64(b + 16) as pchar, peek64(b + 24), kp as pchar, kl) != 0) { return i; }
+      i += 1;
+    }
+    return 0 - 1;
+  }
+
+  // "<art><Klasse>[:<Methode>]" als Symbolname. Die Klasse OHNE Unit-Marke: ob der
+  // Einbindende sie markiert, entscheidet er selbst (cg_privIdx beim Binden).
+  fn cg_abbildSym(art: pchar, kp: int64, kl: int64, mp: int64, ml: int64, lenBox: int64): int64 {
+    var mk: int64 := self.cg_markeIdx(kp, kl);
+    if (mk >= 0) { kp := peek64(self.cgUnitPrivVTab + mk * 32); kl := peek64(self.cgUnitPrivVTab + mk * 32 + 8); }
+    var al: int64 := StrLen(art);
+    var n: int64 := al + kl;
+    if (ml > 0) { n := n + 1 + ml; }
+    var b: int64 := alloc(n + 1);
+    memcpy(b, art as int64, al);
+    memcpy(b + al, kp, kl);
+    if (ml > 0) { poke8(b + al + kl, 58); memcpy(b + al + kl + 1, mp, ml); }
+    poke8(b + n, 0);
+    poke64(lenBox, n);
+    return b;
+  }
+
+  // #4124: den Slot-Versatz eines Abbilds nach DIESER Uebersetzung setzen.
+  fn cg_patchSlot(codeOff: int64, np: int64, nl: int64) {
+    var t: int64 := 0;
+    while (t < nl && peek8(np + t) != 58) { t += 1; }
+    var ci: int64 := self.cg_findClass(np as pchar, t);
+    var slot: int64 := 0 - 1;
+    if (ci >= 0) {
+      var cb: int64 := self.classLayouts + ci * CG_CLASS_SZ;
+      var i: int64 := 0;
+      while (i < peek64(cb + CG_CLASS_OFF_VMTSLOTS) && slot < 0) {
+        var e: int64 := peek64(cb + CG_CLASS_OFF_VMTLIST) + i * CG_VMTMETH_SZ;
+        if (self.cg_seq(peek64(e) as pchar, peek64(e + CG_VMTMETH_OFF_NAMELEN), (np + t + 1) as pchar, nl - t - 1) != 0) { slot := i; }
+        i += 1;
+      }
+    }
+    if (slot < 0) {
+      EPrintStr("error: codegen: VMT-Platz aus dem Objektabbild nicht gefunden: "c);
+      sys_write(2, np, nl);
+      EPrintStrLn(" (#4124)"c);
+      exit(1);
+    }
+    poke32(self.code + codeOff, slot * 8);
   }
 
   // WP-BC-19: Record VMT method slot patch: after all code is generated,
@@ -27442,23 +27606,47 @@ pub type Codegen = class {
         // Namen der DEKLARATION -- sie traegt deshalb selbst die Unit-Marke.
         // Nennungen ("Knoten") uebersetzt cg_findClass.
         if (k2 == CGN_TYPE_DECL && self.cg_nc1(cur) != -1) {
-          if (self.cgMarkAlles != 0) {
-            if (self.cgMarkUndoN >= 4096) {
-              EPrintStrLn("error: codegen: zu viele private Klassen mit Methoden in einer Unit (#3607)"c);
-              exit(1);
-            }
-            var ub: int64 := self.cgMarkUndo + self.cgMarkUndoN * 24;
-            poke64(ub, cur);
-            poke64(ub + 8, peek64(self.cg_noff(cur) + CG_OFF_SVAL));
-            poke64(ub + 16, peek64(self.cg_noff(cur) + CG_OFF_SLEN));
-            self.cgMarkUndoN := self.cgMarkUndoN + 1;
-          }
+          if (self.cgMarkAlles != 0) { self.cg_markMerke(cur); }
           poke64(self.cg_noff(cur) + CG_OFF_SVAL, mk - (self.pSrc as int64));
           poke64(self.cg_noff(cur) + CG_OFF_SLEN, peek64(lc));
+        }
+        // #4124: Typnennungen in Signaturen und Feldern liest auch der
+        // Einbindende -- ohne Marke traefe er seinen gleichnamigen Typ.
+        // Dieselbe Umbenennung wie _irTypUmbAnwenden (ir_lower.lyx).
+        if (k2 == CGN_STRUCT_DECL || k2 == CGN_TYPE_DECL) {
+          self.cg_privTypNennungen(peek64(b) as pchar, peek64(b + 8), mk, peek64(lc));
         }
       }
       cur := self.cg_nnext(cur);
     }
+  }
+
+  fn cg_privTypNennungen(nm: pchar, nl: int64, mk: int64, ml: int64) {
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      if (self.cg_nkind(i) == CGN_TYPE_NAME
+          && self.cg_seq(self.cg_nsval(i), self.cg_nslen(i), nm, nl) != 0) {
+        if (self.cgMarkAlles != 0) { self.cg_markMerke(i); }
+        poke64(self.cg_noff(i) + CG_OFF_SVAL, mk - (self.pSrc as int64));
+        poke64(self.cg_noff(i) + CG_OFF_SLEN, ml);
+      }
+      i := i + 1;
+    }
+  }
+
+  // #3607: alten Namen eines Knotens fuer cgMarkZurueck merken.
+  fn cg_markMerke(ni: int64) {
+    if (self.cgMarkUndoN >= self.cgMarkUndoCap) {
+      var nc: int64 := self.cgMarkUndoCap * 2;
+      var nb: int64 := alloc(nc * 24);
+      memcpy(nb, self.cgMarkUndo, self.cgMarkUndoN * 24);
+      self.cgMarkUndo := nb; self.cgMarkUndoCap := nc;
+    }
+    var ub: int64 := self.cgMarkUndo + self.cgMarkUndoN * 24;
+    poke64(ub, ni);
+    poke64(ub + 8, peek64(self.cg_noff(ni) + CG_OFF_SVAL));
+    poke64(ub + 16, peek64(self.cg_noff(ni) + CG_OFF_SLEN));
+    self.cgMarkUndoN := self.cgMarkUndoN + 1;
   }
 
   // #2097/#2099: Ist `name` eine private Modulvariable/Konstante der
@@ -29479,6 +29667,7 @@ pub type Codegen = class {
           self.cg_e8((vdisp >> 8) & 0xFF);
           self.cg_e8((vdisp >> 16) & 0xFF);
           self.cg_e8((vdisp >> 24) & 0xFF);
+          self.cg_slotMerke(classIdx, fname, fnlen);
           self.cg_e8(0xFF); self.cg_e8(0xD0);
           return;
         }
@@ -35753,6 +35942,7 @@ pub type Codegen = class {
             dNull := self.cg_bumpVor(0x84);                         // jz direkt
             self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x07);   // mov rax,[rdi]
             self.cg_e8(0x48); self.cg_e8(0x8B); self.cg_e8(0x80); self.cg_e32(dVirt * 8);   // mov rax,[rax+slot*8]
+            self.cg_slotMerke(dispCi, "Destroy"c, 7);
             self.cg_e8(0xFF); self.cg_e8(0xD0);                     // call rax
             dEnde := self.cg_bumpVor(0xE9);
             self.cg_bumpZiel(dNull);
@@ -48924,6 +49114,10 @@ pub type Codegen = class {
     self.cg_collectMethodAliases(head);   // B2: method-Typ-Aliase registrieren
     self.cg_fnWertAliaseAufloesen();      // #2133: braucht die fn-Aliase
     self.cg_collectRangeTypes(head);      // #1097: Bereichstypen samt Grenzen
+    // #4124: die Selektoren ALLER Units vor dem ersten Layout. Je Datei gesammelt
+    // belegte eine Basis aus Unit k den Slot, den ein spaeteres Interface aus
+    // Unit j fuer sich nahm -- der Aufruf traf die virtuelle Methode.
+    if (self.ifaceSelCount == 0) { self.cg_collectIfaceSelectorsAlle(); }
     self.cg_collectIfaceSelectors(head);  // #1133: Interface-Selektoren (vor den Layouts!)
     // #2102/#2650: ERST die Importe. Zwei Gruende, beide gemessen:
     //
@@ -49784,6 +49978,8 @@ pub type Codegen = class {
     self.vmtPatchCap   := 32;
     self.vmtPatches    := alloc(self.vmtPatchCap * 24);
     self.vmtPatchCount := 0;
+    self.abKlassenN := 0; self.abKlassenCap := 64; self.abKlassen := alloc(64 * 16);
+    self.slotRelN := 0; self.slotRelCap := 64; self.slotRel := alloc(64 * 40);
     self.istCount := 0; self.istCap := 0;
 
     // WP-BC-19: VMT method patch table
@@ -50040,6 +50236,7 @@ pub type Codegen = class {
     self.cuTagL := 0;
     self.cgMarkAlles := 0;
     self.cgMarkUndo := alloc(4096 * 24);
+    self.cgMarkUndoCap := 4096;
     self.cgLyuPrivCap := 64;
     self.cgLyuPrivBuf := alloc(self.cgLyuPrivCap * 32);
     self.cgLyuPrivN := 0;
@@ -52259,7 +52456,10 @@ pub type Codegen = class {
     // Zahl und Inhalt der Relokationen kommen aus derselben Aufzaehlung.
     // uNames/uLens: die UNDEF-Symbole (entdoppelt), uRel: je Stelle das Paar
     // (Codeoffset, Symbolindex in uNames).
-    var uAnz: int64 := self.patchCount + self.baseRelocCount + 2;
+    var uAnz: int64 := self.patchCount + self.baseRelocCount + self.slotRelN + self.vmtPatchCount + 2;
+    // #4124: (Codeoffset, Symbolindex, R-Typ) fuer VMT-Adressen und Slot-Versaetze.
+    var abRel: int64 := alloc((self.slotRelN + self.vmtPatchCount + 1) * 24);
+    var abRelN: int64 := 0;
     var uNames: int64 := alloc(uAnz * 8);
     var uLens:  int64 := alloc(uAnz * 8);
     // #2146 Stufe C2c: 1 = das Abbild DEFINIERT das Symbol (eigene globale
@@ -52406,11 +52606,38 @@ pub type Codegen = class {
 
       // Basisrelokationen durchsehen: welche beschreiben ein Byte IM Abbild,
       // und welche davon zeigen auf Code vor dem Schnitt?
+      var sq: int64 := 0;
+      while (sq < self.slotRelN) {
+        var sr: int64 := self.slotRel + sq * 40;
+        if (peek64(sr) >= anf) {
+          var anl: int64 := alloc(8);
+          var anm: int64 := self.cg_abbildSym("_lyxs_slot:"c, peek64(sr + 8), peek64(sr + 16), peek64(sr + 24), peek64(sr + 32), anl);
+          poke64(abRel + abRelN * 24, peek64(sr));
+          poke64(abRel + abRelN * 24 + 8, self.cg_uSymIdx(uNames, uLens, uCntB, uStrB, uDef, uVal, anm, peek64(anl), 0, 0));
+          poke64(abRel + abRelN * 24 + 16, 10);   // R_X86_64_32
+          abRelN += 1;
+        }
+        sq += 1;
+      }
+      var vq: int64 := 0;
+      while (vq < self.vmtPatchCount) {
+        var vr: int64 := self.vmtPatches + vq * CG_VMT_PATCH_SZ;
+        if (peek64(vr) >= anf && self.cg_istVmtExtern(peek64(vr)) != 0) {
+          var vnl: int64 := alloc(8);
+          var vnm: int64 := self.cg_abbildSym("_lyxs_vmt:"c, peek64(vr + CG_PATCH_OFF_NAMEPTR), peek64(vr + CG_VMT_PATCH_OFF_CLASSLEN), 0, 0, vnl);
+          poke64(abRel + abRelN * 24, peek64(vr));
+          poke64(abRel + abRelN * 24 + 8, self.cg_uSymIdx(uNames, uLens, uCntB, uStrB, uDef, uVal, vnm, peek64(vnl), 0, 0));
+          poke64(abRel + abRelN * 24 + 16, 1);    // R_X86_64_64
+          abRelN += 1;
+        }
+        vq += 1;
+      }
+
       brNutz := 0;
       var bz: int64 := 0;
       while (bz < self.baseRelocCount) {
         var bloc: int64 := peek64(self.baseRelocBuf + bz * 8) - CG_CODE_OFF;
-        if (bloc >= anf) {
+        if (bloc >= anf && self.cg_istVmtExtern(bloc) == 0) {
           var bval: int64 := 0;
           if (bloc < self.codeLen) {
             bval := peek64(self.code + bloc);
@@ -52503,7 +52730,7 @@ pub type Codegen = class {
     }
 
     var symCount:  int64 := 3 + self.externDataCount + fnSyms + uCount + nReg;   // null, .ltext, _start, externs, Funktionen, UNDEF, Regionen
-    var relaCount: int64 := brNutz + edPatch + uRelCount + uDRelCount + regRel - inRegion;
+    var relaCount: int64 := brNutz + edPatch + uRelCount + uDRelCount + abRelN + regRel - inRegion;
 
     // .strtab-Größe: null + "_start\0" + je extern-Name+null + je Funktionsname+null
     var strtabSize: int64 := 1 + 7 + fnStr + uStr;
@@ -52722,7 +52949,7 @@ pub type Codegen = class {
       // deshalb benannt: die Zahl dieser Faelle steckt oben in `brNutz`, sonst
       // blieben Plaetze in .rela.text leer und der Binder laese Nullen als
       // Relokation auf Offset 0.
-      if (loc < anf) {
+      if (loc < anf || (nurEigene != 0 && self.cg_istVmtExtern(loc) != 0)) {
         bi += 1;
       } else {
         var storedVal: int64 := peek64(buf + ltextOff + loc - anf);
@@ -52796,6 +53023,18 @@ pub type Codegen = class {
       poke64(buf + ro + 16, 0);                                           // r_addend
       ro += 24;
       ud += 1;
+    }
+
+    var aq: int64 := 0;
+    while (aq < abRelN) {
+      var aco: int64 := peek64(abRel + aq * 24) - anf;
+      var aty: int64 := peek64(abRel + aq * 24 + 16);
+      if (aty == 10) { poke32(buf + ltextOff + aco, 0); } else { poke64(buf + ltextOff + aco, 0); }
+      poke64(buf + ro, aco);
+      poke64(buf + ro + 8, ((3 + self.externDataCount + fnSyms + peek64(abRel + aq * 24 + 8)) << 32) | aty);
+      poke64(buf + ro + 16, 0);
+      ro += 24;
+      aq += 1;
     }
 
     var ur: int64 := 0;

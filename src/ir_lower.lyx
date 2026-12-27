@@ -17946,7 +17946,8 @@ self.irAliasRuf := 0;
     if unitP == 0 || self.irTypUmbN >= 256 { return; }
     // #4041: auch ohne eigene Methoden, wenn sie erbt -- sonst verteilte die
     // Basis in den Rumpf der gleichnamigen Klasse des Programms.
-    if self.nodeIsPub(d) != 0 || (self.nodeC1(d) < 0 && self.nodeC2(d) < 0) { return; }
+    // #4124: auch ein Struct ohne Methoden -- es steht in Signaturen und Feldern.
+    if self.nodeIsPub(d) != 0 || (self.nodeC1(d) < 0 && self.nodeC2(d) < 0 && (self.nodeIVal(d) & 16) == 0) { return; }
     if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
     var nl: int64 := self.nodeSLen(d);
     if self._tregFind(self.nodeSVal(d), nl) < 0 { return; }
@@ -17960,6 +17961,8 @@ self.irAliasRuf := 0;
   // Deklarationen und darf keine gleichnamige des Programms verdecken.
   fn _irTypUmbMerkeAlles(d: int64, unitP: int64, unitL: int64) {
     if unitP == 0 || self.irTypUmbN >= 256 { return; }
+    // #4124: ohne Methoden gibt es keine festen Marken -- nur bei Kollision.
+    if self.nodeC1(d) < 0 && self.nodeC2(d) < 0 { self._irTypUmbMerke(d, unitP, unitL); return; }
     if self.nodeIsPub(d) != 0 || (self.nodeC1(d) < 0 && self.nodeC2(d) < 0) { return; }
     if (self.nodeIVal(d) & (2 | 32)) != 0 { return; }
     self._irTypUmbEintragen(d, unitP, unitL);
@@ -22076,6 +22079,18 @@ self.irAliasRuf := 0;
               gi += 1;
             }
             free(dDesc, dDescN * 8 + 8);
+            // #4124: die Unit kennt Ableitungen des Programms nicht -- die
+            // kennt nur `__lyx_dfrei`, das der Verbraucher erzeugt.
+            if self.irInitModus == 2 {
+              var dIdx: int64 := self._findFuncIdxStill("__lyx_dfrei"c, 11);
+              if dIdx < 0 { dIdx := self.irAddFunc(self.irAddString("__lyx_dfrei"c, 11), 11, 0, 0); }
+              var dArg: int64 := self._irArgBlock(-1, 2);
+              self.irAddInstrDirect(IRO_STORE_LOCAL, dArg, ptrTemp, -1, 0);
+              self.irAddInstrDirect(IRO_STORE_LOCAL, dArg + 1, dTid, -1, 0);
+              var dRes: int64 := self.allocTemp();
+              self.irAddInstrDirect(IRO_CALL, dRes, dIdx, dArg, 2);
+              self.irAddInstrDirect(IRO_BR_TRUE, -1, dRes, -1, dFertig);
+            }
             self.irEmitLabel(dStat);
           }
           self._objFrei(ptrTemp, (dFs + 15) / 16 * 16);
@@ -23484,6 +23499,23 @@ self.irAliasRuf := 0;
             }
             fd2 := self.nodeNext(fd2);
           }
+        } else {
+          // #4124: generische Funktionen aus dem Deklarationstext einer .lyu --
+          // ihr Rumpf steht nur dort, die Spezialisierung entsteht hier.
+          self.src       := peek64(wlSrc + rm * 8) as pchar;
+          self.nodes     := peek64(wlNodes + rm * 8);
+          self.nodeCount := peek64(wlCnt + rm * 8);
+          // Ohne Unit-Marke: was der Rumpf privat nennt, fuehrt die .lyu unter
+          // dem nackten Namen (lyu_writer._vorlageNennt), wie bei Typvorlagen.
+          self.irUnitTag := rut; self.irUnitTagLen := rutL;
+          self.irModHead := peek64(wlHead + rm * 8);
+          var gd: int64 := self.irModHead;
+          while gd >= 0 {
+            if self.nodeKind(gd) == NK_FUNC_DECL {
+              self._genRegistriere(gd, self.nodeSVal(gd) as int64, self.nodeSLen(gd));
+            }
+            gd := self.nodeNext(gd);
+          }
         }
         rm := rm + 1;
       }
@@ -24192,7 +24224,7 @@ self.irAliasRuf := 0;
     // in modInitBuf haben. Danach noch einmal die Spezialisierungen: ein
     // Anfangswert darf eine generische Funktion rufen (#2125).
     if binTop != 0 && self.irResAktiv != 0 { self._irResTabBaue(); }   // #1971
-    if binTop != 0 { self._modInitHaupt(); self._genEmitPending(); }
+    if binTop != 0 { self._modInitHaupt(); self._dfreiHaupt(); self._genEmitPending(); }
     self.irModHead := lmSavedHead;   // #2076
     self.irPrivTab := lmSavedPT;
     self.irPrivCnt := lmSavedPC;
@@ -24804,6 +24836,90 @@ self.irAliasRuf := 0;
     self.overrideFuncNameLen := sOvL;
   }
 
+  // #4124: Aufrufe von `__lyx_dfrei` im IR zaehlen; `ziel` >= 0 biegt sie auf die
+  // eine Funktion -- jede .lyu bringt ihre eigene leere Huelle mit (wie
+  // _irHuelleUebernehmen, nur mit dem Rumpf davor).
+  fn _dfreiRufe(ziel: int64): int64 {
+    var fb: int64 := peek64(self.ir + IR_MOD_OFF_FUNCBUF);
+    var sb: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
+    var ib: int64 := peek64(self.ir + IR_MOD_OFF_INSTRBUF);
+    var n: int64 := 0;
+    var k: int64 := 0;
+    while k < peek64(self.ir + IR_MOD_OFF_INSTRLEN) {
+      var b: int64 := ib + k * IR_INSTR_SIZE;
+      if peek64(b) == IRO_CALL {
+        var rf: int64 := fb + peek64(b + IR_INSTR_OFF_SRC1) * IR_FUNC_SIZE;
+        if peek64(rf + IR_FUNC_OFF_NAMELEN) == 11 && _irNameGleich((sb + peek64(rf)) as pchar, 11, "__lyx_dfrei"c, 11) != 0 {
+          n += 1;
+          if ziel >= 0 { poke64(b + IR_INSTR_OFF_SRC1, ziel); }
+        }
+      }
+      k += 1;
+    }
+    return n;
+  }
+
+  // #4124: `__lyx_dfrei(ptr, kennung)` -- gibt einen Block nach der Kennung des
+  // Objekts frei, ueber ALLE Klassen des Programms (1 = erledigt). Angemeldet
+  // vor der ersten .lyu (_irLyuAnhaengen), damit deren Aufrufe hier landen.
+  fn _dfreiHaupt() {
+    if self.irInitModus == 2 || self._dfreiRufe(0 - 1) == 0 { return; }   // ruft keine .lyu, entsteht nichts
+    var sLocal: int64 := self.localCount;
+    var sParam: int64 := self.paramCount;
+    var sTemp:  int64 := self.tempCount;
+    var sSlotRec: int64 := self.slotRec;
+    var sRet:   int64 := self.retValTemp;
+    var sExit:  int64 := self.funcExitLabel;
+    var sStart: int64 := self.funcInstrStart;
+    var sOvN:   pchar := self.overrideFuncName;
+    var sOvL:   int64 := self.overrideFuncNameLen;
+    self.localCount := 0;
+    self.paramCount := 0;
+    self.tempCount := 0;
+    self.slotRec := self._slotRecNeu();
+    var bargRsv: int64 := 0;
+    while bargRsv < IR_BARG_SLOTS { self.allocTemp(); bargRsv := bargRsv + 1; }
+    var pPtr: int64 := self.allocParam();
+    var pTid: int64 := self.allocParam();
+    self.retValTemp := self.allocTemp();
+    self.funcExitLabel := self.genLabel();
+    self.funcInstrStart := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
+    var ptr: int64 := self.allocTemp();
+    var tid: int64 := self.allocTemp();
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, ptr, pPtr, -1, 0);
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, tid, pTid, -1, 0);
+    var g: int64 := 0;
+    while g < self._tregN {
+      if self._tregHasVmtG(g) != 0 && self._tregStructGroesseG(g) == 0 {
+        var eq: int64 := self.allocTemp();
+        self.irAddInstrDirect(IRO_CMP_EQ, eq, tid, self._konst(self._tregTid(g)), 0);
+        var nxt: int64 := self.genLabel();
+        self.irEmitBrFalse(eq, nxt);
+        self._objFrei(ptr, (self._tregSizeG(g) + self._vmtBytes() + 15) / 16 * 16);
+        self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, self._konst(1), -1, 0);
+        self.irEmitJmp(self.funcExitLabel);
+        self.irEmitLabel(nxt);
+      }
+      g += 1;
+    }
+    self.irAddInstrDirect(IRO_STORE_LOCAL, self.retValTemp, self._konst(0), -1, 0);
+    self.irEmitLabel(self.funcExitLabel);
+    self.irAddInstrDirect(IRO_LOAD_LOCAL, 0, self.retValTemp, -1, 0);
+    self.overrideFuncName := "__lyx_dfrei";
+    self.overrideFuncNameLen := 11;
+    self._addFunc();
+    self._dfreiRufe(self._findFuncIdxStill("__lyx_dfrei"c, 11));
+    self.localCount := sLocal;
+    self.paramCount := sParam;
+    self.tempCount := sTemp;
+    self.slotRec := sSlotRec;
+    self.retValTemp := sRet;
+    self.funcExitLabel := sExit;
+    self.funcInstrStart := sStart;
+    self.overrideFuncName := sOvN;
+    self.overrideFuncNameLen := sOvL;
+  }
+
   // #2142/#1971: Eine .lyu an das IR des Programms haengen — EINE Stelle fuer
   // den Vorlauf und den Deklarationsdurchgang, mit EINER Liste der schon
   // angehaengten (bis 1.2.16A fuehrte jeder Durchgang seine eigene, und die
@@ -24882,6 +24998,10 @@ self.irAliasRuf := 0;
     }
     var globBase: int64 := peek64(self.ir + IR_MOD_OFF_GLOBALLEN);
     var instrBase: int64 := peek64(self.ir + IR_MOD_OFF_INSTRLEN);
+    if self.irInitModus != 2 && self._findFuncIdxStill("__lyx_dfrei"c, 11) < 0 {   // #4124
+      self.irAddFunc(self.irAddString("__lyx_dfrei"c, 11), 11, 0, 0);
+      fnVor := peek64(self.ir + IR_MOD_OFF_FUNCLEN);
+    }
     var belegt: int64 := _irUebernehmeLyu(self.ir, d, sz, self.labelCount, _irLyuArchFuerZiel(self.target));
     if belegt >= 0 {
       ok := 1;
@@ -25702,6 +25822,23 @@ self.irAliasRuf := 0;
     self.overrideFuncName := np;
     self.overrideFuncNameLen := nl;
     self._addFunc();
+    // Jede .lyu bringt ihre eigene leere Huelle mit; ihre Aufrufe auf die eine
+    // Funktion biegen (wie _irHuelleUebernehmen, nur mit dem Rumpf davor).
+    var ziel: int64 := self._findFuncIdxStill("__lyx_dfrei"c, 11);
+    var fb: int64 := peek64(self.ir + IR_MOD_OFF_FUNCBUF);
+    var sb: int64 := peek64(self.ir + IR_MOD_OFF_STRBUF);
+    var ib: int64 := peek64(self.ir + IR_MOD_OFF_INSTRBUF);
+    var k: int64 := 0;
+    while k < peek64(self.ir + IR_MOD_OFF_INSTRLEN) {
+      var b: int64 := ib + k * IR_INSTR_SIZE;
+      if peek64(b) == IRO_CALL {
+        var rf: int64 := fb + peek64(b + IR_INSTR_OFF_SRC1) * IR_FUNC_SIZE;
+        if peek64(rf + IR_FUNC_OFF_NAMELEN) == 11 && _irNameGleich((sb + peek64(rf)) as pchar, 11, "__lyx_dfrei"c, 11) != 0 {
+          poke64(b + IR_INSTR_OFF_SRC1, ziel);
+        }
+      }
+      k += 1;
+    }
     self.localCount := sLocal;
     self.paramCount := sParam;
     self.tempCount := sTemp;
@@ -29409,6 +29546,7 @@ self.irAliasRuf := 0;
   // #3607 (Rest): Rumpf einer Klasseninstanz `Name<...>` (Vorlage) -- nur dort greift
   // der Rueckfall. Gegenstueck: cg_nameHatLt (codegen_x86.lyx).
   fn _irInVorlage(): bool {
+    if self.genSubstN > 0 { return true; }   // #4124: generische Funktion aus der .lyu
     var c: int64 := self.curMethodClassType;
     if c < 0 { return false; }
     var i: int64 := 0;
