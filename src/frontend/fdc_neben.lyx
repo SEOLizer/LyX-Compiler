@@ -1,0 +1,1016 @@
+// #3777 (FDC-11): Nebenlaeufigkeit und Ereignisbilanz (C01-C03).
+//
+// Zwei Pflichten:
+//   fdc_concurrency  jeder Zugriff auf eine von zwei Kontexten geteilte
+//                    Modulvariable ist atomar oder unter derselben Sperre
+//   fdc_events_<id>  erzeugt = verarbeitet + ausstehend + explizit_abgelehnt
+//
+// Die Huellen kommen aus dem Aufrufgraphen von cg_effekte (kein zweiter Graph);
+// die Zugriffe werden je Rumpf gesammelt, weil die Effekttabelle Modulvariablen
+// nicht kennt. Fail-closed: jede nicht gedeutete Stelle macht UNPROVEN.
+//
+// Speichermodell: x86-64, atomic_* ist seq_cst, gewoehnliche Zugriffe sind
+// weder atomar noch geordnet (docs/atomics.md).
+//
+// Bilanz: erzeuge und hole-ab werden fuer Stichproben des Stands AUSGEFUEHRT.
+// Zugelassen sind nur Stand +/- 1, Konstanten und Vergleiche mit Konstanten;
+// damit verhaelt sich der Rumpf zwischen zwei Bruchstellen (Literale, Grenze,
+// Typende) gleich, und die Umgebungen +/-9 der Bruchstellen decken alles ab.
+
+unit src.frontend.fdc_neben;
+
+import src.std.alloc;
+import src.parser;
+import src.lexer;
+import src.parse_cache;
+import src.cg_erreichbar;
+import src.cg_effekte;
+import src.frontend.pflichten;
+import src.frontend.fdc_pruefer;
+import src.frontend.vertraege_pruefen;
+
+pub con NB_ZUSAMMEN: int64 := 1;
+pub con NB_ZAEHLEN:  int64 := 2;
+pub con NB_GEORDNET: int64 := 3;
+
+con NB_MAXKTX: int64 := 16;
+con NB_MAXEV:  int64 := 8;
+con NB_MAXG:   int64 := 64;
+con NB_INTMAX: int64 := 9223372036854775807;
+
+// Kontext {name, art 0 task / 1 interrupt} 16 B.
+var nbKtx: int64 := 0;  var nbKtxN: int64 := 0;
+// Ereignis {id, art, stand, erzeuger, abholer, abgelehnt, grenze, sperre, streng} 72 B.
+var nbEv: int64 := 0;   var nbEvN: int64 := 0;
+var nbDma: pchar := 0 as pchar;
+
+pub fn NbStart() {
+  nbKtx := alloc(NB_MAXKTX * 16); nbKtxN := 0;
+  nbEv := alloc(NB_MAXEV * 72); nbEvN := 0;
+  nbDma := 0 as pchar;
+}
+
+pub fn NbAktiv(): bool { return nbKtxN + nbEvN > 0 || nbDma != 0 as pchar; }
+pub fn NbKontextAnz(): int64 { return nbKtxN; }
+pub fn NbKontext(name: pchar, interrupt: int64): bool {
+  if (nbKtxN >= NB_MAXKTX) { return false; }
+  poke64(nbKtx + nbKtxN * 16, name as int64);
+  poke64(nbKtx + nbKtxN * 16 + 8, interrupt);
+  nbKtxN := nbKtxN + 1;
+  return true;
+}
+pub fn NbDma(name: pchar) { nbDma := name; }
+pub fn NbBestand(): pchar { return nbBestand; }
+
+// sperre "" = keine, abgelehnt "" = keine, grenze -1 = keine.
+pub fn NbEreignis(id: pchar, art: int64, stand: pchar, erz: pchar, abh: pchar, abgel: pchar, grenze: int64, sperre: pchar, streng: int64): bool {
+  if (nbEvN >= NB_MAXEV) { return false; }
+  var i: int64 := 0;
+  while (i < nbEvN) { if (StrEquals(_nbS(nbEv + i * 72), id)) { return false; } i := i + 1; }
+  var e: int64 := nbEv + nbEvN * 72;
+  poke64(e, id as int64); poke64(e + 8, art); poke64(e + 16, stand as int64);
+  poke64(e + 24, erz as int64); poke64(e + 32, abh as int64); poke64(e + 40, abgel as int64);
+  poke64(e + 48, grenze); poke64(e + 56, sperre as int64); poke64(e + 64, streng);
+  nbEvN := nbEvN + 1;
+  return true;
+}
+
+pub fn NbEreignisAnz(): int64 { return nbEvN; }
+pub fn NbEreignisId(i: int64): pchar { return _nbS(nbEv + i * 72); }
+
+fn _nbS(p: int64): pchar { return peek64(p) as pchar; }
+fn _nbCat(a: pchar, b: pchar): pchar { return StrConcat(a, b); }
+
+// ── Globale der Unit ──────────────────────────────────────────────────────
+var nbG: int64 := 0;      // Namen
+var nbGN: int64 := 0;
+var nbGK: int64 := 0;     // je Global: Deklarationsknoten
+var nbZ: int64 := 0;      // je (Kontext, Global) {flags, sperren, funktion, zeile} 32 B
+var nbMarke: int64 := 0;  // je Knoten: gedeutet
+var nbOffen: pchar := 0 as pchar;   // erster offener Punkt der Durchsicht
+var nbFremd: int64 := 0;    // je Ereignis: fremder Schreiber (Name), 0 = keiner
+
+con NBF_LESEN: int64 := 1;
+con NBF_SCHREIBEN: int64 := 2;
+con NBF_GEWOEHNLICH: int64 := 4;    // mindestens ein nicht atomarer Zugriff
+con NBF_SCHREIBT_ROH: int64 := 8;   // nicht atomarer Schreibzugriff
+
+fn _nbUnklar(was: pchar, n: int64) {
+  if (StrLen(nbOffen) > 0) { return; }
+  nbOffen := was;
+  if (n >= 0 && VpGueltigK(n)) { nbOffen := _nbCat(_nbCat(was, " in Zeile "c), IntToStr(VpZeileVon(n))); }
+}
+
+fn _nbGlobal(name: pchar): int64 {
+  var i: int64 := 0;
+  while (i < nbGN) { if (StrEquals(_nbS(nbG + i * 8), name)) { return i; } i := i + 1; }
+  return 0 - 1;
+}
+
+fn _nbFunktion(name: pchar): int64 {
+  var d: int64 := VpBindStellen();
+  while (VpGueltigK(d)) {
+    if (VpArt(d) == NK_FUNC_DECL && StrEquals(VpNameVon(d), name)) { return d; }
+    d := VpNach(d);
+  }
+  return 0 - 1;
+}
+
+fn _nbSperreNr(name: pchar): int64 {
+  var i: int64 := 0;
+  while (i < nbEvN) {
+    if (StrEquals(_nbS(nbEv + i * 72 + 56), name)) { return i; }
+    i := i + 1;
+  }
+  return 0 - 1;
+}
+
+// ── Zugriffe eines Rumpfs ─────────────────────────────────────────────────
+var nbKtxNr: int64 := 0;
+var nbFn: int64 := 0;        // Funktion der laufenden Durchsicht
+var nbLok: int64 := 0;       // Namen der Parameter und Variablen
+var nbLokN: int64 := 0;
+
+fn _nbIstLokal(name: pchar): bool {
+  var i: int64 := 0;
+  while (i < nbLokN) { if (StrEquals(_nbS(nbLok + i * 8), name)) { return true; } i := i + 1; }
+  return false;
+}
+
+fn _nbLokal(n: int64) {
+  if (_nbGlobal(VpNameVon(n)) >= 0) { _nbUnklar(_nbCat("lokaler Name verdeckt Modulvariable: "c, VpNameVon(n)), n); }
+  if (nbLokN >= 256) { _nbUnklar("mehr als 256 lokale Namen"c, n); return; }
+  poke64(nbLok + nbLokN * 8, VpNameVon(n) as int64);
+  nbLokN := nbLokN + 1;
+}
+
+// Schreibt eine andere Funktion als producer/consumer den Stand eines Ereignisses?
+fn _nbSchreiber(g: pchar) {
+  var i: int64 := 0;
+  while (i < nbEvN) {
+    var e: int64 := nbEv + i * 72;
+    if ((StrEquals(_nbS(e + 16), g) || StrEquals(_nbS(e + 40), g))
+        && !StrEquals(VpNameVon(nbFn), _nbS(e + 24)) && !StrEquals(VpNameVon(nbFn), _nbS(e + 32))) {
+      poke64(nbFremd + i * 8, VpNameVon(nbFn) as int64);
+    }
+    i := i + 1;
+  }
+}
+
+fn _nbZugriff(n: int64, g: int64, schreibt: bool, atomar: bool, haelt: int64) {
+  poke8(nbMarke + n, 1);
+  var d: int64 := peek64(nbGK + g * 8);
+  var t: int64 := VpKind_(d, 0);
+  var tn: pchar := ""c;
+  if (VpGueltigK(t)) { tn := VpNameVon(t); }
+  if (VpIstPub(d)) { _nbUnklar(_nbCat("pub-Variable, andere Units koennen sie beschreiben: "c, _nbS(nbG + g * 8)), n); }
+  if (FpTyp(tn) == 0) { _nbUnklar(_nbCat("Modulvariable ohne Ganzzahl- oder bool-Typ (Alias nicht erkennbar): "c, _nbS(nbG + g * 8)), n); }
+  if (atomar && FpTyp(tn) != 164) { _nbUnklar(_nbCat("atomic_* ist nur fuer 64-Bit-Woerter definiert: "c, _nbS(nbG + g * 8)), n); }
+  var z: int64 := nbZ + (nbKtxNr * NB_MAXG + g) * 32;
+  var f: int64 := peek64(z);
+  if (f == 0) { poke64(z + 8, haelt); }
+  else { poke64(z + 8, peek64(z + 8) & haelt); }
+  if (schreibt) { _nbSchreiber(_nbS(nbG + g * 8)); }
+  if (schreibt) { f := f | NBF_SCHREIBEN; } else { f := f | NBF_LESEN; }
+  if (!atomar) {
+    if (schreibt && (f & NBF_SCHREIBT_ROH) == 0) { poke64(z + 16, VpNameVon(nbFn) as int64); poke64(z + 24, VpZeileVon(n)); }
+    if (schreibt) { f := f | NBF_SCHREIBT_ROH; }
+    if ((f & NBF_GEWOEHNLICH) == 0) { poke64(z + 16, VpNameVon(nbFn) as int64); poke64(z + 24, VpZeileVon(n)); }
+    f := f | NBF_GEWOEHNLICH;
+  }
+  poke64(z, f);
+}
+
+fn _nbIstAtomar(name: pchar): int64 {
+  if (StrEquals(name, "atomic_load"c)) { return 1; }
+  if (StrEquals(name, "atomic_store"c) || StrEquals(name, "atomic_fetch_add"c)) { return 2; }
+  if (StrEquals(name, "atomic_cas"c)) { return 3; }
+  return 0;
+}
+
+// `@g` als erstes Argument eines atomic_*: der Namensknoten, sonst -1.
+fn _nbAtomarZiel(n: int64): int64 {
+  var a: int64 := VpKind_(n, 0);
+  if (!VpGueltigK(a) || VpArt(a) != NK_UNOP || VpWertVon(a) != TK_AT) { return 0 - 1; }
+  var x: int64 := VpKind_(a, 0);
+  if (!VpGueltigK(x) || VpArt(x) != NK_IDENT || _nbGlobal(VpNameVon(x)) < 0) { return 0 - 1; }
+  return x;
+}
+
+// Sperrform (#3771)? Rueckgabe: Bit der Sperre, frei = 1 bei Freigabe.
+var nbFrei: int64 := 0;
+fn _nbSperrform(n: int64, haelt: int64): int64 {
+  var i: int64 := 0;
+  while (i < nbEvN) {
+    var s: pchar := _nbS(nbEv + i * 72 + 56);
+    if (StrLen(s) > 0) {
+      FpSperreSetzen(s);
+      var k: int64 := FpSperrName(n);
+      nbFrei := 0;
+      if (k < 0) { k := FpFreiName(n); nbFrei := 1; }
+      if (k >= 0) {
+        var bit: int64 := 1 << _nbSperreNr(s);
+        nbSperrZahl := nbSperrZahl + 1;
+        var g: int64 := _nbGlobal(s);
+        if (g >= 0) { _nbZugriff(k, g, true, true, haelt); }
+        return bit;
+      }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// Anweisungskette; Rueckgabe: danach gehaltene Sperren.
+var nbEnde: int64 := 0;   // 1 = die Kette endet mit return
+
+fn _nbKette(n: int64, tiefe: int64, haelt: int64): int64 {
+  var cur: int64 := n;
+  var z: int64 := 0;
+  var h: int64 := haelt;
+  nbEnde := 0;
+  while (VpGueltigK(cur) && z < 4096) {
+    h := _nbLauf(cur, tiefe + 1, h);
+    cur := VpNach(cur);
+    z := z + 1;
+  }
+  if (z >= 4096) { _nbUnklar("Rumpf zu gross"c, 0 - 1); }
+  return h;
+}
+
+fn _nbLauf(n: int64, tiefe: int64, haelt: int64): int64 {
+  if (!VpGueltigK(n)) { return haelt; }
+  if (tiefe > 200) { _nbUnklar("Rumpf zu tief verschachtelt"c, n); return haelt; }
+  var bit: int64 := _nbSperrform(n, haelt);
+  if (bit != 0) {
+    nbEnde := 0;
+    if (nbFrei != 0) {
+      if ((haelt & bit) == 0) { _nbUnklar("Freigabe einer nicht gehaltenen Sperre"c, n); }
+      return haelt & (~bit);
+    }
+    return haelt | bit;
+  }
+  var k: int64 := VpArt(n);
+  if (k != NK_BLOCK && k != NK_IF) { nbEnde := 0; }
+  if (k == NK_LIT_INT || k == NK_LIT_BOOL || k == NK_LIT_STR || k == NK_BREAK || k == NK_CONTINUE || k == NK_PERFORMANCE) { return haelt; }
+  if (k == NK_IDENT) {
+    var nm: pchar := VpNameVon(n);
+    if (_nbIstLokal(nm)) { return haelt; }
+    var g: int64 := _nbGlobal(nm);
+    if (g >= 0) { _nbZugriff(n, g, false, false, haelt); return haelt; }
+    var kw: int64 := alloc(8);
+    if (!VpKonstante(nm, kw)) { _nbUnklar(_nbCat("Name weder lokal noch Modulvariable noch con: "c, nm), n); }
+    return haelt;
+  }
+  if (k == NK_ASSIGN) {
+    var ziel: int64 := VpKind_(n, 0);
+    _nbLauf(VpKind_(n, 1), tiefe + 1, haelt);
+    if (!VpGueltigK(ziel) || VpArt(ziel) != NK_IDENT) { _nbUnklar("Schreiben ueber Zeiger, Feld oder Element (Ziel unbekannt)"c, n); return haelt; }
+    var zg: int64 := _nbGlobal(VpNameVon(ziel));
+    if (zg >= 0 && !_nbIstLokal(VpNameVon(ziel))) { _nbZugriff(ziel, zg, true, false, haelt); }
+    return haelt;
+  }
+  if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+    _nbLauf(VpKind_(n, 1), tiefe + 1, haelt);
+    _nbLokal(n);
+    return haelt;
+  }
+  if (k == NK_UNOP) {
+    if (VpWertVon(n) == TK_AT) { _nbUnklar("Adresse genommen (Alias)"c, n); return haelt; }
+    _nbLauf(VpKind_(n, 0), tiefe + 1, haelt);
+    return haelt;
+  }
+  if (k == NK_CAST || k == NK_RETURN || k == NK_EXPR_STMT) {
+    var h1: int64 := _nbLauf(VpKind_(n, 0), tiefe + 1, haelt);
+    if (k == NK_RETURN) { nbEnde := 1; }
+    return h1;
+  }
+  if (k == NK_BINOP) {
+    _nbLauf(VpKind_(n, 0), tiefe + 1, haelt);
+    _nbLauf(VpKind_(n, 1), tiefe + 1, haelt);
+    return haelt;
+  }
+  if (k == NK_BLOCK) { return _nbKette(VpKind_(n, 0), tiefe, haelt); }
+  if (k == NK_IF) {
+    _nbLauf(VpKind_(n, 0), tiefe + 1, haelt);
+    var a: int64 := _nbLauf(VpKind_(n, 1), tiefe + 1, haelt);
+    var endeA: int64 := nbEnde;
+    nbEnde := 0;
+    var b: int64 := _nbLauf(VpKind_(n, 2), tiefe + 1, haelt);
+    var endeB: int64 := nbEnde;
+    if (!VpGueltigK(VpKind_(n, 2))) { endeB := 0; }
+    nbEnde := endeA & endeB;
+    if (endeA != 0) { return b; }
+    if (endeB != 0) { return a; }
+    return a & b;
+  }
+  if (k == NK_WHILE) {
+    var vorher: int64 := nbSperrZahl;
+    _nbLauf(VpKind_(n, 0), tiefe + 1, haelt);
+    var r: int64 := _nbLauf(VpKind_(n, 1), tiefe + 1, haelt);
+    nbEnde := 0;
+    if (nbSperrZahl != vorher) { _nbUnklar("Sperren oder Freigeben in einer Schleife"c, n); }
+    return haelt & r;
+  }
+  if (k == NK_CALL && VpWertVon(n) == 0) {
+    var name: pchar := VpNameVon(n);
+    var erst: int64 := VpKind_(n, 0);
+    if (_nbFunktion(name) < 0) {
+      var art: int64 := _nbIstAtomar(name);
+      if (art != 0) {
+        var x: int64 := _nbAtomarZiel(n);
+        if (x < 0) { _nbUnklar("atomic_* auf etwas anderem als @Modulvariable (Alias)"c, n); return haelt; }
+        if (_nbSperreNr(VpNameVon(x)) >= 0) { _nbUnklar(_nbCat("atomic_* auf die Sperre ausserhalb der Sperrform: "c, VpNameVon(x)), n); }
+        _nbZugriff(x, _nbGlobal(VpNameVon(x)), art != 1, true, haelt);
+        if (art != 1) { _nbZugriff(x, _nbGlobal(VpNameVon(x)), false, true, haelt); }
+        erst := VpNach(erst);
+      } else if (!StrEquals(name, "cpu_pause"c) && !StrEquals(name, "exit"c) && !StrEquals(name, "PrintStr"c)
+                 && !StrEquals(name, "PrintStrLn"c) && !StrEquals(name, "PrintInt"c)) {
+        _nbUnklar(_nbCat("unbekannter Aufruf gilt nicht als nebenwirkungsfrei: "c, name), n);
+      }
+    }
+    if (_nbFunktion(name) >= 0 && haelt != 0) { nbRufGesperrt := 1; }
+    _nbKette(erst, tiefe, haelt);
+    nbEnde := 0;
+    return haelt;
+  }
+  _nbUnklar("Konstrukt nicht gedeutet (Zeiger, Methode, asm, for, match, ...)"c, n);
+  return haelt;
+}
+
+// Kontext: Huelle aus dem Aufrufgraphen, je Funktion die Zugriffe.
+fn _nbKontextLauf(nr: int64, inHuelle: int64) {
+  nbKtxNr := nr;
+  var name: pchar := _nbS(nbKtx + nr * 16);
+  var d0: int64 := _nbFunktion(name);
+  if (d0 < 0) { _nbUnklar(_nbCat("Kontext ist keine freie Funktion der Unit: "c, name), 0 - 1); return; }
+  var ent: int64 := BilanzEintrag(VpBindUnitNr(), d0);
+  var farbe: int64 := alloc(erAnz * 8 + 8);
+  memset(farbe, 0, erAnz * 8 + 8);
+  if (BilanzHuelle(ent, farbe) == 0) { _nbUnklar(_nbCat(_nbCat("offene Huelle von "c, name), _nbCat(" (von main erreichbar?): "c, BilanzText(ent))), 0 - 1); }
+  var d: int64 := VpBindStellen();
+  while (VpGueltigK(d)) {
+    if (VpArt(d) == NK_FUNC_DECL) {
+      var e: int64 := BilanzEintrag(VpBindUnitNr(), d);
+      if (d == d0 || (e >= 0 && peek64(farbe + e * 8) != 0)) {
+        poke8(inHuelle + d, 1);
+        nbFn := d;
+        nbLokN := 0;
+        var p: int64 := VpKind_(d, 0);
+        while (VpGueltigK(p) && nbLokN < 64) { _nbLokal(p); p := VpNach(p); }
+        _nbLauf(VpKind_(d, 2), 0, 0);
+      }
+    }
+    d := VpNach(d);
+  }
+}
+
+// ── Konflikte ─────────────────────────────────────────────────────────────
+var nbKonflikt: pchar := 0 as pchar;    // belegter Konflikt
+var nbInHuelle: int64 := 0;
+
+fn _nbGlobaleSammeln() {
+  nbG := alloc(NB_MAXG * 8); nbGK := alloc(NB_MAXG * 8); nbGN := 0;
+  var d: int64 := VpBindStellen();
+  while (VpGueltigK(d)) {
+    if (VpArt(d) == NK_VAR_DECL) {
+      if (nbGN >= NB_MAXG) { _nbUnklar("mehr als 64 Modulvariablen"c, d); }
+      else {
+        poke64(nbG + nbGN * 8, VpNameVon(d) as int64);
+        poke64(nbGK + nbGN * 8, d);
+        poke8(nbMarke + d, 1);
+        nbGN := nbGN + 1;
+      }
+    }
+    d := VpNach(d);
+  }
+}
+
+var nbSperrZahl: int64 := 0;       // gesehene Sperrformen
+var nbRufGesperrt: int64 := 0;     // Unit-Funktion unter gehaltener Sperre gerufen
+var nbBestand: pchar := 0 as pchar;
+
+fn _nbArtName(i: int64): pchar {
+  var a: pchar := "task "c;
+  if (peek64(nbKtx + i * 16 + 8) != 0) { a := "interrupt "c; }
+  return _nbCat(a, _nbS(nbKtx + i * 16));
+}
+
+// Kontexte, deren Flags fuer g das Bit haben.
+fn _nbWer(g: int64, bit: int64): pchar {
+  var t: pchar := ""c;
+  var i: int64 := 0;
+  while (i < nbKtxN) {
+    if ((peek64(nbZ + (i * NB_MAXG + g) * 32) & bit) != 0) {
+      if (StrLen(t) > 0) { t := _nbCat(t, ", "c); }
+      t := _nbCat(t, _nbArtName(i));
+    }
+    i := i + 1;
+  }
+  if (StrLen(t) == 0) { return "keine"c; }
+  return t;
+}
+
+fn _nbKonflikte() {
+  var g: int64 := 0;
+  while (g < nbGN) {
+    var nutzer: int64 := 0;
+    var interrupt: int64 := 0;
+    var sperren: int64 := 0 - 1;
+    var gewoehnlich: int64 := 0;
+    var i: int64 := 0;
+    while (i < nbKtxN) {
+      var z: int64 := nbZ + (i * NB_MAXG + g) * 32;
+      var f: int64 := peek64(z);
+      if (f != 0) {
+        nutzer := nutzer + 1;
+        sperren := sperren & peek64(z + 8);
+        if ((f & NBF_GEWOEHNLICH) != 0) { gewoehnlich := 1; }
+        if (peek64(nbKtx + i * 16 + 8) != 0) { interrupt := 1; }
+      }
+      i := i + 1;
+    }
+    var name: pchar := _nbS(nbG + g * 8);
+    if (nutzer > 0) {
+      var sync: pchar := "keine"c;
+      if (gewoehnlich == 0) { sync := "atomar"c; }
+      var s: int64 := 0;
+      while (s < nbEvN) {
+        if ((sperren & (1 << s)) != 0 && StrLen(_nbS(nbEv + s * 72 + 56)) > 0) { sync := _nbCat("Sperre "c, _nbS(nbEv + s * 72 + 56)); }
+        s := s + 1;
+      }
+      var dma: pchar := "keine"c;
+      if (nbDma != 0 as pchar) { dma := "nicht modelliert"c; }
+      if (StrLen(nbBestand) > 0) { nbBestand := _nbCat(nbBestand, " | "c); }
+      nbBestand := _nbCat(nbBestand, _nbCat(name, _nbCat(": Leser "c, _nbWer(g, NBF_LESEN))));
+      nbBestand := _nbCat(nbBestand, _nbCat("; Schreiber "c, _nbWer(g, NBF_SCHREIBEN)));
+      nbBestand := _nbCat(nbBestand, _nbCat("; Synchronisation "c, _nbCat(sync, _nbCat("; DMA "c, dma))));
+    }
+    if (nutzer >= 2 && interrupt != 0 && _nbSperreNr(name) >= 0) {
+      _nbUnklar(_nbCat("Sperre zwischen Task und Interrupt kann verklemmen: "c, name), 0 - 1);
+    }
+    // Rennen: i schreibt, j != i greift zu, eine der beiden Seiten gewoehnlich.
+    if (sperren == 0 && gewoehnlich != 0 && StrLen(nbKonflikt) == 0) {
+      i := 0;
+      while (i < nbKtxN && StrLen(nbKonflikt) == 0) {
+        var fi: int64 := peek64(nbZ + (i * NB_MAXG + g) * 32);
+        var j: int64 := 0;
+        while (j < nbKtxN && (fi & NBF_SCHREIBEN) != 0 && StrLen(nbKonflikt) == 0) {
+          var fj: int64 := peek64(nbZ + (j * NB_MAXG + g) * 32);
+          if (j != i && fj != 0 && ((fi & NBF_SCHREIBT_ROH) != 0 || (fj & NBF_GEWOEHNLICH) != 0)) {
+            var a: int64 := j;
+            var b: int64 := i;
+            if ((fi & NBF_SCHREIBT_ROH) != 0) { a := i; b := j; }
+            var zz: int64 := nbZ + (a * NB_MAXG + g) * 32;
+            var t: pchar := _nbCat("Konflikt auf "c, name);
+            t := _nbCat(t, _nbCat(": "c, _nbArtName(a)));
+            t := _nbCat(t, _nbCat(" greift in "c, _nbS(zz + 16)));
+            t := _nbCat(t, _nbCat(" Zeile "c, IntToStr(peek64(zz + 24))));
+            t := _nbCat(t, _nbCat(" ohne Synchronisation zu, "c, _nbArtName(b)));
+            t := _nbCat(t, " nutzt dieselbe Variable (x86-64: atomic_* seq_cst, gewoehnliche Zugriffe weder atomar noch geordnet, docs/atomics.md)"c);
+            if (nbRufGesperrt != 0) { _nbUnklar(_nbCat("Helfer unter einer Sperre gerufen, Schutz nicht verfolgt: "c, name), 0 - 1); }
+            else { nbKonflikt := t; }
+          }
+          j := j + 1;
+        }
+        i := i + 1;
+      }
+    }
+    g := g + 1;
+  }
+}
+
+// Modulvariable gleichen Namens in einer anderen Unit (flacher Namensraum)?
+fn _nbAndereUnits() {
+  var u: int64 := 0 - 1;
+  while (u < pcAnz) {
+    if (u != VpBindUnitNr()) {
+      var d: int64 := VpUnitKopf(u);
+      while (VpGueltigK(d)) {
+        if (VpArt(d) == NK_VAR_DECL) {
+          var g: int64 := _nbGlobal(VpNameVon(d));
+          var i: int64 := 0;
+          while (g >= 0 && i < nbKtxN) {
+            if (peek64(nbZ + (i * NB_MAXG + g) * 32) != 0) { _nbUnklar(_nbCat("Modulvariable gleichen Namens in einer anderen Unit: "c, _nbS(nbG + g * 8)), 0 - 1); }
+            i := i + 1;
+          }
+        }
+        d := VpNach(d);
+      }
+    }
+    u := u + 1;
+  }
+  var w: int64 := VpBindStellen();
+}
+
+// Zugriff auf eine in den Kontexten genutzte Variable ausserhalb aller Huellen?
+fn _nbAussen() {
+  var anz: int64 := VpKnotenAnz();
+  var n: int64 := 0;
+  while (n < anz) {
+    var a: int64 := VpArt(n);
+    if (a == NK_ASM) { _nbUnklar("asm-Block in der Unit: Zugriffe nicht erkennbar"c, n); }
+    if (peek8(nbMarke + n) == 0 && a != NK_LIT_STR && a != NK_FIELD_DECL) {
+      var g: int64 := _nbGlobal(VpNameVon(n));
+      if (g >= 0) {
+        var i: int64 := 0;
+        while (i < nbKtxN) {
+          if (peek64(nbZ + (i * NB_MAXG + g) * 32) != 0) {
+            _nbUnklar(_nbCat("Zugriff ausserhalb der deklarierten Kontexte auf "c, _nbS(nbG + g * 8)), n);
+            return;
+          }
+          i := i + 1;
+        }
+      }
+    }
+    n := n + 1;
+  }
+}
+
+// ── Ausfuehrung fuer die Bilanz ───────────────────────────────────────────
+// Wert: nbV, Herkunft nbT (0 konstant, 1 Stand, 2 abgelehnt).
+var nbV: int64 := 0;
+var nbT: int64 := 0;
+var nbS1: int64 := 0;   var nbS2: int64 := 0;          // Stand, Abgelehnt
+var nbName1: pchar := 0 as pchar;  var nbName2: pchar := 0 as pchar;
+var nbTyp1: int64 := 0; var nbTyp2: int64 := 0;
+var nbSperrName: pchar := 0 as pchar;
+var nbHaelt: int64 := 0;
+var nbAtom1: int64 := 0; var nbAtom2: int64 := 0;
+var nbGewoehnlich: int64 := 0;
+var nbFertig: int64 := 0;  var nbHatRueck: int64 := 0;  var nbRueck: int64 := 0;
+var nbRechnen: int64 := 0;
+var nbNein: pchar := 0 as pchar;    // nicht ausfuehrbar
+var nbStufe: int64 := 0;            // Locals {name, wert, herkunft} 24 B
+var nbStufeN: int64 := 0;
+
+fn _nxNein(was: pchar, n: int64) {
+  nbFertig := 1;
+  if (StrLen(nbNein) > 0) { return; }
+  nbNein := was;
+  if (VpGueltigK(n)) { nbNein := _nbCat(_nbCat(was, " in Zeile "c), IntToStr(VpZeileVon(n))); }
+}
+
+fn _nxKuerzen(v: int64, t: int64): int64 {
+  if (t == 1) { return v & 1; }
+  if (t == 8) { return v & 255; }
+  if (t == 16) { return v & 65535; }
+  if (t == 32) { return v & 4294967295; }
+  return v;
+}
+
+fn _nxLokal(name: pchar): int64 {
+  var i: int64 := nbStufeN - 1;
+  while (i >= 0) { if (StrEquals(_nbS(nbStufe + i * 24), name)) { return nbStufe + i * 24; } i := i - 1; }
+  return 0 - 1;
+}
+
+// Welche der beiden geteilten Variablen: 1, 2, sonst 0.
+fn _nxWelche(name: pchar): int64 {
+  if (StrEquals(name, nbName1)) { return 1; }
+  if (StrLen(nbName2) > 0 && StrEquals(name, nbName2)) { return 2; }
+  return 0;
+}
+
+fn _nxZugriff(w: int64, atomar: bool, n: int64) {
+  if (StrLen(nbSperrName) > 0) {
+    if (nbHaelt != 1) { _nxNein("Zugriff auf den Stand ohne die Sperre"c, n); }
+  } else if (!atomar) { nbGewoehnlich := 1; }
+  else if (w == 1) { nbAtom1 := nbAtom1 + 1; }
+  else { nbAtom2 := nbAtom2 + 1; }
+}
+
+fn _nxLies(w: int64) {
+  nbT := w;
+  if (w == 1) { nbV := nbS1; } else { nbV := nbS2; }
+}
+
+fn _nxSchreib(w: int64, v: int64, herkunft: int64, n: int64) {
+  if (herkunft != 0 && herkunft != w) { _nxNein("Stand und Ablehnungszaehler vermischt"c, n); return; }
+  if (w == 1) { nbS1 := _nxKuerzen(v, nbTyp1); } else { nbS2 := _nxKuerzen(v, nbTyp2); }
+}
+
+// a + d bzw. a - d: an einem Stand nur d = 0 oder 1.
+fn _nxPlus(a: int64, ta: int64, b: int64, tb: int64, minus: bool, n: int64) {
+  if (ta != 0 && tb != 0) { _nxNein("Rechnung mit zwei Staenden"c, n); return; }
+  if (tb != 0 && minus) { _nxNein("Konstante minus Stand"c, n); return; }
+  var d: int64 := b;
+  if (tb != 0) { d := a; }
+  // Nur Schritte um 1 (auch ohne Stand: sonst entstehen Bruchstellen, die keine Stichprobe trifft).
+  if (d != 0 && d != 1 && (minus || d != 0 - 1)) { _nxNein("nur Rechnung um +1 oder -1"c, n); return; }
+  nbRechnen := nbRechnen + 1;
+  if (nbRechnen > 8) { _nxNein("mehr als 8 Rechenschritte"c, n); return; }
+  if (minus) { nbV := a - b; } else { nbV := a + b; }
+  nbT := ta | tb;
+}
+
+fn _nxAus(n: int64, tiefe: int64) {
+  nbV := 0; nbT := 0;
+  if (nbFertig != 0) { return; }
+  if (!VpGueltigK(n) || tiefe > 64) { _nxNein("Ausdruck fehlt oder zu tief"c, n); return; }
+  var k: int64 := VpArt(n);
+  if (k == NK_LIT_INT || k == NK_LIT_BOOL) { nbV := VpWertVon(n); return; }
+  if (k == NK_IDENT) {
+    var l: int64 := _nxLokal(VpNameVon(n));
+    if (l >= 0) { nbV := peek64(l + 8); nbT := peek64(l + 16); return; }
+    var w: int64 := _nxWelche(VpNameVon(n));
+    if (w != 0) { _nxZugriff(w, false, n); _nxLies(w); return; }
+    var kw: int64 := alloc(8);
+    if (VpKonstante(VpNameVon(n), kw)) { nbV := peek64(kw); return; }
+    _nxNein(_nbCat("Name in der Bilanz unbekannt: "c, VpNameVon(n)), n);
+    return;
+  }
+  if (k == NK_CAST) {
+    var cn: int64 := VpKind_(n, 1);
+    var ct: int64 := 0;
+    if (VpGueltigK(cn)) { ct := FpTyp(VpNameVon(cn)); }
+    if ((ct != 8 && ct != 16 && ct != 32 && ct != 164) || VpWertVon(n) != 0) { _nxNein("Cast auf diesen Typ"c, n); return; }
+    _nxAus(VpKind_(n, 0), tiefe + 1);
+    if (nbT != 0 && ct != 164) { _nxNein("Stand schmal gecastet"c, n); return; }
+    if (_nxKuerzen(nbV, ct) != nbV) { _nxNein("Wert wird beim Cast gekuerzt"c, n); return; }
+    return;
+  }
+  if (k == NK_UNOP && VpWertVon(n) == TK_NOT) {
+    _nxAus(VpKind_(n, 0), tiefe + 1);
+    if (nbV == 0) { nbV := 1; } else { nbV := 0; }
+    nbT := 0;
+    return;
+  }
+  if (k == NK_BINOP) {
+    var op: int64 := VpWertVon(n);
+    _nxAus(VpKind_(n, 0), tiefe + 1);
+    var a: int64 := nbV;
+    var ta: int64 := nbT;
+    if (op == TK_AND && a == 0) { nbV := 0; nbT := 0; return; }
+    if (op == TK_OR && a != 0) { nbV := 1; nbT := 0; return; }
+    _nxAus(VpKind_(n, 1), tiefe + 1);
+    var b: int64 := nbV;
+    var tb: int64 := nbT;
+    if (op == TK_AND || op == TK_OR) { nbT := 0; if (b != 0) { nbV := 1; } else { nbV := 0; } return; }
+    if (op == TK_PLUS) { _nxPlus(a, ta, b, tb, false, n); return; }
+    if (op == TK_MINUS) { _nxPlus(a, ta, b, tb, true, n); return; }
+    if (ta != 0 && tb != 0) { _nxNein("Vergleich zweier Staende"c, n); return; }
+    if ((a < 0 || b < 0) && ((nbTyp1 >= 8 && nbTyp1 <= 64) || (nbTyp2 >= 8 && nbTyp2 <= 64))) { _nxNein("Vergleich negativer Werte neben vorzeichenlosem Typ"c, n); return; }
+    var w2: bool := false;
+    if (op == TK_EQ2) { w2 := a == b; } else if (op == TK_NEQ) { w2 := a != b; }
+    else if (op == TK_LT) { w2 := a < b; } else if (op == TK_LE) { w2 := a <= b; }
+    else if (op == TK_GT) { w2 := a > b; } else if (op == TK_GE) { w2 := a >= b; }
+    else { _nxNein("Operator"c, n); }
+    nbT := 0;
+    if (w2) { nbV := 1; } else { nbV := 0; }
+    return;
+  }
+  if (k == NK_CALL && VpWertVon(n) == 0) {
+    var name: pchar := VpNameVon(n);
+    var art: int64 := _nbIstAtomar(name);
+    var x: int64 := 0 - 1;
+    if (art != 0 && _nbFunktion(name) < 0) { x := _nbAtomarZiel(n); }
+    var w3: int64 := 0;
+    if (x >= 0) { w3 := _nxWelche(VpNameVon(x)); }
+    if (w3 == 0) { _nxNein(_nbCat("Aufruf: "c, name), n); return; }
+    _nxZugriff(w3, true, n);
+    if (art == 1) { _nxLies(w3); return; }
+    var a1: int64 := VpNach(VpKind_(n, 0));
+    _nxAus(a1, tiefe + 1);
+    var p: int64 := nbV;
+    var tp: int64 := nbT;
+    _nxLies(w3);
+    var alt: int64 := nbV;
+    if (art == 3) {
+      _nxAus(VpNach(a1), tiefe + 1);
+      if (tp != 0) { _nxNein("atomic_cas mit erwartetem Stand"c, n); return; }
+      if (alt == p) { _nxSchreib(w3, nbV, nbT, n); }
+    } else if (StrEquals(name, "atomic_store"c)) {
+      _nxSchreib(w3, p, tp, n);
+    } else {
+      _nxPlus(alt, w3, p, tp, false, n);
+      _nxSchreib(w3, nbV, nbT, n);
+    }
+    nbV := alt; nbT := w3;
+    return;
+  }
+  _nxNein("Ausdrucksart"c, n);
+}
+
+fn _nxMerk(name: pchar) {
+  if (nbStufeN >= 32) { _nxNein("mehr als 32 Variablen"c, 0 - 1); return; }
+  poke64(nbStufe + nbStufeN * 24, name as int64);
+  poke64(nbStufe + nbStufeN * 24 + 8, nbV);
+  poke64(nbStufe + nbStufeN * 24 + 16, nbT);
+  nbStufeN := nbStufeN + 1;
+}
+
+fn _nxKette(n: int64, tiefe: int64) {
+  var cur: int64 := n;
+  while (VpGueltigK(cur) && nbFertig == 0) { _nxTu(cur, tiefe); cur := VpNach(cur); }
+}
+
+fn _nxTu(n: int64, tiefe: int64) {
+  if (nbFertig != 0 || !VpGueltigK(n)) { return; }
+  if (tiefe > 64) { _nxNein("Rumpf zu tief"c, n); return; }
+  if (StrLen(nbSperrName) > 0) {
+    FpSperreSetzen(nbSperrName);
+    if (FpSperrName(n) >= 0) {
+      if (nbHaelt != 0) { _nxNein("zweites Sperren"c, n); }
+      nbHaelt := 1;
+      return;
+    }
+    if (FpFreiName(n) >= 0) {
+      if (nbHaelt == 0) { _nxNein("Freigeben ohne Sperre"c, n); }
+      // Zweites Sperren nach der Freigabe waere ein zweiter Schritt.
+      nbHaelt := 2;
+      return;
+    }
+  }
+  var k: int64 := VpArt(n);
+  var s: int64 := nbStufeN;
+  if (k == NK_BLOCK) { _nxKette(VpKind_(n, 0), tiefe + 1); nbStufeN := s; return; }
+  if (k == NK_IF) {
+    _nxAus(VpKind_(n, 0), 0);
+    if (nbV != 0) { _nxTu(VpKind_(n, 1), tiefe + 1); } else { _nxTu(VpKind_(n, 2), tiefe + 1); }
+    nbStufeN := s;
+    return;
+  }
+  if (k == NK_RETURN) {
+    if (VpGueltigK(VpKind_(n, 0))) { _nxAus(VpKind_(n, 0), 0); nbHatRueck := 1; nbRueck := nbV; }
+    nbFertig := 1;
+    return;
+  }
+  if (k == NK_VAR_DECL || k == NK_CON_DECL) {
+    var tn: int64 := VpKind_(n, 0);
+    var t: int64 := 0;
+    if (VpGueltigK(tn)) { t := FpTyp(VpNameVon(tn)); }
+    if (t != 1 && t != 8 && t != 16 && t != 32 && t != 164) { _nxNein("lokaler Typ"c, n); return; }
+    _nxAus(VpKind_(n, 1), 0);
+    if (nbT != 0 && t != 164) { _nxNein("Stand in schmaler Variable"c, n); return; }
+    if (_nxKuerzen(nbV, t) != nbV) { _nxNein("Wert wird beim Speichern gekuerzt"c, n); return; }
+    _nxMerk(VpNameVon(n));
+    return;
+  }
+  if (k == NK_ASSIGN) {
+    var ziel: int64 := VpKind_(n, 0);
+    if (!VpGueltigK(ziel) || VpArt(ziel) != NK_IDENT) { _nxNein("Schreiben ueber Zeiger, Feld oder Element"c, n); return; }
+    _nxAus(VpKind_(n, 1), 0);
+    if (_nxLokal(VpNameVon(ziel)) >= 0) { _nxNein("Zuweisung an lokale Variable"c, n); return; }
+    var w: int64 := _nxWelche(VpNameVon(ziel));
+    if (w == 0) { _nxNein(_nbCat("Schreiben auf eine weitere Variable: "c, VpNameVon(ziel)), n); return; }
+    var v: int64 := nbV;
+    var tv: int64 := nbT;
+    _nxZugriff(w, false, n);
+    _nxSchreib(w, v, tv, n);
+    return;
+  }
+  if (k == NK_EXPR_STMT) { _nxAus(VpKind_(n, 0), 0); return; }
+  _nxNein("Anweisung (Schleife, CAS-Schleife oder lockfreier Algorithmus)"c, n);
+}
+
+// Ein Aufruf von `d` mit Stand p und Abgelehnt r.
+fn _nxFahr(d: int64, p: int64, r: int64) {
+  nbS1 := p; nbS2 := r; nbHaelt := 0; nbAtom1 := 0; nbAtom2 := 0; nbGewoehnlich := 0;
+  nbFertig := 0; nbHatRueck := 0; nbRueck := 0; nbRechnen := 0; nbStufeN := 0;
+  _nxTu(VpKind_(d, 2), 0);
+  if (StrLen(nbNein) > 0) { return; }
+  if (nbHaelt == 1) { _nxNein("Rueckkehr mit gehaltener Sperre"c, d); }
+  if (StrLen(nbSperrName) == 0 && (nbGewoehnlich != 0 || nbAtom1 > 1 || nbAtom2 > 1)) {
+    _nxNein(_nbCat("kein unteilbarer Schritt (mehrere oder gewoehnliche Zugriffe ohne Sperre, lockfreier Algorithmus): "c, VpNameVon(d)), d);
+  }
+}
+
+// ── Bruchstellen ──────────────────────────────────────────────────────────
+var nbB: int64 := 0;
+var nbBN: int64 := 0;
+
+fn _nbBruch(v: int64) {
+  if (v < 0) { return; }
+  var i: int64 := 0;
+  while (i < nbBN) { if (peek64(nbB + i * 8) == v) { return; } i := i + 1; }
+  if (nbBN >= 32) { _nxNein("mehr als 32 Konstanten"c, 0 - 1); return; }
+  poke64(nbB + nbBN * 8, v);
+  nbBN := nbBN + 1;
+}
+
+fn _nbLiterale(n: int64, tiefe: int64) {
+  var cur: int64 := n;
+  while (VpGueltigK(cur) && tiefe < 64) {
+    if (VpArt(cur) == NK_LIT_INT) { _nbBruch(VpWertVon(cur)); }
+    var kw: int64 := alloc(8);
+    if (VpArt(cur) == NK_IDENT && VpKonstante(VpNameVon(cur), kw)) { _nbBruch(peek64(kw)); }
+    var c: int64 := 0;
+    while (c < 3) { _nbLiterale(VpKind_(cur, c), tiefe + 1); c := c + 1; }
+    if (tiefe == 0) { return; }
+    cur := VpNach(cur);
+  }
+}
+
+// Stichproben: Bruchstellen +/- 8 in 0..hi. Rueckgabe: Zahl.
+fn _nbProben(aus: int64, hi: int64): int64 {
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < nbBN) {
+    var b: int64 := peek64(nbB + i * 8);
+    var k: int64 := 0 - 9;
+    while (k <= 9) {
+      if ((k <= 0 || b <= hi - k) && b + k >= 0 && b + k <= hi) {
+        var v: int64 := b + k;
+        var j: int64 := 0;
+        while (j < n && peek64(aus + j * 8) != v) { j := j + 1; }
+        if (j == n) { poke64(aus + n * 8, v); n := n + 1; }
+      }
+      k := k + 1;
+    }
+    i := i + 1;
+  }
+  return n;
+}
+
+fn _nbMax(t: int64): int64 {
+  if (t == 1) { return 1; }
+  if (t == 8) { return 255; }
+  if (t == 16) { return 65535; }
+  if (t == 32) { return 4294967295; }
+  if (t == 108) { return 127; }
+  if (t == 116) { return 32767; }
+  if (t == 132) { return 2147483647; }
+  return NB_INTMAX;
+}
+
+// ── Bilanz eines Ereignisses ──────────────────────────────────────────────
+var nbStatus: int64 := 0;
+var nbArt: int64 := 0;
+var nbText: pchar := 0 as pchar;
+
+fn _nbUrteil(status: int64, art: int64, text: pchar) { nbStatus := status; nbArt := art; nbText := text; }
+
+fn _nbTypVon(name: pchar): int64 {
+  var t: int64 := FpTyp(VpGlobalTyp(name));
+  if (t == 1 || t == 8 || t == 16 || t == 32 || t == 164) { return t; }
+  return 0;
+}
+
+fn _nbStandText(p: int64, r: int64): pchar {
+  var t: pchar := _nbCat("ausstehend="c, IntToStr(p));
+  if (StrLen(nbName2) > 0) { t := _nbCat(t, _nbCat(" abgelehnt="c, IntToStr(r))); }
+  return t;
+}
+
+fn _nbBilanz(e: int64) {
+  var art: int64 := peek64(e + 8);
+  var grenze: int64 := peek64(e + 48);
+  var streng: int64 := peek64(e + 64);
+  nbName1 := _nbS(e + 16); nbName2 := _nbS(e + 40); nbSperrName := _nbS(e + 56);
+  nbNein := ""c;
+  var en: pchar := _nbS(e + 24);
+  var an: pchar := _nbS(e + 32);
+  var erz: int64 := _nbFunktion(en);
+  var abh: int64 := _nbFunktion(an);
+  if (erz < 0 || abh < 0 || erz == abh) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "producer und consumer muessen zwei freie Funktionen der Unit sein"c); return; }
+  if (VpGueltigK(VpKind_(erz, 0)) || VpGueltigK(VpKind_(abh, 0))) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "producer und consumer muessen ohne Parameter sein"c); return; }
+  if (peek8(nbInHuelle + erz) == 0 || peek8(nbInHuelle + abh) == 0) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "producer oder consumer liegt in keinem deklarierten Kontext"c); return; }
+  nbTyp1 := _nbTypVon(nbName1);
+  nbTyp2 := 164;
+  if (StrLen(nbName2) > 0) { nbTyp2 := _nbTypVon(nbName2); }
+  if (nbTyp1 == 0 || nbTyp2 == 0 || StrEquals(nbName1, nbName2)) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "state/rejected braucht eine int64-, u8-, u16-, u32- oder bool-Modulvariable"c); return; }
+  var hi: int64 := _nbMax(nbTyp1);
+  if (art == NB_ZUSAMMEN) { hi := 1; }
+  if (grenze >= 0 && grenze < hi) { hi := grenze; }
+  var hi2: int64 := _nbMax(nbTyp2);
+  // Annahme: ein int64-Ablehnungszaehler laeuft nicht ueber (2^63 Ereignisse).
+  if (nbTyp2 == 164) { hi2 := NB_INTMAX - 16; }
+  var start: int64 := alloc(8);
+  if (!VpGlobalStart(nbName1, start) || peek64(start) < 0 || peek64(start) > hi) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "Startwert des Stands liegt nicht in der Domaene"c); return; }
+  var anfang: int64 := peek64(start);
+
+  nbB := alloc(32 * 8); nbBN := 0;
+  nbStufe := alloc(32 * 24);
+  _nbBruch(0); _nbBruch(hi);
+  if (StrLen(nbName2) > 0 && nbTyp2 != 164) { _nbBruch(hi2); }
+  _nbLiterale(VpKind_(erz, 2), 0);
+  _nbLiterale(VpKind_(abh, 2), 0);
+  var ps: int64 := alloc(32 * 19 * 8);
+  var rs: int64 := alloc(32 * 19 * 8);
+  var np: int64 := _nbProben(ps, hi);
+  var nr: int64 := 1;
+  if (StrLen(nbName2) > 0) { nr := _nbProben(rs, hi2); } else { poke64(rs, 0); }
+
+  var rand: pchar := ""c;    // Verletzung nur am int64-Ende: Lastgrenze offen
+  var abgelehnt: int64 := 0;
+  var i: int64 := 0;
+  while (i < np) {
+    var p: int64 := peek64(ps + i * 8);
+    var j: int64 := 0;
+    while (j < nr) {
+      var r: int64 := peek64(rs + j * 8);
+      // ── erzeugen ──
+      _nxFahr(erz, p, r);
+      if (StrLen(nbNein) > 0) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, nbNein); return; }
+      var ok: bool := false;
+      var warum: pchar := ""c;
+      if (art == NB_ZUSAMMEN) {
+        ok := nbS1 == 1 && nbS2 == r;
+        warum := "nach dem Erzeugen ist nichts als ausstehend gemerkt"c;
+      } else {
+        var angenommen: bool := nbS1 > p && nbS1 == p + 1 && nbS1 <= hi && nbS2 == r;
+        var weg: bool := StrLen(nbName2) > 0 && nbS1 == p && nbS2 > r && nbS2 == r + 1;
+        ok := angenommen || weg;
+        if (nbHatRueck != 0) {
+          if ((angenommen && nbRueck == 0) || (weg && nbRueck != 0)) { ok := false; }
+        }
+        if (weg) { abgelehnt := 1; }
+        warum := "Ereignis weder ausstehend noch ausdruecklich abgelehnt (still verloren oder ueberschrieben)"c;
+      }
+      if (!ok) {
+        var t: pchar := _nbCat(_nbCat("erzeugen ("c, en), _nbCat(") bei "c, _nbStandText(p, r)));
+        t := _nbCat(t, _nbCat(" ergibt "c, _nbStandText(nbS1, nbS2)));
+        t := _nbCat(t, _nbCat(": "c, warum));
+        // Vom Startwert aus erreichbar: die Folge nennen.
+        if (p >= anfang && p - anfang <= 8) {
+          t := _nbCat(t, _nbCat("; Folge ab Start: "c, _nbCat(IntToStr(p - anfang + 1), " x erzeugen, dann abholen"c)));
+        }
+        if (nbTyp1 == 164 && grenze < 0 && p > NB_INTMAX - 16) { rand := _nbCat("Ueberlaufpolitik/Lastgrenze nicht belegt: "c, t); }
+        else { _nbUrteil(PF_FAIL, PF_EXHAUSTIVE, t); return; }
+      }
+      // ── abholen ──
+      _nxFahr(abh, p, r);
+      if (StrLen(nbNein) > 0) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, nbNein); return; }
+      if (art == NB_ZUSAMMEN) {
+        var soll: int64 := 0;
+        if (p != 0) { soll := 1; }
+        var ist: int64 := 0;
+        if (nbRueck != 0) { ist := 1; }
+        ok := nbHatRueck != 0 && nbS1 == 0 && ist == soll && nbS2 == r;
+      } else {
+        ok := nbHatRueck != 0 && nbS2 == r && nbRueck >= 0 && nbRueck <= p && nbS1 == p - nbRueck;
+      }
+      if (!ok) {
+        var t2: pchar := _nbCat(_nbCat("abholen ("c, an), _nbCat(") bei "c, _nbStandText(p, r)));
+        t2 := _nbCat(t2, _nbCat(" ergibt "c, _nbStandText(nbS1, nbS2)));
+        t2 := _nbCat(t2, _nbCat(", gemeldet verarbeitet="c, IntToStr(nbRueck)));
+        t2 := _nbCat(t2, ": erzeugt != verarbeitet + ausstehend + abgelehnt"c);
+        _nbUrteil(PF_FAIL, PF_EXHAUSTIVE, t2);
+        return;
+      }
+      j := j + 1;
+    }
+    i := i + 1;
+  }
+  if (StrLen(rand) > 0) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, rand); return; }
+  if (streng != 0 && abgelehnt != 0) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "Verlustverbot: eine Ablehnung ist erreichbar, die Lastgrenze ist nicht belegt"c); return; }
+  if (art == NB_GEORDNET) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, "Zaehlbilanz haelt; Reihenfolge, Nutzdatenpublikation, Sequenznummern und Lebensdauer werden nicht geprueft"c); return; }
+  if (peek64(nbFremd + (e - nbEv) / 72 * 8) != 0) {
+    _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, _nbCat("Stand oder Ablehnungszaehler wird auch hier beschrieben: "c, _nbS(nbFremd + (e - nbEv) / 72 * 8)));
+    return;
+  }
+  _nbUrteil(PF_PASS, PF_STATIC_PROOF, ""c);
+}
+
+// ── Einstieg ──────────────────────────────────────────────────────────────
+// Ergebnis je Pflicht ueber NbStatus/NbNachweis/NbGrund. i = -1: Nebenlaeufigkeit.
+var nbKStatus: int64 := 0;
+var nbKArt: int64 := 0;
+var nbKText: pchar := 0 as pchar;
+var nbEvErg: int64 := 0;     // {status, art, text} 24 B
+
+pub fn NbStatus(i: int64): int64 { if (i < 0) { return nbKStatus; } return peek64(nbEvErg + i * 24); }
+pub fn NbNachweis(i: int64): int64 { if (i < 0) { return nbKArt; } return peek64(nbEvErg + i * 24 + 8); }
+pub fn NbGrund(i: int64): pchar { if (i < 0) { return nbKText; } return _nbS(nbEvErg + i * 24 + 16); }
+
+pub fn NbPruefen() {
+  nbEvErg := alloc(NB_MAXEV * 24);
+  nbOffen := ""c; nbKonflikt := ""c; nbBestand := ""c; nbRufGesperrt := 0;
+  nbFremd := alloc(NB_MAXEV * 8); memset(nbFremd, 0, NB_MAXEV * 8);
+  var anz: int64 := VpKnotenAnz();
+  nbMarke := alloc(anz + 1); memset(nbMarke, 0, anz + 1);
+  nbInHuelle := alloc(anz + 1); memset(nbInHuelle, 0, anz + 1);
+  nbZ := alloc(NB_MAXKTX * NB_MAXG * 32); memset(nbZ, 0, NB_MAXKTX * NB_MAXG * 32);
+  nbLok := alloc(256 * 8);
+  var ziel: bool := FpUnterstuetztZiel();
+  var dir: bool := VpHatDirektive() != 0;
+  if (ziel && !dir) {
+    _nbGlobaleSammeln();
+    var i: int64 := 0;
+    while (i < nbKtxN) { _nbKontextLauf(i, nbInHuelle); i := i + 1; }
+    _nbKonflikte();
+    _nbAussen();
+    _nbAndereUnits();
+    if (nbKtxN == 0) { _nbUnklar("keine task- oder interrupt-Zeile"c, 0 - 1); }
+    if (nbDma != 0 as pchar) { _nbUnklar(_nbCat("DMA-Zugriffe sind nicht modelliert: "c, nbDma), 0 - 1); }
+  }
+  if (!ziel) { nbKStatus := PF_UNSUPPORTED; nbKArt := PF_KEINE_ART; nbKText := "Speicherordnung nur fuer x86-64 Linux belegt"c; }
+  else if (dir) { nbKStatus := PF_UNSUPPORTED; nbKArt := PF_KEINE_ART; nbKText := "Unit mit @-Direktive"c; }
+  else if (StrLen(nbKonflikt) > 0) { nbKStatus := PF_FAIL; nbKArt := PF_EXHAUSTIVE; nbKText := nbKonflikt; }
+  else if (StrLen(nbOffen) > 0) { nbKStatus := PF_UNPROVEN; nbKArt := PF_KEINE_ART; nbKText := nbOffen; }
+  else { nbKStatus := PF_PASS; nbKArt := PF_STATIC_PROOF; nbKText := ""c; }
+  var j: int64 := 0;
+  while (j < nbEvN) {
+    if (!ziel || dir) { _nbUrteil(nbKStatus, nbKArt, nbKText); }
+    else {
+      _nbBilanz(nbEv + j * 72);
+      // Die Schritte sind nur unter belegter Synchronisation unteilbar.
+      if (nbStatus == PF_PASS && nbKStatus != PF_PASS) { _nbUrteil(PF_UNPROVEN, PF_KEINE_ART, _nbCat("Nebenlaeufigkeit nicht belegt: "c, nbKText)); }
+    }
+    poke64(nbEvErg + j * 24, nbStatus);
+    poke64(nbEvErg + j * 24 + 8, nbArt);
+    poke64(nbEvErg + j * 24 + 16, nbText as int64);
+    j := j + 1;
+  }
+}

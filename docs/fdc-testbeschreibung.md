@@ -47,6 +47,8 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `global <name>: <typ> [lo .. hi] unit <name>` | Modulvariable der Unit, die die Funktion liest oder schreibt |
 | `resource <id> state <global> capacity <a> take <a> put <a> accept <b> [shared [lock <sperre>]]` | Kapazitätsbilanz der Modulvariable `<global>` |
 | `timeout <id> open <p> reply <p> limit <p> tick <p> bound <global>` | Timeout-Automat der Schrittfunktion |
+| `task <funktion>`, `interrupt <funktion>`, `dma <name>` | Kontexte für „Nebenläufigkeit und Ereignisbilanz“ |
+| `events <id> coalesce\|count\|ordered state <global> producer <f> consumer <f> […]` | Ereignisvertrag |
 | `budget <n>` | höchstens `n` Belegungen und Beweisschritte; Vorgabe 2.000.000 |
 | `state`, `event`, `initial` | Zustände, Ereignisse, Startzustand |
 | `success <z> <e> -> <neu>` | Erfolg |
@@ -223,6 +225,76 @@ Der Alterszähler sättigt an der oberen Grenze von `bound`.
 
 Die Frist zählt Takte. Bleibt der Takt aus, folgt daraus keine Echtzeitzusage.
 Nur x86-64 Linux.
+
+## Nebenläufigkeit und Ereignisbilanz
+
+```
+model puls version 1
+symbol g.post
+task post
+task take
+events e count state offen producer post consumer take rejected weg capacity 8 lock sperre
+```
+
+Vollständige Zeile:
+
+```
+events <id> coalesce|count|ordered state <g> producer <f> consumer <f> [rejected <g>] [capacity <n>] [lock <g>] [strict]
+```
+
+Die Reihenfolge der Zusätze ist fest. `ordered` braucht `capacity`.
+
+| Vertrag | Bedeutung |
+| --- | --- |
+| `coalesce` | mindestens ein Ereignis liegt vor; der Stand ist 0 oder 1; `consumer` gibt zurück, ob etwas vorlag |
+| `count` | jedes Ereignis bleibt erhalten; `consumer` gibt die Zahl der übernommenen Ereignisse zurück |
+| `ordered` | wie `count`; Reihenfolge und Inhalt prüft `lyxc` nicht, deshalb nie `PASS` |
+
+`rejected` nennt den Zähler für ausdrücklich abgelehnte Ereignisse.
+Ohne ihn zählt eine Ablehnung als stiller Verlust.
+`strict` verbietet Verluste: Ist eine Ablehnung erreichbar, bleibt die Pflicht `UNPROVEN`.
+
+Zwei Verpflichtungen entstehen:
+
+| Art | `PASS`, wenn |
+| --- | --- |
+| `fdc_concurrency` | jede Modulvariable, die zwei Kontexte nutzen und einer beschreibt, nur atomar oder unter derselben Sperre benutzt wird |
+| `fdc_events_<id>` | jeder Schritt von `producer` und `consumer` erzeugt = verarbeitet + ausstehend + abgelehnt erhält |
+
+`lyxc` bildet je Kontext die Hülle über den Aufrufgraphen der Effektanalyse.
+Die Hülle muss von `main` erreichbar sein.
+Erlaubte Aufrufe darin sind Funktionen der Unit, `atomic_*`, `cpu_pause`, `exit`, `PrintStr`, `PrintStrLn` und `PrintInt`.
+Diese Fälle ergeben `UNPROVEN`: ein anderer Aufruf, eine Adresse außerhalb von `atomic_*`,
+ein Zugriff über Feld oder Zeiger,
+eine `pub`-Variable, ein Zugriff außerhalb aller Kontexte und jede `dma`-Zeile.
+Eine `lock`-Sperre zwischen Task und Interrupt ergibt `UNPROVEN`, weil sie verklemmen kann.
+Eine gleichnamige Modulvariable in einer anderen Unit ergibt ebenfalls `UNPROVEN`.
+Sperren und Freigeben haben dieselbe Form wie unter „Reservierung unter einer Sperre“.
+Sperren in einer Schleife ergeben `UNPROVEN`, ebenso ein Konflikt, wenn ein Helfer unter einer Sperre läuft.
+
+Ein Schritt ist nur dann unteilbar, wenn er die Sperre hält
+oder höchstens ein `atomic_*` auf dem Stand und eines auf dem Ablehnungszähler ausführt.
+CAS-Schleifen und andere lockfreie Verfahren ergeben `UNPROVEN`.
+
+Für die Bilanz führt `lyxc` beide Rümpfe an den Bruchstellen ±9 aus (Konstanten, `capacity`, Typgrenzen).
+`producer` und `consumer` haben keine Parameter. Gekürzte Konstanten ergeben `UNPROVEN`.
+Erlaubt sind dafür nur Rechnungen um ±1 und Vergleiche mit Konstanten.
+Passt ein `int64`-Zähler ohne `capacity` erst am Typende nicht, ist das Ergebnis `UNPROVEN`:
+die Lastgrenze ist nicht belegt.
+
+### Speicherordnung und Ziele
+
+| Ziel | Ergebnis |
+| --- | --- |
+| x86-64 Linux | geprüft; `atomic_*` ist `seq_cst`, siehe `docs/atomics.md` |
+| alle anderen | `UNSUPPORTED` |
+
+Diese Annahmen prüft `lyxc` nicht:
+
+- Alle Tasks, Interrupts und DMA-Zugriffe sind deklariert.
+- Kein Kontext unterbricht sich selbst.
+- Ein `int64`-Ablehnungszähler läuft nicht über.
+
 
 ## Grenzen
 
