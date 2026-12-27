@@ -37,6 +37,7 @@ wcet|@wcet(100)|fn methode nested
 performance|@performance(max_stack: 64)|fn methode nested
 no_heap|@no_heap|fn methode nested
 no_network|@no_network|fn methode nested
+verified|@verified("lyx.effekte@1")|fn methode
 flight_crit|@flight_crit|fn methode nested
 integrity|@integrity(mode: software_lockstep)|fn methode nested
 critical|@critical|fn methode

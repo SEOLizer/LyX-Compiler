@@ -202,7 +202,8 @@ Ein fehlender Wert ist `null`. Der Bericht trägt keine Zeitstempel.
 - `--numeric-report` (#3652) bleibt ein Textbericht. Im Schema stehen die
   `accuracy`-Verträge der Wurzeldatei als Verpflichtungen.
 
-Nicht enthalten: Signaturen, Freigabeentscheidung, Werte `value` aus Messungen.
+Nicht enthalten: Signaturen, Werte `value` aus Messungen.
+Die Freigabeentscheidung beschreibt `docs/edp-freigabe.md` (#3756), die Vertrauensbasis `docs/edp-vertrauensbasis.md` (#3757).
 
 ### Capability-Teil (#3680)
 
