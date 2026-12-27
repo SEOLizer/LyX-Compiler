@@ -313,7 +313,13 @@ TopDecl             = ImportDecl
 (* #3577: `static` als Modul- und Anweisungsvariable (WP-BC-60). Ohne Typ
    ist der Wert der Ausdruck; `=` steht gleichwertig neben `:=`. Das Wort
    `wraps` nach dem Typ ist ein weiches Schluesselwort (Abschnitt 2.2). Am
-   Feld ist `static` NICHT erlaubt (Abschnitt 20.1). *)
+   Feld ist `static` NICHT erlaubt (Abschnitt 20.1).
+
+   #4134: In einem Funktionsrumpf hat `static` EINEN Platz je Deklaration
+   (auch in Methoden und generischen Funktionen) und behaelt seinen Wert
+   ueber die Aufrufe. Der Anfangswert wird einmal beim Programmstart
+   ausgewertet, nicht beim ersten Aufruf; lokale Variablen und Parameter darf
+   er nicht verwenden. Ohne Typ ist nur ein Literal oder `new K()` erlaubt. *)
 StaticDecl          = "static" Ident
                       [ ":" Type [ "wraps" ] ]
                       [ ( ":=" | "=" ) Expr ]

@@ -996,6 +996,9 @@ pub type Parser = class {
   // `delete m[k]` werden schon hier aufgeloest, weil ir_lower Units selbst parst.
   klasse:     int64;   // #3838: Deklaration, in deren Rumpf gelesen wird (-1 = keine)
   dekl:       int64;
+  stKopf:     int64;   // #4134: gehobene `static`, Knotenindex+1 (0 = keine)
+  stEnde:     int64;
+  stParams:   int64;   // #4134: erste Deklaration der laufenden Funktion in dekl
   deklN:      int64;
   // #4036: je Baum (0 = dieser, sonst rv) die Deklarationsknoten fuer _qDekl.
   qdTab:      int64;   // {rv, Liste} je 16 Byte, 64 Plaetze verdoppelnd
@@ -8072,6 +8075,10 @@ pub type Parser = class {
       self._skipBraces();
       return self._alloc(NK_BLOCK, ti);
     }
+    if (self.blockDepth == 0) {   // #4134: die Parameter gehoeren zum Rumpf
+      self.stParams := self.deklN;
+      while (self.stParams > 0 && self.NKind(peek64(self.dekl + (self.stParams - 1) * 8)) == NK_PARAM) { self.stParams -= 1; }
+    }
     self.blockDepth += 1;
     var deklMarke: int64 := self.deklN;
     var pzAlt: int64 := self.pzN;   // #2837
@@ -8108,17 +8115,101 @@ pub type Parser = class {
         }
       } else {
         var stmt: int64 := self.ParseStmt();
+        if (stmt >= 0 && self.NKind(stmt) == NK_VAR_DECL && self.TokKind(self.NTokIdx(stmt)) == TK_STATIC) {
+          stmt := self._stHeben(stmt);
+        }
         if (head == -1) { head := stmt; tail := stmt; }
         else { self._sn(tail, stmt); tail := stmt; }
       }
     }
     self.Expect(TK_RBRACE);
     self._sc0(n, head);
+    self._stUmbenennen(head);
     self.pzN := pzAlt;
     self.blockDepth -= 1;
     self.deklN := deklMarke;
     if (self.blockDepth == 0) { self._paramsVergessen(); }
     return n;
+  }
+
+  // #4134: ein `static` im Rumpf ist eine private Modulvariable: EIN Platz, EINE
+  // Initialisierung beim Programmstart. An seiner Stelle bleibt ein leerer Block
+  // (c1 = Deklaration), bis _stUmbenennen die Verwendungen dahinter umstellt.
+  fn _stHeben(d: int64): int64 {
+    var i: int64 := d + 1;
+    while (i < self.nodeCount) {
+      var k: int64 := self.NKind(i);
+      if (k == NK_IDENT || (k == NK_CALL && self.NIVal(i) == 0)) {
+        var j: int64 := self.stParams;
+        while (j < self.deklN) {
+          var l: int64 := peek64(self.dekl + j * 8);
+          if (l != d && self.TokKind(self.NTokIdx(l)) != TK_STATIC && self._rlName(i, self.NSVal(l), self.NSLen(l)) != 0) {
+            self._err("static: der Anfangswert darf keine lokale Variable und keinen Parameter verwenden (er wird einmal beim Programmstart ausgewertet)"c);
+            return d;
+          }
+          j += 1;
+        }
+      }
+      i += 1;
+    }
+    // Eine Modulvariable ohne Typ verliert die Art ihres Werts (f64 laese sich als
+    // Bitmuster): den Typ aus Literal oder `new` ablesen, sonst verlangen.
+    if (self.NChild0(d) < 0 && self._stTyp(d) == 0) {
+      self._err("static ohne Typ: nur bei einem Literal oder `new K()` -- den Typ angeben (`static x: T := ...`)"c);
+      return d;
+    }
+    var leer: int64 := self._alloc(NK_BLOCK, self.NTokIdx(d));
+    self._sc1(leer, d);
+    return leer;
+  }
+
+  fn _stTyp(d: int64): int64 {
+    var v: int64 := self.NChild1(d);
+    if (v < 0) { return 0; }
+    if (self.NKind(v) == NK_UNOP && self.NIVal(v) == TK_MINUS) { v := self.NChild0(v); }
+    var k: int64 := self.NKind(v);
+    var nm: pchar := "";
+    if (k == NK_LIT_INT || k == NK_LIT_CHAR) { nm := "int64"c; }
+    else if (k == NK_LIT_FLOAT) { nm := "f64"c; }
+    else if (k == NK_LIT_STR) { nm := "pchar"c; }
+    else if (k == NK_LIT_BOOL) { nm := "bool"c; }
+    else if (k == NK_NEW && (self.NIVal(v) & 8) == 0) { nm := StrSub(self.NSVal(v), 0, self.NSLen(v)); }
+    else { return 0; }
+    var t: int64 := self._alloc(NK_TYPE_NAME, self.NTokIdx(d));
+    self._ssv(t, (nm as int64) - (self.src as int64), StrLen(nm));
+    self._sc0(d, t);
+    return 1;
+  }
+
+  fn _stUmbenennen(head: int64) {
+    var s: int64 := head;
+    while (s >= 0) {
+      var d: int64 := self.NChild1(s);
+      if (self.NKind(s) == NK_BLOCK && d >= 0) {
+        self._sc1(s, 0 - 1);
+        var alt: pchar := self.NSVal(d);
+        var al: int64 := self.NSLen(d);
+        var unm: pchar := "";
+        if (self._unitNameLen > 0) { unm := StrSub(self.src + self._unitNameOff, 0, self._unitNameLen); }
+        var neu: pchar := StrConcat(StrConcat(StrConcat("_st_"c, unm), StrConcat("_"c, IntToStr(d))), StrConcat("_"c, StrSub(alt, 0, al)));
+        var off: int64 := (neu as int64) - (self.src as int64);
+        var nl: int64 := StrLen(neu);
+        var i: int64 := s + 1;
+        while (i < self.nodeCount) {
+          var k: int64 := self.NKind(i);
+          // Deklarationen mit: eine innere Variable gleichen Namens bleibt so gepaart.
+          if ((k == NK_IDENT || k == NK_VAR_DECL || k == NK_PARAM || k == NK_FOR || k == NK_FOR_RANGE
+               || (k == NK_CALL && (self.NIVal(i) == 0 || self.NIVal(i) == 2)))
+              && self._rlName(i, alt, al) != 0) { self._ssv(i, off, nl); }
+          i += 1;
+        }
+        self._ssv(d, off, nl);
+        self._sn(d, 0 - 1);
+        if (self.stKopf == 0) { self.stKopf := d + 1; } else { self._sn(self.stEnde - 1, d); }
+        self.stEnde := d + 1;
+      }
+      s := self.NNext(s);
+    }
   }
 
   // #1261: Steht hinter der Attributkette ab self.cur ein `fn`? Nur dann ist
@@ -8791,6 +8882,9 @@ pub type Parser = class {
     if (self.Match(TK_ASSIGN) != 0) { self._sc1(n, self.ParseExpr()); }
     else if (self.Match(TK_EQ1) != 0) { self._sc1(n, self.ParseExpr()); }
     self._pzDekl(n);
+    self._ansichtTypErgaenzen(n);
+    self._typAusNew(n);   // #4134: die Modulvariable braucht den Typ
+    self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
     self._merkDekl(n);
     self.Match(TK_SEMI);
@@ -13945,6 +14039,17 @@ pub type Parser = class {
     return h;
   }
 
+  // #4134: die gehobenen `static` hinter `davor` (-1 = an den Anfang) einhaengen.
+  fn _stEinhaengen(head: int64, davor: int64): int64 {
+    var erste: int64 := self.stKopf - 1;
+    var letzte: int64 := self.stEnde - 1;
+    self.stKopf := 0;
+    if (davor < 0) { self._sn(letzte, head); return erste; }
+    self._sn(letzte, self.NNext(davor));
+    self._sn(davor, erste);
+    return head;
+  }
+
   fn _parseDatei(): int64 {
     if (self.lyuDekl != 0) { pKetteOeffentlichAn(); }   // #3534
     _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
@@ -13954,8 +14059,15 @@ pub type Parser = class {
     var head: int64 := 0 - 1;
     var tail: int64 := 0 - 1;
 
+    var davor: int64 := 0 - 1;
     while (self.Peek() != TK_EOF) {
       if (self.hadError != 0) { return head; }
+      if (self.stKopf != 0) {   // #4134: vor die Funktion, die sie benutzt
+        var stl: int64 := self.stEnde - 1;
+        head := self._stEinhaengen(head, davor);
+        if (self.NNext(stl) < 0) { tail := stl; }
+      }
+      davor := tail;
 
       // WP-CS-02/04: @if and @directive — must check before annotation loop
       if (self.Peek() == TK_AT && self.Peek2() == TK_IF) {
@@ -14056,6 +14168,7 @@ pub type Parser = class {
 
     }
 
+    if (self.stKopf != 0) { head := self._stEinhaengen(head, davor); }   // #4134
     self._numEnde();   // #3648
     if (self.hadError == 0 && self.kfN > 0) { self._kfAlle(head); }   // #3174
     if (self.hadError != 0) { return head; }
