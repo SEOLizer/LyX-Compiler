@@ -42,7 +42,7 @@ ZIELE = {"linux-arm64-aapcs64-v1": ("arm64", _qemu("qemu-aarch64")),
          "linux-riscv64-lp64d-v1": ("riscv64", _qemu("qemu-riscv64"))}
 X86 = "linux-x86_64-sysv-v1"
 # Die Effekttabelle fuehrt diese als wirkungsfrei, ihr Wert haengt aber am Lauf.
-LAUFABHAENGIG = r"\b(Random|RandomSeed|rdrand64|rdseed64|getpid|sys_get\w+|sys_uname)\s*\("
+LAUFABHAENGIG = r"Random|RandomSeed|rdrand64|rdseed64|getpid|sys_get\w+|sys_uname"
 
 
 class Offen(Exception):
@@ -59,34 +59,109 @@ def ohne_kommentare(s):
                   lambda m: re.sub(r"[^\n]", " ", m.group(0)), s, flags=re.S)
 
 
-def signatur(quelle, name):
-    m = re.findall(r"\bfn\s+%s\s*\(([^()]*)\)\s*:\s*(\w+)" % re.escape(name), ohne_kommentare(quelle))
-    if len(m) != 1:
+KNOTEN = re.compile(r"^((?:  )*)\[\d+\] (\S+)(?: '(.*)')?(?: =-?\d+)?$")
+
+
+class Knoten:
+    def __init__(self, art, name):
+        self.art, self.name, self.kinder = art, name, []
+
+    def alle(self):
+        yield self
+        for k in self.kinder:
+            yield from k.alle()
+
+
+def baum(seite):
+    """Baum der Quelle aus `lyxc --ast-dump` (#4136: keine Textanalyse)."""
+    if seite.ast is not None:
+        return seite.ast
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "ast.lyx")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(seite.quelle)
+        r = lauf([seite.lyxc, "--std-path=" + seite.std, "-I", seite.wo, p, "-o", os.path.join(d, "a"), "--ast-dump"]
+                 + seite.schalter, cwd=seite.wo)
+    text = r.stdout.decode(errors="replace")
+    if "=== PARSER AST ===\n" not in text:
+        raise Offen("Syntaxbaum nicht lesbar: " + text[-300:])
+    wurzel = Knoten("", None)
+    stapel = [wurzel]
+    for z in text.split("=== PARSER AST ===\n", 1)[1].split("\n"):
+        m = KNOTEN.match(z)
+        if not m:
+            break
+        tiefe = len(m.group(1)) // 2
+        if tiefe + 1 > len(stapel):
+            raise Offen("Syntaxbaum nicht lesbar: " + z)
+        k = Knoten(m.group(2), m.group(3))
+        del stapel[tiefe + 1:]
+        stapel[tiefe].kinder.append(k)
+        stapel.append(k)
+    seite.ast = wurzel
+    return wurzel
+
+
+def modulebene(k):
+    """Deklarationen der Modulebene, auch die in @if-Bloecken (beide Zweige)."""
+    for d in k.kinder:
+        if d.art == "AT_IF":
+            for blk in d.kinder:
+                if blk.art == "BLOCK":
+                    yield from modulebene(blk)
+        else:
+            yield d
+
+
+def signatur(seite, name):
+    fns = [d for d in modulebene(baum(seite)) if d.art == "FUNC_DECL" and d.name == name]
+    if len(fns) != 1:
         raise Offen("Funktion %s nicht eindeutig als freie Funktion gefunden" % name)
     params = []
-    for p in filter(None, (x.strip() for x in m[0][0].split(","))):
-        pm = re.fullmatch(r"(\w+)\s*:\s*(\w+)", p)
-        if not pm or pm.group(2) not in TYPEN:
-            raise Offen("Parametertyp nicht vergleichbar: " + p)
-        params.append(pm.groups())
-    if m[0][1] not in TYPEN:
-        raise Offen("Rueckgabetyp nicht vergleichbar: " + m[0][1])
+    rueck = None
+    for k in fns[0].kinder:
+        if k.art == "PARAM":
+            typ = k.kinder[0] if k.kinder else None
+            if not typ or typ.art != "TYPE_NAME" or typ.name not in TYPEN or len(k.kinder) != 1:
+                raise Offen("Parametertyp nicht vergleichbar: " + k.name)
+            params.append((k.name, typ.name))
+        elif k.art == "TYPE_NAME":
+            rueck = k.name
+    if rueck not in TYPEN:
+        raise Offen("Rueckgabetyp nicht vergleichbar: %s" % rueck)
     return params
 
 
-def globale(quelle):
+def globale(seite):
     """Modulvariablen; nur Ganzzahl und bool sind beobachtbar."""
-    s, tiefe, aus = ohne_kommentare(quelle), 0, []
-    for m in re.finditer(r"[{}]|\bvar\s+(\w+)(?:\s*:\s*([^:;=]+?)\s*(?::=|;))?", s):
-        if m.group(0) == "{":
-            tiefe += 1
-        elif m.group(0) == "}":
-            tiefe -= 1
-        elif tiefe == 0:
-            if m.group(2) not in TYPEN:     # auch: ohne Typangabe
-                raise Offen("Modulvariable nicht vergleichbar: %s: %s" % (m.group(1), m.group(2)))
-            aus.append(m.group(1))
+    aus = []
+    for d in modulebene(baum(seite)):
+        if d.art != "VAR_DECL":
+            continue
+        typ = d.kinder[0] if d.kinder else None
+        if not typ or typ.art != "TYPE_NAME" or typ.name not in TYPEN:   # auch: ohne Typangabe
+            raise Offen("Modulvariable nicht vergleichbar: " + d.name)
+        aus.append(d.name)
     return aus
+
+
+def huelle_namen(seite, name):
+    """Alle Namen in der Funktion und in den von ihr (nach Namen) gerufenen Funktionen der Datei."""
+    rumpf = {}
+    for k in baum(seite).alle():
+        if k.art == "FUNC_DECL":
+            rumpf.setdefault(k.name, []).append(k)
+    da, rand, namen = {name}, [name], set()
+    while rand:
+        for f in rumpf.get(rand.pop(), []):
+            for k in f.alle():
+                if k.name is None:
+                    continue
+                namen.add(k.name)
+                if k.name in rumpf and k.name not in da:
+                    da.add(k.name)
+                    rand.append(k.name)
+    return namen
 
 
 def domaene(params, angabe):
@@ -161,43 +236,18 @@ def harness(quelle, name, params, gl, faelle, voll, bereiche, ab, m):
     return quelle + "\nfn main(): int64 {\n  " + "\n  ".join(rumpf) + "\n  return 0;\n}\n"
 
 
-def huelle_text(quelle, name):
-    """Text der Funktion und aller von ihr (nach Namen) gerufenen Funktionen der Datei."""
-    q = ohne_kommentare(quelle)
-    rumpf = {}
-    for m in re.finditer(r"\bfn\s+(\w+)", q):
-        i = q.find("{", m.end())
-        if i < 0:
-            continue
-        tiefe, j = 0, i
-        while j < len(q):
-            tiefe += {"{": 1, "}": -1}.get(q[j], 0)
-            j += 1
-            if tiefe == 0:
-                break
-        rumpf[m.group(1)] = q[i:j]
-    da, rand, text = {name}, [name], []
-    while rand:
-        t = rumpf.get(rand.pop(), "")
-        text.append(t)
-        for w in set(re.findall(r"\b\w+\b", t)) & set(rumpf) - da:
-            da.add(w)
-            rand.append(w)
-    return "\n".join(text)
-
-
 class Seite:
     """Eine Seite des Vergleichs: Quelle, Verzeichnis, Ziel."""
 
     def __init__(self, lyxc, std, quelle, wo, schalter, ziel=None, qemu=None):
         self.lyxc, self.std, self.quelle, self.wo = lyxc, std, quelle, wo
         self.ziel, self.qemu = ziel, qemu
-        self.schalter, self.harness_sha = list(schalter), None
+        self.schalter, self.harness_sha, self.ast = list(schalter), None, None
 
     def bau(self, text, ziel_datei):
-        m = re.search(LAUFABHAENGIG, huelle_text(self.quelle, self.funktion))
+        m = sorted(n for n in huelle_namen(self, self.funktion) if re.fullmatch(LAUFABHAENGIG, n))
         if m:
-            raise Offen("nichtdeterministisch: " + m.group(1))
+            raise Offen("nichtdeterministisch: " + m[0])
         # im Arbeitsverzeichnis; -I haelt die Importe neben der Originalquelle gueltig
         p = os.path.join(os.path.dirname(ziel_datei), "vergleich.lyx")
         with open(p, "w", encoding="utf-8") as f:
@@ -264,11 +314,11 @@ class Seite:
 
 def vergleiche(alt, neu, name, angabe):
     alt.funktion = neu.funktion = name
-    params = signatur(alt.quelle, name)
-    if signatur(neu.quelle, name) != params:
+    params = signatur(alt, name)
+    if signatur(neu, name) != params:
         return {"status": "FAIL", "evidence_kind": "EXACT_ARTIFACT", "counterexample": "Signatur geaendert"}
-    gl = globale(alt.quelle)
-    if globale(neu.quelle) != gl:
+    gl = globale(alt)
+    if globale(neu) != gl:
         raise Offen("Modulvariablen der Staende unterscheiden sich: nicht vergleichbar")
     bereiche, groesse = domaene(params, angabe)
     faelle, voll = eingaben(bereiche, groesse)
@@ -294,7 +344,7 @@ def vergleiche(alt, neu, name, angabe):
             return erg
     # Modulvariablen und laufabhaengige Aufrufe importierter Units sieht das
     # Werkzeug nicht: mit import hoechstens TESTED.
-    importe = any(re.search(r"(?m)^\s*(pub\s+)?import\b", ohne_kommentare(x.quelle)) for x in (alt, neu))
+    importe = any(d.art == "IMPORT" for x in (alt, neu) for d in modulebene(baum(x)))
     vollstaendig = voll and a_ganz and n_ganz and len(a) == len(n) == groesse and not gl and not importe
     erg.update(status="PASS" if vollstaendig else "UNPROVEN",
                evidence_kind="EXHAUSTIVE" if vollstaendig else "TESTED")
