@@ -130,6 +130,26 @@ tests/edp_abnahme_m1_3759_test.sh
 tools/edp_messen.sh 10
 ```
 
+## Abnahme Meilenstein 2
+
+```bash
+tests/edp_abnahme_m2_3764_test.sh
+tools/edp_wiederverwendung.sh
+```
+
+Gemessen am 2026-12-27 an einem Programm mit acht Vertragsfunktionen und zwei Helfern:
+
+| Änderung | wiederverwendet | neu geprüft |
+|---|---|---|
+| keine | 8 | 0 |
+| Kommentar | 8 | 0 |
+| ein Helfer mit vier Aufrufern | 4 | 4 |
+| eine Vertragsfunktion | 7 | 1 |
+| eine Konstante | 0 | 8 |
+
+Die Kennzahl gilt für `@no_heap`. Werte aus dem Maschinencode gelten nur bei bytegleichem Erzeugnis weiter.
+Informationsfluss und Variantensuche haben eigene Abnahmen.
+
 ## Messergebnis
 
 Gemessen am 2026-12-27 mit `lyxc` 1.3.15B auf Linux x86-64. Andere Läufe belasteten die Maschine.

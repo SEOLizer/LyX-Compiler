@@ -205,6 +205,9 @@ Ein fehlender Wert ist `null`. Der Bericht trägt keine Zeitstempel.
 Nicht enthalten: Signaturen, Werte `value` aus Messungen.
 Die Freigabeentscheidung beschreibt `docs/edp-freigabe.md` (#3756), die Vertrauensbasis `docs/edp-vertrauensbasis.md` (#3757).
 
+Eine Verpflichtung mit vollständiger Aufrufhülle trägt zusätzlich `depends` (#3760, `tools/evidence_graph.py`).
+`@portable` ergibt je Profil eine Art `portable:<Profil>` (#3761), `@preserve_behaviour` die Art `preserve_behaviour` (#3763).
+
 ### Capability-Teil (#3680)
 
 `--capability-report=<f>` schreibt denselben Bericht und verlangt `strict` oder `audit`.
