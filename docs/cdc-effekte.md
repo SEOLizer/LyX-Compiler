@@ -139,6 +139,39 @@ Annahme mit einer Zeile `ASSUMED` und Pfad.
 
 Eine Angabe wird nicht geprüft: Der Rumpf liegt außerhalb des Programms.
 
+## LyxOS: Abbildung der Rechte (#3685)
+
+`--target=lyxos` nimmt weder ein Profil noch `@forbid` an (`CDC006`). Für kein Recht ist die
+Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je deklariertem Recht.
+
+| Recht | CAPS-Bit | Kernrecht | Befund |
+|---|---|---|---|
+| `fs.read`, `fs.write` | 1, 2 | VFS | ein Bit erlaubt Lesen und Schreiben |
+| andere `fs.*` | keines | keines | nicht durchgesetzt |
+| `network.*` | 4 | NET | ein Bit für alle Netzrechte |
+| `process.exec`, `process.fork` | 8 | EXEC, PROC | grob |
+| andere `process.*` | keines | keines | nicht durchgesetzt |
+| `ki.embed`, `ki.graph` | 16, 32 | keines | `lbf_map_caps` bildet die Bits nicht ab |
+| `system.config` | 128 | CONFIG | Vollständigkeit nicht nachgewiesen |
+| `hardware.block` | 64 | BLOCK | Vollständigkeit nicht nachgewiesen |
+| `hardware.gpio`, `.i2c`, `.spi`, `.usb` | 256 | DEVICE | ein Bit für vier Rechte |
+| `audio.mic` | 512 (`0x200`) | TOAST | falsch abgebildet |
+| `audio.play` | 1024 | AUDIO | Vollständigkeit nicht nachgewiesen |
+| `ui.notify` | 2048 | TOAST | Vollständigkeit nicht nachgewiesen |
+| alle anderen | keines | keines | nicht durchgesetzt |
+
+`syscall_capability_class` in `kernel/ring3.lyx` (LyxOS) verlangt für diese Aufrufe kein Recht:
+unlink 97, rename 96, mkdir 139, spawn 91, UDP 321 und 322. Unlink, rename und mkdir begrenzt
+nur `unveil`, und das muss der Prozess selbst einschalten.
+
+Für ein strenges Profil muss LyxOS:
+
+1. jeder Nummer mit Wirkung ein Recht zuordnen,
+2. VFS nach Lesen, Schreiben, Anlegen und Löschen teilen,
+3. das CAPS-Bit `0x200` und `audio.mic` in Übereinstimmung bringen.
+
+`--target=lyxos-kernel` nimmt ebenfalls weder Profil noch `@forbid` an: Ein Kernel hat keinen Filter.
+
 ## Freigaberegel und Profile (#3669, #3672, #3677)
 
 `--capability-profile=legacy|strict|audit`, Vorgabe `legacy`. Nur linux-x86_64, sonst `CDC006`.

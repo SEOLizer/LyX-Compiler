@@ -29,6 +29,11 @@ schlecht p_compat2  "nicht --capabilities=compat"     "$M" --capabilities=compat
 schlecht p_arm      "CDC006"                          "$M" $S --target=arm64
 schlecht p_forbid_arm "CDC006"                        "@forbid([fs.write])\n$M" --target=arm64
 for t in lyxos win64 riscv64 wasm32; do schlecht p_forbid_$t "CDC006" "@forbid([fs.write])\n$M" --target=$t; done
+# #3685: auf lyxos nennt die Ablehnung je verbotenem Recht den Grund; andere Ziele nicht.
+hat p_forbid_lyxos "lyxos fs.write: grob: CAPS-Bit 1/2"
+schlecht p_strict_lyxos "lyxos fs.read: grob"      "@capabilities([fs.read])\n$M" $S --target=lyxos
+for t in linux-arm64 arm_cm macos-x86_64 windows-x86_64 macos-arm64 windows-arm64 linux-riscv64 i386 arm32 esp32 stablehlo android-arm64 macosx64 riscv lyxos-kernel; do schlecht p_z_$t "" "@forbid([fs.write])\n$M" --target=$t; grep -aqF CDC006 "$TMP/p_z_$t.o" && ok "$t: CDC006" || echo "HINWEIS $t: abgewiesen, aber nicht mit CDC006: $(grep -a error "$TMP/p_z_$t.o" | head -1)"; done
+if grep -aq "lyxos fs" "$TMP/p_forbid_riscv64.o"; then nok "lyxos-Zeile auf riscv64"; else ok "lyxos-Zeile nur auf lyxos"; fi
 # Widerspruch nach Gruppenexpansion, in jedem Profil
 schlecht w_direkt   "CDC002: fs.write"                "@capabilities([fs.write])\n@forbid([fs.write])\n$M"
 schlecht w_gruppe   "CDC002: network.raw"             "@capabilities([network.raw])\n@forbid([network])\n$M"
