@@ -39,6 +39,18 @@ EOF
 bau "relativer Pfad bleibt ungeklaert" 0 "statisch ungeklaert" strict <<'EOF'
 fn main(): int64 { var b: int64 := alloc(8); ReadFile("a/b"c, b as pchar, 7); ReadFile("/etc/myapp/../passwd"c, b as pchar, 7); return 0; }
 EOF
+bau "neu belegter Parameter" 0 "" strict <<'EOF'
+fn f(p: pchar) { p := "/etc/myapp/a"c; var x: int64 := open(p, 0, 0); }
+fn main(): int64 { f("/etc/passwd"c); return 0; }
+EOF
+bau "eigene Funktion wie ein Builtin" 0 "" strict <<'EOF'
+fn stat(s: pchar): int64 { return StrLen(s); }
+fn main(): int64 { return stat("/etc/passwd"c) - 11; }
+EOF
+bau "verdeckter Parameter" 0 "" strict <<'EOF'
+fn f(p: pchar) { if (1 == 1) { var p: pchar := "/etc/myapp/a"c; var x: int64 := open(p, 0, 0); } }
+fn main(): int64 { f("/etc/passwd"c); return 0; }
+EOF
 bau "audit meldet nur" 0 'audit: CDC003: Pfad ausserhalb' audit <<'EOF'
 fn main(): int64 { var b: int64 := alloc(8); return ReadFile("/etc/passwd"c, b as pchar, 7); }
 EOF
