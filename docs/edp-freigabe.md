@@ -101,7 +101,42 @@ Sie hebt keinen veralteten, veränderten oder synthetischen Bericht auf.
 | `LYX-EVID-007` | Bericht trägt `synthetic` | einen echten Bericht verwenden |
 | `LYX-EVID-008` | Annahme nicht akzeptiert | prüfen und in die Richtlinie aufnehmen |
 | `LYX-EVID-009` | Ausnahme ungültig oder abgelaufen | Ausnahme neu entscheiden |
-| `LYX-EVID-010` | verlangte Verpflichtung fehlt | Vertrag in der Quelle prüfen |
+| `LYX-EVID-010` | verlangte Verpflichtung fehlt oder Pflichtliste fehlerhaft | Vertrag in der Quelle und Richtlinie prüfen |
+| `LYX-EVID-011` | Nachrechnung widerspricht dem Bericht | Compilerfehler melden |
+
+## FDC-Pflichten (#3774)
+
+Jede Verpflichtung `fdc_*` trägt im Bericht den Block `fdc` in der Version `lyx.fdc/1`.
+Der Block enthält Modellname, Eingaben mit Bereich, Annahmen, Klausel, Zeuge und Reaktionstabelle.
+
+Ein Bericht mit FDC-Pflichten braucht in der Richtlinie einen Abschnitt `fdc`:
+
+```json
+"fdc": {"version": "pilot-1",
+        "obligations": [{"id": "c.fits/fdc_ensures_1", "evidence": ["EXHAUSTIVE", "STATIC_PROOF"]}]}
+```
+
+Die Liste liegt in der Versionsverwaltung. Wer sie prüft, soll nicht der Autor der Änderung sein.
+Der Prüfer sperrt die Freigabe in diesen Fällen:
+
+- Die Liste ist leer, oder sie fehlt.
+- Eine Pflicht steht doppelt in der Liste.
+- Der Bericht enthält eine Pflicht, die nicht in der Liste steht.
+- Eine Pflicht der Liste fehlt im Bericht.
+- Eine Pflicht hat eine Belegart, die ihr Eintrag nicht nennt.
+
+Für FDC-Pflichten gibt es keine Ausnahme. `--freigabe` weist Berichte mit FDC-Pflichten ab.
+
+Der Prüfer rechnet `fdc_domain`, `fdc_trigger_<n>` und `fdc_reactions` selbst nach (`LYX-EVID-011` bei Widerspruch).
+Alle anderen FDC-Pflichten brauchen den Funktionsrumpf. Für sie rechnet nur `lyxc`.
+Der Prüfer nennt diese Kennungen als gemeinsame Abhängigkeit.
+
+Der Kopf `compiler` nennt den SHA-256 von `lyxc`. Ein anderer Build gleicher Version macht den Bericht `STALE`.
+`lyxc` hält keinen Zwischenspeicher für Nachweise. Den Schlüssel aus dem Konzept 7.3 ersetzt der Vergleich mit dem Neubau:
+Compiler, Schalter, Zielprofil, Quellen, Testbeschreibung und Erzeugnis.
+Eine `.lyu` ohne Objektcode baut auf x86-64 nicht. Dann entsteht kein Bericht.
+
+Test: `tests/fdc_pflichten_3774_test.sh`.
 
 ## `--explain-contract` (#3758)
 

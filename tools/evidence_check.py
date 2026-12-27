@@ -17,9 +17,11 @@ import datetime
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
+
 
 # Nachweisarten, die eine harte Verpflichtung erfuellen.
 HART = {"STATIC_PROOF", "STATIC_BOUND", "EXACT_ARTIFACT", "EXHAUSTIVE"}
@@ -28,7 +30,7 @@ DURCHSETZUNG = {"build-fehler", "ci-sperre", "information"}
 STATUS = {"PASS", "FAIL", "UNPROVEN", "UNSUPPORTED", "ERROR", "STALE"}
 ARTEN = {None, "STATIC_PROOF", "STATIC_BOUND", "EXACT_ARTIFACT", "EXHAUSTIVE",
          "TESTED", "MEASURED", "ESTIMATED", "ASSUMED"}
-ZUSATZ = {"capability"}   # #3680, nur an der Verpflichtung dieser Art
+# Zusaetze: `capability` an dieser Art (#3680), `fdc` an jeder fdc_*-Art (#3774).
 CAPABILITY = {"schema_version", "registry", "abi", "profile", "result", "roots", "declared",
               "forbidden", "required", "unknown_targets", "assumed", "gc_functions",
               "removed_symbols", "static_check", "runtime_policy", "tests_executed"}
@@ -40,14 +42,150 @@ PFLICHT = {"id", "kind", "unit", "symbol", "origin", "model_version", "domain",
            "evidence_kind", "evidence_ref", "open", "call_closure", "assumptions"}
 
 
+# ── #3774: eigene Nachrechnung der FDC-Entscheidungen, ohne lyxc ─────────────
+# Nachrechenbar: fdc_domain, fdc_trigger_<n> (Zeuge) und fdc_reactions (Tabelle).
+# Alles andere braucht den Funktionsrumpf und bleibt gemeinsame Abhaengigkeit mit lyxc.
+TOKEN = re.compile(r"\s*(\|\||&&|==|!=|<=|>=|[<>+\-*()!]|\d+|[A-Za-z_][A-Za-z_0-9.]*)")
+BLOCK = {"version", "model", "inputs", "assume", "clause", "witness", "reactions"}
+
+
+def werte(text, env):
+    toks, pos, text = [], 0, text.split("//")[0].rstrip()
+    while pos < len(text):
+        m = TOKEN.match(text, pos)
+        if not m:
+            raise ValueError("unbekanntes Zeichen in: " + text)
+        toks.append(m.group(1))
+        pos = m.end()
+    i = 0
+
+    def nimm(*w):
+        nonlocal i
+        if i < len(toks) and toks[i] in w:
+            i += 1
+            return toks[i - 1]
+        return None
+
+    def muss(w):
+        if not nimm(w):
+            raise ValueError("'%s' erwartet in: %s" % (w, text))
+
+    def oder():
+        v = und()
+        while nimm("||", "or"):
+            v = und() or v
+        return v
+
+    def und():
+        v = vergleich()
+        while nimm("&&", "and"):
+            v = vergleich() and v
+        return v
+
+    def vergleich():
+        v = summe()
+        o = nimm("==", "!=", "<", "<=", ">", ">=")
+        if not o:
+            return v
+        w = summe()
+        return {"==": v == w, "!=": v != w, "<": v < w, "<=": v <= w, ">": v > w, ">=": v >= w}[o]
+
+    def summe():
+        v = produkt()
+        while True:
+            o = nimm("+", "-")
+            if not o:
+                return v
+            v = v + produkt() if o == "+" else v - produkt()
+
+    def produkt():
+        v = unaer()
+        while nimm("*"):
+            v *= unaer()
+        return v
+
+    def unaer():
+        if nimm("-"):
+            return -unaer()
+        if nimm("!", "not"):
+            return not unaer()
+        nonlocal i
+        if i >= len(toks):
+            raise ValueError("unvollstaendig: " + text)
+        t = toks[i]
+        i += 1
+        if t == "(":
+            v = oder()
+            muss(")")
+            return v
+        if t in ("math", "old"):
+            muss("(")
+            v = oder()
+            muss(")")
+            return v
+        if t.isdigit():
+            return int(t)
+        if t in ("true", "false"):
+            return t == "true"
+        return env[t]
+
+    v = oder()
+    if i != len(toks):
+        raise ValueError("ueberzaehlig in: " + text)
+    return v
+
+
+def _zeuge(f):
+    env = f["witness"]
+    if not isinstance(env, dict) or set(env) != {e["name"] for e in f["inputs"]}:
+        return False
+    if not all(e["lo"] <= env[e["name"]] <= e["hi"] for e in f["inputs"]):
+        return False
+    return all(werte(a, env) for a in f["assume"])
+
+
+def nachrechnen(p):
+    """True/False = Nachrechnung bestaetigt/widerspricht PASS, None = nicht nachrechenbar."""
+    f, art = p["fdc"], p["kind"]
+    try:
+        if art == "fdc_domain":
+            return _zeuge(f)
+        if art.startswith("fdc_trigger_"):
+            return _zeuge(f) and bool(werte(f["clause"], f["witness"]))
+        if art == "fdc_reactions":
+            t = f["reactions"]
+            zug = {(s, e): z for s, e, z in t["moves"]}
+            da, rand = {t["initial"]}, [t["initial"]]
+            while rand:
+                s = rand.pop()
+                for e in range(t["events"]):
+                    if (s, e) not in zug:
+                        return False
+                    if zug[(s, e)] not in da:
+                        da.add(zug[(s, e)])
+                        rand.append(zug[(s, e)])
+            return t["initial"] >= 0 and t["events"] > 0
+    except (KeyError, TypeError, ValueError, AttributeError):
+        return False
+    return None
+
+
 def schema(b):
     if set(b) != KOPF or b["schema"] != "lyx.evidence/1.0":
         raise ValueError("Kopffelder oder Schemaname")
     ids = []
     for p in b["obligations"]:
-        if p.get("kind") == "capability" and set(p.get("capability", ())) != CAPABILITY:
-            raise ValueError("Capability-Zusatz von " + p["id"])
-        if set(p) - (ZUSATZ if p.get("kind") == "capability" else set()) != PFLICHT:
+        art, extra = str(p.get("kind")), set()
+        if art == "capability":
+            extra = {"capability"}
+            if set(p.get("capability", ())) != CAPABILITY:
+                raise ValueError("Capability-Zusatz von " + p["id"])
+        if art.startswith("fdc_"):
+            extra = {"fdc"}
+            f = p.get("fdc")
+            if not isinstance(f, dict) or set(f) != BLOCK or f["version"] != "lyx.fdc/1":
+                raise ValueError("fdc-Zusatz von " + str(p.get("id")))
+        if set(p) - extra != PFLICHT:
             raise ValueError("Felder der Verpflichtung %s: %s" % (p.get("id"), sorted(set(p) ^ PFLICHT)))
         if p["status"] not in STATUS or p["evidence_kind"] not in ARTEN:
             raise ValueError("Status/Nachweisart von " + p["id"])
@@ -73,11 +211,49 @@ def felder(o, soll, was):
 def richtlinie(pfad):
     with open(pfad, encoding="utf-8") as f:
         r = json.load(f)
-    if not isinstance(r, dict) or set(r) - {"target_profile", "required", "accepted_assumptions", "exceptions"}:
+    if not isinstance(r, dict) or set(r) - {"target_profile", "required", "accepted_assumptions", "exceptions", "fdc"}:
         raise ValueError("Richtlinie: unbekannter Schluessel")
     if not isinstance(r.get("target_profile"), str) or not isinstance(r.get("required"), list):
         raise ValueError("Richtlinie braucht target_profile und required")
     return r
+
+
+def fdc_regeln(b, r, gruende):
+    """#3774: Pflichtliste und Nachrechnung. Rueckgabe: Kennungen der FDC-Pflichten."""
+    fdc = {p["id"]: p for p in b["obligations"] if p["kind"].startswith("fdc_")}
+    soll = r.get("fdc")
+    if soll is None:
+        if fdc:
+            gruende.append("LYX-EVID-010: Bericht mit FDC-Pflichten, aber Richtlinie ohne Abschnitt fdc")
+        return set(fdc)
+    if set(soll) != {"version", "obligations"} or not isinstance(soll["version"], str) or not soll["version"].strip():
+        raise ValueError("Richtlinie fdc braucht version und obligations")
+    liste = soll["obligations"]
+    for e in liste:
+        if set(e) != {"id", "evidence"} or not e["evidence"] or not set(e["evidence"]) <= HART:
+            raise ValueError("fdc-Pflicht braucht id und evidence aus %s: %s" % (sorted(HART), e))
+    ids = [e["id"] for e in liste]
+    if not ids:
+        gruende.append("LYX-EVID-010: leere FDC-Pflichtliste")
+    gruende += ["LYX-EVID-010: Pflicht doppelt in der Liste: " + i for i in sorted({i for i in ids if ids.count(i) > 1})]
+    gruende += ["LYX-EVID-010: unbekannte Pflicht, nicht in der Liste: " + i for i in sorted(set(fdc) - set(ids))]
+    gruende += ["LYX-EVID-010: verlangte Verpflichtung fehlt: " + i for i in sorted(set(ids) - set(fdc))]
+    for e in liste:
+        p = fdc.get(e["id"])
+        if p and p["status"] == "PASS" and p["evidence_kind"] not in e["evidence"]:
+            gruende.append("LYX-EVID-004: falsche Belegart %s an %s, verlangt %s"
+                           % (p["evidence_kind"], e["id"], ", ".join(e["evidence"])))
+    nach, offen = [], []
+    for p in fdc.values():
+        if p["status"] != "PASS":
+            continue
+        ok = nachrechnen(p)
+        (offen if ok is None else nach).append(p["id"])
+        if ok is False:
+            gruende.append("LYX-EVID-011: Nachrechnung widerspricht: " + p["id"])
+    print("NACHGERECHNET: " + (", ".join(nach) or "nichts"))
+    print("NICHT NACHGERECHNET (gemeinsame Abhaengigkeit lyxc): " + (", ".join(offen) or "nichts"))
+    return set(fdc) | set(ids)
 
 
 def ausnahmen(r, gruende):
@@ -129,7 +305,7 @@ def freigabe(bericht, erzeugnis, politik, befehl, frist):
     except subprocess.TimeoutExpired:
         print("GESPERRT\nLYX-EVID-004: UNPROVEN: Neubau ueberschreitet das Zeitlimit von %s s" % frist)
         return 1
-    alt = [k for k in ("schema", "compiler", "checker", "options", "sources") if b[k] != neu[k]]
+    alt = [k for k in ("schema", "compiler", "checker", "target_profile", "options", "sources") if b[k] != neu[k]]
     if sha(erzeugnis) != b["subject"]["artifact_sha256"]:
         alt.append("Erzeugnis")
     if alt:
@@ -150,11 +326,12 @@ def freigabe(bericht, erzeugnis, politik, befehl, frist):
     gruende += ["LYX-EVID-010: verlangte Verpflichtung fehlt: %s" % v for v in r["required"] if v not in ids]
     akzeptiert = r.get("accepted_assumptions", [])
     frei = ausnahmen(r, gruende)
+    pflicht_fdc = fdc_regeln(b, r, gruende)
     for p in b["obligations"]:
         # Was die Richtlinie verlangt, ist hart, auch wenn der Bericht es nur informativ fuehrt.
         if p["enforcement"] not in DURCHSETZUNG:
             gruende.append("LYX-EVID-004: unbekannte Durchsetzung %s: %s" % (p["enforcement"], p["id"]))
-        if p["enforcement"] == "information" and p["id"] not in r["required"]:
+        if p["enforcement"] == "information" and p["id"] not in r["required"] and p["id"] not in pflicht_fdc:
             continue
         maengel = []
         if p["status"] != "PASS":
@@ -163,7 +340,8 @@ def freigabe(bericht, erzeugnis, politik, befehl, frist):
             maengel.append("Nachweisart %s erfuellt keine harte Schranke" % p["evidence_kind"])
         elif not p["evidence_ref"]:
             maengel.append("PASS ohne Belegreferenz")
-        a = frei.get(p["id"])
+        # FDC kennt keine Ausnahme: sie erzeugt keinen Beleg und keine regulaere Freigabe.
+        a = None if p["kind"].startswith("fdc_") else frei.get(p["id"])
         # Eine nachgewiesene Verletzung laesst sich nicht ausnehmen.
         if a and maengel and p["status"] in ("PASS", "UNPROVEN", "UNSUPPORTED"):
             ausgenommen.append("AUSNAHME %s (Status %s, kein PASS): %s, %s, bis %s"
@@ -224,6 +402,9 @@ def main():
             return 1
         if not b["obligations"]:
             print("GESPERRT keine Verpflichtung im Bericht")
+            return 1
+        if any(p["kind"].startswith("fdc_") for p in b["obligations"]):
+            print("GESPERRT FDC-Pflichten brauchen --release mit Pflichtliste")
             return 1
         offen = [p for p in b["obligations"] if p["enforcement"] != "information"
                  and (p["status"] != "PASS" or p["evidence_kind"] not in HART)]
