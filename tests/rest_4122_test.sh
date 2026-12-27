@@ -216,5 +216,35 @@ fn main(): int64 { var r: S := ret(); agg(); arg(); var x: int64 := muell();
   PrintLn(r.a); PrintLn(gi.u); PrintLn(gs.a); PrintLn(disp()); return 0; }
 LYX
 
+# 7: Kopien aus einem freigegebenen Array, Plaetze hinter dem Literal, importiertes Struct
+wert "7 var z := a[i] ist eine Kopie" "6 8 10" <<'LYX'
+type S = struct { a: int64; b: int64; };
+var gs: S;
+fn f(): S { var a: [2]S := [S{a:5},S{a:6}]; var z := a[1]; return z; }
+fn f2() { var a: [2]S := [S{a:7},S{a:8}]; var z := a[1]; gs := z; }
+fn f3(): S { var a: [2]S := [S{a:9},S{a:10}]; var z: S := a[1]; return z; }
+fn muell(): int64 { var a: [2]S := [S{a:90}, S{a:91}]; var b: [2]S := [S{a:92}, S{a:93}]; return a[0].a + b[0].a; }
+fn main(): int64 { var r: S := f(); var x: int64 := muell(); PrintLn(r.a); f2(); x := muell(); PrintLn(gs.a);
+  var t: S := f3(); x := muell(); PrintLn(t.a); return 0; }
+LYX
+wert "7 Plaetze hinter dem Literal" "3021" <<'LYX'
+type S = struct { a: int64; b: int64; };
+fn h(): int64 { var k: int64 := 0; var r: int64 := 0; while (k < 3) { k := k + 1;
+  var b: [2]S := [S{a:100}, S{a:200}]; var a: [4]S := [S{a:1}]; var c: [2]S := [S{a:300}, S{a:400}];
+  a[3].a := 7; r := r + a[3].a + b[0].a + b[1].a + c[0].a + c[1].a; } return r; }
+fn main(): int64 { PrintLn(h()); return 0; }
+LYX
+cat > "$TMP/st_imp.lyx" <<'LYX'
+unit st_imp;
+pub type I = struct { u: int64; v: int64; };
+pub type S = struct { a: int64; b: int64; inner: I; };
+LYX
+wert "7 Struct aus importierter Unit" "5 6 7 3 4" <<'LYX'
+import st_imp;
+fn h() { var a: [2]S := [S{a:5,b:6}, S{a:7}]; var c: [2]S := [S{a:1, inner: I{u:2,v:3}}, S{a:4}];
+  PrintLn(a[0].a); PrintLn(a[0].b); PrintLn(a[1].a); PrintLn(c[0].inner.v); PrintLn(c[1].a); }
+fn main(): int64 { h(); return 0; }
+LYX
+
 echo "rest_4122: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
