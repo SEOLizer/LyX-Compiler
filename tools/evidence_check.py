@@ -3,7 +3,7 @@
 
   tools/evidence_check.py <bericht.json> <erzeugnis>            Entwicklungsprofil
   tools/evidence_check.py <bericht.json> <erzeugnis> --release <richtlinie.json>
-      [--timeout <s>] -- <lyxc> <quelle> <Schalter wie beim Bau, ohne -o>   (#3756)
+      [--timeout <s>] [--behaviour <referenzen.json>] -- <lyxc> <quelle> <Schalter wie beim Bau, ohne -o>   (#3756)
 
 Ausgabe: erste Zeile OK, GESPERRT, STALE oder ERROR. rc 0 / 1 / 2.
 Das Entwicklungsprofil prueft Schema und Erzeugnis und nennt offene
@@ -21,6 +21,8 @@ import re
 import subprocess
 import sys
 import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 
 # Nachweisarten, die eine harte Verpflichtung erfuellen.
@@ -180,11 +182,19 @@ def schema(b):
             extra = {"capability"}
             if set(p.get("capability", ())) != CAPABILITY:
                 raise ValueError("Capability-Zusatz von " + p["id"])
+        if art == "flow" and "flow" in p:   # #3722
+            extra = {"flow"}
         if art.startswith("fdc_"):
             extra = {"fdc"}
             f = p.get("fdc")
             if not isinstance(f, dict) or set(f) != BLOCK or f["version"] != "lyx.fdc/1":
                 raise ValueError("fdc-Zusatz von " + str(p.get("id")))
+        d = p.get("depends")   # #3760, gelesen von tools/evidence_graph.py
+        if "depends" in p:
+            if not (isinstance(d, dict) and set(d) == {"closure", "residue"} and d["closure"]
+                    and all(set(f) == {"fn", "sha256", "calls"} for f in d["closure"])):
+                raise ValueError("depends von " + str(p.get("id")))
+            extra = extra | {"depends"}
         if set(p) - extra != PFLICHT:
             raise ValueError("Felder der Verpflichtung %s: %s" % (p.get("id"), sorted(set(p) ^ PFLICHT)))
         if p["status"] not in STATUS or p["evidence_kind"] not in ARTEN:
@@ -291,7 +301,30 @@ def neubau(befehl, erzeugnis, frist):
             return json.load(f), sha(ziel)
 
 
-def freigabe(bericht, erzeugnis, politik, befehl, frist):
+def verhalten(b, befehl, referenzen):
+    """#3763: fuehrt den Vergleich selbst aus (kein Ergebnis aus fremder Hand) und
+    traegt das Urteil in die Verpflichtungen ein. Rueckgabe: Zusatzgruende."""
+    import behaviour_compare as bc   # liegt neben diesem Pruefer
+    quellen = [x for x in befehl[1:] if x.endswith(".lyx")]
+    std = [x.split("=", 1)[1] for x in befehl[1:] if x.startswith("--std-path=")]
+    wurzel = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if len(quellen) != 1:
+        raise ValueError("--behaviour braucht genau eine .lyx in der Bauzeile")
+    erg = bc.pruefe(os.path.abspath(quellen[0]), os.path.abspath(referenzen), os.path.abspath(befehl[0]),
+                    os.path.abspath(std[0] if std else wurzel), bc.aus_bericht(b),
+                    [x for x in befehl[1:] if x != quellen[0] and not x.startswith("--std-path=")])
+    nach = {p["id"]: p for p in b["obligations"]}
+    gruende = []
+    for e in erg:
+        p = nach[e["id"]]
+        p["status"], p["evidence_kind"] = e["status"], e["evidence_kind"]
+        p["evidence_ref"] = "tools/behaviour_compare.py" if e["status"] == "PASS" else None
+        p["open"] = e.get("counterexample") or e.get("open") or "%s Eingaben verglichen" % e.get("executed")
+        print("VERGLEICH %s %s %s: %s" % (e["status"], e["evidence_kind"], e["id"], p["open"]))
+    return gruende
+
+
+def freigabe(bericht, erzeugnis, politik, befehl, frist, vergleich=None):
     with open(bericht, encoding="utf-8") as f:
         b = json.load(f)
     if "synthetic" in b:
@@ -329,6 +362,8 @@ def freigabe(bericht, erzeugnis, politik, befehl, frist):
     akzeptiert = r.get("accepted_assumptions", [])
     frei = ausnahmen(r, gruende)
     pflicht_fdc = fdc_regeln(b, r, gruende)
+    if vergleich:
+        gruende += verhalten(b, befehl, vergleich)
     for p in b["obligations"]:
         # Was die Richtlinie verlangt, ist hart, auch wenn der Bericht es nur informativ fuehrt.
         if p["enforcement"] not in DURCHSETZUNG:
@@ -372,9 +407,14 @@ def main():
                 i = vorn.index("--timeout")
                 frist = float(vorn[i + 1])
                 del vorn[i:i + 2]
+            vergleich = None
+            if "--behaviour" in vorn:
+                i = vorn.index("--behaviour")
+                vergleich = vorn[i + 1]
+                del vorn[i:i + 2]
             if len(vorn) != 4 or vorn[2] != "--release" or not befehl:
                 raise ValueError("Aufruf: <bericht> <erzeugnis> --release <richtlinie> [--timeout s] -- <lyxc> ...")
-            return freigabe(vorn[0], vorn[1], vorn[3], befehl, frist)
+            return freigabe(vorn[0], vorn[1], vorn[3], befehl, frist, vergleich)
         except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as e:
             print("ERROR", e)
             return 2

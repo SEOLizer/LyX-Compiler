@@ -428,6 +428,8 @@ FuncAttr            = EnergyAttr
                     | EffectAttr
                     | FlowSinkAttr
                     | VerifiedAttr
+                    | PortableAttr
+                    | PreserveAttr
                     | FlowReleaseAttr ;
 
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
@@ -541,6 +543,19 @@ EffectAttr          = "@no_heap" | "@no_network" ;
    bekanntes Profil LYX-EVID-003. Der Belegbericht fuehrt je ausgeloester
    Pruefung eine Verpflichtung und dazu `verified` (Information, nie PASS). *)
 VerifiedAttr        = "@verified" "(" '"lyx.effekte@1"' ")" ;
+
+(* #3761: an Funktionen und Methoden. Jeder Eintrag ist ein ZIELPROFIL
+   ("linux-x86_64-sysv-v1", "linux-arm64-aapcs64-v1",
+   "linux-riscv64-lp64d-v1" oder die id aus --target-profile); ein blosser
+   Architekturname ist LYX-EVID-011. Der Belegbericht fuehrt je Profil eine
+   Verpflichtung `portable:<profil>`; Uebersetzen allein ergibt nie PASS,
+   unbekannte Profile sind UNSUPPORTED. *)
+PortableAttr        = "@portable" "(" "[" StringLiteral { "," StringLiteral } [ "," ] "]" ")" ;
+
+(* #3762: Referenzname fuer den Verhaltensvergleich
+   (docs/edp-preserve-behaviour.md). Der Belegbericht fuehrt die Verpflichtung
+   `preserve_behaviour`; belegen kann sie nur tools/behaviour_compare.py. *)
+PreserveAttr        = "@preserve_behaviour" "(" StringLiteral ")" ;
 
 FlightCritAttr      = "@flight_crit" ;
 

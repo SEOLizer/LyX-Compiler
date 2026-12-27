@@ -60,7 +60,9 @@ declassify|@declassify(policy: "a.b")|fn
 personal_data|@personal_data|struct alias
 storage|@storage(eu_only)|struct alias
 retention|@retention(days: 30)|struct alias
-purpose|@purpose("invoice")|struct alias'
+purpose|@purpose("invoice")|struct alias
+portable|@portable(["linux-x86_64"])|fn methode
+preserve_behaviour|@preserve_behaviour("v1")|fn methode'
 
 # Jedes Vertragsattribut des Registers braucht eine Zeile: ein neues ohne
 # Faelle macht den Test rot.
