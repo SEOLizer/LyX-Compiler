@@ -1,0 +1,215 @@
+// #3744 (PC-17): Zwischenspeicher der Variantensuche.
+//
+// Gespeichert werden Rohmesswerte je Plan, nie ein Urteil: das ausgelieferte
+// Image prueft PcPruefen bei jedem Bau. Ein veralteter Eintrag kann die Wahl
+// verschlechtern oder den Bau scheitern lassen, aber nie PASS erzeugen.
+//
+// Datei: "LYXPCC1\n", Schluessel A (64 Hex), Schluessel B (64 Hex),
+// Slotgroesse, Textanfang (je 8 Byte), Datensaetze {Laenge, Bytes}, Text.
+// A = lyxc-Fassung und -Groesse, Schalter, Profil, Messung, Quellen mit
+// ausgeblendeten Grenzwerten, .lyu-Hashes. B = die ausgeblendeten Grenzwerte.
+
+unit src.frontend.pc_cache;
+
+import src.std.alloc;
+import src.std.io;
+import src.parse_cache;
+import src.frontend.evidence;
+
+con PCC_KOPF: int64 := 152;
+
+var ccPfad:   pchar := ""c;
+var ccSchnell: bool := false;
+var ccOpt:    pchar := ""c;
+var ccA:      pchar := ""c;
+var ccB:      pchar := ""c;
+var ccAlt:    int64 := 0;    // gelesene Datei
+var ccAltN:   int64 := 0;
+var ccPos:    int64 := 0;    // naechster Datensatz
+var ccNeu:    int64 := 0;    // neue Datei im Speicher
+var ccNeuN:   int64 := 0;
+var ccNeuC:   int64 := 0;
+var ccText:   pchar := ""c;  // Textteil der neuen Datei
+var ccGrenz:  pchar := ""c;
+
+pub fn PcCacheSetzen(p: pchar) { ccPfad := p; }
+pub fn PcCacheSchnellSetzen() { ccSchnell := true; }
+pub fn PcCacheAn(): bool { return StrLen(ccPfad) > 0; }
+pub fn PcCacheSchnell(): bool { return ccSchnell; }
+pub fn PcCacheOption(a: pchar) { ccOpt := StrConcat(StrConcat(ccOpt, a), "\n"c); }
+
+// Quelltext ohne die Zahlen hinter max_*: und target_cycles: innerhalb von
+// @performance(...); die Zahlen wandern nach ccGrenz.
+fn _ccAusblenden(s: pchar): pchar {
+  var n: int64 := StrLen(s);
+  var aus: int64 := alloc(n + 1);
+  var grenz: int64 := alloc(n + 1);
+  var o: int64 := 0;
+  var g: int64 := 0;
+  var i: int64 := 0;
+  var tiefe: int64 := 0;      // > 0: innerhalb @performance(
+  var offen: bool := false;   // "@performance" gesehen, "(" folgt
+  var nachZahl: bool := false;
+  while (i < n) {
+    var c: int64 := peek8(s as int64 + i);
+    if (c == 64 && StrStartsWith((s as int64 + i + 1) as pchar, "performance"c)) { offen := true; }
+    if (c == 40 && (offen || tiefe > 0)) { offen := false; tiefe := tiefe + 1; }
+    if (c == 41 && tiefe > 0) { tiefe := tiefe - 1; }
+    if (tiefe > 0 && (StrStartsWith((s as int64 + i) as pchar, "max_"c) || StrStartsWith((s as int64 + i) as pchar, "target_cycles"c))) {
+      nachZahl := true;
+    }
+    if (nachZahl && c >= 48 && c <= 57) {
+      while (i < n && ((peek8(s as int64 + i) >= 48 && peek8(s as int64 + i) <= 57) || peek8(s as int64 + i) == 95)) {
+        poke8(grenz + g, peek8(s as int64 + i)); g := g + 1; i := i + 1;
+      }
+      poke8(grenz + g, 44); g := g + 1;
+      poke8(aus + o, 35); o := o + 1;
+      nachZahl := false;
+      continue;
+    }
+    if (c == 44 || c == 41) { nachZahl := false; }
+    poke8(aus + o, c);
+    o := o + 1;
+    i := i + 1;
+  }
+  poke8(aus + o, 0);
+  poke8(grenz + g, 0);
+  ccGrenz := StrConcat(ccGrenz, grenz as pchar);
+  return aus as pchar;
+}
+
+fn _ccHex(s: pchar): pchar { return EvShaHex(s as int64, StrLen(s)); }
+
+fn _ccLyxcGroesse(): int64 {
+  var fd: int64 := open("/proc/self/exe"c, 0, 0);
+  if (fd < 0) { return 0 - 1; }
+  var n: int64 := lseek(fd, 0, 2);
+  close(fd);
+  return n;
+}
+
+// Schluessel aus Fassung, Schaltern, Zusatz (Profil, Messung) und Quellen.
+pub fn PcCacheSchluessel(version: pchar, profil: pchar, messung: pchar, wurzel: pchar, lyu: pchar) {
+  ccGrenz := ""c;
+  var t: pchar := StrConcat(StrConcat(version, " "c), IntToStr(_ccLyxcGroesse()));
+  t := StrConcat(StrConcat(t, "\n"c), ccOpt);
+  t := StrConcat(StrConcat(t, _ccHex(profil)), _ccHex(messung));
+  t := StrConcat(t, _ccHex(_ccAusblenden(wurzel)));
+  var u: int64 := 0;
+  while (u < pcAnz) {
+    var q: pchar := pcSrc(u);
+    if (q != 0 as pchar) { t := StrConcat(t, _ccHex(_ccAusblenden(q))); }
+    u := u + 1;
+  }
+  t := StrConcat(t, lyu);
+  ccA := _ccHex(t);
+  ccB := _ccHex(ccGrenz);
+}
+
+fn _ccGleich(a: int64, hex: pchar): bool {
+  var i: int64 := 0;
+  while (i < 64) {
+    if (peek8(a + i) != peek8(hex as int64 + i)) { return false; }
+    i := i + 1;
+  }
+  return true;
+}
+
+// 0 = verfehlt, 1 = Treffer, 2 = nur Grenzen geaendert.
+pub fn PcCacheLaden(slotG: int64): int64 {
+  ccAlt := 0;
+  ccPos := PCC_KOPF;
+  var fd: int64 := open(ccPfad, 0, 0);
+  if (fd < 0) { return 0; }
+  var n: int64 := lseek(fd, 0, 2);
+  if (n < PCC_KOPF || n > 67108864) { close(fd); return 0; }
+  lseek(fd, 0, 0);
+  var p: int64 := alloc(n + 1);
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(fd, (p + da) as pchar, n - da);
+    if (r <= 0) { close(fd); return 0; }
+    da := da + r;
+  }
+  close(fd);
+  poke8(p + n, 0);
+  if (!StrStartsWith(p as pchar, "LYXPCC1\n"c)) { return 0; }
+  ccAlt := p;
+  ccAltN := n;
+  if (!_ccGleich(p + 8, ccA) || peek64(p + 136) != slotG) { return 0; }
+  if (!_ccGleich(p + 72, ccB)) { return 2; }
+  return 1;
+}
+
+// Naechsten Datensatz (genau len Byte) nach ziel lesen.
+pub fn PcCacheLies(ziel: int64, len: int64): bool {
+  if (ccAlt == 0 || ccPos + 8 + len > ccAltN || peek64(ccAlt + ccPos) != len) { return false; }
+  memcpy(ziel, ccAlt + ccPos + 8, len);
+  ccPos := ccPos + 8 + len;
+  return true;
+}
+
+// Textteil der gelesenen Datei ("" = keiner).
+pub fn PcCacheAltText(): pchar {
+  if (ccAlt == 0) { return ""c; }
+  var t: int64 := peek64(ccAlt + 144);
+  if (t < PCC_KOPF || t > ccAltN) { return ""c; }
+  return (ccAlt + t) as pchar;
+}
+
+// Wert zur Zeile "schluessel wert" im alten Text, "" = keine.
+pub fn PcCacheAltWert(k: pchar): pchar {
+  var p: int64 := PcCacheAltText() as int64;
+  var kl: int64 := StrLen(k);
+  while (peek8(p) != 0) {
+    var e: int64 := p;
+    while (peek8(e) != 0 && peek8(e) != 10) { e := e + 1; }
+    if (StrStartsWith(p as pchar, k) && peek8(p + kl) == 32) {
+      var n: int64 := e - p - kl - 1;
+      var r: int64 := alloc(n + 1);
+      if (n > 0) { memcpy(r, p + kl + 1, n); }
+      poke8(r + n, 0);
+      return r as pchar;
+    }
+    if (peek8(e) == 0) { break; }
+    p := e + 1;
+  }
+  return ""c;
+}
+
+pub fn PcCacheBeginnen() { ccNeuN := PCC_KOPF; ccText := ""c; }
+
+fn _ccPlatz(n: int64) {
+  if (ccNeuN + n <= ccNeuC) { return; }
+  var c: int64 := ccNeuC * 2 + n + 4096;
+  var p: int64 := alloc(c);
+  if (ccNeuC > 0 && ccNeuN > 0) { memcpy(p, ccNeu, ccNeuN); }
+  ccNeu := p;
+  ccNeuC := c;
+}
+
+pub fn PcCacheSchreib(von: int64, len: int64) {
+  _ccPlatz(8 + len);
+  poke64(ccNeu + ccNeuN, len);
+  memcpy(ccNeu + ccNeuN + 8, von, len);
+  ccNeuN := ccNeuN + 8 + len;
+}
+
+pub fn PcCacheZeile(k: pchar, w: pchar) {
+  ccText := StrConcat(StrConcat(StrConcat(StrConcat(ccText, k), " "c), w), "\n"c);
+}
+
+pub fn PcCacheSpeichern(slotG: int64) {
+  var tl: int64 := StrLen(ccText);
+  _ccPlatz(tl);
+  memcpy(ccNeu, "LYXPCC1\n"c as int64, 8);
+  memcpy(ccNeu + 8, ccA as int64, 64);
+  memcpy(ccNeu + 72, ccB as int64, 64);
+  poke64(ccNeu + 136, slotG);
+  poke64(ccNeu + 144, ccNeuN);
+  if (tl > 0) { memcpy(ccNeu + ccNeuN, ccText as int64, tl); }
+  var fd: int64 := open(ccPfad, 577, 420);   // O_WRONLY|O_CREAT|O_TRUNC
+  if (fd < 0) { EPrintStr("hinweis: --perf-cache nicht schreibbar: "c); EPrintStrLn(ccPfad); return; }
+  if (sys_write(fd, ccNeu, ccNeuN + tl) != ccNeuN + tl) { EPrintStrLn("hinweis: --perf-cache unvollstaendig geschrieben"c); }
+  close(fd);
+}

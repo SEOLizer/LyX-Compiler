@@ -175,6 +175,31 @@ Die Fassung `vector` erzeugt denselben Code wie `scalar`, weil `lyxc` diese Schl
 Abweichung zum besten getesteten Kandidaten nach Modell: 0 %.
 Gemessene Zeiten der Demo stehen unter „Messen“.
 
+## Suche zwischenspeichern
+
+```bash
+lyxc prog.lyx -o prog --perf-search=bounded --perf-cache=prog.pcc
+```
+
+Die Datei speichert die Messwerte je Kandidat, nie ein Urteil.
+`lyxc` prüft das ausgelieferte Image bei jedem Bau neu.
+
+| Änderung seit dem letzten Bau | Wirkung (`--explain-performance`) |
+|---|---|
+| keine | `cache: Treffer`, keine Kandidaten werden gebaut |
+| nur Grenzwerte | `cache: Grenzen neu bewertet`; passt nichts, sucht `lyxc` neu |
+| Quelle, Abhängigkeit, Schalter, Zielprofil, Messung oder `lyxc` | `cache: verfehlt`, neue Suche |
+
+`--perf-fast` baut bei `verfehlt` zuerst nur den letzten Gewinner.
+Passt er, meldet `lyxc` `search_complete: false`. Nehmen Sie den Schalter nicht für Freigaben.
+Sinkt die Reserve zu einer Grenze, steht eine Zeile `hinweis: performance: Reserve … schrumpft` in der Ausgabe.
+`lyxc` erkennt seine eigene Änderung an Version und Dateigröße, nicht am Inhalt.
+
+Gemessen an `xor_groesse.lyx`, Mittel aus sieben Läufen, Rechner unter Last (etwa 4,9):
+ohne Suche 21 ms, Suche mit leerem Cache 31 ms, Suche mit Treffer 17 ms.
+
+Test: `tests/pc_cache_3744_test.sh`.
+
 ## Messen
 
 `evidence: "measured"` wertet eine Messung aus. `lyxc` führt kein Programm aus.

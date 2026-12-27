@@ -20,6 +20,7 @@ import src.frontend.vertraege;
 import src.frontend.vertraege_pruefen;
 import src.frontend.pc_variante;
 import src.frontend.pc_pruefen;
+import src.frontend.pc_cache;
 
 pub con PCS_KANDIDATEN: int64 := 8;   // Varianten je Funktion
 pub con PCS_LINKS:      int64 := 4;   // Linkversuche je Gruppe
@@ -39,6 +40,7 @@ var psRumpf: int64 := 0;      // Rumpf je waehlbarer Funktion
 var psIch: int64 := 0 - 1;    // Slot dieses Kindprozesses
 var psText: pchar := ""c;     // Protokoll
 var psVollstaendig: bool := true;
+var psCache: int64 := 0;      // #3744: 0 verfehlt, 1 Treffer, 2 nur Grenzen neu
 
 pub fn PcSucheGrenzen(kand: int64, link: int64, linkFest: bool) { psLimKand := kand; psLimLink := link; psLinkFest := linkFest; }
 pub fn PcSucheUmgekehrt() { psReihe := true; }
@@ -225,6 +227,50 @@ fn _psMetrik(m: int64): int64 {
   return PCM_STATIC;
 }
 
+// #3744: Urteil eines gespeicherten Plans gegen die JETZIGEN Grenzen. Nur fuer
+// die Wahl -- das gewaehlte Image prueft PcPruefen wie immer.
+fn _psUeber(slot: int64, v: int64, feld: int64, m: int64): bool {
+  var lim: int64 := VpFnPerfWert(v, feld);
+  if (lim < 0) { return false; }
+  var w: int64 := _psWert(slot, v, m);
+  return w < 0 || w > lim;
+}
+
+fn _psFehler(slot: int64, v: int64): bool {
+  if (psCache != 2) { return _psWert(slot, v, PCM_FEHLER) != 0; }
+  if (VpFnPerfWert(v, VT_PERF_MAX_CYCLES) >= 0) { return true; }
+  if (VpFnPerfWert(v, VT_PERF_NO_HEAP) >= 0 && _psWert(slot, v, PCM_HEAP) != 0) { return true; }
+  return _psUeber(slot, v, VT_PERF_MAX_STACK, PCM_STACK) || _psUeber(slot, v, VT_PERF_MAX_HEAP, PCM_HEAP)
+      || _psUeber(slot, v, VT_PERF_MAX_CODE_SIZE, PCM_CODE) || _psUeber(slot, v, VT_PERF_MAX_RODATA, PCM_RODATA)
+      || _psUeber(slot, v, VT_PERF_MAX_STATIC, PCM_STATIC);
+}
+
+fn _psZahl(s: pchar): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  var minus: bool := peek8(s as int64) == 45;
+  if (minus) { i := 1; }
+  while (peek8(s as int64 + i) >= 48 && peek8(s as int64 + i) <= 57) { v := v * 10 + peek8(s as int64 + i) - 48; i := i + 1; }
+  if (minus) { return 0 - v; }
+  return v;
+}
+
+// Reserve (Grenze - Wert) des Gewinners merken und Schrumpfen melden.
+fn _psReserve(slot: int64, v: int64, feld: int64, m: int64, name: pchar) {
+  var lim: int64 := VpFnPerfWert(v, feld);
+  var w: int64 := _psWert(slot, v, m);
+  if (lim < 0 || w < 0) { return; }
+  var k: pchar := StrConcat(StrConcat(StrConcat("r:"c, PfTextVon(VpFnAb(v), PF_SYMBOL)), ":"c), name);
+  var neu: int64 := lim - w;
+  var alt: pchar := PcCacheAltWert(k);
+  PcCacheZeile(k, IntToStr(neu));
+  if (StrLen(alt) > 0 && neu < _psZahl(alt)) {
+    EPrintStr("hinweis: performance: Reserve "c); EPrintStr(PfTextVon(VpFnAb(v), PF_SYMBOL));
+    EPrintStr(" "c); EPrintStr(name); EPrintStr(" schrumpft: "c); EPrintStr(alt);
+    EPrintStr(" -> "c); EPrintInt(neu); EPrintStrLn(" B"c);
+  }
+}
+
 // <0: Slot a besser als b fuer Vertrag j.
 fn _psVergleich(a: int64, b: int64, j: int64): int64 {
   var ziel: int64 := VpFnPerfWert(j, VT_PERF_TARGET_CYCLES);
@@ -290,6 +336,19 @@ fn _psSortiere(a: int64, n: int64) {
 // 1 = keine passende Variante (LYX-PERF-005 ist gemeldet). Kehrt auch in
 // jedem Kindprozess mit 0 zurueck (PcSucheKind() ist dann wahr).
 pub fn PcSuche(): int64 {
+  var rc: int64 := _psSuchen();
+  if (rc == 0 - 2) {   // Rohwerte reichen fuer die neuen Grenzen nicht
+    psCache := 0;
+    psText := ""c;
+    psVollstaendig := true;
+    rc := _psSuchen();
+  }
+  return rc;
+}
+
+var psCacheAus: bool := false;
+
+fn _psSuchen(): int64 {
   psNv := VpFnZahl();
   psSuch := alloc(psNv * 8 + 8);
   psRumpf := alloc(psNv * 8 + 8);
@@ -315,11 +374,22 @@ pub fn PcSuche(): int64 {
   psSm := mmap(0, groesse, 3, 33, 0 - 1, 0);   // MAP_SHARED | MAP_ANONYMOUS
   if (psSm <= 0) { EPrintStrLn("error: LYX-PERF-005: kein gemeinsamer Speicher fuer die Suche"c); exit(1); }
 
+  // #3744: zweiter Durchlauf nach verfehlter Neubewertung baut frisch.
+  if (PcCacheAn()) {
+    if (!psCacheAus) { psCache := PcCacheLaden(psSlotG); }
+    psCacheAus := true;
+    PcCacheBeginnen();
+  }
   // Grundplan (normal ueberall): liefert die Gruppen und Plan 0 aller Gruppen.
   PvPlanLeeren();
-  var pid: int64 := _psStart(0);
-  if (pid == 0) { return 0; }
-  _psWarte(pid);
+  if (psCache != 0 && !PcCacheLies(psSm, psSlotG)) { psCache := 0; }
+  if (psCache == 0) {
+    var pid: int64 := _psStart(0);
+    if (pid == 0) { return 0; }
+    _psWarte(pid);
+  }
+  if (PcCacheAn()) { PcCacheSchreib(psSm, psSlotG); }
+  var kurz: bool := false;   // #3744: Schnellmodus hat eine Gruppe abgekuerzt
   if (peek64(psSm) != 1) {
     _psZeileText("Suche: Grundplan nicht uebersetzbar, keine Suche"c);
     return 0;
@@ -386,10 +456,43 @@ pub fn PcSuche(): int64 {
       if (!psLinkFest && _psGesamt(gn) <= PCS_KLEIN && _psGesamt(gn) > max) { max := _psGesamt(gn); }
       var plaene: int64 := alloc(max * gn * 8 + 8);
       var np: int64 := _psPlaene(gn, max, plaene);
+      var gname: pchar := "w:"c;
+      var x: int64 := 0;
+      while (x < gn) {
+        gname := StrConcat(StrConcat(gname, PfTextVon(VpFnAb(peek64(psSuch + peek64(grp + x * 8) * 8)), PF_SYMBOL)), ","c);
+        x := x + 1;
+      }
+      // #3744 Schnellmodus: zuerst nur den letzten Gewinner bauen.
+      if (psCache == 0 && PcCacheSchnell()) {
+        var alt: pchar := PcCacheAltWert(gname);
+        if (StrLen(alt) == gn) {
+          x := 0;
+          while (x < gn) { poke64(plaene + (gn + x) * 8, (peek8(alt as int64 + x) - 48) % 5); x := x + 1; }
+          poke64(psSm + psSlotG, 0);
+          _psSetze(grp, gn, plaene + gn * 8);
+          var p1: int64 := _psStart(1);
+          if (p1 == 0) { return 0; }
+          _psWarte(p1);
+          var gut: bool := peek64(psSm + psSlotG) == 1;
+          x := 0;
+          while (gut && x < nvt) { if (_psWert(1, peek64(vt + x * 8), PCM_FEHLER) != 0) { gut := false; } x := x + 1; }
+          if (gut) {
+            x := 0;
+            while (x < gn) { poke64(siegerS + peek64(grp + x * 8) * 8, peek64(plaene + (gn + x) * 8)); x := x + 1; }
+            _psZeileText(StrConcat("Gewaehlt (Schnellmodus, letzter Gewinner): "c, _psPlanText(grp, gn, plaene + gn * 8)));
+            psVollstaendig := false;
+            kurz := true;
+            g := g + 1;
+            continue;
+          }
+          np := _psPlaene(gn, max, plaene);   // Platz 1 war ueberschrieben
+        }
+      }
+      if (psCache != 0 && !PcCacheLies(psSm, np * psSlotG)) { return 0 - 2; }
       // Plan 0 ist der Grundplan (Slot 0); Slot je weiterem Plan 1..np-1.
       var pids: int64 := alloc(np * 8 + 8);
       var k: int64 := 1;
-      while (k < np) {
+      while (k < np && psCache == 0) {
         var q: int64 := k;
         if (psReihe) { q := np - k; }
         poke64(psSm + q * psSlotG, 0);
@@ -400,7 +503,8 @@ pub fn PcSuche(): int64 {
         k := k + 1;
       }
       k := 1;
-      while (k < np) { _psWarte(peek64(pids + k * 8)); k := k + 1; }
+      while (k < np && psCache == 0) { _psWarte(peek64(pids + k * 8)); k := k + 1; }
+      if (PcCacheAn()) { PcCacheSchreib(psSm, np * psSlotG); }
 
       var best: int64 := 0 - 1;
       var protokoll: pchar := ""c;
@@ -412,9 +516,11 @@ pub fn PcSuche(): int64 {
         var i: int64 := 0;
         while (i < nvt && peek64(psSm + k * psSlotG) == 1) {
           var v: int64 := peek64(vt + i * 8);
-          if (_psWert(k, v, PCM_FEHLER) != 0) {
+          if (_psFehler(k, v)) {
             ok := false;
-            zt := StrConcat(StrConcat(StrConcat(StrConcat(zt, ": "c), PfTextVon(VpFnAb(v), PF_SYMBOL)), " "c), (_psZeile(k, v) + PCM_ANZ * 8) as pchar);
+            var warum: pchar := "Grenze verletzt (gespeicherte Rohwerte)"c;
+            if (psCache != 2) { warum := (_psZeile(k, v) + PCM_ANZ * 8) as pchar; }
+            zt := StrConcat(StrConcat(StrConcat(StrConcat(zt, ": "c), PfTextVon(VpFnAb(v), PF_SYMBOL)), " "c), warum);
           } else {
             zt := StrConcat(StrConcat(StrConcat(StrConcat(zt, "; "c), PfTextVon(VpFnAb(v), PF_SYMBOL)), " code="c), IntToStr(_psWert(k, v, PCM_CODE)));
             zt := StrConcat(StrConcat(zt, " stack="c), IntToStr(_psWert(k, v, PCM_STACK)));
@@ -441,6 +547,22 @@ pub fn PcSuche(): int64 {
         protokoll := StrConcat(protokoll, " Plaene (Linkversuche je Gruppe begrenzt)\n"c);
       }
       psText := StrConcat(psText, protokoll);
+      if (best < 0 && psCache == 2) { return 0 - 2; }
+      if (best >= 0 && PcCacheAn()) {
+        var wt: int64 := alloc(gn + 1);
+        x := 0;
+        while (x < gn) { poke8(wt + x, 48 + peek64(plaene + (best * gn + x) * 8)); x := x + 1; }
+        poke8(wt + gn, 0);
+        PcCacheZeile(gname, wt as pchar);
+        x := 0;
+        while (x < nvt) {
+          var v: int64 := peek64(vt + x * 8);
+          _psReserve(best, v, VT_PERF_MAX_CODE_SIZE, PCM_CODE, "max_code_size"c);
+          _psReserve(best, v, VT_PERF_MAX_STACK, PCM_STACK, "max_stack"c);
+          _psReserve(best, v, VT_PERF_MAX_HEAP, PCM_HEAP, "max_heap"c);
+          x := x + 1;
+        }
+      }
       if (best < 0) {
         fehler := 1;
         EPrintStr("error: LYX-PERF-005: "c);
@@ -471,6 +593,13 @@ pub fn PcSuche(): int64 {
     s := s + 1;
   }
   if (psVollstaendig) { _psZeileText("search_complete: true"c); } else { _psZeileText("search_complete: false"c); }
+  if (PcCacheAn()) {
+    if (psCache == 1) { _psZeileText("cache: Treffer"c); }
+    else if (psCache == 2) { _psZeileText("cache: Grenzen neu bewertet"c); }
+    else { _psZeileText("cache: verfehlt"c); }
+    // Nur vollstaendige Datensaetze speichern, nie nach einem Fehlschlag.
+    if (fehler == 0 && !kurz) { PcCacheSpeichern(psSlotG); }
+  }
   // Die Entscheidung steht am Bericht: je Verpflichtung als Annahme.
   j := 0;
   while (j < psNv) {
