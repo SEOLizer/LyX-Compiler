@@ -47,5 +47,16 @@ printf 'unit helfer;\npub fn null_(): int64 { return 2 - 2; }\n' > helfer.lyx
 baue --perf-fast && ./p && grep -q 'Schnellmodus' log && grep -q 'search_complete: false' log && ok || no "schnell" "$(grep -E 'search|Gew|error' log)"
 timeout 120 "$LYXC" --std-path="$ROOT" -I "$TMP" p.lyx -o q --perf-cache=c > log 2>&1; [ $? != 0 ] && grep -q 'LYX-PERF-001' log && ok || no "ohne Suche" "$(head -2 log)"
 
+# eine nur als .lyu vorhandene Abhaengigkeit gehoert zum Schluessel
+mkdir bib
+lyu() { printf 'unit nur;\npub fn %s(): int64 { return 1; }\n' "$1" > nur.lyx; timeout 120 "$LYXC" --std-path="$ROOT" --compile-unit nur.lyx -o bib/nur.lyu > lyu.log 2>&1; mv nur.lyx nur.weg; }
+sed -i '1s/^/import nur;\n/' p.lyx
+lyu n_; rm c; baue -I "$TMP/bib"; erwarte "lyu kalt" verfehlt
+baue -I "$TMP/bib"; erwarte "lyu warm" Treffer
+lyu m_; baue -I "$TMP/bib"; erwarte "lyu geaendert" verfehlt
+for s in --perf-kandidaten=. --perf-auftrag=auf; do
+  baue -I "$TMP/bib" $s; [ $? != 0 ] && grep -q 'LYX-PERF-001.*vertraegt sich nicht' log && ok || no "$s" "$(grep -m2 error log)"
+done
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

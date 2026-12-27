@@ -249,7 +249,10 @@ Gemessene Werte innerhalb von 5 % gelten beim Ranking als gleich.
 Die Messung gilt nur für denselben Code-Hash. Sonst bleibt `TARGET_UNKNOWN`.
 `TARGET_UNKNOWN` gilt auch ohne Kerntaktzähler, bei zu großem Messrahmen und unter 1000 Werten.
 Der Messrahmen (Zählerlesen) steckt in den Werten und steht als `rahmen` im Ergebnis.
-Liegt ein gemessener Stapelwert (`stack=N`) über der Schranke, meldet `lyxc` `LYX-PERF-008`.
+Jeder Kandidat liefert auch den Durchsatz (`durchsatz=`, Takte je Aufruf am Stück).
+`lyxc` wertet ihn nicht aus. Die Kandidaten laufen nacheinander, nicht verschränkt.
+Steht in der Ergebnisdatei ein Stapelwert (`stack=N`) über der Schranke, meldet `lyxc` `LYX-PERF-008`.
+`tools/perf_messen.sh` erzeugt diesen Wert noch nicht; tragen Sie ihn selbst ein.
 Eine Zyklenschranke gibt es nicht; `max_cycles` erfüllt eine Messung nie.
 
 Gemessener Lauf (Intel i5-8250U, Kern 2, Governor `powersave`, Last etwa 3,5, 30000 Werte je Klasse, Messrahmen etwa 100 Takte):
@@ -261,7 +264,8 @@ Gemessener Lauf (Intel i5-8250U, Kern 2, Governor `powersave`, Last etwa 3,5, 30
 | `unroll2` | 532 | 349 bis 350 |
 
 `lyxc` wählt `scalar`. Die p99-Werte liegen innerhalb des Rauschens; ein Tempovorteil ist nicht belegt.
-Verhältnis gewählt zu schnellstem gemessenen p99: 1,00.
+An denselben Daten ist das Verhältnis zum schnellsten p99 zwangsläufig 1,00.
+Die Zahl an zurückgehaltenen Daten steht in `docs/pc-abnahme.md`.
 
 ### Modell kalibrieren
 

@@ -29,19 +29,19 @@ Die Tests liegen in `tests/` als `<name>_test.sh`.
 ## Kennzahlen (Konzept 13.2)
 
 Gemessen mit `tools/perf_kennzahlen.sh ./lyxc 2 7` an `xor_groesse.lyx` und `xor_mess.lyx`.
-Rechner: Intel i5-8250U, Linux x86-64, Last etwa 4,2. Buildzeiten sind Mittel aus sieben Läufen.
+Rechner: Intel i5-8250U, Linux x86-64, Last etwa 5,3. Buildzeiten sind Mittel aus sieben Läufen.
 
 | Kennzahl | Wert |
 |---|---|
-| Buildzeit ohne Attribut | 10 ms |
+| Buildzeit ohne Attribut | 14 ms |
 | Buildzeit mit Prüfung, ohne Suche | 14 ms |
-| Buildzeit mit Suche, Cache leer | 23 ms |
-| Buildzeit mit Suche, Cache warm | 13 ms |
+| Buildzeit mit Suche, Cache leer | 27 ms |
+| Buildzeit mit Suche, Cache warm | 15 ms |
 | Erzeugte Kandidaten | 5 |
 | Imagegröße | 8779 Byte |
 | Verpflichtungen ohne `PASS` | 0 von 1 |
-| Gewinnerwechsel in fünf Messrunden | 2 von 4 Übergängen (`unroll2`, `unroll2`, `normal`, `normal`, `scalar`) |
-| p99 gewählt durch p99 schnellster Kandidat | 1,000 in allen fünf Runden |
+| Gewinnerwechsel in fünf Messrunden | 3 von 4 Übergängen (`unroll2`, `unroll2`, `normal`, `scalar`, `normal`) |
+| p99 gewählt durch p99 schnellster Kandidat, bewertet in der jeweils nächsten Runde | 1,000; 1,323; 1,040; 1,035 |
 
 Der Gewinner wechselt, weil die Messwerte der Kandidaten im Rauschen liegen.
 Für gleiche Ergebnisse bei gleichen Eingaben verwenden Sie dieselbe Ergebnisdatei.

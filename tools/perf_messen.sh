@@ -8,13 +8,14 @@
 #   tools/perf_messen.sh --auswerten <rohdatei> <hash> <symbol>
 #
 # Programmausgabe: "Z core_cycles|fehlt", "R <rahmen>", "K <klasse> <kalt>",
-# "S <klasse> <wert>". p99 je Klasse ist der sortierte Wert am Rang
+# "S <klasse> <wert>", "D <klasse> <takte je aufruf am Stueck>". Die
+# Kandidaten laufen nacheinander, nicht verschraenkt. p99 je Klasse ist der sortierte Wert am Rang
 # ceil(0,99 * n), Zaehlung ab 1. Kein Wert wird verworfen.
 set -euo pipefail
 export LC_ALL=C
 
 auswerten() { # rohdatei hash symbol
-  local roh="$1" hash="$2" sym="$3" z rahmen klassen k n rang p99 med max kalt gut
+  local roh="$1" hash="$2" sym="$3" z rahmen klassen k n rang p99 med max kalt durch gut
   z="$(awk '$1=="Z"{print $2; exit}' "$roh")"
   if [ "$z" != core_cycles ]; then
     echo "code=$hash symbol=$sym zaehler=fehlt klasse=- n=0 p99=0 zuverlaessig=nein"
@@ -26,10 +27,11 @@ auswerten() { # rohdatei hash symbol
     read -r n p99 med max < <(awk -v k="$k" '$1=="S" && $2==k {print $3}' "$roh" | sort -n |
       awk '{a[NR]=$1} END{r=int((99*NR+99)/100); print NR, a[r], a[int((NR+1)/2)], a[NR]}')
     kalt="$(awk -v k="$k" '$1=="K" && $2==k {print $3; exit}' "$roh")"
+    durch="$(awk -v k="$k" '$1=="D" && $2==k {print $3; exit}' "$roh")"
     # Messrahmen zu gross oder zu wenige Werte: kein belastbarer Einzelaufruf.
     gut=ja
     if [ "$n" -lt 1000 ] || [ $((rahmen * 2)) -gt "$p99" ]; then gut=nein; fi
-    echo "code=$hash symbol=$sym zaehler=core_cycles klasse=$k n=$n p99=$p99 median=$med max=$max rahmen=$rahmen kalt=${kalt:-0} zuverlaessig=$gut"
+    echo "code=$hash symbol=$sym zaehler=core_cycles klasse=$k n=$n p99=$p99 median=$med max=$max rahmen=$rahmen kalt=${kalt:-0} durchsatz=${durch:--} zuverlaessig=$gut"
   done
 }
 

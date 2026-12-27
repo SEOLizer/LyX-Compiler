@@ -48,10 +48,15 @@ for r in 1 2 3 4 5; do
   "$lyxc" --std-path="$ROOT" "$m" -o "$tmp/x" --perf-search=bounded --perf-messung="$tmp/erg$r" --perf-auftrag="$tmp/sieger" --explain-performance > "$tmp/log" 2>&1
   w="$(sed -n 's/^Gewaehlt: calculate=//p' "$tmp/log" | head -1)"
   sh="$(tail -1 "$tmp/sieger" | sed 's/code=\([0-9a-f]*\).*/\1/')"
-  # groesstes p99 je Kandidat; Verhaeltnis gewaehlt / kleinstes
-  v="$(awk -v s="code=$sh" '/^code=/ { p=""; for (i=1;i<=NF;i++) if ($i ~ /^p99=/) p=substr($i,5)+0; if (p>g[$1]) g[$1]=p }
-    END { for (k in g) if (min=="" || g[k]<min) min=g[k]; if (s in g) printf "%.3f", g[s]/min; else print "unbekannt" }' "$tmp/erg$r")"
-  echo "Messrunde $r: Gewinner $w, p99 gewaehlt/schnellstes $v"
+  echo "Messrunde $r: Gewinner $w"
   echo "$w" >> "$tmp/gew"
+  echo "$sh" > "$tmp/sh$r"
+done
+# Bewertung an ZURUECKGEHALTENEN Daten: der Gewinner aus Runde r gegen die
+# Messung der Runde r+1 (groesstes p99 je Kandidat, gewaehlt / kleinstes).
+for r in 1 2 3 4; do
+  v="$(awk -v s="code=$(cat "$tmp/sh$r")" '/^code=/ { p=""; for (i=1;i<=NF;i++) if ($i ~ /^p99=/) p=substr($i,5)+0; if (p>g[$1]) g[$1]=p }
+    END { for (k in g) if (min=="" || g[k]<min) min=g[k]; if (s in g) printf "%.3f", g[s]/min; else print "unbekannt" }' "$tmp/erg$((r + 1))")"
+  echo "Gewinner aus Runde $r in Runde $((r + 1)): p99 gewaehlt/schnellstes $v"
 done
 echo "Gewinnerwechsel: $(awk 'NR>1 && $0!=p {c++} {p=$0} END{print c+0}' "$tmp/gew") in $(($(wc -l < "$tmp/gew") - 1)) Uebergaengen"
