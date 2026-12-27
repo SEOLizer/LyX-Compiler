@@ -152,7 +152,10 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | `--explain-performance` | zeigt Auswahl und Ablehnungsgründe | der Entwickler muss die Wahl nachvollziehen | Entwurf |
 | unbekannter Wert | Fehler | kein stiller Default | Entwurf |
 
-Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut. `--perf-search` folgt mit #3739.
+Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut.
+Stand (#3739, #3740): `--perf-search` und `--target-profile` sind gebaut.
+Ein Plan hat heute eine Transformation je Funktion (`variant`); die Grenze von zwei Transformationen ist damit eingehalten.
+Kombinationen wie Vektor plus Entrollen gibt es nicht.
 `tools/evidence_check.py <bericht> <erzeugnis> --freigabe <version>` gibt nur frei, wenn Hash und Compiler-Version stimmen und jede Verpflichtung `PASS` ist.
 
 ## 8. Andere Ziele

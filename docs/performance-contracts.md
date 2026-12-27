@@ -82,6 +82,81 @@ lyxc programm.lyx -o programm --explain-performance
 
 `--perf-report` schreibt dieselben Zeilen in den Bericht.
 
+## Variante suchen lassen
+
+Mit `--perf-search=bounded` baut `lyxc` mehrere Fassungen und wählt eine aus.
+Gesucht wird nur für Funktionen mit `@performance`, mit Schleife und ohne eigenes `variant`.
+Die Vorgabe ist `off`. Die Grenzen werden auch dann geprüft.
+
+1. Übersetzen Sie das Programm.
+
+```bash
+lyxc programm.lyx -o programm --perf-search=bounded --explain-performance
+```
+
+Sie sehen je Kandidat Größe, Stapel und Schätzung. Die letzte Zeile nennt die Wahl.
+
+`lyxc` wählt so:
+
+1. Nur Kandidaten, die alle Grenzen einhalten.
+2. Bei `target_cycles` zuerst die Treffer, dann die kleinste Überschreitung.
+3. Danach die Reihenfolge aus `prefer`. Vorgabe: `cycles`, `code_size`, `stack`.
+4. Bei Gleichstand die erste Fassung der Reihenfolge `normal`, `scalar`, `vector`, `unroll2`, `unroll4`.
+
+Je Gruppe entstehen höchstens vier Images. Eine Gruppe verbindet Funktionen über gemeinsame Aufrufe.
+Weitere Kombinationen stehen als `NOT_EXPLORED` im Protokoll, mit `search_complete: false`.
+Ohne Treffer meldet `lyxc` `LYX-PERF-005`. Das beweist nicht, dass keine Fassung passt.
+
+Ein Helfer ohne eigenes `@performance` bekommt keine Variante.
+Geben Sie ihm zum Beispiel `@performance(prefer: ["code_size"])`.
+
+## Zeitziel schätzen
+
+`target_cycles` ist ein weiches Ziel. Es gilt nur mit `evidence: "estimate"` und einem Zielprofil.
+
+```lyx
+@performance(target_cycles: 1500, evidence: "estimate")
+```
+
+Das Zielprofil ist eine Textdatei mit Zeilen `schlüssel = wert`.
+Pflicht sind `id`, `version`, `arch = x86_64` und die Kosten
+`cost.default`, `cost.mem`, `cost.mul`, `cost.div`, `cost.branch`, `cost.call`, `cost.simd`.
+Ein Beispiel liegt in `examples/performance/demo.profile`.
+
+```bash
+lyxc programm.lyx -o programm --target-profile=demo.profile
+```
+
+Die Schätzung summiert die Befehlskosten am erzeugten Code mal Schleifendurchläufe.
+Beide Zweige eines `if` zählen mit. Sie ist kein Zeitnachweis.
+
+| Ergebnis | Bedeutung |
+|---|---|
+| `TARGET_MET` | Schätzung bis zum Ziel |
+| `TARGET_MISSED` | Schätzung über dem Ziel |
+| `TARGET_UNKNOWN` | kein Profil, keine feste Schleifenzahl, Laufzeithelfer oder indirekter Aufruf |
+
+Bei `TARGET_MISSED` und `TARGET_UNKNOWN` meldet `lyxc` die Warnung `LYX-PERF-007`.
+Mit `block_missed = true` im Profil bricht der Build ab.
+`max_cycles` weist `lyxc` immer mit `LYX-PERF-004` ab. Ein Modell ersetzt keine Schranke.
+
+## Demo: XOR über 32 Wörter
+
+Die Dateien liegen in `examples/performance/`.
+Gemessen mit lyxc 1.3.15B, Linux x86-64, Intel i5-8250U, Profil `demo.profile`.
+
+| Datei | Grenze | Ergebnis |
+|---|---|---|
+| `xor_groesse.lyx` | `max_code_size: 160` | `scalar`, 154 B. `normal` (322 B) und `unroll2` (210 B) passen nicht |
+| `xor_zeit.lyx` | `target_cycles: 1500` | `scalar`, geschätzt 1353 Zyklen, 154 B |
+| `xor_hart.lyx` | `max_cycles: 500` | Abbruch mit `LYX-PERF-004` |
+
+Gebaut wurden je vier Images; eine Kombination blieb `NOT_EXPLORED`.
+Die Suche dauerte im Mittel aus sieben Läufen 15 ms, ohne Suche 9 bis 10 ms (Rechner nicht im Leerlauf).
+Die Fassung `vector` erzeugt denselben Code wie `scalar`, weil `lyxc` diese Schleife nicht vektorisiert.
+Abweichung zum besten getesteten Kandidaten nach Modell: 0 %.
+Gemessene Zeiten der Demo stehen unter „Messen“.
+
 ## Fehlermeldungen
 
 | Code | Bedeutung | Was Sie tun |
@@ -89,6 +164,9 @@ lyxc programm.lyx -o programm --explain-performance
 | `LYX-PERF-001` | Vertrag ungültig oder Ziel nicht unterstützt | Schlüssel, Wert und Ziel prüfen |
 | `LYX-PERF-002` | Grenze nicht eingehalten | Die Funktion ändern oder die Grenze anheben |
 | `LYX-PERF-003` | Ressourcenbedarf unbekannt | Die genannte Aufrufkante entfernen |
+| `LYX-PERF-004` | Keine Zyklenschranke | `target_cycles` statt `max_cycles` verwenden |
+| `LYX-PERF-005` | Keine Variante passt | Budget oder Funktion ändern; Protokoll lesen |
+| `LYX-PERF-007` | Zeitziel verfehlt oder unbekannt | Schleife begrenzen oder Ziel anpassen |
 | `LYX-PERF-006` | Geschriebene Datei weicht in Code oder Daten ab | Erneut bauen und den Fehler melden |
 
 Methodentabellen und in den Code eingebettete Meldetexte zählen als `max_rodata`.
@@ -122,7 +200,7 @@ Nur `OK` gibt das Programm frei.
 
 - Stapel von Signalbehandlern, anderen Threads und des Kernels.
 - Stapelargumente, die der Aufrufer ablegt. Der Bericht nennt sie getrennt.
-- Rechenzeit. `max_cycles` und `target_cycles` weist `lyxc` ab.
+- Gesicherte Rechenzeit. `max_cycles` weist `lyxc` ab; `target_cycles` ist nur eine Schätzung.
 - Verträge aus Units, die nur als `.lyu` vorliegen.
 
 `max_rodata` und `max_static` sind obere Schranken.
