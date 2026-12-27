@@ -1,0 +1,158 @@
+#!/usr/bin/env bash
+# tests/rest_4122_test.sh — #4122, sieben Punkte. Gemessen wird Wert bzw.
+# Spitzenspeicher auf x86_64, arm64 und riscv64.
+set -uo pipefail
+ulimit -c 0
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+LYXC="${LYXC:-$ROOT/lyxc}"
+_g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
+. "$(dirname "$0")/lib/qemu.sh"
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+PASS=0; FAIL=0
+ok()  { echo "PASS $1"; PASS=$((PASS+1)); }
+nok() { echo "FAIL $1"; FAIL=$((FAIL+1)); }
+if [ -z "$QEMU_ARM64" ] || [ -z "$QEMU_RISCV64" ]; then echo "FAIL qemu fuer arm64/riscv fehlt — NICHT gemessen"; exit 1; fi
+
+# $1 Ziel, $2 Quelle -> Erzeugnis $TMP/bin
+bau() {
+  local opt=""; [ "$1" = x86 ] || opt="--target=$1"
+  rm -f "$TMP/bin"
+  (cd "$ROOT" && timeout 120 "$LYXC" "$2" $opt -I "$TMP" -o "$TMP/bin") >"$TMP/bau.log" 2>&1
+  [ -f "$TMP/bin" ]
+}
+lauf() {   # $1 Ziel
+  local r=""; [ "$1" = arm64 ] && r="$QEMU_ARM64"; [ "$1" = riscv64 ] && r="$QEMU_RISCV64"
+  (ulimit -v 4000000; timeout 60 $r "$TMP/bin" 2>&1)
+}
+# $1 Name, $2 Erwartung (Zeilen mit Leerzeichen verbunden), Quelle von stdin
+wert() {
+  cat > "$TMP/p.lyx"
+  local t aus
+  for t in x86 arm64 riscv64; do
+    if ! bau "$t" "$TMP/p.lyx"; then nok "$1 [$t] uebersetzt nicht: $(grep -m1 -i error "$TMP/bau.log")"; continue; fi
+    aus="$(lauf "$t" | grep -v Canar | tr '\n' ' ')"; aus="${aus% }"
+    if [ "$aus" = "$2" ]; then ok "$1 [$t]"; else nok "$1 [$t] erwartet '$2', war '$aus'"; fi
+  done
+}
+# $1 Name, $2 Ziel, $3 Grenze in KiB, Quelle von stdin
+speicher() {
+  cat > "$TMP/m.lyx"
+  if ! bau "$2" "$TMP/m.lyx"; then nok "$1 [$2] uebersetzt nicht"; return; fi
+  local r=""; [ "$2" = arm64 ] && r="$QEMU_ARM64"; [ "$2" = riscv64 ] && r="$QEMU_RISCV64"
+  local kb
+  kb="$( (ulimit -v 4000000; /usr/bin/time -f '%M' timeout 60 $r "$TMP/bin" >/dev/null) 2>&1 | tail -1)"
+  if [ "$kb" -lt "$3" ] 2>/dev/null; then ok "$1 [$2] ${kb} KiB"; else nok "$1 [$2] ${kb} KiB, Grenze $3"; fi
+}
+
+# 1: `@a[i]` an eine Funktion (vorher 799 MB auf x86)
+speicher "1 @a[i] gibt frei" x86 40000 <<'LYX'
+fn f(p: ^int64): int64 { return p^; }
+fn h(i: int64): int64 { var a: [500]int64; a[1] := i; return f(@a[1]); }
+fn main(): int64 { var i: int64 := 0; var r: int64 := 0; while (i < 200000) { r := r + h(i); i := i + 1; } PrintLn(r); return 0; }
+LYX
+# 1: behaelt der Gerufene die Adresse, bleibt der Block
+wert "1 behaltene Adresse bleibt gueltig" "5" <<'LYX'
+var g: int64;
+fn halt(p: int64) { g := p; }
+fn e() { var a: [500]int64; a[1] := 5; halt(@a[1]); }
+fn n(): int64 { var a: [500]int64; a[1] := 9; return a[1]; }
+fn main(): int64 { e(); var k: int64 := n(); PrintLn(peek64(g)); return 0; }
+LYX
+
+# 2: `[N]T`-Lambdaparameter
+wert "2 Lambdaparameter [N]T" "12 34 7" <<'LYX'
+fn main(): int64 {
+  var f := fn(a: [2]int64): int64 { return a[0]*10 + a[1]; };
+  var g := fn(a: [2][2]int64): int64 { return a[1][0]*10 + a[1][1]; };
+  var w := fn(a: [2]int64) { a[0] := 7; };
+  var x: [2]int64 := [1,2]; var y: [2][2]int64 := [[1,2],[3,4]];
+  PrintLn(f(x)); PrintLn(g(y)); w(x); PrintLn(x[0]); return 0; }
+LYX
+
+# 3: Bereichstyp als Element und ueber Alias. Laufzeit: Abbruch; Konstante: Meldung.
+for f in "Index:var a: [2]R; a[0] := v();" "Alias:var q: Q2 := v();" "Literal:var a: [2]R := [1, v()];" \
+         "push:var d: R[] := []; push(d, v());" "Methode_push:var d: R[] := []; d.push(v());" \
+         "Feld:var h := new H(); h.a[0] := v();" "Global:g[1] := v();" "Verbund:var a: [2]R; a[0] := 8; a[0] += 5;"; do
+  printf 'type R = int64 range 0..10;\ntype Q = R;\ntype Q2 = Q;\ntype H = class { a: [2]R; };\nvar g: [2]R;\nfn v(): int64 { return 50; }\nfn main(): int64 { %s PrintLn("DURCH"c); return 0; }\n' "${f#*:}" > "$TMP/p.lyx"
+  for t in x86 arm64 riscv64; do
+    if ! bau "$t" "$TMP/p.lyx"; then nok "3 ${f%%:*} [$t] uebersetzt nicht"; continue; fi
+    aus="$(lauf "$t")"; rc=$?
+    case "$aus" in *DURCH*) nok "3 ${f%%:*} [$t] nimmt 50 an" ;;
+      *Bereichstyp*) ok "3 ${f%%:*} [$t] rc=$rc" ;; *) nok "3 ${f%%:*} [$t] rc=$rc '$aus'" ;; esac
+  done
+done
+for f in "a[0] := 50;" "var b: [2]R := [1, 50];"; do
+  printf 'type R = int64 range 0..10;\nfn main(): int64 { var a: [2]R; %s return 0; }\n' "$f" > "$TMP/p.lyx"
+  if ! bau x86 "$TMP/p.lyx" && grep -q 'ausserhalb des Bereichs' "$TMP/bau.log"; then ok "3 Konstante abgewiesen: $f"; else nok "3 Konstante angenommen: $f"; fi
+done
+cat > "$TMP/rg_u.lyx" <<'LYX'
+unit rg_u;
+pub type R = int64 range 0..10;
+LYX
+printf 'import rg_u;\ntype Z = R;\nfn v(): int64 { return 50; }\nfn main(): int64 { var q: Z := v(); PrintLn("DURCH"c); return 0; }\n' > "$TMP/p.lyx"
+for t in x86 arm64 riscv64; do
+  if bau "$t" "$TMP/p.lyx" && ! lauf "$t" | grep -q DURCH; then ok "3 Alias auf importierten Bereich [$t]"; else nok "3 Alias auf importierten Bereich [$t]"; fi
+done
+wert "3 gueltige Werte" "17" <<'LYX'
+type R = int64 range 0..10;
+type Q = R;
+fn main(): int64 { var a: [2]Q; a[0] := 7; var d: R[] := [2,3]; d.push(a[0]); PrintLn(a[0]+d[2]+d[1]); return 0; }
+LYX
+
+# 4: methodenlose Klasse `x[0] := k` kopiert auf allen Zielen
+wert "4 x[0] := k kopiert" "1 2 1 2" <<'LYX'
+type K = class { v: int64; w: int64; };
+fn main(): int64 { var k := new K(); k.v := 1; k.w := 2;
+  var x: [2]K; x[0] := k; var d: K[] := new K[1]; d[0] := k; k.v := 9; k.w := 9;
+  PrintLn(x[0].v); PrintLn(x[0].w); PrintLn(d[0].v); PrintLn(d[0].w); return 0; }
+LYX
+
+# 5: `var q := o.p; q.x`
+wert "5 var q := o.p" "5 6 9 7 11 3 5" <<'LYX'
+type P = class { x: int64; fn G(): int64 { return self.x + 1; } };
+type M = class { y: int64; z: int64; };
+type S = struct { a: int64; };
+type O = class { p: P; m: M; s: S; };
+fn mk(): O { var o := new O(); o.p := new P(); o.p.x := 5; o.m := new M(); o.m.y := 7; o.s.a := 3; return o; }
+var g: O;
+fn main(): int64 {
+  var o: O := mk();
+  var q := o.p; PrintLn(q.x); PrintLn(q.G()); q.x := 9; PrintLn(o.p.x);
+  var r := o.m; PrintLn(r.y); r.y := 11; PrintLn(o.m.y);
+  var s := o.s; PrintLn(s.a);
+  g := mk(); var q2 := g.p; PrintLn(q2.x);
+  return 0; }
+LYX
+
+# 6: ungesetztes `pchar`-Feld ist leer
+wert "6 ungesetztes pchar-Feld" "0 | a a a 0 0 hihi" <<'LYX'
+type K = class { s: pchar; n: int64; };
+var g: pchar;
+fn main(): int64 { var k := new K();
+  PrintLn(StrLen(k.s)); PrintStr(k.s); PrintLn("|"c);
+  PrintLn(StrConcat(k.s, "a"c)); PrintLn(StrConcat("a"c, k.s)); PrintLn(k.s + "a"c);
+  var c: pchar := StrCopy(k.s); PrintLn(StrLen(c)); PrintLn(StrLen(g));
+  k.s := "hi"c; PrintLn(k.s + k.s); return 0; }
+LYX
+
+# 7: `[N]S`-Literal in der Schleife (vorher +60 MB je 300000 Durchlaeufe)
+for t in arm64 riscv64; do
+  speicher "7 [N]S-Literal in Schleife" $t 40000 <<'LYX'
+type S = struct { a: int64; b: int64; };
+fn h(i: int64): int64 { var a: [4]S := [S{a:i,b:1}, S{a:2,b:3}, S{a:4,b:5}, S{a:6,b:7}]; return a[0].a + a[3].b; }
+fn main(): int64 { var i: int64 := 0; var r: int64 := 0; while (i < 600000) { r := r + h(i); i := i + 1; } PrintLn(r); return 0; }
+LYX
+done
+wert "7 Werte, break/continue/return" "20 1008" <<'LYX'
+type S = struct { a: int64; b: int64; };
+fn mk(x: int64): S { var s: S; s.a := x; return s; }
+fn h(): int64 { var j: int64 := 0; var r: int64 := 0;
+  while (j < 4) { j := j + 1; var a: [2]S := [S{a:j}, S{a:10}];
+    if (j == 2) { continue; } if (j == 4) { break; } r := r + a[0].a + a[1].a; }
+  return r - 4; }
+fn i(): int64 { var s: S := S{a:5,b:6}; var a: [3]S := [s, mk(1000), S{b:2}]; a[0].a := a[0].a + 1; return a[0].a + a[1].a + a[2].b; }
+fn main(): int64 { PrintLn(h()); PrintLn(i()); return 0; }
+LYX
+
+echo "rest_4122: $PASS PASS, $FAIL FAIL"
+[ "$FAIL" -eq 0 ]

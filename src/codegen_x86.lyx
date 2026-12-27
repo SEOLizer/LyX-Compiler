@@ -1369,6 +1369,7 @@ pub type Codegen = class {
   localElemNarrow: int64;  // #2889: cg_narrowKindOf des Elementtyps
   localFrameArr:   int64;  // #3202: 1 = das Array `[N]T` liegt im RAHMEN (nicht per mmap)
   arrNeuObjekte: int64;   // #3527: das anzumeldende Local kommt aus `new K[n]`
+  adrOk:           int64;  // #4122: 1 = `@nm[i]` an einen nicht behaltenden Parameter ist keine Flucht
   arrPushOk:       int64;  // #3387: 1 = cg_arrFlucht lasse `push(a, x)`/`pop(a)` auf dem Array zu (Freigabe am Blockende)
   efxRumpfAdr:     int64;  // --effects: Rumpf der laufenden Funktion (0 = keiner)
   efxImHelfer:     int64;  // --effects: fester Helferblock, zaehlt nicht
@@ -1428,6 +1429,7 @@ pub type Codegen = class {
   // Block holen `new`, StrNew und das leere Array den Speicher ueber alloc()
   // statt aus der Bump-Arena bzw. per mmap -- sonst erfasst der Block sie nicht.
   poolDepth: int64;
+  pushBereich: int64;   // #4122: Elementtyp+1 des laufenden push (0 = keiner)
 
   // WP-BC-11: or-pattern body forward jump list (je body, linked list of rel32 positions)
   orBodyHead: int64;
@@ -10437,6 +10439,15 @@ pub type Codegen = class {
           }
         }
       }
+      // #4122: `type Z = R` auf einen Bereichstyp aus einem Import -- in der eigenen Unit
+      // ersetzt das der Parser. Flags-Bit 2: lo/hi = Name und Laenge des Ziels.
+      if (self.cg_nkind(cur) == CGN_TYPE_DECL && (self.cg_nival(cur) & 2) != 0) {
+        var an: int64 := self.cg_nc0(cur);
+        if (an >= 0 && self.cg_nkind(an) == 60 && self.cg_nc0(an) < 0) {
+          self.cg_addRangeType(self.cg_nsval(cur), self.cg_nslen(cur),
+                               self.cg_nsval(an) as int64, self.cg_nslen(an), 4);
+        }
+      }
       cur := self.cg_nnext(cur);
     }
   }
@@ -16464,8 +16475,16 @@ pub type Codegen = class {
   // -- auch das nur zur sicheren Seite. Zu tiefe Verschachtelung: 1.
   fn cg_arrFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64): int64 {
     var cur: int64 := ni;
-    if (tiefe > 200) { return 1; }
     while (cur >= 0) {
+      if (self.cg_argFlucht(cur, nm, nl, tiefe, strikt) != 0) { return 1; }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
+  }
+
+  // Ein Knoten samt Kindern, ohne Geschwister.
+  fn cg_argFlucht(cur: int64, nm: pchar, nl: int64, tiefe: int64, strikt: int64): int64 {
+      if (tiefe > 200) { return 1; }
       var k: int64 := self.cg_nkind(cur);
       var heisst: int64 := 0;
       if (self.cg_nslen(cur) == nl && self.cg_nsval(cur) != 0 as pchar
@@ -16503,13 +16522,121 @@ pub type Codegen = class {
           c0 := self.cg_nnext(c0);   // weitere Argumente von len(...) (sollte keine geben)
         }
       }
+      if (st == 0 && self.adrOk != 0 && k == CGN_CALL && self.cg_nival(cur) == 0
+          && self.cg_eigeneUnitDefiniert(self.cg_nsval(cur), self.cg_nslen(cur)) != 0) {
+        var ziel: int64 := self.cg_nurFreieFunk(self.cg_nsval(cur), self.cg_nslen(cur));
+        var ai: int64 := 0;
+        while (c0 >= 0) {
+          var an: int64 := c0;
+          if (ziel >= 0 && self.cg_istAdrElem(c0, nm, nl) != 0 && self.cg_zeigerParamBleibt(ziel, ai, 0) != 0) {
+            an := self.cg_nc1(self.cg_nc0(c0));   // nur noch der Index zaehlt
+            if (self.cg_arrFlucht(an, nm, nl, tiefe + 1, st) != 0) { return 1; }
+          } else {
+            if (self.cg_istAdrElem(c0, nm, nl) != 0 || self.cg_argFlucht(c0, nm, nl, tiefe + 1, st) != 0) { return 1; }
+          }
+          ai += 1;
+          c0 := self.cg_nnext(c0);
+        }
+      }
       if (self.cg_arrFlucht(c0, nm, nl, tiefe + 1, st) != 0) { return 1; }
       if (self.cg_arrFlucht(c1, nm, nl, tiefe + 1, st) != 0) { return 1; }
       if (self.cg_arrFlucht(c2, nm, nl, tiefe + 1, st) != 0) { return 1; }
       if (self.cg_arrFlucht(c3, nm, nl, tiefe + 1, st) != 0) { return 1; }
+    return 0;
+  }
+
+  // #4122: die vier folgenden sind #4106 (ir_lower `_istAdrElem`, `_nurFreieFunk`,
+  // `_zeigerParamBleibt`, `_zeigerFlucht`) auf x86 -- beide muessen uebereinstimmen.
+  fn cg_istAdrElem(a: int64, nm: pchar, nl: int64): int64 {
+    if (self.cg_nkind(a) != CGN_UNOP || self.cg_nival(a) != 111) { return 0; }
+    var ix: int64 := self.cg_nc0(a);
+    if (ix < 0 || self.cg_nkind(ix) != CGN_INDEX) { return 0; }
+    var b: int64 := self.cg_nc0(ix);
+    if (b < 0 || self.cg_nkind(b) != CGN_IDENT || self.cg_nslen(b) != nl) { return 0; }
+    return self.cg_seq(self.cg_nsval(b), nl, nm, nl);
+  }
+
+  // Die freie Funktion, die `np(..)` SICHER meint, sonst -1: genau eine Deklaration dieses
+  // Namens, auf oberster Ebene, nicht generisch, kein Local/Parameter gleichen Namens.
+  fn cg_nurFreieFunk(np: pchar, nl: int64): int64 {
+    var n: int64 := 0;
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      var k: int64 := self.cg_nkind(i);
+      if ((k == CGN_FUNC_DECL || k == CGN_PARAM || k == CGN_VAR_DECL || k == CGN_CON_DECL)
+          && self.cg_nslen(i) == nl && self.cg_seq(self.cg_nsval(i), nl, np, nl)) {
+        if (k != CGN_FUNC_DECL) { return 0 - 1; }
+        n += 1;
+      }
+      i += 1;
+    }
+    if (n != 1) { return 0 - 1; }
+    var d: int64 := self.cg_tlErsteFunc(np, nl);
+    if (d < 0 || (self.cg_nival(d) & 1) != 0) { return 0 - 1; }
+    return d;
+  }
+
+  // 1 = Parameter `idx` kommt im Rumpf nur als Adresse von peek*/poke* vor oder geht an
+  // einen ebenso geprueften Parameter.
+  fn cg_zeigerParamBleibt(fnD: int64, idx: int64, tiefe: int64): int64 {
+    if (tiefe > 4 || self.cg_nc2(fnD) < 0) { return 0; }
+    var p: int64 := self.cg_nc0(fnD);
+    var i: int64 := 0;
+    while (p >= 0 && i < idx) { p := self.cg_nnext(p); i += 1; }
+    if (p < 0 || self.cg_nkind(p) != CGN_PARAM || (self.cg_nival(p) & PARAM_FLAG_REF) != 0) { return 0; }
+    if (self.cg_zeigerFlucht(self.cg_nc2(fnD), self.cg_nsval(p), self.cg_nslen(p), tiefe) != 0) { return 0; }
+    return 1;
+  }
+
+  fn cg_zeigerFlucht(ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      if (self.cg_zeigerKnoten(cur, nm, nl, tiefe) != 0) { return 1; }
       cur := self.cg_nnext(cur);
     }
     return 0;
+  }
+
+  fn cg_zeigerKnoten(cur: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    var k: int64 := self.cg_nkind(cur);
+    if (k == CGN_ASM) { return 1; }
+    // Lambda, innere Funktion: dort darf der Name gar nicht stehen.
+    if ((k == CGN_CLOSURE || k == CGN_FUNC_DECL)
+        && self.cg_arrFlucht(self.cg_nc0(cur), nm, nl, 0, 1) + self.cg_arrFlucht(self.cg_nc2(cur), nm, nl, 0, 1) != 0) { return 1; }
+    if (k != CGN_FIELD && k != CGN_VAR_DECL && self.cg_nslen(cur) == nl && self.cg_nsval(cur) != 0 as pchar
+        && self.cg_seq(self.cg_nsval(cur), nl, nm, nl)) { return 1; }
+    var c0: int64 := self.cg_nc0(cur);
+    if (k == CGN_CALL && self.cg_nival(cur) == 0) {
+      var cn: pchar := self.cg_nsval(cur);
+      var cl: int64 := self.cg_nslen(cur);
+      var frei: int64 := self.cg_eigeneUnitDefiniert(cn, cl);
+      var ziel: int64 := 0 - 1;
+      if (frei != 0) { ziel := self.cg_nurFreieFunk(cn, cl); }
+      var speicher: int64 := 0;
+      if (frei == 0 && cl > 4 && (self.cg_seq(cn, 4, "peek"c, 4) || self.cg_seq(cn, 4, "poke"c, 4))) { speicher := 1; }
+      var ai: int64 := 0;
+      while (c0 >= 0) {
+        var a: int64 := c0;
+        if (speicher != 0 && ai == 0) {   // Adresse mit Versatz: `p + i` zaehlt wie `p`
+          while (self.cg_nkind(a) == CGN_BINOP && (self.cg_nival(a) == 70 || self.cg_nival(a) == 71)) {
+            if (self.cg_zeigerKnoten(self.cg_nc1(a), nm, nl, tiefe) != 0) { return 1; }
+            a := self.cg_nc0(a);
+          }
+        }
+        var nur: int64 := 0;
+        if (self.cg_nkind(a) == CGN_IDENT && self.cg_nslen(a) == nl && self.cg_seq(self.cg_nsval(a), nl, nm, nl)) {
+          if (speicher != 0 && ai == 0) { nur := 1; }
+          else if (ziel >= 0 && self.cg_zeigerParamBleibt(ziel, ai, tiefe + 1) != 0) { nur := 1; }
+        }
+        if (nur == 0 && self.cg_zeigerKnoten(a, nm, nl, tiefe) != 0) { return 1; }
+        ai += 1;
+        c0 := self.cg_nnext(c0);
+      }
+    }
+    if (self.cg_zeigerFlucht(c0, nm, nl, tiefe) != 0) { return 1; }
+    if (self.cg_zeigerFlucht(self.cg_nc1(cur), nm, nl, tiefe) != 0) { return 1; }
+    if (self.cg_zeigerFlucht(self.cg_nc2(cur), nm, nl, tiefe) != 0) { return 1; }
+    return self.cg_zeigerFlucht(self.cg_nc3(cur), nm, nl, tiefe);
   }
 
   // #3203: Ist der Operand von `dispose` ein LOKALES Array (`[N]T`, `T[]`,
@@ -16944,6 +17071,7 @@ pub type Codegen = class {
     el := self.cg_nc0(init);
     while (el != -1) {
       self.cg_genExpr(el);
+      self.cg_emitRangeCheck(self.cg_rangeOfTypeNode(self.cg_nc2(init)), "Arrayelement"c);   // #4122: wie cg_genArrayLitHeap
       if (lsz > 0) {
         self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0xBD); self.cg_e32(off + 16 + i * lst);  // lea rdi, [rbp+disp]
         self.cg_emitLitStructKopie(lsz, lci);
@@ -17070,6 +17198,7 @@ pub type Codegen = class {
     var i: int64 := 0;
     while (el != -1) {
       self.cg_genExpr(el);                                                       // verschachtelte Literale ebenso
+      self.cg_emitRangeCheck(self.cg_rangeOfTypeNode(self.cg_nc2(ni)), "Arrayelement"c);   // #4122
       if (lart == 0 && self.cg_litF64(ni) != 0) { self.cg_litWandeln(ni, el); }
       if (zeiger > 0) {   // #4061: rax = Quelle -> rax = frische Kopie
         self.cg_pushRax();
@@ -20457,7 +20586,13 @@ pub type Codegen = class {
       var base: int64 := self.rangeTypes + i * 40;
       var p: pchar := peek64(base) as pchar;
       var n: int64 := peek64(base + 8);
-      if (self.cg_seq(p, n, name, nameLen)) { return i; }
+      if (self.cg_seq(p, n, name, nameLen)) {
+        if ((peek64(base + 32) & 4) == 0) { return i; }
+        var zn: pchar := peek64(base + 16) as pchar;
+        var zl: int64 := peek64(base + 24);
+        if (self.cg_seq(zn, zl, name, nameLen)) { return 0 - 1; }
+        return self.cg_findRangeType(zn, zl);
+      }
       i += 1;
     }
     return 0 - 1;
@@ -22102,7 +22237,10 @@ pub type Codegen = class {
     if (pshB == 0) { pshArt := self.cg_elemArtBasis(objNode); }
     if (pshArt != 0) { pshSt := self.cg_artW(pshArt); }
     // Evaluate value → rax
+    var pshBer: int64 := self.pushBereich;
+    self.pushBereich := 0;
     self.cg_genExpr(valNode);
+    if (pshBer > 0) { self.cg_emitRangeCheck(self.cg_rangeOfTypeNode(pshBer - 1), "Arrayelement"c); }   // #4122
     if (self.cg_nkind(valNode) != CGN_LIT_NULL) { self.cg_emitElemWertKopie(objNode); }
     var pshUt: int64 := self.cg_utypeOfElem(objNode);   // #4011
     if (pshUt >= 0) { self.cg_utAblage(pshUt, valNode); }
@@ -25111,6 +25249,8 @@ pub type Codegen = class {
         if (cptype >= 0 && self.cg_nkind(cptype) == 60) {
           self.cg_setLocalType(self.localCount - 1, self.cg_nsval(cptype), self.cg_nslen(cptype));
         }
+        self.cg_markArrayParam(self.localCount - 1, cptype);   // #4122: wie bei der freien Funktion
+        self.cg_markMapStrKey(self.localCount - 1, cptype);
         self.cg_merkeMethodTyp(self.localCount - 1, cptype);   // #4038
         if (cptype >= 0 && self.cg_nkind(cptype) == CGN_FN_PTR_NODE) {
           poke8(self.localIsFnPtr + self.localCount - 1, self.cg_fnTypArt(cptype));
@@ -28477,6 +28617,7 @@ pub type Codegen = class {
         var pushStr: pchar := "push";
         var popStr:  pchar := "pop";
         if (self.cg_seq(fname, fnlen, pushStr, 4) || self.cg_seq(fname, fnlen, "append"c, 6)) {
+          self.pushBereich := self.cg_nc2(ni) + 1;
           self.cg_genArrayPush(arrObj, argNode);
           return;
         } else if (self.cg_seq(fname, fnlen, popStr, 3)) {
@@ -28554,6 +28695,7 @@ pub type Codegen = class {
         var pushVal: int64 := self.cg_nnext(argNode);
         if (pushArr >= 0 && pushVal >= 0) {
           pushArr := self.cg_pruefeUndOhneNN(pushArr);
+          self.pushBereich := self.cg_nc2(ni) + 1;
           self.cg_genArrayPush(pushArr, pushVal);
           return;
         }
@@ -34842,6 +34984,7 @@ pub type Codegen = class {
         }
         var wrUt: int64 := self.cg_utypeOfElem(self.cg_nc0(lhs));   // #4011
         if (wrUt >= 0) { self.cg_utAblage(wrUt, rhs); }
+        self.cg_emitRangeCheck(self.cg_rangeOfTypeNode(self.cg_nc2(ni)), "Arrayelement"c);   // #4122
         self.cg_emitElemPruefen(lhs, rhs);
         // #2349: Der Wert wartete immer auf dem Stapel — je Ablage ein
         // push/pop-Paar und eine Store->Load-Weiterleitung. Er darf in rdx
@@ -36208,7 +36351,13 @@ pub type Codegen = class {
   fn cg_arrImplFrei(localIdx: int64, name: pchar, nlen: int64) {
     if (self.msAbi != 0 || self.curBodyNode < 0) { return; }
     self.arrPushOk := 1;
+    // #4122: nur bei Skalar-Elementen -- der Elementwert ist dann nie ein Zeiger in den Block.
+    var et: int64 := 0 - 1;
+    var tk: int64 := peek64(self.localFnTyp + localIdx * 8);
+    if (tk >= 0 && self.cg_nkind(tk) == 101) { et := self.cg_nc0(tk); }
+    if (et >= 0 && self.cg_nkind(et) == 60 && self.cg_canarySkalarTyp(et) != 0) { self.adrOk := 1; }
     var fl: int64 := self.cg_arrFlucht(self.curBodyNode, name, nlen, 0, 0);
+    self.adrOk := 0;
     self.arrPushOk := 0;
     if (fl != 0) { return; }
     var eigen: int64 := 0;
