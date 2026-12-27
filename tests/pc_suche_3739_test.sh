@@ -21,15 +21,16 @@ baue s.lyx s0 && ok || no "ohne Suche" "$(grep -m2 error log)"
 baue s.lyx soff --perf-search=off && cmp -s s0 soff && ok || no "off" "weicht ab"
 baue s.lyx s1 --perf-search=bounded --explain-performance && ./s1 && ok || no "bounded" "$(grep -m3 error log)"
 grep -q 'Gewaehlt: calculate=scalar' log && ok || no "Gewinner" "$(grep -E 'Plan|Gewaehlt' log)"
-grep -q 'NOT_EXPLORED: 1 Plaene' log && grep -q 'search_complete: false' log && ok || no "Grenze" "keine NOT_EXPLORED-Zeile"
+# #3743: kleine Gruppe (5 Plaene) wird ganz geprueft
+grep -q 'search_complete: true' log && ! grep -q 'NOT_EXPLORED' log && ok || no "klein vollstaendig" "$(grep -E 'search|NOT_' log)"
 cmp -s s0 s1 && no "Suche wirkt" "Image gleich" || ok
 baue s.lyx s2 --perf-search=bounded --perf-search-reverse --explain-performance && cmp -s s1 s2 && ok || no "Reihenfolge" "anderes Image"
 baue s.lyx s3 --perf-search=weg; [ $? != 0 ] && grep -q 'off|bounded' log && ok || no "Wert" "$(head -2 log)"
 
 sed 's/max_code_size: 500/max_code_size: 100/' s.lyx > t.lyx
 baue t.lyx t1 --perf-search=bounded; rc=$?
-[ $rc != 0 ] && [ ! -f t1 ] && grep -q 'LYX-PERF-005.*search_complete: false' log && ok || no "005" "$(grep -m3 error log)"
-grep -q 'Plan calculate=scalar: calculate LYX-PERF-002' log && grep -q 'NOT_EXPLORED' log && ok || no "005 Plaene" "$(grep Plan log)"
+[ $rc != 0 ] && [ ! -f t1 ] && grep -q 'LYX-PERF-005.*search_complete: true' log && ok || no "005" "$(grep -m3 error log)"
+grep -q 'Plan calculate=scalar: calculate LYX-PERF-002' log && ok || no "005 Plaene" "$(grep Plan log)"
 baue t.lyx t2 --perf-search=off; [ $? != 0 ] && grep -q 'LYX-PERF-002' log && [ ! -f t2 ] && ok || no "off prueft" "$(grep -m2 error log)"
 
 # gemeinsamer Helfer: lokal normal (322 B) sprengt den Rufer, die Gruppe nicht

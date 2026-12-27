@@ -117,7 +117,11 @@ Sie sehen je Kandidat Größe, Stapel und Schätzung. Die letzte Zeile nennt die
 3. Danach die Reihenfolge aus `prefer`. Vorgabe: `cycles`, `code_size`, `stack`.
 4. Bei Gleichstand die erste Fassung der Reihenfolge `normal`, `scalar`, `vector`, `unroll2`, `unroll4`.
 
-Je Gruppe entstehen höchstens vier Images. Eine Gruppe verbindet Funktionen über gemeinsame Aufrufe.
+Eine Gruppe verbindet Funktionen über gemeinsame Aufrufe.
+Hat eine Gruppe höchstens 25 Kombinationen, prüft `lyxc` alle.
+Größere Gruppen erhalten vier Images, zuerst die einheitlichen. `link_limit` im Zielprofil ersetzt beide Regeln.
+Ein gemeinsamer Helfer zählt in der Größe eines Vertrags einmal.
+Sind mehrere Kombinationen gültig, entscheidet die Rangfolge der Verträge in der Reihenfolge ihrer Namen.
 Weitere Kombinationen stehen als `NOT_EXPLORED` im Protokoll, mit `search_complete: false`.
 Ohne Treffer meldet `lyxc` `LYX-PERF-005`. Das beweist nicht, dass keine Fassung passt.
 
@@ -165,8 +169,8 @@ Gemessen mit lyxc 1.3.15B, Linux x86-64, Intel i5-8250U, Profil `demo.profile`.
 | `xor_zeit.lyx` | `target_cycles: 1500` | `scalar`, geschätzt 1353 Zyklen, 154 B |
 | `xor_hart.lyx` | `max_cycles: 500` | Abbruch mit `LYX-PERF-004` |
 
-Gebaut wurden je vier Images; eine Kombination blieb `NOT_EXPLORED`.
-Die Suche dauerte im Mittel aus sieben Läufen 15 ms, ohne Suche 9 bis 10 ms (Rechner nicht im Leerlauf).
+`lyxc` prüfte alle fünf Kombinationen.
+Vor der vollständigen Prüfung dauerte die Suche mit vier Images im Mittel aus sieben Läufen 15 ms, ohne Suche 9 bis 10 ms (Rechner nicht im Leerlauf).
 Die Fassung `vector` erzeugt denselben Code wie `scalar`, weil `lyxc` diese Schleife nicht vektorisiert.
 Abweichung zum besten getesteten Kandidaten nach Modell: 0 %.
 Gemessene Zeiten der Demo stehen unter „Messen“.
