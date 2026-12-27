@@ -83,6 +83,10 @@ Speicherinhalte und Daten von außen bleiben trotzdem unbekannt: aus Puffern, de
 Geben Sie solche Daten aus, erscheint `LYX-FLOW-004`, auch ohne Geheimnis.
 Unter `strict` bricht der Build dann ab.
 
+Eine Lücke bleibt offen.
+Speichern Sie den Zeiger auf einen Puffer in einer Modulvariable oder einem Feld, und eine andere Funktion schreibt darüber.
+`lyxc` sieht den neuen Inhalt dann nicht immer. Verlassen Sie sich in diesem Fall nicht auf eine leere Meldungsliste.
+
 ## Aufwand
 
 Das erzeugte Programm ist mit und ohne `--flow=explicit` bytegleich. Es läuft also gleich schnell.

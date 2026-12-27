@@ -172,6 +172,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | `std` | aus dem Quelltext zusammengefasst; registrierte Funktionen behalten die Senkenklasse aus dem Register |
 | Meldungen in `std` | `LYX-FLOW-004` ohne Kennzeichnung schweigt dort; `001` bis `003` und Befunde mit Kennzeichnung bleiben |
 | Speicher lesen (`peek*`, `atomic_*`, `mmap`) | immer unbekannt: nicht jeder Schreibweg in einen Puffer wird verfolgt |
+| Ergebnis einer `std`-Funktion, das eine Adresse sein kann (nicht `bool`, `f32`, `f64`, `void` oder bis 32 Bit) | zusätzlich unbekannt |
 | Eingaben (`ArgvGet`, `GetArg*`, `Random`, `rdrand64`, `rdseed64`) | unbekannt |
 | `.lyu` | `--compile-unit` schreibt die Angaben, wenn die Unit IFC-Attribute hat oder `--flow` gesetzt ist |
 | Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
@@ -179,7 +180,9 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 
 Nicht erfasst:
 
-- Puffer aus `alloc` eingebauter Zeichenkettenfunktionen und feste Felder gelten als öffentlich, bis ein verfolgter Schreibweg sie erreicht.
+- Schreibt eine andere Funktion über eine Modulvariable oder ein Feld in einen Puffer, folgt der Zeiger des Aufrufers nicht.
+  Betroffen sind Puffer aus Literalen, festen Feldern, eigenen Funktionen und eingebauten Zeichenkettenfunktionen, gelesen als `pchar`.
+  Füllt dort ein `sys_read` den Puffer, meldet `lyxc` nichts. Dieser Stand galt auch ohne Zusammenfassung der `std`.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
 - Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
@@ -189,9 +192,10 @@ Messung an `examples/` (207 Programme), gegen den Stand ohne Zusammenfassung der
 
 | Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Befunde `001` bis `003` |
 |---|---:|---:|---:|
-| `explicit` | 197 | 189 | 0 |
-| `strict` | 199 | 190 | 0 |
+| `explicit` | 197 | 196 | 0 |
+| `strict` | 199 | 196 | 0 |
 
+Die gemeldeten Zeilen steigen dabei von 871 auf 1066 (`explicit`) und von 2210 auf 2811 (`strict`).
 Gemessen wurde mit einem ungenutzten gekennzeichneten Typ.
 Ohne gekennzeichneten Typ prüft `lyxc` nichts und meldet das.
 

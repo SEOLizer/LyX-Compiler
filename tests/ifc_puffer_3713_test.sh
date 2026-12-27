@@ -57,8 +57,17 @@ fn fuell() { var n: int64 := sys_read(0, g, 8); }" 'g := buf; fuell();'
 fn fuell(x: int64) { var n: int64 := sys_read(0, x, 8); }" 'fuell(buf);'
   sonde "$a-recv"     "$A" "$I" 'var n: int64 := sys_recvfrom(0, buf, 8, 0, 0, 0);'
 done
-# Ein von std gebauter Puffer, spaeter ueber eine Modulvariable beschrieben.
-sonde std_helfer 'StrFirstCharToUpper("xxxxxxx"c) as int64' 'import std.string;
+# Ein von std zurueckgegebener Puffer, spaeter ueber Modulvariable, Feld oder
+# Syscall beschrieben. StrReverse gibt seinen Parameter zurueck.
+sonde std_helfer 'StrReverse("xxxxxxx"c) as int64' 'import std.string;
 var g: int64 := 0;
 fn fuell() { var x: int64 := g; poke8(x, StrCharAt(s, 0)); }' 'g := buf; fuell();'
+sonde std_feld_fn 'StrReverse("xxxxxxx"c) as int64' 'import std.string;
+type K = struct { b: int64; };
+var gk: K;
+fn merk(v: int64) { gk.b := v; }
+fn fuell() { var x: int64 := gk.b; poke8(x, StrCharAt(s, 0)); }' 'merk(buf); fuell();'
+sonde std_read 'StrReverse("xxxxxxx"c) as int64' 'import std.string;
+var g: int64 := 0;
+fn fuell() { var n: int64 := sys_read(0, g, 8); }' 'g := buf; fuell();'
 exit $FAIL
