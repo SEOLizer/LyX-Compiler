@@ -57,7 +57,7 @@ Die Zeile enthält keine Nutzdaten und keine Datensatzkennung.
 | 101 | Zweckkontext gefälscht, abgelaufen oder für einen anderen Zweck |
 | 102 | Policy-Datei nicht lesbar oder Policy unbekannt |
 | 103 | Speicherort nicht nachgewiesen |
-| 104 | Datensatz, Label oder Kontenbuch verändert; Policy-Wechsel |
+| 104 | Datensatz, Label oder Kontenbuch verändert oder nicht lesbar; Policy-Wechsel |
 | 105 | Frist abgelaufen oder Satz gelöscht |
 | 106 | Datenbankfehler oder Satz fehlt |
 | 107 | Uhr liegt mehr als 300 Sekunden hinter der höchsten gesehenen Zeit |
@@ -72,6 +72,8 @@ Ihre Anwendung verantwortet Fristen und Sperren. Lyx setzt sie durch und protoko
 - Rufen Sie `BrokerSweep` mindestens im Takt `sweep interval` auf. Vor dem ersten Lauf speichert der Broker nichts.
 - Lassen Sie Ihre Überwachung `BrokerStatus` abfragen. `108` ist der Alarm.
 - Der Löschlauf setzt zuerst eine Löschmarke im Kontenbuch und löscht dann den Satz.
+- Anker und Frist liest der Löschlauf nur aus dem Kontenbuch. Kann er einen Satz nicht beurteilen, bleibt der Satz stehen. Der Lauf liefert `-104` und gilt nicht als erfolgt.
+- Der Broker schaltet `PRAGMA secure_delete` ein. SQLite überschreibt damit gelöschte Daten in der Datenbankdatei. Für Sicherungen und das Dateisystem darunter gilt das nicht.
 - Spielen Sie eine Sicherung zurück, bleibt ein gelöschter oder abgelaufener Satz gesperrt. Der nächste Löschlauf entfernt ihn.
 - Eine Sperre verhindert Löschen und Überschreiben. Nach Fristablauf bleibt der Satz trotzdem unlesbar.
 - Sicherungen und Replikate selbst löscht der Broker nicht. Geben Sie ihnen eine eigene Aufbewahrung.
@@ -95,6 +97,11 @@ Stand 2026-12-27, gemessen mit `tests/ifc_abnahme_3726_test.sh`.
 | linux-arm64 | ja | **nein** | keine `libsqlite3` für das Ziel, nicht ausgeführt |
 | linux-riscv64 | ja | **nein** | wie arm64 |
 | macOS x86_64 | ja | **nein** | keine Ausführung möglich |
+| macOS arm64 | **nein** | **nein** | `extern fn` wird nicht gebunden (#2169) |
+| Android arm64 | ja | **nein** | nicht ausgeführt |
+| Android x86_64 | **nein** | **nein** | nur mit `--shared` (#2118) |
+| ESP32 (xtensa) | **nein** | **nein** | kein `alloc` auf freistehendem Ziel |
+| `lyxos-kernel` | ja | **nein** | nicht ausgeführt; das Ziel hat laut `lyxc --help` keine POSIX-Importe |
 | Windows | **nein** | **nein** | Systemaufruf ohne Windows-Entsprechung (#2519) |
 | LyxOS | **nein** | **nein** | `extern fn` nicht bindbar (#2140) |
 | wasm32 | **nein** | **nein** | fehlendes Builtin |

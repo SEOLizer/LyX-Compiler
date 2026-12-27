@@ -49,7 +49,7 @@ fi
 echo "PLATTFORM linux-x86_64 nachgewiesen (gebaut und ausgefuehrt)"
 
 # Uebrige Ziele: Stand nur melden. Ohne Ausfuehrung kein Nachweis.
-for t in arm64 riscv win64 macosx64 lyxos wasm32; do
+for t in arm64 riscv win64 macosx64 macos-arm64 android-arm64 android-x86_64 esp32 lyxos lyxos-kernel wasm32; do
   if bau "$t"; then
     echo "HINWEIS $t: baut, nicht ausgefuehrt (kein Ziel-libsqlite3) -- nicht nachgewiesen"
   else
