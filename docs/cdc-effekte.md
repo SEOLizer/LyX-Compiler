@@ -180,6 +180,22 @@ Der Bericht nennt die deklarierten, die benötigten und die durchgesetzten Recht
 Der Filter trägt die deklarierten Rechte; ein engerer Filter aus den benötigten entsteht nicht.
 Threads erben Filter und Landlock-Regeln.
 
+## Pfade und geerbte Deskriptoren (#3679)
+
+Jedes `path:` wird eine eigene Landlock-Regel. Gibt ein Recht ohne Pfad dieselben Zugriffe frei,
+ist das unter `strict` ein Fehler. Die Pfade der Aufrufe prüft der Compiler nicht; der Bericht nennt
+die Prüfung „statisch ungeklärt“. Die Grenze setzt der Kern.
+
+Unter `strict` schließt das Programm beim Start alle Deskriptoren ab 3 (`close_range`).
+
+| Fall | Stand |
+|---|---|
+| Symlink aus dem erlaubten Pfad hinaus | verweigert (Landlock prüft das Ziel), getestet |
+| geerbter Deskriptor ab 3 | geschlossen, getestet |
+| Deskriptor 0, 1, 2 | Annahme: Die Umgebung legt fest, worauf sie zeigen |
+| Mount unterhalb eines erlaubten Pfads | gehört zum erlaubten Baum, nicht getestet |
+| harter Verweis im erlaubten Pfad | gehört zum erlaubten Baum, nicht getestet |
+
 ## Entfernen (#3673)
 
 Das Entfernen bleibt Opt-in über `--gc-functions`; ohne den Schalter ist das
