@@ -14,6 +14,8 @@ import src.dwarf_gen;
 import src.crypto.lic_hmac;
 import src.std.alloc;
 import src.wildcard_import;   // #1384
+import src.frontend.ifc_vertrag;   // #4132: Vertragsbibliotheken
+import src.backend.libpruefung_kern;   // #4132
 import src.backend.vlibm_kern;   // #2901
 import src.security.capabilities;   // #2945: cap_nameOf fuer die Meldung — bisher nur transitiv ueber seccomp_gen erreichbar
 import src.security.seccomp_gen;
@@ -1209,6 +1211,8 @@ pub type Codegen = class {
   preBis:          int64;
   preOff:          int64;
   preEnde:         int64;
+  bibDaten:        int64;   // #4132: Tabelle der Vertragsbibliotheken in .data
+  bibDynPos:       int64;   // disp32 von `lea rsi, [_DYNAMIC]`, 0 = keine Pruefung
   slFrmTab:        int64;
   slFrmCount:      int64;
   slFrmCap:        int64;
@@ -45364,6 +45368,11 @@ pub type Codegen = class {
       if StrCharAt(fname, 0) == 109 && StrCharAt(fname, 1) == 97 &&
          StrCharAt(fname, 2) == 105 && StrCharAt(fname, 3) == 110 {
         self.preVon := self.codeLen;   // #4132
+        if (self.cg_bibPlatz() != 0) {   // Platz fuer den Sprung zum Nachhol-Stumpf
+          var nops: int64 := 0;
+          while (nops < 5) { self.cg_e8(0x90); nops += 1; }
+          self.preBis := self.codeLen;
+        }
         self.cg_emitBasis();        // #4021
         self.cg_emitRoSchutz();     // #4021: vor jedem Filter
         self.cg_emitCompatWarn();   // WP-25.2: Laufzeit-Warnung wenn Compat-Modus (noop sonst)
@@ -49830,7 +49839,7 @@ pub type Codegen = class {
     self.capSkipVon  := 0; self.capSkipBis  := 0;
     self.capSkip2Von := 0; self.capSkip2Bis := 0;
     self.capSkip3Von := 0; self.capSkip3Bis := 0;
-    self.preVon := 0; self.preBis := 0; self.preOff := 0; self.preEnde := 0;
+    self.preVon := 0; self.preBis := 0; self.preOff := 0; self.preEnde := 0; self.bibDaten := 0; self.bibDynPos := 0;
 
     // #2919: Rahmentabelle fuer die Stapel-Kettensumme
     self.slFrmCap    := 64;
@@ -51852,11 +51861,80 @@ pub type Codegen = class {
   // main springt ueber seine Fassung hinweg zu einem Stumpf, der sie nachholt,
   // wenn die Marke fehlt (Lader ohne PREINIT_ARRAY) -- nie ungeschuetzt.
   // Aufruf nach SysV, darum die aufgerufen-gesicherten Register.
+  // #4132: Bytes, die die Vertragstabelle hoechstens braucht; 0 = keine Pruefung.
+  fn cg_bibPlatz(): int64 {
+    if (self.sharedLib != 0 || self.msAbi != 0 || self.objMode != 0) { return 0; }
+    var n: int64 := 0;
+    var i: int64 := 0;
+    while (i < ivN) {
+      if (IvArt(i) == IV_CONTRACT) { n := n + StrLen(IvKv(i, "link"c)) + 33; }
+      i += 1;
+    }
+    if (n == 0) { return 0; }
+    return n + 1;
+  }
+
+  fn cg_hexBytes(h: pchar, daten: bool) {
+    var i: int64 := 0;
+    while (StrCharAt(h, i) != 0) {
+      var hi: int64 := StrCharAt(h, i);
+      var lo: int64 := StrCharAt(h, i + 1);
+      var b: int64 := (hi - 48) * 16;
+      if (hi > 57) { b := (hi - 87) * 16; }
+      if (lo > 57) { b := b + lo - 87; } else { b := b + lo - 48; }
+      if (daten) { self.cg_edata(b); } else { self.cg_e8(b); }
+      i := i + 2;
+    }
+  }
+
+  // Eintraege { u8 n, Dateiname, SHA-256 } fuer die Vertraege, deren link= als
+  // DT_NEEDED im Erzeugnis steht (`lib`, `len`).
+  fn cg_bibEintragen(p: int64, lib: int64, len: int64): int64 {
+    var i: int64 := 0;
+    while (i < ivN) {
+      var link: pchar := ""c;
+      if (IvArt(i) == IV_CONTRACT) { link := IvKv(i, "link"c); }
+      if (StrLen(link) == len && len > 0 && self.cg_seq(link, len, lib as pchar, len)) {
+        var ab: int64 := len;
+        while (ab > 0 && StrCharAt(link, ab - 1) != 47) { ab -= 1; }
+        if (len - ab > 255) { panic("#4132: Bibliotheksname laenger als 255 Zeichen"c); }
+        poke8(p, len - ab); p += 1;
+        memcpy(p, link as int64 + ab, len - ab); p += len - ab;
+        var h: pchar := IvKv(i, "sha256"c);
+        var k: int64 := 0;
+        while (k < 32) {
+          var hi: int64 := StrCharAt(h, k * 2);
+          var lo: int64 := StrCharAt(h, k * 2 + 1);
+          var b: int64 := (hi - 48) * 16;
+          if (hi > 57) { b := (hi - 87) * 16; }
+          if (lo > 57) { b := b + lo - 87; } else { b := b + lo - 48; }
+          poke8(p, b); p += 1;
+          k += 1;
+        }
+      }
+      i += 1;
+    }
+    return p;
+  }
+
   fn cg_emitPreinit(): void {
     // externEcht, nicht externCount: cg_dynEntscheiden verwirft std-eigene
     // Externs eines statischen Erzeugnisses erst spaeter.
     if (self.externEcht == 0 || self.sharedLib != 0 || self.msAbi != 0 || self.objMode != 0) { return; }
-    if (self.lcbsEnabled == 0 || self.lcbsCompatMode != 0 || self.preBis - self.preVon < 5) { return; }
+    var haerten: bool := self.lcbsEnabled != 0 && self.lcbsCompatMode == 0;
+    var platz: int64 := self.cg_bibPlatz();
+    if ((!haerten && platz == 0) || self.preBis - self.preVon < 5) { return; }
+    var zurueck: int64 := self.preBis;
+    if (!haerten) { zurueck := self.preVon + 5; }   // main behaelt seine Fassung
+    var bibRuf: int64 := 0;
+    if (platz != 0) {
+      PcDatenMarke(self.dataLen, 0);
+      self.bibDaten := self.dataLen;
+      var t: int64 := 0;
+      while (t < LpTabelleZeilen()) { self.cg_hexBytes(LpTabelle(t), true); t += 1; }
+      var z: int64 := 0;
+      while (z < platz) { self.cg_edata(0); z += 1; }
+    }
     PcDatenMarke(self.dataLen, 0);   // #3735
     var marke: int64 := self.dataLen;
     var i: int64 := 0;
@@ -51871,11 +51949,21 @@ pub type Codegen = class {
     self.cg_e8(0x41); self.cg_e8(0x56); self.cg_e8(0x41); self.cg_e8(0x57);   // push r14, r15
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xEC); self.cg_e8(0x08);   // sub rsp, 8
     self.cg_e8(0x48); self.cg_e8(0x89); self.cg_e8(0xE5);       // mov rbp, rsp
-    self.cg_emitBasis();
-    self.cg_emitRoSchutz();
-    self.cg_emitProxyStart();
-    self.cg_emitLandlockInit();
-    self.cg_emitSeccompInit();
+    if (platz != 0) {   // vor dem Filter: liest die Bibliotheken
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x3D);     // lea rdi, [rip+Tabelle]
+      var pt: int64 := self.codeLen; self.cg_e32(0);
+      self.cg_addPatch(pt, self.bibDaten, 0, CG_PATCH_STR);
+      self.cg_e8(0x48); self.cg_e8(0x8D); self.cg_e8(0x35);     // lea rsi, [rip+_DYNAMIC]
+      self.bibDynPos := self.codeLen; self.cg_e32(0);
+      self.cg_e8(0xE8); bibRuf := self.codeLen; self.cg_e32(0);
+    }
+    if (haerten) {
+      self.cg_emitBasis();
+      self.cg_emitRoSchutz();
+      self.cg_emitProxyStart();
+      self.cg_emitLandlockInit();
+      self.cg_emitSeccompInit();
+    }
     self.cg_emitLeaRaxData(marke);
     self.cg_e8(0xC6); self.cg_e8(0x00); self.cg_e8(0x01);       // mov byte [rax], 1
     self.cg_e8(0x48); self.cg_e8(0x83); self.cg_e8(0xC4); self.cg_e8(0x08);   // add rsp, 8
@@ -51887,7 +51975,12 @@ pub type Codegen = class {
     self.cg_e8(0x80); self.cg_e8(0x38); self.cg_e8(0x00);       // cmp byte [rax], 0
     self.cg_e8(0x75); self.cg_e8(0x05);                         // jne +5
     self.cg_e8(0xE8); self.cg_e32(self.preOff - (self.codeLen + 4));   // call preinit
-    self.cg_e8(0xE9); self.cg_e32(self.preBis - (self.codeLen + 4));   // jmp zurueck nach main
+    self.cg_e8(0xE9); self.cg_e32(zurueck - (self.codeLen + 4));   // jmp zurueck nach main
+    if (platz != 0) {
+      poke32(self.code + bibRuf, self.codeLen - (bibRuf + 4));
+      var c: int64 := 0;
+      while (c < LpCodeZeilen()) { self.cg_hexBytes(LpCode(c), false); c += 1; }
+    }
     self.preEnde := self.codeLen;
     self.capSkipVon := v1; self.capSkip2Von := v2; self.capSkip3Von := v3;
     var rel: int64 := stumpf - self.preVon - 5;
@@ -55939,6 +56032,7 @@ pub type Codegen = class {
     var dynOff: int64 := preSlot + 8;                         // 8-aligned
     var dynCount: int64 := uniqCount + 11;                    // NEEDED*u + 11 fixed tags
     if (self.preOff != 0) { dynCount := dynCount + 2; }
+    if (self.bibDynPos != 0) { dynCount := dynCount + 1; }   // DT_DEBUG
     var dynSize: int64 := dynCount * 16;
     var phdrOff: int64 := ((dynOff + dynSize + 7) >> 3) << 3;
     var phnum: int64 := 4;                           // WP-6b: +1 PT_LOAD for RX/RW split
@@ -55957,6 +56051,19 @@ pub type Codegen = class {
         PcSpaeterPatch(cOff, gotVA - ripVA);   // #3736
       }
       pi += 1;
+    }
+
+    // #4132: Tabelle fuellen und _DYNAMIC eintragen -- erst hier stehen beide fest.
+    if (self.bibDynPos != 0) {
+      var bp: int64 := self.data + self.bibDaten + 288;
+      var u3: int64 := 0;
+      while (u3 < uniqCount) {
+        bp := self.cg_bibEintragen(bp, peek64(uniqPtr + u3 * 8), peek64(uniqLen + u3 * 8));
+        u3 += 1;
+      }
+      var rel3: int64 := (CG_ELF_BASE + dynOff) - (CG_ELF_BASE + codeOff + self.bibDynPos + 4);
+      poke32(self.code + self.bibDynPos, rel3);
+      PcSpaeterPatch(self.bibDynPos, rel3);
     }
 
     // --- assemble the file image ---
@@ -56037,6 +56144,7 @@ pub type Codegen = class {
     poke64(dp, 8);  poke64(dp + ELF64_DYN_OFF_VAL, relaSize);                dp := dp + 16;  // DT_RELASZ
     poke64(dp, 9);  poke64(dp + ELF64_DYN_OFF_VAL, 24);                      dp := dp + 16;  // DT_RELAENT
     poke64(dp, 30); poke64(dp + ELF64_DYN_OFF_VAL, 8);                       dp := dp + 16;  // DT_FLAGS = DF_BIND_NOW
+    if (self.bibDynPos != 0) { poke64(dp, 21); poke64(dp + ELF64_DYN_OFF_VAL, 0); dp := dp + 16; }   // DT_DEBUG (ld.so)
     if (self.preOff != 0) {   // #4132
       poke64(buf + preSlot, CG_ELF_BASE + codeOff + self.preOff);
       poke64(dp, 32); poke64(dp + ELF64_DYN_OFF_VAL, CG_ELF_BASE + preSlot); dp := dp + 16;  // DT_PREINIT_ARRAY

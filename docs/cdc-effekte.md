@@ -167,7 +167,7 @@ Das beste Ergebnis ist `PASS (ASSUMED)`. Der Bericht nennt Eigentümer und Hash.
 Ungeprüfte Annahmen:
 
 - Die Bibliothek tut nur, was `effects=` nennt. Das gilt auch für ihre Konstruktoren und ihre eigenen Abhängigkeiten.
-- Die Laufzeit lädt dieselbe Datei. `lyxc` prüft den Hash nur beim Übersetzen.
+- Die Datei unter `lib=` ist die, die beim Start geladen wird. Das Programm prüft ihren Hash erneut (siehe unten).
 - Konstruktoren laufen unter dem seccomp- und Landlock-Filter des Programms (#4132, siehe unten).
 
 ## Zeitpunkt der Installation (#4132)
@@ -186,7 +186,17 @@ Vor dem Filter laufen weiterhin:
 - Konstruktoren einer Bibliothek, die mit `-z initfirst` gebunden ist.
 
 `lyxc` prüft keinen der beiden Fälle.
-Die Hashes der Bibliotheken prüft `lyxc` nur beim Übersetzen, nicht beim Start.
+Den Hash jeder Bibliothek mit `contract`-Eintrag prüft das Programm beim Start erneut (#4132).
+Die Prüfung liest die Datei, die der Lader benutzt, und läuft vor den Konstruktoren.
+Bei Abweichung meldet das Programm `lyx: Bibliothek weicht vom SHA-256 des Vertrags ab -- Abbruch` und endet mit 126.
+
+Grenzen:
+
+- Nur ausführbare x86-64-ELF. Für andere Ziele warnt `lyxc`.
+- Nicht geprüft werden Bibliotheken ohne `contract`-Eintrag und die Abhängigkeiten einer Bibliothek.
+- Geprüft wird die Datei nach dem Einblenden. Wer die Datei dazwischen austauscht, wird nicht erkannt.
+- Kennt der Lader `DT_PREINIT_ARRAY` nicht, läuft die Prüfung erst in `main`, nach den Konstruktoren.
+- IFUNC-Resolver und Bibliotheken mit `-z initfirst` laufen vor der Prüfung.
 
 ## Fremder Code im Worker-Prozess (#3686)
 
@@ -222,7 +232,7 @@ Ungeprüfte Annahmen und Grenzen:
 
 - Den Worker begrenzt nur sein eigener Filter. Beleg ist der Bericht; `lyxc` prüft den Filter im Erzeugnis nicht selbst.
 - Konstruktoren der Bibliothek laufen unter dem Filter des Workers (#4132).
-- Der Hash wird beim Übersetzen geprüft, nicht beim Start.
+- Den Hash des Worker-Programms prüft `lyxc` beim Übersetzen, nicht `WorkerStart`. Die Bibliotheken des Workers prüft der Worker selbst beim Start, wenn er mit `contract`-Einträgen gebaut ist.
 - Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.
 - `lyxc-capcheck` kennt die Ausnahme nicht. Er weist dynamisch gebundene Erzeugnisse ab, also auch den Worker.
 - Nur Linux x86-64.
