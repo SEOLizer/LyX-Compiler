@@ -72,8 +72,10 @@ LYX
 # 3: Bereichstyp als Element und ueber Alias. Laufzeit: Abbruch; Konstante: Meldung.
 for f in "Index:var a: [2]R; a[0] := v();" "Alias:var q: Q2 := v();" "Literal:var a: [2]R := [1, v()];" \
          "push:var d: R[] := []; push(d, v());" "Methode_push:var d: R[] := []; d.push(v());" \
-         "Feld:var h := new H(); h.a[0] := v();" "Global:g[1] := v();" "Verbund:var a: [2]R; a[0] := 8; a[0] += 5;"; do
-  printf 'type R = int64 range 0..10;\ntype Q = R;\ntype Q2 = Q;\ntype H = class { a: [2]R; };\nvar g: [2]R;\nfn v(): int64 { return 50; }\nfn main(): int64 { %s PrintLn("DURCH"c); return 0; }\n' "${f#*:}" > "$TMP/p.lyx"
+         "Feld:var h := new H(); h.a[0] := v();" "Methode_self:var h: H := new H(); h.S();" \
+         "Methode_push_self:var h: H := new H(); h.d := []; h.T();" "Kette:var o: G := new G(); o.h := new H(); o.h.a[0] := v();" \
+         "Aufruf:var h := mkH(); h.a[0] := v();" "Global:g[1] := v();" "Verbund:var a: [2]R; a[0] := 8; a[0] += 5;"; do
+  printf 'type R = int64 range 0..10;\ntype Q = R;\ntype Q2 = Q;\ntype H = class { a: [2]R; d: R[]; fn S() { self.a[0] := v(); } fn T() { self.d.push(v()); } };\ntype G = class { h: H; };\nvar g: [2]R;\nfn v(): int64 { return 50; }\nfn mkH(): H { var h := new H(); return h; }\nfn main(): int64 { %s PrintLn("DURCH"c); return 0; }\n' "${f#*:}" > "$TMP/p.lyx"
   for t in x86 arm64 riscv64; do
     if ! bau "$t" "$TMP/p.lyx"; then nok "3 ${f%%:*} [$t] uebersetzt nicht"; continue; fi
     aus="$(lauf "$t")"; rc=$?
@@ -124,6 +126,14 @@ fn main(): int64 {
   return 0; }
 LYX
 
+wert "5 var q := o.p ohne Typ an o" "7 7 4" <<'LYX'
+type P = class { x: int64; };
+type O = class { p: P; };
+fn mk(): O { var o := new O(); o.p := new P(); o.p.x := 4; return o; }
+fn main(): int64 { var o := new O(); o.p := new P(); o.p.x := 7; var q := o.p; PrintLn(q.x); var w: P := o.p; PrintLn(w.x);
+  var m := mk(); var r := m.p; PrintLn(r.x); return 0; }
+LYX
+
 # 6: ungesetztes `pchar`-Feld ist leer
 wert "6 ungesetztes pchar-Feld" "0 | a a a 0 0 hihi" <<'LYX'
 type K = class { s: pchar; n: int64; };
@@ -139,8 +149,9 @@ LYX
 for t in arm64 riscv64; do
   speicher "7 [N]S-Literal in Schleife" $t 40000 <<'LYX'
 type S = struct { a: int64; b: int64; };
-fn h(i: int64): int64 { var a: [4]S := [S{a:i,b:1}, S{a:2,b:3}, S{a:4,b:5}, S{a:6,b:7}]; return a[0].a + a[3].b; }
-fn main(): int64 { var i: int64 := 0; var r: int64 := 0; while (i < 600000) { r := r + h(i); i := i + 1; } PrintLn(r); return 0; }
+fn main(): int64 { var r: int64 := 0; var i: int64 := 0;
+  while (i < 600000) { var a: [4]S := [S{a:i,b:1}, S{a:2,b:3}, S{a:4,b:5}, S{a:6,b:7}]; r := r + a[0].a + a[3].b; i := i + 1; }
+  PrintLn(r); return 0; }
 LYX
 done
 wert "7 Werte, break/continue/return" "20 1008" <<'LYX'
