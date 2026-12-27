@@ -58,7 +58,7 @@ type P = pchar;
 $M" "unbekanntes Attribut"
 abgewiesen no_network   "@no_network
 type P = pchar;
-$M" "unbekanntes Attribut"
+$M" "@no_network gilt nur"
 abgewiesen doppelt      "@no_log
 @no_log
 type P = pchar;

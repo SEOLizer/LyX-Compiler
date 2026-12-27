@@ -8,6 +8,7 @@ unit src.frontend.pc_pruefen;
 import src.std.alloc;
 import src.cg_effekte;
 import src.security.capabilities;
+import src.security.effekte;
 import src.frontend.pflichten;
 import src.frontend.pc_maschine;
 import src.frontend.vertraege_pruefen;
@@ -119,7 +120,12 @@ fn _pcErklaere(j: int64) {
   var i: int64 := VpFnAb(j);
   while (i < VpFnBis(j)) {
     var art: pchar := PfTextVon(i, PF_ART);
-    if (StrStartsWith(art, "max_"c) || StrEquals(art, "stack_limit"c)) {
+    if (StrEquals(art, "no_network"c)) {
+      var u: pchar := "UNPROVEN"c;
+      if (PfHole(i, PF_STATUS) == PF_PASS) { u := "PASS, STATIC_BOUND"c; }
+      else if (PfHole(i, PF_STATUS) == PF_FAIL) { u := "FAIL"c; }
+      EPrintStr("performance: "c); EPrintStr(PfTextVon(i, PF_SYMBOL)); EPrintStr(" no_network "c); EPrintStrLn(u);
+    } else if (StrStartsWith(art, "max_"c) || StrEquals(art, "stack_limit"c) || StrEquals(art, "no_heap"c)) {
       var t: pchar := StrConcat(StrConcat(StrConcat("performance: "c, PfTextVon(i, PF_SYMBOL)), " "c), art);
       var w: int64 := PfHole(i, PF_WERT);
       var ws: pchar := "unbekannt"c;
@@ -204,7 +210,13 @@ fn _pcFunktion(j: int64): int64 {
   var offen: pchar := ""c;
   if (BilanzVon(ent) == 0) { offen := BilanzText(ent); }
   // Auch mmap/shm zaehlen: std.alloc fordert ueber das Builtin mmap an.
-  var astHeap: bool := (efxBilMaske & ((1 << CAP_SYSTEM_MEMORY_HEAP) | (1 << CAP_MEMORY_MMAP) | (1 << CAP_IPC_SHM))) != 0;
+  var heapBits: int64 := (1 << CAP_SYSTEM_MEMORY_HEAP) | (1 << CAP_MEMORY_MMAP) | (1 << CAP_IPC_SHM);
+  var astHeap: bool := (efxBilMaske & heapBits) != 0;
+  var astNetz: bool := (efxBilMaske & EffektNetzAlle()) != 0;
+  var astExec: bool := (efxBilMaske & (1 << CAP_PROCESS_EXEC)) != 0;
+  var fdBits: int64 := EffektFdNetz(efxBilMaske);
+  var netzPfad: pchar := ""c;
+  var execPfad: pchar := ""c;
 
   // Code-Huelle: je Fassung (Generik), es gilt die groesste.
   var stapel: int64 := 0;
@@ -243,6 +255,8 @@ fn _pcFunktion(j: int64): int64 {
       if (StrLen(codeOffen) == 0) { codeOffen := PcOffenText(); }
       if (StrLen(heapPfad) == 0) { heapPfad := PcHeapPfad(); }
       if (StrLen(sysOffen) == 0) { sysOffen := PcSysOffenText(); }
+      if (StrLen(netzPfad) == 0) { netzPfad := PcNetzPfad(); }
+      if (StrLen(execPfad) == 0) { execPfad := PcExecPfad(); }
       var sym: pchar := PfTextVon(ab, PF_SYMBOL);
       if (lokal) { _pcKarteDazu(sym, "local"c, l, PcFnStart(f), PcFnEndeVon(f)); }
       else { _pcKarteDazu(sym, "closure"c, n, PcBereichAb(0), 0 - 1); }
@@ -273,13 +287,15 @@ fn _pcFunktion(j: int64): int64 {
     } else if (hatStack && StrEquals(art, "stack_limit"c)) {
       // pc-spezifikation §5: @stack_limit gilt zusaetzlich, gegen dieselbe Bilanz.
       fehler := fehler + _pcGrenze(i, stapel, grenze, offen, stPfad, PF_STATIC_BOUND, PF_UNPROVEN);
-    } else if (StrEquals(art, "max_heap"c)) {
-      // #3733: die eine Pruefung fuer max_heap: 0 (und spaeter @no_heap, #3755).
+    } else if (StrEquals(art, "max_heap"c) || StrEquals(art, "no_heap"c)) {
+      // #3733: die eine Pruefung fuer max_heap: 0 und @no_heap (#3755).
+      var was: pchar := "max_heap 0"c;
+      if (StrEquals(art, "no_heap"c)) { was := "@no_heap"c; }
       var pfad: pchar := heapPfad;
-      if (StrLen(pfad) == 0 && astHeap) { pfad := "laut Effekttabelle"c; }
+      if (StrLen(pfad) == 0 && astHeap) { pfad := StrConcat(BilanzPfad(ent, heapBits), " (laut Effekttabelle)"c); }
       if (StrLen(pfad) > 0) {
         PfErgebnis(i, PF_FAIL, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
-        _pcMeld(i, "LYX-PERF-002"c, StrConcat("max_heap 0 verletzt: Speicheranforderung erreichbar, Pfad "c, pfad));
+        _pcMeld(i, "LYX-PERF-002"c, StrConcat(StrConcat(was, " verletzt: Speicheranforderung erreichbar, Pfad "c), pfad));
         fehler := fehler + 1;
       } else if (StrLen(offen) > 0 || StrLen(sysOffen) > 0) {
         var oh: pchar := offen;
@@ -290,6 +306,35 @@ fn _pcFunktion(j: int64): int64 {
       } else {
         PfZahl(i, PF_WERT, 0);
         PfErgebnis(i, PF_PASS, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
+      }
+    } else if (StrEquals(art, "no_network"c)) {
+      // #3755: FAIL nur mit Netz-Systemaufruf im erzeugten Code. Die
+      // Effekttabelle allein (Namenskanten, tote Zweige) reicht nur fuer
+      // UNPROVEN.
+      PfAnnahme(i, "Netzwerk = Socket-Systemaufrufe (network@1); geerbte Dateideskriptoren sind keine Sockets"c, "lyxc"c, "docs/edp-rahmen.md"c);
+      var oh: pchar := offen;
+      if (StrLen(oh) == 0) { oh := sysOffen; }
+      if (StrLen(oh) == 0 && (astExec || StrLen(execPfad) > 0)) {
+        var ep: pchar := execPfad;
+        if (StrLen(ep) == 0) { ep := BilanzPfad(ent, 1 << CAP_PROCESS_EXEC); }
+        oh := StrConcat("Start eines fremden Programms, Pfad "c, ep);
+      }
+      if (StrLen(netzPfad) > 0) {
+        var p: pchar := netzPfad;
+        if (astNetz) { p := BilanzPfad(ent, EffektNetzAlle()); }
+        PfErgebnis(i, PF_FAIL, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
+        _pcMeld(i, "LYX-PERF-002"c, StrConcat("@no_network verletzt: Netzwerkzugriff erreichbar, Pfad "c, p));
+        fehler := fehler + 1;
+      } else {
+        if (fdBits != 0) { oh := StrConcat("Deskriptor kann ein Socket sein, Pfad "c, BilanzPfad(ent, fdBits)); }
+        if (astNetz) { oh := StrConcat("Netzwerkeffekt laut Effekttabelle, Pfad "c, BilanzPfad(ent, EffektNetzAlle())); }
+        if (StrLen(oh) > 0) {
+          PfText(i, PF_OFFEN, oh);
+          _pcMeld(i, "LYX-PERF-003"c, StrConcat("@no_network nicht beweisbar: "c, oh));
+          fehler := fehler + 1;
+        } else {
+          PfErgebnis(i, PF_PASS, PF_STATIC_BOUND, "src/frontend/pc_maschine.lyx"c);
+        }
       }
     } else if (StrEquals(art, "variant"c)) {
       // #3738: die Vorbedingungen prueft der Codegen (er bricht sonst ab); hier
