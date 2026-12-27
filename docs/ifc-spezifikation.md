@@ -161,7 +161,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Punkt | Verhalten |
 |---|---|
 | Ziel | nur x86-64 Linux; jedes andere Ziel: `LYX-IFC-008` |
-| Geprüft | die Wurzel-Unit und jede Quelltext-Unit außerhalb des `std`-Baums |
+| Geprüft | jede Quelltext-Unit; im `std`-Baum nur, was der Aufrufgraph erreicht |
 | Genauigkeit | ohne Ablaufreihenfolge: eine Variable trägt alle je zugewiesenen Kennzeichnungen |
 | Felder | nach Feldnamen; ein gekennzeichnetes Feld kennzeichnet das ganze Objekt |
 | Funktionsgrenze | Zusammenfassung je Funktionsname; gleiche Namen werden vereinigt |
@@ -169,19 +169,39 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Alias | zwei Namen für denselben Speicher: ein Schreiben trifft beide |
 | Vertrauensgrenze | FFI, `asm`, Funktionszeiger, Rohspeicher: Zeile `IFC-Vertrauensannahme`; keine Ausnahme |
 | `LYX-FLOW-004` | in `explicit` Hinweis (`UNPROVEN`, rc 0), in `strict` Fehler |
-| `std` | nicht zusammengefasst: registrierte Funktionen sind Senken, jede andere ist unbekannt |
+| `std` | aus dem Quelltext zusammengefasst; registrierte Funktionen behalten die Senkenklasse aus dem Register |
+| Meldungen in `std` | `LYX-FLOW-004` ohne Kennzeichnung schweigt dort; `001` bis `003` und Befunde mit Kennzeichnung bleiben |
+| Speicher lesen (`peek*`, `atomic_*`, `mmap`) | immer unbekannt: nicht jeder Schreibweg in einen Puffer wird verfolgt |
+| Ergebnis einer `std`-Funktion, das eine Adresse sein kann (nicht `bool`, `f32`, `f64`, `void` oder bis 32 Bit) | zusätzlich unbekannt |
+| Eingaben (`ArgvGet`, `GetArg*`, `Random`, `rdrand64`, `rdseed64`) | unbekannt |
 | `.lyu` | `--compile-unit` schreibt die Angaben, wenn die Unit IFC-Attribute hat oder `--flow` gesetzt ist |
 | Unit ohne Angaben | Zeile `IFC: Unit ohne IFC-Angaben`; Aufrufe sind unbekannt |
 | Belegbericht | Verpflichtung `<unit>.program/flow`; `PASS` nur ohne Befund und ohne Hinweis, nie in `report` |
 
 Nicht erfasst:
 
-- Schreibt eine `std`-Funktion in einen Puffer, gilt er nur bei bekannten Lesefunktionen (Datei, Socket, Warteschlange) als unbekannt.
+- Schreibt eine andere Funktion über eine Modulvariable oder ein Feld in einen Puffer, folgt der Zeiger des Aufrufers nicht.
+  Betroffen sind Puffer aus Literalen, festen Feldern, eigenen Funktionen und eingebauten Zeichenkettenfunktionen, gelesen als `pchar`.
+  Füllt dort ein `sys_read` den Puffer, meldet `lyxc` nichts. Dieser Stand galt auch ohne Zusammenfassung der `std`.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
 - Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
-Bekannte Überschreitung: Werte aus `std`-Funktionen erreichen eine Senke als `LYX-FLOW-004`,
-auch wenn kein Geheimnis im Programm fließt.
+Verbleibende Meldungen ohne Geheimnis: Speicherinhalte und Daten von außen bleiben unbekannt.
+Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
+Messung an `examples/` (207 Programme), gegen den Stand ohne Zusammenfassung der `std` (175a4c7b6):
+
+| Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Befunde `001` bis `003` |
+|---|---:|---:|---:|
+| `explicit` | 197 | 196 | 0 |
+| `strict` | 199 | 196 | 0 |
+
+Die gemeldeten Zeilen steigen dabei von 871 auf 1066 (`explicit`) und von 2210 auf 2811 (`strict`).
+Gemessen wurde mit einem ungenutzten gekennzeichneten Typ.
+Ohne gekennzeichneten Typ prüft `lyxc` nichts und meldet das.
+
+`LYX-FLOW-004` entfällt nicht, wenn kein gekennzeichneter Wert entstehen kann.
+Grund: Das Konzept, Abschnitt 6.1, sagt: „Ein Typ allein genügt nicht, wenn ein Wert aus einer unmodellierten Quelle kommt.“
+Abschnitt 15.3 verlangt, unmodellierte Grenzen im strikten Profil sichtbar abzuweisen.
 
 | Code | Bedeutung |
 |---|---|
@@ -200,7 +220,7 @@ auch wenn kein Geheimnis im Programm fließt.
 | Berührungspunkt | Entscheidung | Grund | Herkunft |
 |---|---|---|---|
 | Effekt- und Senkentabelle (#3670) | eine Tabelle; IFC ergänzt je Parameter die Senkenklasse | keine zweite Aufzählung | Nutzer |
-| Aufrufgraph (#3671) | Entscheidung: ein Graph. Abweichung in #3714: IFC löst Aufrufe über den Namen in einem eigenen Fixpunkt auf | offen | Nutzer |
+| Aufrufgraph (#3671) | ein Erreichbarkeitsgraph: IFC nutzt `cg_erreichbar` wie Effekte und CDC. Die Kanten je Aufrufstelle löst IFC weiter selbst über den Namen auf | die Effektanalyse speichert nur Namenskanten, IFC braucht je Stelle die Zuordnung der Argumente | Nutzer |
 | FFI-Regeln (#3677) | gleiche Erkennung der Grenze, getrennte Vertrauensregeln | Rechte und Daten sind verschiedene Verträge | Entwurf |
 | Bericht (#3680) | ein Schema `lyx.evidence/1.0` | `docs/edp-rahmen.md`, Abschnitt 8 | Entwurf |
 

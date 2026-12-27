@@ -1,13 +1,16 @@
 // #3710/#3712 (IFC): explizite Fluesse innerhalb einer Funktion und die
 // Pruefung an den Senken. Laeuft nach sema, vor der Codeerzeugung, ueber die
-// Wurzel-Unit und jede Quelltext-Unit ausserhalb des std-Baums. Regeln:
+// Wurzel-Unit und jede Quelltext-Unit. Regeln:
 // docs/ifc-spezifikation.md.
+//
+// Auch std wird aus dem Quelltext zusammengefasst (Spezifikation §10), aber nur,
+// was der Aufrufgraph (cg_erreichbar, derselbe wie fuer die Effekte) erreicht.
+// Innerhalb von std schweigen nur die Hinweise ohne Kennzeichnung.
 //
 // #3714: je Funktion eine Zusammenfassung (src/frontend/ifc.lyx) ueber
 // Parameter, self und Kontrollkontext; Aufrufer setzen ihre Kennzeichnungen
 // ein. Gleichnamige Funktionen teilen sich einen Satz (#3719: Vereinigung aller
-// moeglichen Ziele). KEIN eigener Aufrufgraph: der Fixpunkt laeuft ueber alle
-// Funktionen, die Aufrufe werden ueber den Namen aufgeloest.
+// moeglichen Ziele). Die Aufrufstellen loest der Fixpunkt ueber den Namen auf.
 // #3717: implizite Fluesse nur mit --flow=strict (ifcImplizit).
 // #3718: May-Alias ueber Namen (b := a, Literale, Ruecklaeufer); ein Schreiben
 // DURCH einen Namen trifft alle.
@@ -24,6 +27,7 @@ import src.std.io;
 import src.parser;
 import src.lexer;          // TK_AND, TK_OR
 import src.parse_cache;
+import src.cg_erreichbar;    // Aufrufgraph, gemeinsam mit --effects/CDC
 import src.herkunft;
 import src.security.effekte;
 import src.security.capabilities;
@@ -31,7 +35,7 @@ import src.frontend.ifc;
 
 // {name, len, bits, vonName, vonLen, zeile, offen (0 keine Belegung, 1 nur
 // `open`, 2 anderes), ref, typName, typLen, hineingeschrieben, Parameter+1}
-con IV_SZ: int64 := 96;
+con IV_SZ: int64 := 104;   // + 1 = `con`
 
 var ifvL:  int64 := 0;  var ifvLN: int64 := 0;  var ifvLC: int64 := 0;   // lokal
 var ifvG:  int64 := 0;  var ifvGN: int64 := 0;  var ifvGC: int64 := 0;   // Module
@@ -58,6 +62,7 @@ var ifvGsC: int64 := 0;
 pub var ifvVerstoesse: int64 := 0;
 pub var ifvUngeprueft: int64 := 0;
 pub var ifcImplizit: int64 := 0;   // #3717: --flow=strict
+pub var ifcCu: int64 := 0;         // Bibliothek/Unit: jede pub-Funktion ist Einstieg
 var ifvPc:     int64 := 0;         // Kennzeichnung des Kontrollkontexts
 var ifvRaus:   int64 := 0;         // ... eines frueheren Abbruchs der Funktion
 var ifvRausEnd: int64 := 0;        // ... Stand der Vorrunde (fuer defer)
@@ -67,10 +72,16 @@ var ifvUeber:  int64 := 0;   // Hilfsfunktion, deren Zusammenfassung gerade ange
 var ifvUeberL: int64 := 0;
 var ifvA:  int64 := 0;  var ifvAN: int64 := 0;  var ifvAC: int64 := 0;   // Aliaspaare
 var ifvAM: int64 := 0;             // davon auf Modulebene
+// {a, al, b, bl, Kette a, Kette b}; je Namenshash ein Kopf (Paar*2+Seite+1).
+con AL_SZ: int64 := 48;
+var ifvAH: int64 := 0;
 var ifvStd: pchar := 0 as pchar;
 var ifvRootNodes: int64 := 0;
 var ifvRootSrc: int64 := 0;
 var ifvRootNc: int64 := 0;
+var ifvStill: int64 := 0;    // std-Unit laeuft: Hinweise ohne Geheimnis schweigen
+var ifvTrau:  int64 := 0;    // je Unit: 0 unbekannt, 1 fremd, 2 std
+var ifvErr:   int64 := 0;    // je Unit: Marken der erreichbaren Deklarationen
 
 // ── Knotenarten ───────────────────────────────────────────────────────────
 // 1 = Wert entsteht aus den Kindern, 2 = Anweisung/Struktur, 3 = Deklaration,
@@ -149,7 +160,20 @@ fn _ifIn(liste: pchar, nm: int64, nl: int64): bool {
 }
 
 // ── Tabellen ──────────────────────────────────────────────────────────────
+// Die Modultabelle ist mit std gross: 4096 Koepfe, Kette in ifvGK.
+var ifvGH: int64 := 0;
+var ifvGK: int64 := 0;
+
 fn _ifSuch(tab: int64, n: int64, nm: int64, nl: int64): int64 {
+  if (tab == ifvG && ifvGH != 0 && n == ifvGN) {
+    var x: int64 := peek64(ifvGH + _ifHash(nm, nl) * 8) - 1;
+    while (x >= 0) {
+      var g: int64 := ifvG + x * IV_SZ;
+      if (_ifGl(peek64(g), peek64(g + 8), nm, nl)) { return g; }
+      x := peek64(ifvGK + x * 8) - 1;
+    }
+    return 0;
+  }
   var i: int64 := 0;
   while (i < n) {
     var e: int64 := tab + i * IV_SZ;
@@ -183,10 +207,16 @@ fn _ifGlob(nm: int64, nl: int64): int64 {
     var nb: int64 := alloc(nc * IV_SZ);
     memcpy(nb, ifvG, ifvGN * IV_SZ);
     ifvG := nb; ifvGC := nc;
+    var nk: int64 := alloc(nc * 8);
+    memcpy(nk, ifvGK, ifvGN * 8);
+    ifvGK := nk;
   }
   e := ifvG + ifvGN * IV_SZ;
   memset(e, 0, IV_SZ);
   poke64(e, nm); poke64(e + 8, nl);
+  var h: int64 := ifvGH + _ifHash(nm, nl) * 8;
+  poke64(ifvGK + ifvGN * 8, peek64(h));
+  poke64(h, ifvGN + 1);
   ifvGN := ifvGN + 1;
   return e;
 }
@@ -269,7 +299,8 @@ fn _ifZiel(nm: int64, nl: int64): int64 {
 var ifvX:  int64 := 0;
 var ifvXN: int64 := 0;
 var ifvXC: int64 := 0;
-con IX_SZ: int64 := 40;
+con IX_SZ: int64 := 48;     // + Vorgaenger gleichen Hashs
+var ifvXH: int64 := 0;      // 4096 Koepfe, Eintrag + 1
 var ifvTief: int64 := 0;      // Schachtelung der Typaufloesung
 var ifvKlasse: int64 := 0;    // Kennzeichnung der Klasse, deren Methoden laufen
 
@@ -297,10 +328,10 @@ fn _ifTypName(nm: int64, nl: int64): int64 {
   var sn: int64 := ifvNodes;
   var ss: int64 := ifvSrc;
   var sc: int64 := ifvNc;
-  var x: int64 := 0;
-  while (x < ifvXN) {
+  var x: int64 := _ifKopfX(nm, nl);
+  while (x >= 0) {
     var e: int64 := ifvX + x * IX_SZ;
-    x := x + 1;
+    x := _ifVor1(x);
     if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
     var stand: int64 := peek64(e + 32);
     if (stand > 0) { bits := bits | (stand - 1); continue; }
@@ -351,10 +382,37 @@ var ifzStd:   int64 := 0;   // ... im std-Baum
 var ifzParam: int64 := 0;   // je Parameter 0..61: Schnitt der Typkennzeichnungen
 var ifzRef:   int64 := 0;   // Maske der ref-Parameter
 var ifzRet:   int64 := 0;
+var ifzAdr:   int64 := 0;   // std-Ergebnis kann eine Adresse sein
 var ifzExtern: int64 := 0;   // Deklarationen ohne Rumpf (extern fn)
 
 fn _ifVertraut(u: int64): int64 {
   if (u < 0) { return 0; }
+  var c: int64 := peek8(ifvTrau + u);
+  if (c != 0) { return c - 1; }
+  var t: int64 := _ifVertrautMessen(u);
+  poke8(ifvTrau + u, t + 1);
+  return t;
+}
+
+// Erreichbare Funktionsdeklarationen der std-Units (Methoden: alle).
+fn _ifErreichbar() {
+  ifvErr := alloc(pcAnz * 8 + 8);
+  memset(ifvErr, 0, pcAnz * 8 + 8);
+  var i: int64 := 0;
+  while (i < erAnz) {
+    var e: int64 := erTab + i * ER_SZ;
+    i := i + 1;
+    var u: int64 := peek64(e + ER_OFF_UNIT);
+    if (u < 0 || u >= pcAnz || peek64(e + ER_OFF_ERR) == 0) { continue; }
+    if ((peek64(e + ER_OFF_FLAGS) & (ER_F_WURZELKNOTEN | ER_F_GLOBAL)) != 0) { continue; }
+    var m: int64 := peek64(ifvErr + u * 8);
+    if (m == 0) { m := alloc(pcNodeCount(u) + 8); memset(m, 0, pcNodeCount(u) + 8); poke64(ifvErr + u * 8, m); }
+    var d: int64 := peek64(e + ER_OFF_DEKL);
+    if (d >= 0 && d < pcNodeCount(u)) { poke8(m + d, 1); }
+  }
+}
+
+fn _ifVertrautMessen(u: int64): int64 {
   var nm: int64 := pcName(u) as int64;
   var nl: int64 := pcNameLen(u);
   if (nl < 4 || (!_ifIst(nm, 4, "std."c) && !_ifIst(nm, 4, "src."c))) { return 0; }
@@ -370,7 +428,20 @@ fn _ifBaum(u: int64) {
   else { ifvNodes := pcNodes(u); ifvSrc := pcSrc(u) as int64; ifvNc := pcNodeCount(u); }
 }
 
+fn _ifHash(nm: int64, nl: int64): int64 {
+  var h: int64 := 2166136261;
+  var i: int64 := 0;
+  while (i < nl) { h := ((h ^ (peek8(nm + i) & 255)) * 16777619) & 0xFFFFFFFF; i := i + 1; }
+  return h & 4095;
+}
+
+// Juengster Index-Eintrag dieses Hashs, -1 = keiner; weiter mit _ifVor1.
+fn _ifKopfX(nm: int64, nl: int64): int64 { return peek64(ifvXH + _ifHash(nm, nl) * 8) - 1; }
+fn _ifVor1(x: int64): int64 { return peek64(ifvX + x * IX_SZ + 40) - 1; }
+
 fn _ifIndex() {
+  ifvXH := alloc(4096 * 8);
+  memset(ifvXH, 0, 4096 * 8);
   var u: int64 := 0 - 1;
   while (u < pcAnz) {
     _ifBaum(u);
@@ -386,6 +457,9 @@ fn _ifIndex() {
         }
         var e: int64 := ifvX + ifvXN * IX_SZ;
         poke64(e, _ifNm(n)); poke64(e + 8, _ifNL(n)); poke64(e + 16, u); poke64(e + 24, n); poke64(e + 32, 0);
+        var h: int64 := ifvXH + _ifHash(_ifNm(n), _ifNL(n)) * 8;
+        poke64(e + 40, peek64(h));
+        poke64(h, ifvXN + 1);
         ifvXN := ifvXN + 1;
       }
       n := n + 1;
@@ -407,21 +481,26 @@ fn _ifSuchFn(nm: int64, nl: int64) {
   var sn: int64 := ifvNodes;
   var ss: int64 := ifvSrc;
   var sc: int64 := ifvNc;
-  ifzAnz := 0; ifzStd := 0; ifzRef := 0; ifzRet := 0; ifzExtern := 0;
+  ifzAnz := 0; ifzStd := 0; ifzRef := 0; ifzRet := 0; ifzExtern := 0; ifzAdr := 0;
   var i: int64 := 0;
   while (i < 62) { poke64(ifzParam + i * 8, IFC_GEHEIM); i := i + 1; }
-  var x: int64 := 0;
-  while (x < ifvXN) {
+  var x: int64 := _ifKopfX(nm, nl);
+  while (x >= 0) {
     var e: int64 := ifvX + x * IX_SZ;
-    x := x + 1;
+    x := _ifVor1(x);
     if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
     var u: int64 := peek64(e + 16);
     var n: int64 := peek64(e + 24);
     _ifBaum(u);
     if (_ifK(n) != NK_FUNC_DECL) { continue; }
     var rumpflos: bool := _ifRumpflos(n);
-    if (_ifVertraut(u) != 0) { ifzStd := ifzStd + 1; }
-    else { ifzAnz := ifzAnz + 1; if (rumpflos) { ifzExtern := ifzExtern + 1; } }
+    if (_ifVertraut(u) != 0) {
+      ifzStd := ifzStd + 1;
+      var rt: int64 := _ifC(n, 1);
+      if (rt >= 0 && (_ifK(rt) != NK_TYPE_NAME || !_ifIn(" bool f32 f64 void char int8 int16 int32 uint8 uint16 uint32 "c, _ifNm(rt), _ifNL(rt)))) { ifzAdr := 1; }
+    }
+    else { ifzAnz := ifzAnz + 1; }
+    if (rumpflos) { ifzExtern := ifzExtern + 1; }
     ifzRet := ifzRet | _ifTyp(_ifC(n, 1), 0);
     var p: int64 := _ifC(n, 0);
     var z: int64 := 0;
@@ -446,10 +525,10 @@ fn _ifFeldTypBits(nm: int64, nl: int64): int64 {
   var ss: int64 := ifvSrc;
   var sc: int64 := ifvNc;
   var bits: int64 := 0;
-  var x: int64 := 0;
-  while (x < ifvXN) {
+  var x: int64 := _ifKopfX(nm, nl);
+  while (x >= 0) {
     var e: int64 := ifvX + x * IX_SZ;
-    x := x + 1;
+    x := _ifVor1(x);
     if (peek64(e + 8) != nl || !_ifGl(peek64(e), nl, nm, nl)) { continue; }
     _ifBaum(peek64(e + 16));
     if (_ifK(peek64(e + 24)) == NK_FIELD_DECL) { bits := bits | _ifTyp(_ifC(peek64(e + 24), 0), 0); }
@@ -510,8 +589,18 @@ fn _ifStreut(args: int64): bool {
   return false;
 }
 
+// free() ist im Compiler ein No-op: die Saetze gehen in eine eigene Freiliste.
+var ifvAbFrei: int64 := 0;
+fn _ifAbNeu(): int64 {
+  if (ifvAbFrei == 0) { return alloc(8 * 62); }
+  var p: int64 := ifvAbFrei;
+  ifvAbFrei := peek64(p);
+  return p;
+}
+fn _ifAbWeg(p: int64) { poke64(p, ifvAbFrei); ifvAbFrei := p; }
+
 fn _ifArgBits(args: int64, empf: int64): int64 {
-  var ab: int64 := alloc(8 * 49);
+  var ab: int64 := _ifAbNeu();
   memset(ab, 0, 8 * 49);
   var alle: int64 := 0;
   var streuen: bool := false;
@@ -558,6 +647,23 @@ fn _ifSub(maske: int64, ab: int64): int64 {
   return out;
 }
 
+// Syscalls, die durch kein Argument schreiben (ihr Ergebnis bleibt unbekannt).
+fn _ifNurStatus(nm: int64, nl: int64): bool {
+  return _ifIn(" write sys_write close sys_close open sys_open sys_socket sys_connect sys_bind sys_listen sys_setsockopt sys_shutdown sys_fsync sys_unlink sys_mkdir sys_rmdir sys_rename sys_lseek sys_dup sys_dup2 sys_getpid get_pid "c, nm, nl);
+}
+
+// EffektBuiltin sucht in Namenslisten; je Aufrufstelle (Adresse des Namens)
+// nur einmal. {Adresse, Laenge, Wert}
+var ifvEC: int64 := 0;
+fn _ifEff(nm: int64, nl: int64): int64 {
+  if (ifvEC == 0) { ifvEC := alloc(65536 * 24); memset(ifvEC, 0, 65536 * 24); }
+  var p: int64 := ifvEC + ((nm ^ (nm >> 16)) & 65535) * 24;
+  if (peek64(p) != nm || peek64(p + 8) != nl) {
+    poke64(p, nm); poke64(p + 8, nl); poke64(p + 16, EffektBuiltin(nm, nl));
+  }
+  return peek64(p + 16);
+}
+
 fn _ifRufWert(n: int64, tiefe: int64): int64 {
   var art: int64 := _ifIVal(n) & 255;
   var u: int64 := IFC_UNBEK;
@@ -569,10 +675,23 @@ fn _ifRufWert(n: int64, tiefe: int64): int64 {
   var bits: int64 := _ifKinder(n, tiefe);
   _ifSuchFn(nm, nl);
   var zf: int64 := IfcZfSuch(nm, nl, ifcImplizit);
+  var e: int64 := _ifEff(nm, nl);
+  // Ein eingebauter Name ohne eigene Funktion wirkt wie das Builtin.
+  var eing: int64 := 0;
+  if (art == 0 && ifzAnz == 0 && e != EFF_KEIN_EINTRAG) {
+    eing := bits;
+    // Speicher und Eingaben werden nie als oeffentlich angenommen: nicht jeder
+    // Schreibweg wird verfolgt.
+    if (!_ifModelliert(e) || _ifIn(" peek8 peek16 peek32 peek32f peek64 peekf64 atomic_load atomic_cas atomic_fetch_add buf_get_byte ArgvGet ArgvGetStr GetArg GetArgV GetArgC Random rdrand64 rdseed64 "c, nm, nl)) { eing := eing | u; }
+    if (zf < 0 || ifzStd == 0) { return eing; }
+  }
   if (zf >= 0) {
     var anzStd: int64 := ifzStd;
     var anzExt: int64 := ifzExtern;
     var deklRet: int64 := ifzRet;
+    // Ein std-Ergebnis, das ein Puffer sein kann, bleibt zusaetzlich unbekannt:
+    // wer spaeter ueber einen Alias hineinschreibt, ist nicht verfolgt.
+    var adr: int64 := ifzAdr;
     var args: int64 := _ifC(n, 0);
     var empf: int64 := 0 - 1;
     if (art == 1) { empf := args; args := _ifC(n, 1); }
@@ -580,15 +699,10 @@ fn _ifRufWert(n: int64, tiefe: int64): int64 {
     var ab: int64 := _ifArgBits(args, empf);
     if (super_) { _ifSelbst(ab); }
     var v: int64 := _ifSub(peek64(IfcZfSatz(zf) + ZF_RET * 8), ab) | deklRet | _ifPc();
-    free(ab, 8 * 49);
-    if (anzStd > 0 || anzExt > 0) { v := v | bits | u; }
-    return v;
-  }
-  if (ifzAnz > 0) { return bits | ifzRet | u; }
-  var e: int64 := EffektBuiltin(nm, nl);
-  if (art == 0 && e != EFF_KEIN_EINTRAG) {
-    if (_ifModelliert(e) && !_ifIn(" peek8 peek16 peek32 peek32f peek64 peekf64 atomic_load "c, nm, nl)) { return bits; }
-    return bits | u;
+    _ifAbWeg(ab);
+    if (anzExt > 0) { v := v | bits | u; }
+    if (adr != 0) { v := v | u; }
+    return v | eing;
   }
   return bits | ifzRet | u;
 }
@@ -786,7 +900,8 @@ fn _ifPruef(bits: int64, klasse: int64, n: int64, senke: int64, senkeL: int64, i
   } else if ((bits & IFC_CONF) != 0) {
     code := 1; text := "vertrauliche Daten erreichen eine oeffentliche Ausgabe"c; regel := "@confidential verbietet Log und Netz"c;
   } else {
-    if ((bits & IFC_UNBEK) != 0) { _ifUngeprueft(n, "Wert unbekannter Herkunft erreicht eine Senke"c, senke, senkeL); }
+    // In std zaehlt nur, was ein Aufrufer mit Kennzeichnung ausloest.
+    if ((bits & IFC_UNBEK) != 0 && ifvStill == 0) { _ifUngeprueft(n, "Wert unbekannter Herkunft erreicht eine Senke"c, senke, senkeL); }
     return;
   }
   if (!_ifKopf(code, n, text)) { return; }
@@ -821,22 +936,41 @@ fn _ifStdDatei(nm: int64, nl: int64): bool {
 }
 
 // ── Aliasing (#3718) ─────────────────────────────────────────────────────
+fn _ifAliasKopf(nm: int64, nl: int64): int64 { return ifvAH + _ifHash(nm, nl) * 8; }
+
+// Zuruecksetzen auf die ersten `n` Paare: in umgekehrter Folge aushaengen.
+fn _ifAliasKuerzen(n: int64) {
+  while (ifvAN > n) {
+    ifvAN := ifvAN - 1;
+    var q: int64 := ifvA + ifvAN * AL_SZ;
+    poke64(_ifAliasKopf(peek64(q + 16), peek64(q + 24)), peek64(q + 40));
+    poke64(_ifAliasKopf(peek64(q), peek64(q + 8)), peek64(q + 32));
+  }
+}
+
 fn _ifAliasPaar(an: int64, al: int64, bn: int64, bl: int64) {
   if (al == 0 || bl == 0 || _ifGl(an, al, bn, bl)) { return; }
-  var i: int64 := 0;
-  while (i < ifvAN) {
-    var p: int64 := ifvA + i * 32;
-    if (_ifGl(peek64(p), peek64(p + 8), an, al) && _ifGl(peek64(p + 16), peek64(p + 24), bn, bl)) { return; }
-    i := i + 1;
+  var c: int64 := peek64(_ifAliasKopf(an, al));
+  while (c != 0) {
+    var p: int64 := ifvA + ((c - 1) >> 1) * AL_SZ;
+    var s: int64 := (c - 1) & 1;
+    var m: int64 := p + s * 16;
+    var o: int64 := p + (1 - s) * 16;
+    if (_ifGl(peek64(m), peek64(m + 8), an, al) && _ifGl(peek64(o), peek64(o + 8), bn, bl)) { return; }
+    c := peek64(p + 32 + s * 8);
   }
   if (ifvAN >= ifvAC) {
     var nc: int64 := ifvAC * 2 + 64;
-    var nb: int64 := alloc(nc * 32);
-    memcpy(nb, ifvA, ifvAN * 32);
+    var nb: int64 := alloc(nc * AL_SZ);
+    memcpy(nb, ifvA, ifvAN * AL_SZ);
     ifvA := nb; ifvAC := nc;
   }
-  var q: int64 := ifvA + ifvAN * 32;
+  var q: int64 := ifvA + ifvAN * AL_SZ;
   poke64(q, an); poke64(q + 8, al); poke64(q + 16, bn); poke64(q + 24, bl);
+  var ha: int64 := _ifAliasKopf(an, al);
+  poke64(q + 32, peek64(ha)); poke64(ha, ifvAN * 2 + 1);
+  var hb: int64 := _ifAliasKopf(bn, bl);
+  poke64(q + 40, peek64(hb)); poke64(hb, ifvAN * 2 + 2);
   ifvAN := ifvAN + 1;
   ifvLNeu := 1;
   if (ifvImFn == 0) { ifvGNeu := 1; }
@@ -847,7 +981,8 @@ fn _ifAlias(xn: int64, xl: int64, r: int64, tiefe: int64) {
   if (r < 0 || tiefe > 16) { return; }
   var k: int64 := _ifK(r);
   if (k == NK_IDENT) {
-    if (_ifVar(_ifNm(r), _ifNL(r)) != 0) { _ifAliasPaar(xn, xl, _ifNm(r), _ifNL(r)); }
+    var v: int64 := _ifVar(_ifNm(r), _ifNL(r));
+    if (v != 0 && peek64(v + 96) != 1) { _ifAliasPaar(xn, xl, _ifNm(r), _ifNL(r)); }
     return;
   }
   if (k == NK_CAST || k == NK_SAFE_CAST || k == NK_NOT_NULL || k == NK_FIELD || k == NK_INDEX
@@ -861,6 +996,8 @@ fn _ifAlias(xn: int64, xl: int64, r: int64, tiefe: int64) {
     var zf: int64 := 0 - 1;
     var a: int64 := 0 - 1;
     if (k == NK_CALL) {
+      // Frischer Speicher bezeichnet keines seiner Argumente.
+      if (_ifIn(" alloc mmap sys_mmap "c, _ifNm(r), _ifNL(r))) { return; }
       zf := IfcZfSuch(_ifNm(r), _ifNL(r), ifcImplizit);
       a := _ifC(r, 0);
       if ((_ifIVal(r) & 255) == 1) { _ifAlias(xn, xl, a, tiefe + 1); a := _ifC(r, 1); }
@@ -883,22 +1020,26 @@ fn _ifAlias(xn: int64, xl: int64, r: int64, tiefe: int64) {
   }
 }
 
+var ifvNamen: int64 := 0;   // Arbeitsliste von _ifDurch (nicht wiedereintretend)
+var ifvNamenC: int64 := 0;
+
 // Schreiben DURCH einen Namen: er und jeder Alias tragen danach `bits`.
 fn _ifDurch(nm: int64, nl: int64, bits: int64, zeile: int64) {
-  var namen: int64 := alloc(16 * (ifvAN * 2 + 2));
+  if ((bits | _ifPc()) == 0) { return; }
+  if (ifvAN * 2 + 2 > ifvNamenC) { ifvNamenC := ifvAN * 4 + 256; ifvNamen := alloc(16 * ifvNamenC); }
+  var namen: int64 := ifvNamen;
   var n: int64 := 1;
   poke64(namen, nm); poke64(namen + 8, nl);
   var h: int64 := 0;
   while (h < n) {
     var cn: int64 := peek64(namen + h * 16);
     var cl: int64 := peek64(namen + h * 16 + 8);
-    var i: int64 := 0;
-    while (i < ifvAN) {
-      var p: int64 := ifvA + i * 32;
-      var seite: int64 := 0 - 1;
-      if (_ifGl(peek64(p), peek64(p + 8), cn, cl)) { seite := p + 16; }
-      else if (_ifGl(peek64(p + 16), peek64(p + 24), cn, cl)) { seite := p; }
-      if (seite >= 0) {
+    var k: int64 := peek64(_ifAliasKopf(cn, cl));
+    while (k != 0) {
+      var p: int64 := ifvA + ((k - 1) >> 1) * AL_SZ;
+      var s: int64 := (k - 1) & 1;
+      if (_ifGl(peek64(p + s * 16), peek64(p + s * 16 + 8), cn, cl)) {
+        var seite: int64 := p + (1 - s) * 16;
         var da: bool := false;
         var j: int64 := 0;
         while (j < n && !da) {
@@ -907,22 +1048,21 @@ fn _ifDurch(nm: int64, nl: int64, bits: int64, zeile: int64) {
         }
         if (!da) { poke64(namen + n * 16, peek64(seite)); poke64(namen + n * 16 + 8, peek64(seite + 8)); n := n + 1; }
       }
-      i := i + 1;
+      k := peek64(p + 32 + s * 8);
     }
     var e: int64 := _ifZiel(cn, cl);
+    h := h + 1;
     _ifJoin(e, bits, ifvRep, ifvRepL, zeile);
     var d: int64 := peek64(e + 80) | bits | _ifPc();
     if (d != peek64(e + 80)) { poke64(e + 80, d); ifvLNeu := 1; }
-    h := h + 1;
   }
-  free(namen, 16 * (ifvAN * 2 + 2));
 }
 
 // ── Vertrauensgrenzen (#3713) ─────────────────────────────────────────────
 // Jede Grenze steht in der Ausgabe, auch wenn kein Geheimnis sie erreicht.
 fn _ifAnnahme(n: int64, art: pchar, nm: int64, nl: int64) {
   _ifZf(ZF_OFFEN, 1);
-  if (ifvMelden == 0) { return; }
+  if (ifvMelden == 0 || ifvStill != 0) { return; }
   var off: int64 := _ifOff(n, 0);
   if (_ifSchonGemeldet(9, off)) { return; }
   EPrintStr("IFC-Vertrauensannahme: "c); EPrintStr(art);
@@ -950,11 +1090,11 @@ fn _ifAdressen() {
       var n: int64 := 0;
       while (n < ifvNc) {
         if (_ifK(n) == NK_IDENT) {
-          var x: int64 := 0;
-          while (x < ifvXN && !(peek64(ifvX + x * IX_SZ + 8) == _ifNL(n) && _ifGl(peek64(ifvX + x * IX_SZ), _ifNL(n), _ifNm(n), _ifNL(n)))) { x := x + 1; }
+          var x: int64 := _ifKopfX(_ifNm(n), _ifNL(n));
+          while (x >= 0 && !(peek64(ifvX + x * IX_SZ + 8) == _ifNL(n) && _ifGl(peek64(ifvX + x * IX_SZ), _ifNL(n), _ifNm(n), _ifNL(n)))) { x := _ifVor1(x); }
           var d: int64 := 0;
           while (d < ifvAdrN && !_ifGl(peek64(ifvAdr + d * 16), peek64(ifvAdr + d * 16 + 8), _ifNm(n), _ifNL(n))) { d := d + 1; }
-          if (x < ifvXN && d == ifvAdrN) {
+          if (x >= 0 && d == ifvAdrN) {
             if (ifvAdrN >= cap) {
               var nb: int64 := alloc(cap * 32);
               memcpy(nb, ifvAdr, cap * 16);
@@ -983,6 +1123,9 @@ fn _ifZeiger(n: int64, args: int64, nm: int64, nl: int64) {
     if (zf >= 0) { _ifAnwenden(n, zf, args, 0 - 1, peek64(ifvAdr + i * 16), peek64(ifvAdr + i * 16 + 8)); }
     i := i + 1;
   }
+  // ... und jedes kann durch jeden Zeiger schreiben.
+  var w: int64 := args;
+  while (w >= 0) { _ifSchreib(w, IFC_UNBEK, _ifZeileVon(n)); w := _ifNext(w); }
 }
 
 // ── Aufrufe ───────────────────────────────────────────────────────────────
@@ -1002,6 +1145,13 @@ fn _ifFdKlasse(fd: int64): int64 {
     if (e != 0 && peek64(e + 48) == 1) { return ESK_LOG; }
   }
   return ESK_LOG | ESK_NETZ;
+}
+
+// Ein blosser `con`-Name an einem Ruf ist eine Zahl, kein Puffer.
+fn _ifIstCon(a: int64): bool {
+  if (_ifK(a) != NK_IDENT) { return false; }
+  var e: int64 := _ifVar(_ifNm(a), _ifNL(a));
+  return e != 0 && peek64(e + 96) == 1;
 }
 
 fn _ifBuiltin(n: int64, nm: int64, nl: int64, e: int64) {
@@ -1063,13 +1213,25 @@ fn _ifBuiltin(n: int64, nm: int64, nl: int64, e: int64) {
     var rest: int64 := 0;
     while (j < 8) { var x: int64 := _ifArg(args, j); if (x >= 0) { rest := rest | _ifW(x); } j := j + 1; }
     if (args >= 0) { _ifSchreib(args, rest, zeile); }
+    // Ein abgelegter Zeiger: spaeteres Fuellen ist ueber das Ziel sichtbar.
+    // Nur ein ganzes Wort kann ein Zeiger sein, und nur ein blosser Name.
+    var zb: int64 := _ifBasis(args);
+    var q: int64 := _ifOhneCast(_ifArg(args, 1));
+    if (zb >= 0 && q >= 0 && _ifK(q) == NK_IDENT && _ifIn(" poke64 atomic_store "c, nm, nl)) { _ifAlias(_ifNm(zb), _ifNL(zb), q, 0); }
     if (roh) { _ifGrenze(rest); }
     if (roh && (rest & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichnete Daten in Rohspeicher"c, nm, nl); }
   } else if (_ifIn(" read sys_read sys_recv sys_recvfrom sys_pread64 "c, nm, nl)) {
     var buf: int64 := _ifArg(args, 1);
     if (buf >= 0) { _ifSchreib(buf, IFC_UNBEK, zeile); }
   }
-  if (mLog == 0 && mNetz == 0 && fd == 0 && !_ifModelliert(e)) { _ifGrenze(alle); }
+  if (mLog == 0 && mNetz == 0 && fd == 0 && !_ifModelliert(e)) {
+    _ifGrenze(alle);
+    // Was ein nicht modelliertes Builtin in ein Argument schreibt, ist unbekannt.
+    if (!_ifNurStatus(nm, nl) && !_ifIn(" exit sys_exit sys_exit_group "c, nm, nl)) {
+      var w: int64 := args;
+      while (w >= 0) { if (!_ifIstCon(w)) { _ifSchreib(w, IFC_UNBEK, zeile); } w := _ifNext(w); }
+    }
+  }
   if (mLog == 0 && mNetz == 0 && fd == 0 && !_ifModelliert(e) && (alle & IFC_GEHEIM) != 0) {
     ifvRep := 0; ifvRepL := 0;
     var y: int64 := args;
@@ -1078,6 +1240,7 @@ fn _ifBuiltin(n: int64, nm: int64, nl: int64, e: int64) {
   }
 }
 
+var ifvRegistriert: bool := false;   // Satz gilt nur fuer Module und throw
 // #3714: Zusammenfassung `zf` am Aufruf anwenden.
 fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int64) {
   var s: int64 := IfcZfSatz(zf);
@@ -1086,6 +1249,7 @@ fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int
   var zeile: int64 := _ifZeileVon(n);
   var mLog: int64 := peek64(s + ZF_LOG * 8);
   var mNetz: int64 := peek64(s + ZF_NETZ * 8);
+  if (ifvRegistriert) { mLog := 0; mNetz := 0; }
   var mUnb: int64 := peek64(s + ZF_UNB * 8);
   var sl: int64 := peek64(s + ZF_SL * 8);
   var sll: int64 := peek64(s + (ZF_SL + 1) * 8);
@@ -1136,7 +1300,9 @@ fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int
     var wm: int64 := peek64(s + (ZF_WR + i) * 8);
     var ziel: int64 := empf;
     if (i < IFC_NPAR) { ziel := _ifArg(args, i); if (streu) { wm := wmAlle; } }
-    if (wm != 0 && ziel >= 0) {
+    // Registrierte Senken senden; ihr einziger Ausgabepuffer (DNSResolve) steht
+    // in der Leseliste in _ifRuf.
+    if (wm != 0 && ziel >= 0 && !ifvRegistriert) {
       var zb: int64 := _ifBasis(ziel);
       var v: int64 := _ifSub(wm, ab);
       ifvRep := 0; ifvRepL := 0;
@@ -1153,9 +1319,8 @@ fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int
     }
     i := i + 1;
   }
-  var g: int64 := 0;
-  while (g < ifcZgN) {
-    if (IfcZgZf(g) == zf) {
+  var g: int64 := IfcZgErster(zf);
+  while (g >= 0) {
       var w: int64 := _ifSub(IfcZgMaske(g), ab);
       if ((w | IfcZgMaske(g)) != 0) {
         var e: int64 := 0;
@@ -1163,8 +1328,7 @@ fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int
         else { e := _ifFeld(IfcZgName(g), IfcZgLen(g)); }
         _ifJoin(e, w, 0, 0, zeile);
       }
-    }
-    g := g + 1;
+    g := IfcZgNaechster(g);
   }
   ifvUeberL := 0;
   if (peek64(s + ZF_OFFEN * 8) != 0 && peek64(s + ZF_WURZEL * 8) == 0) { _ifAnnahme(n, "Grenze in importierter Funktion"c, nm, nl); }
@@ -1174,7 +1338,7 @@ fn _ifAnwenden(n: int64, zf: int64, args: int64, empf: int64, nm: int64, nl: int
   }
   var thr: int64 := _ifSub(peek64(s + ZF_THROW * 8), ab);
   if (thr != 0) { _ifWurfDazu(thr); }
-  free(ab, 8 * 49);
+  _ifAbWeg(ab);
 }
 
 fn _ifWurfDazu(t: int64) {
@@ -1204,8 +1368,11 @@ fn _ifRuf(n: int64) {
   _ifSuchFn(nm, nl);
   var eigen: int64 := ifzAnz;
   var zf: int64 := IfcZfSuch(nm, nl, ifcImplizit);
-  var e: int64 := EffektBuiltin(nm, nl);
-  if (art == 0 && eigen == 0 && zf < 0 && e != EFF_KEIN_EINTRAG) { _ifBuiltin(n, nm, nl, e); return; }
+  var e: int64 := _ifEff(nm, nl);
+  if (art == 0 && eigen == 0 && e != EFF_KEIN_EINTRAG) {
+    _ifBuiltin(n, nm, nl, e);
+    if (zf < 0 || ifzStd == 0) { return; }
+  }
   if (ifzExtern > 0) { _ifAnnahme(n, "extern fn"c, nm, nl); }
   if (art == 0 && eigen == 0 && ifzStd == 0 && zf < 0 && _ifVar(nm, nl) != 0) { _ifZeiger(n, args, nm, nl); }
   // Eine eigene Funktion gleichen Namens verdraengt den Eintrag nur, wenn keine
@@ -1216,14 +1383,18 @@ fn _ifRuf(n: int64) {
   var mLog: int64 := IfcSenkeVon(nm, nl, ESK_LOG);
   var mNetz: int64 := IfcSenkeVon(nm, nl, ESK_NETZ);
   var ref: int64 := ifzRef;
-  var deckung: int64 := alloc(8 * 62);
+  var deckung: int64 := _ifAbNeu();
   memcpy(deckung, ifzParam, 8 * 62);
   // Ohne Rumpf deckt kein Parametertyp etwas.
   var extern_: int64 := ifzExtern;
   if ((eigen == 0 && ifzStd == 0) || extern_ > 0) { memset(deckung, 0, 8 * 62); }
   // Mit Zusammenfassung und ohne std-/extern-Ziel entscheidet sie allein.
   // Eine Methode kann in einer Unit ohne Angaben ueberschrieben sein.
-  var offen: bool := zf < 0 || ifzStd > 0 || extern_ > 0 || (art == 1 && !frei && ifcOhneN > 0);
+  // Registrierte std-Funktionen: Senkenklasse aus dem Register, nicht aus dem
+  // Rumpf (der schreibt auf einen Deskriptor unbekannter Art). Was der Rumpf
+  // in Puffer und Module schreibt, gilt trotzdem.
+  var reg: bool := stdLog || stdNetz;
+  var offen: bool := reg || zf < 0 || extern_ > 0 || (art == 1 && !frei && ifcOhneN > 0);
   var alle: int64 := 0;
   var zeile: int64 := _ifZeileVon(n);
   if (empf >= 0) {
@@ -1250,9 +1421,14 @@ fn _ifRuf(n: int64) {
     a := _ifNext(a);
     i := i + 1;
   }
-  free(deckung, 8 * 62);
-  if (zf >= 0) { ifvSuper := super_; _ifAnwenden(n, zf, args, empf, nm, nl); ifvSuper := false; }
+  _ifAbWeg(deckung);
+  if (zf >= 0) { ifvSuper := super_; ifvRegistriert := reg; _ifAnwenden(n, zf, args, empf, nm, nl); ifvRegistriert := false; ifvSuper := false; }
   if (!offen) { return; }
+  // Eine fremde oder unaufgeloeste Funktion kann durch jeden Zeiger schreiben.
+  if (extern_ > 0 || (zf < 0 && !reg)) {
+    var z: int64 := args;
+    while (z >= 0) { _ifSchreib(z, IFC_UNBEK, zeile); z := _ifNext(z); }
+  }
   // ref-Parameter und Empfaenger koennen beschrieben werden.
   var j: int64 := 0;
   var x: int64 := args;
@@ -1270,6 +1446,7 @@ fn _ifRuf(n: int64) {
     if (k == 1 && _ifIn(" ReadFile ReadLink ReadLinkStr Readlink PRead ReadV MqRecv MqTimedRecv TCPConnRead UDPSocketRecvFrom UnixSocketRead TLSRead "c, nm, nl)) {
       _ifSchreib(y, IFC_UNBEK, zeile);
     }
+    if (k == 2 && _ifIst(nm, nl, "DNSResolve"c)) { _ifSchreib(y, IFC_UNBEK, zeile); }
     y := _ifNext(y);
     k := k + 1;
   }
@@ -1291,6 +1468,7 @@ fn _ifDekl(n: int64) {
   _ifSetzTyp(e, t);
   _ifJoin(e, w | _ifTyp(t, 0), ifvRep, ifvRepL, zeile);
   _ifAlias(_ifNm(n), _ifNL(n), ini, 0);
+  if (_ifK(n) == NK_CON_DECL) { poke64(e + 96, 1); }
   if (ini >= 0) {
     if (_ifIstOpen(ini) && peek64(e + 48) != 2) { poke64(e + 48, 1); } else { poke64(e + 48, 2); }
   }
@@ -1379,6 +1557,8 @@ fn _ifKnoten(n: int64) {
       var ev: int64 := _ifW(_ifC(ein, 0));
       _ifGrenze(ev);
       if (((ev | _ifPc()) & IFC_GEHEIM) != 0) { _ifUngeprueft(n, "gekennzeichnete Daten an asm"c, "asm"c as int64, 3); }
+      // Ein Zeiger an asm kann beschrieben werden.
+      _ifSchreib(_ifC(ein, 0), IFC_UNBEK, _ifZeileVon(n));
       ein := _ifNext(ein);
     }
     var aus: int64 := _ifC(n, 1);
@@ -1412,8 +1592,12 @@ fn _ifLauf(n: int64, tiefe: int64) {
       // `a && geheim()`: die rechte Seite haengt von der linken ab.
       var kurz: bool := ifcImplizit != 0 && (k == NK_NULL_COAL || (k == NK_BINOP && (_ifIVal(n) == TK_AND || _ifIVal(n) == TK_OR)));
       if (!kurz) { ifvPc := ifvPc | bed; }
+      // Ein von sema aufgeloestes @if ist ein Block mit den TOTEN Zweigen in
+      // c1/c2 (wie cg_erreichbar/cg_effekte): nur c0 laeuft.
+      var cmax: int64 := 4;
+      if (k == NK_BLOCK) { cmax := 1; }
       var c: int64 := 0;
-      while (c < 4) {
+      while (c < cmax) {
         if (kurz && c == 1) { ifvPc := ifvPc | _ifW(_ifC(n, 0)); }
         _ifLauf(_ifC(n, c), tiefe + 1);
         c := c + 1;
@@ -1450,20 +1634,24 @@ fn poke_gesehen(n: int64): bool {
 
 // Aeusserste Funktion: Parameter, Rumpf und geschachtelte Funktionen teilen
 // eine Tabelle (strenger).
+// Bekommt `f` eine Zusammenfassung? Ohne Rumpf (auch Interface/abstrakt) nicht:
+// ein leerer Satz erklaerte sie fuer wirkungslos.
+fn _ifHatRumpf(f: int64): bool {
+  var rumpf: int64 := _ifC(f, 2);
+  return _ifNL(f) > 0 && rumpf >= 0 && _ifK(rumpf) != NK_CAPABILITY_ATTR;
+}
+
 fn _ifFunktion(f: int64) {
   var runde: int64 := 0;
   var melden: int64 := ifvMelden;
   ifvLN := 0;
   ifvImFn := 1;
   ifvMelden := 0;
-  ifvAN := ifvAM;
+  _ifAliasKuerzen(ifvAM);
   ifvImMain := 0;
   ifvCur := 0 - 1;
   // Ohne Rumpf keine Zusammenfassung: der Aufruf bleibt eine Grenze.
-  // Auch Interface- und abstrakte Methoden bekommen keinen: ein leerer Satz
-  // erklaerte sie fuer wirkungslos.
-  var rumpf: int64 := _ifC(f, 2);
-  if (_ifNL(f) > 0 && rumpf >= 0 && _ifK(rumpf) != NK_CAPABILITY_ATTR) {
+  if (_ifHatRumpf(f)) {
     ifvCur := IfcZfNeu(_ifNm(f), _ifNL(f), ifcImplizit);
     if (ifvSrc == ifvRootSrc) { poke64(IfcZfSatz(ifvCur) + ZF_WURZEL * 8, 1); }
     if (_ifIst(_ifNm(f), _ifNL(f), "main"c)) { ifvImMain := 1; }
@@ -1521,16 +1709,26 @@ fn _ifFunktion(f: int64) {
   ifvImMain := 0;
   ifvCur := 0 - 1;
   ifvPc := 0; ifvRaus := 0;
-  ifvAN := ifvAM;
+  _ifAliasKuerzen(ifvAM);
   ifvLN := 0;
 }
 
-// Oberste Ebene: Funktionen einzeln, alles andere als Modulcode.
+// Oberste Ebene: Funktionen einzeln, alles andere als Modulcode. `vor` legt nur
+// die leeren Saetze an -- sonst waere ein noch nicht gelaufenes Ziel in der
+// ersten Runde "unbekannt", und Masken wachsen nur.
+var ifvVor: int64 := 0;
+var ifvReich: int64 := 0;   // Marken der laufenden std-Unit
+
 fn _ifOben(n: int64, tiefe: int64) {
   while (n >= 0) {
     var k: int64 := _ifK(n);
-    if (k == NK_FUNC_DECL) { _ifFunktion(n); }
-    else if (k == NK_VAR_DECL || k == NK_CON_DECL) { ifvAN := ifvAM; _ifDekl(n); ifvAM := ifvAN; }
+    if (k == NK_FUNC_DECL) {
+      if (ifvStill == 0 || (ifvReich != 0 && peek8(ifvReich + n) != 0)) {
+        if (ifvVor == 0) { _ifFunktion(n); }
+        else if (_ifHatRumpf(n)) { IfcZfNeu(_ifNm(n), _ifNL(n), ifcImplizit); }
+      }
+    }
+    else if (k == NK_VAR_DECL || k == NK_CON_DECL) { if (ifvVor == 0) { _ifAliasKuerzen(ifvAM); _ifDekl(n); ifvAM := ifvAN; } }
     else if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) {
       var kAlt: int64 := ifvKlasse;
       if (_ifNL(n) > 0) { ifvKlasse := _ifTypName(_ifNm(n), _ifNL(n)); }
@@ -1548,34 +1746,40 @@ fn _ifOben(n: int64, tiefe: int64) {
 fn _ifModulNamen(n: int64, tiefe: int64) {
   while (n >= 0) {
     var k: int64 := _ifK(n);
-    if (k == NK_VAR_DECL || k == NK_CON_DECL) { _ifGlob(_ifNm(n), _ifNL(n)); }
+    if (k == NK_VAR_DECL) { _ifGlob(_ifNm(n), _ifNL(n)); }
+    else if (k == NK_CON_DECL) { poke64(_ifGlob(_ifNm(n), _ifNL(n)) + 96, 1); }
     else if (k == NK_AT_IF) { _ifModulNamen(_ifC(n, 1), tiefe + 1); _ifModulNamen(_ifC(n, 2), tiefe + 1); }
     else if (k == NK_BLOCK) { _ifModulNamen(_ifC(n, 0), tiefe + 1); }
     n := _ifNext(n);
   }
 }
 
+var ifvUP: int64 := 0;   // je Unit {Marken, Zeilentafel, Zeilenzahl}
 fn _ifUnit(u: int64, kopf: int64, datei: pchar) {
   _ifBaum(u);
   if (ifvNodes == 0 || ifvSrc == 0) { return; }
   ifvDatei := datei;
   ifvSrcLen := StrLen(ifvSrc as pchar);
-  ifvMarke := alloc(ifvNc + 8);
-  _ifZeilenTab();
+  // Besuchsmarken und Zeilentafel je Unit nur einmal anlegen (Runden).
+  var p: int64 := ifvUP + (u + 1) * 24;
+  if (peek64(p) == 0) {
+    _ifZeilenTab();
+    poke64(p, alloc(ifvNc + 8)); poke64(p + 8, ifvZ); poke64(p + 16, ifvZN);
+  }
+  ifvMarke := peek64(p); ifvZ := peek64(p + 8); ifvZN := peek64(p + 16);
   _ifOben(kopf, 0);
-  free(ifvZ, (ifvSrcLen + 2) * 8);
-  free(ifvMarke, ifvNc + 8);
 }
 
 fn _ifAlle(datei: pchar, kopf: int64) {
   _ifUnit(0 - 1, kopf, datei);
   var u: int64 := 0;
   while (u < pcAnz) {
-    if (_ifVertraut(u) == 0) {
-      var p: pchar := pcPfad(u) as pchar;
-      if (p as int64 == 0) { p := "<unit>"c; }
-      _ifUnit(u, pcHead(u), p);
-    }
+    var p: pchar := pcPfad(u) as pchar;
+    if (p as int64 == 0) { p := "<unit>"c; }
+    ifvStill := _ifVertraut(u);
+    ifvReich := peek64(ifvErr + u * 8);
+    _ifUnit(u, pcHead(u), p);
+    ifvStill := 0;
     u := u + 1;
   }
 }
@@ -1621,10 +1825,17 @@ pub fn IfcPruefen(nodes: int64, src: int64, nc: int64, kopf: int64, datei: pchar
   ifvRootNodes := nodes; ifvRootSrc := src; ifvRootNc := nc;
   ifvStd := stdPfad;
   ifcImplizit := implizit;
+  ifvGH := alloc(4096 * 8); memset(ifvGH, 0, 4096 * 8);
   ifvGN := 0; ifvFN := 0; ifvLN := 0; ifvXN := 0; ifvWurf := 0; ifvGsN := 0;
+  ifvAH := alloc(4096 * 8); memset(ifvAH, 0, 4096 * 8);
   ifvAN := 0; ifvAM := 0; ifvMelden := 0; ifvVerstoesse := 0; ifvUngeprueft := 0;
   ifvAdrN := 0 - 1;
   ifzParam := alloc(8 * 62);
+  ifvUP := alloc((pcAnz + 1) * 24); memset(ifvUP, 0, (pcAnz + 1) * 24);
+  ifvTrau := alloc(pcAnz + 8);
+  memset(ifvTrau, 0, pcAnz + 8);
+  if (erFertig == 0) { ErVorpass(ifcCu, nodes, src, nc, kopf); }
+  _ifErreichbar();
   _ifIndex();
   var mu: int64 := 0 - 1;
   while (mu < pcAnz) {
@@ -1643,6 +1854,7 @@ pub fn IfcPruefen(nodes: int64, src: int64, nc: int64, kopf: int64, datei: pchar
     w := w + 1;
   }
   var runde: int64 := 0;
+  ifvVor := 1; _ifAlle(datei, kopf); ifvVor := 0;
   ifvGNeu := 1;
   // Die Masken wachsen nur; die Grenze faengt Fehler in der Analyse ab.
   while (runde < 1000 && ifvGNeu != 0) {

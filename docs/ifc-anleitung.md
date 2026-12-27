@@ -76,22 +76,31 @@ Sonst meldet `lyxc` die Unit als unbekannt.
 - Verträge und befristete Ausnahmen für fremde Bibliotheken (#3720)
 - Aussagen zum Datenschutzrecht
 
-Die Standardbibliothek ist noch nicht zusammengefasst.
-Ihre Rückgabewerte melden `lyxc` deshalb oft als unbekannt, auch ohne Geheimnis.
+## Meldungen ohne Geheimnis
+
+`lyxc` liest auch die Standardbibliothek und verfolgt Kennzeichnungen durch ihre Funktionen.
+Speicherinhalte und Daten von außen bleiben trotzdem unbekannt: aus Puffern, dem Netz, Dateien und Kindprozessen.
+Geben Sie solche Daten aus, erscheint `LYX-FLOW-004`, auch ohne Geheimnis.
+Unter `strict` bricht der Build dann ab.
+
+Eine Lücke bleibt offen.
+Speichern Sie den Zeiger auf einen Puffer in einer Modulvariable oder einem Feld, und eine andere Funktion schreibt darüber.
+`lyxc` sieht den neuen Inhalt dann nicht immer. Verlassen Sie sich in diesem Fall nicht auf eine leere Meldungsliste.
 
 ## Aufwand
 
 Das erzeugte Programm ist mit und ohne `--flow=explicit` bytegleich. Es läuft also gleich schnell.
 
-Die Bauzeit wurde an fünf Beispielprogrammen gemessen, Median aus sieben Läufen.
-Die Maschine hatte acht Kerne und eine Last von 3,7.
+Die Bauzeit steigt, weil `lyxc` die Standardbibliothek mitliest.
+Gemessen wurde der Median aus fünf Läufen, Last der Maschine etwa 2.
 
 | Programm | ohne `--flow` | mit `--flow=explicit` |
 |---|---:|---:|
-| `mp3_player.lyx` | 102 ms | 145 ms |
-| `test_aes_vector.lyx` | 109 ms | 123 ms |
-| `test_redis_all_ops.lyx` | 1260 ms | 1294 ms |
-| `test_redis_setget.lyx` | 66 ms | 72 ms |
-| `test_aes_debug.lyx` | 97 ms | 109 ms |
+| `mp3_player.lyx` | 70 ms | 90 ms |
+| `test_aes_vector.lyx` | 80 ms | 120 ms |
+| `test_redis_all_ops.lyx` | 1050 ms | 1290 ms |
+| `test_redis_setget.lyx` | 50 ms | 60 ms |
+| `test_aes_debug.lyx` | 80 ms | 110 ms |
 
+Der Speicherbedarf beim Bauen stieg bei diesen Programmen um höchstens 4 MB.
 Die Programme erhielten für die Messung einen gekennzeichneten Typ.
