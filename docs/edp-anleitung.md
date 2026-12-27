@@ -80,7 +80,8 @@ Ohne ihn bleiben die Verpflichtungen `UNPROVEN`.
 | Fall | Urteil |
 |---|---|
 | Abweichung | `FAIL` mit Eingabe |
-| höchstens 65536 Eingaben, alle ausgeführt, keine Modulvariable | `PASS`, `EXHAUSTIVE` |
+| höchstens 65536 Eingaben, alle ausgeführt, keine Modulvariable, kein `import` | `PASS`, `EXHAUSTIVE` |
+| Release-Schalter passen nicht zur Referenz | `UNPROVEN` mit Grund |
 | sonst ohne Abweichung | `UNPROVEN`, `TESTED` |
 | nicht vergleichbar | `UNPROVEN` mit Grund |
 

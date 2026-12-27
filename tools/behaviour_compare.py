@@ -11,12 +11,14 @@ Urteil je Verpflichtung: FAIL (mit Eingabe), PASS/EXHAUSTIVE (endliche Domaene
 vollstaendig), UNPROVEN/TESTED (Stichprobe) oder UNPROVEN mit Grund.
 Nie STATIC_PROOF. rc 0 kein FAIL, 1 Abweichung, 2 Werkzeugfehler.
 """
+import hashlib
 import io
 import itertools
 import json
 import os
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -71,13 +73,13 @@ def signatur(quelle, name):
 def globale(quelle):
     """Modulvariablen; nur Ganzzahl und bool sind beobachtbar."""
     s, tiefe, aus = ohne_kommentare(quelle), 0, []
-    for m in re.finditer(r"[{}]|\b(?:pub\s+)?var\s+(\w+)\s*:\s*([^:;=]+?)\s*(?::=|;)", s):
+    for m in re.finditer(r"[{}]|\bvar\s+(\w+)(?:\s*:\s*([^:;=]+?)\s*(?::=|;))?", s):
         if m.group(0) == "{":
             tiefe += 1
         elif m.group(0) == "}":
             tiefe -= 1
         elif tiefe == 0:
-            if m.group(2) not in TYPEN:
+            if m.group(2) not in TYPEN:     # auch: ohne Typangabe
                 raise Offen("Modulvariable nicht vergleichbar: %s: %s" % (m.group(1), m.group(2)))
             aus.append(m.group(1))
     return aus
@@ -120,16 +122,18 @@ def literal(v, typ):
     return "(%s) as %s" % (s, typ)
 
 
-def harness(quelle, name, params, gl, faelle, voll, bereiche, ab):
-    """Quelle mit neuem main: je Eingabe erst "A <args>", dann "R <wert> <global...>"."""
+def harness(quelle, name, params, gl, faelle, voll, bereiche, ab, m):
+    """Quelle mit neuem main. Rahmen je Eingabe: m "A <args>" m <Ausgabe> m "R <wert> <global...>" m.
+    m ist je Aufruf des Werkzeugs zufaellig: die Funktion kann ihn nicht ausgeben."""
     q = ohne_kommentare(quelle)
-    for m in reversed(list(re.finditer(r"\bfn\s+(main)\s*\(", q))):
-        quelle = quelle[:m.start(1)] + "main__orig" + quelle[m.end(1):]
+    for t in reversed(list(re.finditer(r"\bfn\s+(main)\s*\(", q))):
+        quelle = quelle[:t.start(1)] + "main__orig" + quelle[t.end(1):]
+    marke = 'PrintStr("%s"); ' % m
     ausgabe = "".join('PrintStr(" "); PrintInt(%s as int64); ' % g for g in gl)
 
     def aufruf(args, druck):
-        return ('PrintStr("A"); %sPrintStr("\\n"); __r := %s(%s); PrintStr("R "); PrintInt(__r as int64); %sPrintStr("\\n");'
-                % (druck, name, ", ".join(args), ausgabe))
+        return (marke + 'PrintStr("A"); ' + druck + marke + "__r := %s(%s); " % (name, ", ".join(args))
+                + marke + 'PrintStr("R "); PrintInt(__r as int64); ' + ausgabe + marke)
 
     rumpf = ["var __r: int64 := 0;"]
     if voll and params:
@@ -181,9 +185,10 @@ def huelle_text(quelle, name):
 class Seite:
     """Eine Seite des Vergleichs: Quelle, Verzeichnis, Ziel."""
 
-    def __init__(self, lyxc, std, quelle, wo, ziel=None, qemu=None):
+    def __init__(self, lyxc, std, quelle, wo, schalter, ziel=None, qemu=None):
         self.lyxc, self.std, self.quelle, self.wo = lyxc, std, quelle, wo
         self.ziel, self.qemu = ziel, qemu
+        self.schalter, self.harness_sha = list(schalter), None
 
     def bau(self, text, ziel_datei):
         m = re.search(LAUFABHAENGIG, huelle_text(self.quelle, self.funktion))
@@ -194,13 +199,16 @@ class Seite:
         with open(p, "w", encoding="utf-8") as f:
             f.write(text)
         try:
-            b = [self.lyxc, "--std-path=" + self.std, "-I", self.wo, p, "-o", ziel_datei]
+            b = [self.lyxc, "--std-path=" + self.std, "-I", self.wo, p, "-o", ziel_datei] + self.schalter
             if self.ziel:
                 b.append("--target=" + self.ziel)
             r = lauf(b, cwd=self.wo)
             if r.returncode != 0:
                 raise Offen("Bau des Vergleichsprogramms gescheitert: " + r.stdout.decode(errors="replace")[-300:])
-            e = lauf([self.lyxc, "--std-path=" + self.std, "-I", self.wo, "--effects", p], cwd=self.wo)
+            if self.harness_sha is None:     # instrumentierter Bau mit eigener Identitaet
+                with open(ziel_datei, "rb") as f:
+                    self.harness_sha = hashlib.sha256(f.read()).hexdigest()
+            e = lauf([self.lyxc, "--std-path=" + self.std, "-I", self.wo] + self.schalter + ["--effects", p], cwd=self.wo)
             m = re.search(r"Effektmenge: \{([^}]*)\}\s*\nEffektergebnis: (\w+)", e.stdout.decode(errors="replace"))
             if not m or m.group(2) != "PASS":
                 raise Offen("Effekte nicht bestimmbar (nichtdeterministisch oder offen)")
@@ -212,33 +220,37 @@ class Seite:
 
     def beobachte(self, name, params, gl, faelle, voll, bereiche, d):
         """Liste (args, ergebnis) je Eingabe; ergebnis = Zeile "R ..." oder ("abbruch", rc)."""
-        aus, ab, abbrueche, extra = [], 0, 0, []
+        aus, ab, abbrueche = [], 0, 0
+        marke = "@@" + secrets.token_hex(12) + "@@"
         gesamt = len(faelle)
         while ab < gesamt:
             exe = os.path.join(d, "h")
-            self.bau(harness(self.quelle, name, params, gl, faelle, voll, bereiche, ab), exe)
+            self.bau(harness(self.quelle, name, params, gl, faelle, voll, bereiche, ab, marke), exe)
             try:
                 r = lauf([self.qemu, exe] if self.qemu else [exe], cwd=d)
             except subprocess.TimeoutExpired:
                 raise Offen("Zeitueberschreitung beim Lauf")
             vor = len(aus)
-            offen_args, text = None, []
-            for z in r.stdout.decode(errors="replace").split("\n"):
-                if z == "A" or z.startswith("A "):
+            teile = r.stdout.split(marke.encode())
+            offen_args, text = None, b""
+            for i, z in enumerate(teile):
+                if i % 2 == 0:
+                    if i % 4 == 2:
+                        text = z              # Ausgabe der Funktion selbst, unveraendert
+                    elif z:
+                        raise Offen("Ausgabe ausserhalb eines Aufrufs")
+                elif i % 4 == 1:
                     offen_args = tuple(int(x) for x in z.split()[1:])
-                    text = []
-                elif z.startswith("R ") and offen_args is not None:
-                    aus.append((offen_args, "\n".join(text + [z])))
+                    text = b""
+                else:
+                    zeile = z.decode("ascii")
+                    aus.append((offen_args, (repr(text.decode("latin-1")) + " " if text else "") + zeile))
                     offen_args = None
-                elif z and offen_args is not None:
-                    text.append(z)          # Ausgabe der Funktion selbst
-                elif z:
-                    extra.append(z)
             if r.returncode == 0 and offen_args is None:
                 break
             if offen_args is None:
                 raise Offen("Vergleichsprogramm endet mit rc %d ausserhalb eines Aufrufs" % r.returncode)
-            aus.append((offen_args, "\n".join(text + ["abbruch rc=%d" % r.returncode])))
+            aus.append((offen_args, (repr(text.decode("latin-1")) + " " if text else "") + "abbruch rc=%d" % r.returncode))
             ab += len(aus) - vor
             abbrueche += 1
             if abbrueche > ABSTUERZE:
@@ -268,6 +280,7 @@ def vergleiche(alt, neu, name, angabe):
            "executed": min(len(a), len(n)),
            "observations": ["Rueckgabe", "Ausgabe", "Exit-Code/Signal"] + ["Modulvariable " + g for g in gl],
            "limits": "Reihenfolge fest (aufsteigend), Stichprobe mit Keim 3763, Grenze %d" % GRENZE_VOLL,
+           "harness_sha256": [alt.harness_sha, neu.harness_sha],   # instrumentierte Baue
            "counterexample": None}
     for x, y in zip(a, n):
         if x != y:
@@ -275,7 +288,10 @@ def vergleiche(alt, neu, name, angabe):
                        counterexample="%s(%s): Referenz %r, Kandidat %r"
                        % (name, ", ".join(map(str, x[0])), x[1], y[1]))
             return erg
-    vollstaendig = voll and a_ganz and n_ganz and len(a) == len(n) == groesse and not gl
+    # Modulvariablen und laufabhaengige Aufrufe importierter Units sieht das
+    # Werkzeug nicht: mit import hoechstens TESTED.
+    importe = any(re.search(r"(?m)^\s*(pub\s+)?import\b", ohne_kommentare(x.quelle)) for x in (alt, neu))
+    vollstaendig = voll and a_ganz and n_ganz and len(a) == len(n) == groesse and not gl and not importe
     erg.update(status="PASS" if vollstaendig else "UNPROVEN",
                evidence_kind="EXHAUSTIVE" if vollstaendig else "TESTED")
     return erg
@@ -316,7 +332,9 @@ def referenz(lyxc, std, eintrag, wurzel, d):
         return f.read(), os.path.dirname(quelle)
 
 
-def pruefe(quelle, referenzen, lyxc, std, pflichten):
+def pruefe(quelle, referenzen, lyxc, std, pflichten, schalter=()):
+    """schalter: die Schalter des Release; die Vergleichsprogramme erben sie."""
+    ohne_ziel = [x for x in schalter if not x.startswith("--target=")]
     """pflichten: Liste (kennung, art, funktion, referenzname_oder_None)."""
     with open(quelle, encoding="utf-8") as f:
         kandidat = f.read()
@@ -336,8 +354,12 @@ def pruefe(quelle, referenzen, lyxc, std, pflichten):
                         raise Offen("Quelle liegt nicht in einem Git-Repository")
                     alt_text, alt_wo = referenz(lyxc, std, e, r.stdout.decode().strip(), d)
                     angabe = e.get("domain", {}).get(fn, {})
-                    alt = Seite(lyxc, std, alt_text, alt_wo)
-                    neu = Seite(lyxc, std, kandidat, wo)
+                    if list(schalter) != list(e["options"]):
+                        raise Offen("Release-Schalter %s passen nicht zur Referenz %s" % (list(schalter), e["options"]))
+                    if any(x.startswith("--target") and "x86" not in x and x != "--target=linux" for x in schalter):
+                        raise Offen("Referenzvergleich nur fuer x86-64")
+                    alt = Seite(lyxc, std, alt_text, alt_wo, schalter)
+                    neu = Seite(lyxc, std, kandidat, wo, schalter)
                 else:
                     profil = art.split(":", 1)[1]
                     if profil == X86:
@@ -347,8 +369,8 @@ def pruefe(quelle, referenzen, lyxc, std, pflichten):
                     ziel, qemu = ZIELE[profil]
                     if not shutil.which(qemu):
                         raise Offen(qemu + " fehlt")
-                    alt = Seite(lyxc, std, kandidat, wo)
-                    neu = Seite(lyxc, std, kandidat, wo, ziel, qemu)
+                    alt = Seite(lyxc, std, kandidat, wo, ohne_ziel)
+                    neu = Seite(lyxc, std, kandidat, wo, ohne_ziel, ziel, qemu)
                 aus.append(dict(vergleiche(alt, neu, fn, angabe), id=kennung))
         except (Offen, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as x:
             aus.append({"id": kennung, "status": "UNPROVEN", "evidence_kind": None, "open": str(x)})
@@ -381,6 +403,10 @@ def aus_bericht(bericht):
 
 def main():
     a = sys.argv[1:]
+    schalter = []
+    if "--" in a:
+        schalter = a[a.index("--") + 1:]
+        a = a[:a.index("--")]
     opt = {"--lyxc": None, "--std-path": None, "--json": None}
     for k in opt:
         if k in a:
@@ -388,7 +414,7 @@ def main():
             opt[k] = a[i + 1]
             del a[i:i + 2]
     if len(a) != 2:
-        print("ERROR Aufruf: behaviour_compare.py <quelle.lyx> <referenzen.json> [--lyxc p] [--std-path p] [--json aus]")
+        print("ERROR Aufruf: behaviour_compare.py <quelle.lyx> <referenzen.json> [--lyxc p] [--std-path p] [--json aus] [-- Schalter]")
         return 2
     wurzel = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     lyxc = os.path.abspath(opt["--lyxc"] or os.path.join(wurzel, "lyxc"))
@@ -396,7 +422,7 @@ def main():
     quelle = os.path.abspath(a[0])
     with tempfile.TemporaryDirectory() as d:
         b = os.path.join(d, "r.json")
-        r = lauf([lyxc, "--std-path=" + std, quelle, "-o", os.path.join(d, "p"), "--evidence-report", b],
+        r = lauf([lyxc, "--std-path=" + std, quelle, "-o", os.path.join(d, "p"), "--evidence-report", b] + schalter,
                  cwd=os.path.dirname(quelle))
         if r.returncode != 0:
             print("ERROR Bau gescheitert:", r.stdout.decode(errors="replace")[-600:])
@@ -406,7 +432,7 @@ def main():
     if not pflichten:
         print("ERROR keine Verpflichtung mit @preserve_behaviour oder @portable")
         return 2
-    erg = pruefe(quelle, os.path.abspath(a[1]), lyxc, std, pflichten)
+    erg = pruefe(quelle, os.path.abspath(a[1]), lyxc, std, pflichten, schalter)
     for e in erg:
         print("%s %s %s %s" % (e["status"], e["evidence_kind"], e["id"],
                                e.get("counterexample") or e.get("open") or

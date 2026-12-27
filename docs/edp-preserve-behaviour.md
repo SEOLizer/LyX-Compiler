@@ -57,6 +57,13 @@ Die Bezugsseite läuft zweimal. Weichen die Läufe ab, gibt es kein Urteil.
 Zulässig sind nur Konsolenausgabe und Speicheranforderung.
 Zeit, Zufall, Dateien, Netz, Threads, Prozesse und unbekannte Effekte sperren den Vergleich.
 
+Die Vergleichsprogramme erben die Schalter des Release.
+Weichen diese von den `options` der Referenz ab, gibt es kein Urteil.
+Der Referenzvergleich läuft nur für x86-64.
+Hat eine Seite ein `import`, ist das Ergebnis höchstens `TESTED`.
+Zustand und laufabhängige Aufrufe importierter Units sieht das Werkzeug nicht.
+Jedes Vergleichsprogramm ist ein eigener Bau mit eigenem Hash (`harness_sha256` in `--json`).
+
 ## 4. Grenzfälle
 
 | Fall | Entscheidung |

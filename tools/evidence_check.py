@@ -311,7 +311,8 @@ def verhalten(b, befehl, referenzen):
     if len(quellen) != 1:
         raise ValueError("--behaviour braucht genau eine .lyx in der Bauzeile")
     erg = bc.pruefe(os.path.abspath(quellen[0]), os.path.abspath(referenzen), os.path.abspath(befehl[0]),
-                    os.path.abspath(std[0] if std else wurzel), bc.aus_bericht(b))
+                    os.path.abspath(std[0] if std else wurzel), bc.aus_bericht(b),
+                    [x for x in befehl[1:] if x != quellen[0] and not x.startswith("--std-path=")])
     nach = {p["id"]: p for p in b["obligations"]}
     gruende = []
     for e in erg:

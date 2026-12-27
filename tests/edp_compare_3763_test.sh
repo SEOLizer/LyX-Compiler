@@ -83,6 +83,28 @@ frei; [ $? = 1 ] && ok || no "ohne Vergleich gesperrt" "$(cat "$TMP/aus")"
 sed -i 's|\* 2;|* 3;|' p.lyx
 frei --behaviour "$TMP/f.json"; [ $? = 1 ] && grep -q 'Status FAIL' "$TMP/aus" && ok || no "Abweichung sperrt" "$(cat "$TMP/aus")"
 
+# Fehlfreigaben: Schalter und Ziel des Release, Rahmung der Ausgabe, Importe
+fall() { rm -rf "$TMP/x"; mkdir "$TMP/x"; cd "$TMP/x" || exit 1; printf "$1" > p.lyx; [ -n "${2:-}" ] && printf "$2" > zaehl.lyx
+  g init -q . && g add . && g commit -qm ref; COMMIT="$(git rev-parse HEAD)"; BAU=("$LYXC" "--std-path=$ROOT" p.lyx)
+  timeout 120 "${BAU[@]}" -o "$TMP/ref" --evidence-report "$TMP/ref.json" > "$TMP/log" 2>&1; refs "$TMP/x.json"; }
+fall '@preserve_behaviour("v1") fn gleich(a: uint8): int64 { return a as int64; }\nfn main(): int64 { return gleich(0); }\n'
+printf '{"target_profile":"linux-x86_64","required":[]}' > "$TMP/pol.json"
+for s in --target=arm64 -O0; do
+  timeout 120 "${BAU[@]}" $s -o p --evidence-report r.json > "$TMP/log" 2>&1
+  timeout 600 python3 -I "$P" r.json p --release "$TMP/pol.json" --behaviour "$TMP/x.json" -- "${BAU[@]}" $s > "$TMP/aus" 2>&1
+  [ $? != 0 ] && ! grep -q '^VERGLEICH PASS' "$TMP/aus" && grep -q '^VERGLEICH UNPROVEN' "$TMP/aus" && ok || no "Release $s ohne passende Referenz" "$(cat "$TMP/aus")"
+done
+fall '@preserve_behaviour("v1") fn druck(a: uint8): int64 { PrintStr("R 1\\n"); return 1; }\nfn main(): int64 { return 0; }\n'
+cmp "$TMP/x.json"; hat "Ausgabe wie ein Rahmen, gleich" '^PASS EXHAUSTIVE p.druck'
+sed -i 's|return 1; }|return 2; }|' p.lyx; cmp "$TMP/x.json"; hat "Ausgabe wie ein Rahmen verdeckt nichts" '^FAIL .*druck\(0\)'
+fall '@preserve_behaviour("v1") fn leer(a: uint8): int64 { PrintStr("x"); return 1; }\nfn main(): int64 { return 0; }\n'
+cmp "$TMP/x.json"; hat "Ausgabe ohne Zeilenende" '^PASS EXHAUSTIVE p.leer'
+sed -i 's|PrintStr("x");|PrintStr("x\\n");|' p.lyx; cmp "$TMP/x.json"; hat "ein Zeilenende mehr" '^FAIL .*leer\(0\)'
+fall 'import zaehl;\n@preserve_behaviour("v1") fn n(a: uint8): int64 { return naechst(); }\nfn main(): int64 { return 0; }\n' 'unit zaehl;\nvar z: int64 := 0;\npub fn naechst(): int64 { z := z + 1; return 1; }\n'
+cmp "$TMP/x.json"; hat "importierter Zustand nur TESTED" '^UNPROVEN TESTED p.n/'
+
+cd "$TMP/f" || exit 1
+BAU=("$LYXC" "--std-path=$ROOT" p.lyx)
 # @portable: x86-64 gegen arm64 und riscv64 unter qemu
 if command -v qemu-aarch64 >/dev/null && command -v qemu-riscv64 >/dev/null; then
   printf '@portable(["linux-x86_64-sysv-v1", "linux-arm64-aapcs64-v1", "linux-riscv64-lp64d-v1"])\nfn m(a: uint8, b: uint8): int64 { var s: uint8 := a * b; return s as int64; }\nfn main(): int64 { return m(0, 0); }\n' > p.lyx
