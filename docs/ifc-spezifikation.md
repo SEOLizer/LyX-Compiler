@@ -185,12 +185,14 @@ Nicht erfasst:
 
 Verbleibende Meldungen ohne Geheimnis: Daten von außen (Netz, Datei, Kindprozess, roher Speicher) bleiben unbekannt.
 Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
+Auch ein Verbindungsobjekt wie `RedisConn` gilt als unbekannt, weil sein Puffer Netzdaten empfängt.
+Ein Aufruf mit diesem Objekt und sonst nur Literalen wird deshalb gemeldet.
 Messung an `examples/` (207 Programme mit einem ungenutzten gekennzeichneten Typ):
 
 | Profil | Programme mit `LYX-FLOW-004` | davon mit Import aus `std.net` oder `std.db` | Befunde `001` bis `003` |
 |---|---:|---:|---:|
-| `explicit` | 158 | 135 | 0 |
-| `strict` | 159 | 135 | 0 |
+| `explicit` | 156 | 134 | 0 |
+| `strict` | 157 | 134 | 0 |
 
 | Code | Bedeutung |
 |---|---|

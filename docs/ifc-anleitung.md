@@ -88,15 +88,15 @@ Unter `strict` bricht der Build dann ab.
 Das erzeugte Programm ist mit und ohne `--flow=explicit` bytegleich. Es läuft also gleich schnell.
 
 Die Bauzeit steigt, weil `lyxc` die Standardbibliothek mitliest.
-Gemessen wurde der Median aus drei Läufen, Last der Maschine etwa 3.
+Gemessen wurde der Median aus fünf Läufen, Last der Maschine etwa 2.
 
 | Programm | ohne `--flow` | mit `--flow=explicit` |
 |---|---:|---:|
-| `mp3_player.lyx` | 90 ms | 200 ms |
-| `test_aes_vector.lyx` | 100 ms | 210 ms |
-| `test_redis_all_ops.lyx` | 1240 ms | 6960 ms |
-| `test_redis_setget.lyx` | 70 ms | 200 ms |
-| `test_aes_debug.lyx` | 100 ms | 210 ms |
+| `mp3_player.lyx` | 70 ms | 90 ms |
+| `test_aes_vector.lyx` | 80 ms | 120 ms |
+| `test_redis_all_ops.lyx` | 1050 ms | 1290 ms |
+| `test_redis_setget.lyx` | 50 ms | 60 ms |
+| `test_aes_debug.lyx` | 80 ms | 110 ms |
 
-Der Speicherbedarf beim Bauen stieg bei diesen Programmen um höchstens 9 MB.
+Der Speicherbedarf beim Bauen stieg bei diesen Programmen um höchstens 4 MB.
 Die Programme erhielten für die Messung einen gekennzeichneten Typ.

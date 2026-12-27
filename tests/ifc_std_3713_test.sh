@@ -33,4 +33,15 @@ offen ffi_puffer 'import std.alloc;
 @cap(system.exit)
 extern fn fuelle(b: int64): int64 link "libc.so.6";
 fn main(): int64 { var buf: int64 := alloc(8); fuelle(buf); PrintInt(peek8(buf)); return 0; }'
+paar io_print 'import std.io;' 'Print(@Q@);' 001
+# ... und durch einen Funktionszeiger oder asm.
+PROFIL=explicit
+offen zeiger_puffer 'import std.alloc;
+fn fuelle(b: int64) { }
+fn main(): int64 { var buf: int64 := alloc(8); var h: fn(int64): void := fuelle; h(buf); PrintInt(peek8(buf)); return 0; }'
+offen asm_puffer 'import std.alloc;
+fn main(): int64 { var buf: int64 := alloc(8); asm { "nop" : : in("rax", buf) } PrintInt(peek8(buf)); return 0; }'
+# Eine Konstante an einem nicht modellierten Aufruf bleibt oeffentlich.
+rein konstante 'con N: int64 := 64;
+fn main(): int64 { var a: int64 := sys_socket(N, 1, 0); PrintInt(N); return 0; }'
 exit $FAIL
