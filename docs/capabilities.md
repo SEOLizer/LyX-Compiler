@@ -878,7 +878,8 @@ Die Einzelheiten stehen in [cdc-effekte.md](cdc-effekte.md).
 - Unter `strict` ist ein wörtlicher absoluter Pfad außerhalb von `path:` ein Buildfehler (`CDC003`). `audit` meldet ihn.
 - Berechnete Pfade, relative Pfade und Pfade mit `..` prüft erst der Kernel.
 - Die Pfadprüfung folgt nur Parametern, die eine Funktion direkt weiterreicht.
-- `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu.
+- `strict` lässt `process.exec` sowie `host:` und `port:` nicht zu. Ausnahme: ein registrierter Worker (`docs/cdc-effekte.md`, #3686).
+- Unter `strict` ist ein `path:` unter einem anderen `path:` desselben Rechts ein Buildfehler (`CDC005`).
 - Der Prüfer kennt nur einen Teil der Rechte und lehnt indirekte Aufrufe ab.
 
 Das Verfahren beruht auf bekannten Techniken. Es ist kein Anspruch auf Einzigartigkeit.

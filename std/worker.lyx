@@ -1,0 +1,198 @@
+// std.worker -- #3686: fremder Code in einem eigenen Prozess mit begrenztem IPC
+// (CDC-Konzept 7.3/8, docs/cdc-effekte.md). Nur linux-x86_64.
+//
+// Der Worker ist ein eigenes Programm mit eigenem @capabilities-Filter; nur er
+// bindet die fremde Bibliothek, der Elternprozess hat sie nicht in DT_NEEDED.
+// Gestartet wird er ueber den Proxy (process.exec), nie mit fork im
+// Elternprozess: ohne Proxy schlaegt WorkerStart fehl.
+//
+// Rahmen auf stdin/stdout des Workers: 8 Byte Laenge (LE), dann 1..WK_MAX Byte.
+// Dem Worker wird nicht geglaubt: falsche Laenge, Ende oder Fristablauf beenden
+// ihn (SIGKILL), das Handle ist danach tot.
+//
+// Elternprozess, @capabilities:
+//   process.exec(path: "/abs/worker"), io.fd, io.wait, process.signal,
+//   system.time, fs.read, fs.write
+//
+// Keine `fn` in einem @if-Block: die Effektanalyse erfasst sie dort nicht.
+// _wkRpc spricht dasselbe Protokoll wie std.process._pxRpc
+// (src/security/proxy_gen.lyx) -- die beiden muessen uebereinstimmen.
+// lyxc rechnet sys_sendmsg/sys_recvmsg dieser Unit als process.exec
+// (src/cg_effekte.lyx): sie gehen nur an den Proxy auf fd 1019.
+
+unit std.worker;
+
+import std.alloc;
+
+pub con WK_MAX:       int64 := 1048576;
+pub con WK_E_START:   int64 := 0 - 1;   // kein Proxy oder Start gescheitert
+pub con WK_E_GROESSE: int64 := 0 - 2;   // Rahmen leer, zu gross oder Puffer zu klein
+pub con WK_E_TOT:     int64 := 0 - 3;   // Worker beendet oder Verbindung gestoert
+pub con WK_E_FRIST:   int64 := 0 - 4;   // Frist abgelaufen
+
+// Handle: +0 pid (0 = tot), +8 Schreibende, +16 Leseende, +24 Kratzbereich (32)
+con WK_H: int64 := 56;
+
+fn _wkRpc(op: int64, a1: int64, a2: int64, fd0: int64, fd1: int64, data: int64, dlen: int64): int64 {
+  @if (TARGET_IS_X86_64 == 1) {
+    var b: int64 := alloc(1024);
+    var i: int64 := 0;
+    while (i < 1024) { poke64(b + i, 0); i := i + 8; }
+    poke64(b, op); poke64(b + 8, a1); poke64(b + 16, a2); poke64(b + 32, dlen);
+    i := 0;
+    while (i < dlen) { poke8(b + 40 + i, peek8(data + i)); i := i + 1; }
+    var mh: int64 := b + 576;
+    var iov: int64 := b + 640;
+    var cm: int64 := b + 672;
+    var rp: int64 := b + 704;
+    poke64(mh + 16, iov); poke64(mh + 24, 1);
+    poke64(iov, b); poke64(iov + 8, 40 + dlen);
+    if (fd0 >= 0) {
+      poke64(mh + 32, cm); poke64(mh + 40, 24);
+      poke64(cm, 24);
+      poke32(cm + 8, 1); poke32(cm + 12, 1);
+      poke32(cm + 16, fd0); poke32(cm + 20, fd1);
+    }
+    var r: int64 := sys_sendmsg(1019, mh, 16384);   // MSG_NOSIGNAL
+    if (r >= 0) {
+      poke64(iov, rp); poke64(iov + 8, 16); poke64(mh + 32, 0); poke64(mh + 40, 0);
+      r := sys_recvmsg(1019, mh, 0);
+      if (r <= 0) { r := 0 - 32; } else { r := peek64(rp); }
+    }
+    free(b, 1024);
+    return r;
+  } @else {
+    return 0 - 38;
+  }
+}
+
+fn _wkJetztMs(ts: int64): int64 {
+  clock_gettime(1, ts);   // CLOCK_MONOTONIC
+  return peek64(ts) * 1000 + peek64(ts + 8) / 1000000;
+}
+
+// Startet den Worker. prog: absoluter Pfad, derselbe wie in path:.
+// Rueckgabe: Handle (> 0) oder WK_E_START.
+pub fn WorkerStart(prog: pchar): int64 {
+  var l: int64 := StrLen(prog);
+  if (l < 1 || l > 511 || _wkRpc(0, 0, 0, 0 - 1, 0 - 1, 0, 0) != 20562) { return WK_E_START; }
+  var h: int64 := alloc(WK_H);
+  var k: int64 := h + 24;
+  // SIGPIPE ignorieren: ein toter Worker liefert einen Fehler, beendet uns nicht.
+  poke64(k, 1); poke64(k + 8, 0); poke64(k + 16, 0); poke64(k + 24, 0);
+  sys_rt_sigaction(13, k, 0, 8);
+  if (sys_pipe2(k, 524288) < 0) { free(h, WK_H); return WK_E_START; }   // O_CLOEXEC
+  var kindEin: int64 := peek32(k);
+  var wr: int64 := peek32(k + 4);
+  if (sys_pipe2(k, 524288) < 0) { close(kindEin); close(wr); free(h, WK_H); return WK_E_START; }
+  var rd: int64 := peek32(k);
+  var kindAus: int64 := peek32(k + 4);
+  var pid: int64 := _wkRpc(4, 1, 1, kindEin, kindAus, prog as int64, l + 1);
+  close(kindEin); close(kindAus);
+  if (pid <= 0) { close(wr); close(rd); free(h, WK_H); return WK_E_START; }
+  poke64(h, pid); poke64(h + 8, wr); poke64(h + 16, rd);
+  return h;
+}
+
+// Beendet den Worker und gibt das Handle frei.
+pub fn WorkerStop(h: int64) {
+  if (h <= 0) { return; }
+  _wkToeten(h);
+  free(h, WK_H);
+}
+
+fn _wkToeten(h: int64) {
+  var pid: int64 := peek64(h);
+  if (pid <= 0) { return; }
+  close(peek64(h + 8)); close(peek64(h + 16));
+  sys_kill(pid, 9);
+  _wkRpc(5, pid, 0, 0 - 1, 0 - 1, 0, 0);   // wait4: kein Zombie
+  poke64(h, 0);
+}
+
+// n Byte uebertragen (events 1 = lesen, 4 = schreiben). 0 oder Fehlerwert.
+fn _wkIo(h: int64, fd: int64, events: int64, buf: int64, n: int64, ende: int64): int64 {
+  var k: int64 := h + 24;
+  var da: int64 := 0;
+  while (da < n) {
+    var rest: int64 := ende - _wkJetztMs(k);
+    if (rest <= 0) { return WK_E_FRIST; }
+    poke64(k, fd | (events << 32));
+    var p: int64 := sys_poll(k, 1, rest);
+    if (p == 0) { return WK_E_FRIST; }
+    if (p < 0) { return WK_E_TOT; }
+    var r: int64 := 0;
+    if (events == 1) { r := read(fd, (buf + da) as pchar, n - da); }
+    else {
+      // hoechstens PIPE_BUF: nach POLLOUT blockiert das nicht
+      var t: int64 := n - da;
+      if (t > 4096) { t := 4096; }
+      r := write(fd, (buf + da) as pchar, t);
+    }
+    if (r <= 0) { return WK_E_TOT; }
+    da := da + r;
+  }
+  return 0;
+}
+
+// Eine Anfrage, eine Antwort, zusammen hoechstens fristMs Millisekunden.
+// Rueckgabe: Laenge der Antwort (> 0) oder WK_E_*; nach WK_E_TOT, WK_E_FRIST
+// und einer zu grossen Antwort ist der Worker beendet.
+pub fn WorkerCall(h: int64, anfrage: int64, len: int64, antwort: int64, max: int64, fristMs: int64): int64 {
+  if (h <= 0 || peek64(h) <= 0) { return WK_E_TOT; }
+  if (len < 1 || len > WK_MAX || max < 1) { return WK_E_GROESSE; }
+  var kopf: int64 := h + 48;
+  var ende: int64 := _wkJetztMs(h + 24) + fristMs;
+  poke64(kopf, len);
+  var r: int64 := _wkIo(h, peek64(h + 8), 4, kopf, 8, ende);
+  if (r == 0) { r := _wkIo(h, peek64(h + 8), 4, anfrage, len, ende); }
+  if (r == 0) { r := _wkIo(h, peek64(h + 16), 1, kopf, 8, ende); }
+  if (r == 0) {
+    var n: int64 := peek64(kopf);
+    if (n < 1 || n > max || n > WK_MAX) { r := WK_E_GROESSE; }
+    else {
+      r := _wkIo(h, peek64(h + 16), 1, antwort, n, ende);
+      if (r == 0) { return n; }
+    }
+  }
+  _wkToeten(h);
+  return r;
+}
+
+fn _wkLies(buf: int64, n: int64): bool {
+  var da: int64 := 0;
+  while (da < n) {
+    var r: int64 := read(0, (buf + da) as pchar, n - da);
+    if (r <= 0) { return false; }
+    da := da + r;
+  }
+  return true;
+}
+
+// Worker-Seite. Rueckgabe: Laenge der Anfrage, 0 = Ende, WK_E_GROESSE.
+pub fn WorkerRecv(buf: int64, max: int64): int64 {
+  var kopf: int64 := alloc(8);
+  var da: bool := _wkLies(kopf, 8);
+  var n: int64 := peek64(kopf);
+  free(kopf, 8);
+  if (!da) { return 0; }
+  if (n < 1 || n > max || n > WK_MAX) { return WK_E_GROESSE; }
+  if (!_wkLies(buf, n)) { return 0; }
+  return n;
+}
+
+// Worker-Seite: Antwort senden. 0 oder WK_E_*.
+pub fn WorkerSend(buf: int64, len: int64): int64 {
+  if (len < 1 || len > WK_MAX) { return WK_E_GROESSE; }
+  var kopf: int64 := alloc(8);
+  poke64(kopf, len);
+  var r: int64 := 0;
+  if (write(1, kopf as pchar, 8) != 8) { r := WK_E_TOT; }
+  free(kopf, 8);
+  var da: int64 := 0;
+  while (r == 0 && da < len) {
+    var w: int64 := write(1, (buf + da) as pchar, len - da);
+    if (w <= 0) { r := WK_E_TOT; } else { da := da + w; }
+  }
+  return r;
+}

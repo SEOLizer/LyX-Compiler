@@ -170,6 +170,7 @@ release <policy> fn=<name> returns=<Typ> lifts=<Dimensionen> sinks=<Senken> purp
 purpose <name>
 region <name>
 sink <fn> [purpose=<p>] [region=<r>]
+worker <absoluter Pfad> sha256=<hex> owner=<wer>
 ```
 
 Ein unbekanntes Wort, ein unbekannter oder fehlender Schlüssel und ein doppelter Eintrag sind Fehler.
@@ -180,7 +181,7 @@ Ein unbekanntes Wort, ein unbekannter oder fehlender Schlüssel und ein doppelte
 | `trust` | `lyxc` meldet in der Unit kein `LYX-FLOW-004`. | Nur bei passendem Hash der Quelldatei. `LYX-FLOW-001` bis `003` bleiben. |
 | `exception` | Ein `LYX-FLOW-004` in Datei oder Funktion bricht den Build nicht. | Nur `004`. Nach `until` bricht jeder Build ab, auch ohne betroffene Stelle. |
 
-`effects=` liest nur die Effektanalyse (`docs/cdc-effekte.md`, #3686). Die Datei wirkt darum auch mit `--capability-profile`, `@forbid` oder `--effects`.
+`effects=` liest nur die Effektanalyse (`docs/cdc-effekte.md`, #3686). Den Eintrag `worker` liest nur `strict` (ebenda). Die Datei wirkt darum auch mit `--capability-profile`, `@forbid` oder `--effects`.
 
 `lib=` gilt ab dem Verzeichnis der Policy-Datei.
 `lyxc` prüft die genannte Datei.

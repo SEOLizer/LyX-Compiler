@@ -170,6 +170,43 @@ Ungeprüfte Annahmen:
 - Die Laufzeit lädt dieselbe Datei. `lyxc` prüft den Hash nur beim Übersetzen.
 - Konstruktoren laufen beim Laden, also vor dem seccomp-Filter.
 
+## Fremder Code im Worker-Prozess (#3686)
+
+Ohne Vertrag läuft die fremde Bibliothek in einem eigenen Programm, dem Worker.
+Der Elternprozess bindet die Bibliothek nicht. Beide reden über `std.worker`:
+
+- Elternprozess: `WorkerStart`, `WorkerCall` mit Frist, `WorkerStop`.
+- Worker: `WorkerRecv`, `WorkerSend`.
+- Ein Rahmen trägt höchstens `WK_MAX` Byte (1 MiB).
+
+Antwortet der Worker nicht, falsch oder gar nicht mehr, beendet `std.worker` ihn.
+Der Elternprozess bekommt einen Fehlerwert.
+
+Der Elternprozess braucht diese Rechte:
+
+```
+@capabilities([process.exec(path: "/opt/app/worker"), io.fd, io.wait, process.signal, system.time, fs.read, fs.write])
+```
+
+`strict` lässt `process.exec` sonst nicht zu. Die Ausnahme gilt, wenn alles zutrifft:
+
+- Jede Angabe `process.exec` hat nur `path:`.
+- Zu jedem Pfad steht in `--flow-trust` ein Eintrag `worker <Pfad> sha256=<hex> owner=<wer>`.
+- Der Hash passt zur Datei.
+- `fs.exec` ist nicht angegeben.
+
+Das Ergebnis ist höchstens `PASS (ASSUMED)`.
+
+Ungeprüfte Annahmen und Grenzen:
+
+- Den Worker begrenzt nur sein eigener Filter. `lyxc` prüft diesen Filter beim Übersetzen des Elternprogramms nicht.
+- Übersetzen Sie den Worker selbst mit `--capability-profile=strict`.
+- Konstruktoren der Bibliothek laufen vor dem Filter des Workers. Der Filter begrenzt sie nicht.
+- Der Hash wird beim Übersetzen geprüft, nicht beim Start.
+- Der Worker startet mit leerer Umgebung. `LD_LIBRARY_PATH` wirkt nicht; nennen Sie in `link` den vollen Pfad.
+- `lyxc-capcheck` kennt die Ausnahme nicht.
+- Nur Linux x86-64.
+
 ## LyxOS: Abbildung der Rechte (#3685)
 
 `--target=lyxos` nimmt weder ein Profil noch `@forbid` an (`CDC006`). Für kein Recht ist die
