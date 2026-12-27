@@ -244,6 +244,31 @@ tools/perf_messen.sh auftrag ergebnis kand 2
 
 Die Rohwerte liegen neben der Datei `ergebnis`.
 
+**Zurückgehaltene Eingaben prüfen.** Messen Sie denselben Kandidaten mit Eingaben, die nicht in die Auswahl eingehen, und wenden Sie die Regel an.
+
+```bash
+tools/perf_messen.sh auftrag abnahme kand 2 abnahme
+tools/perf_messen.sh --abnahme auftrag ergebnis abnahme
+```
+
+Die Regel steht vor der Messung fest: Das größte p99 der zurückgehaltenen Eingaben ist höchstens 105 % des größten p99 der Auswahlmessung, und beide halten das Ziel ein.
+Die Entscheidung mit den Prüfsummen der Messdateien steht in `abnahme.entscheid`.
+`lyxc --perf-messung` überliest Zeilen aus dem zurückgehaltenen Korpus.
+
+**Stapel messen.** `tools/perf_stapel.sh` führt den ersten Aufruf der Funktion unter `gdb` aus und hängt `stack=N` an die Ergebnisdatei.
+Es braucht x86-64 und die Karte `<programm>.map` aus `--map-file`.
+Der Wert ist eine Beobachtung. Er kann eine zu kleine statische Schranke aufdecken (`LYX-PERF-008`), aber keine Schranke belegen.
+
+```bash
+lyxc prog.lyx -o prog --map-file --perf-auftrag=auftrag
+tools/perf_stapel.sh auftrag ergebnis prog
+```
+
+**Cross-Build.** Auf AArch64 und RISC-V schreibt `--perf-auftrag` den Auftrag für `target_cycles` mit `evidence: "measured"`.
+Messen Sie das erzeugte Programm mit `tools/perf_messen.sh` auf dem Zielgerät.
+Bauen Sie dann mit `--perf-messung`. Ohne Auftrag und ohne Messung bricht der Bau mit `LYX-PERF-001` ab.
+Eine Messung auf echter AArch64- oder RISC-V-Hardware gab es nicht.
+
 3. Bauen Sie mit dem Ergebnis.
 
 ```bash

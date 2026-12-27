@@ -44,5 +44,36 @@ baue p.lyx b --perf-messung=m; [ $? != 0 ] && [ ! -f b ] && grep -q 'LYX-PERF-00
 sed 's/target_cycles: 100, evidence: "measured", /max_cycles: 500, /' p.lyx > q.lyx
 baue q.lyx c --perf-messung=m; [ $? != 0 ] && grep -q 'LYX-PERF-004' log && ok || no max_cycles "$(grep error log)"
 
+# ── zurueckgehaltener Korpus ──────────────────────────────────────────────
+ab() { echo "code=$H symbol=calc zaehler=core_cycles klasse=$1 n=30000 p99=$2 zuverlaessig=ja korpus=abnahme"; }
+zeile "$H" core_cycles 80 > m
+ab neu 84 > m2
+bash "$MESS" --abnahme auf m m2 > log && grep -q '^ABNAHME PASS .*auswahl=80 abnahme=84' log && grep -q '# sha256' m2.entscheid && ok || no Abnahme "$(cat log)"
+ab neu 85 > m2
+bash "$MESS" --abnahme auf m m2 > log; [ $? != 0 ] && grep -q 'ueber 105' log && ok || no "Abnahme zu langsam" "$(cat log)"
+ab k 80 > m2
+bash "$MESS" --abnahme auf m m2 > log; [ $? != 0 ] && grep -q 'Klasse doppelt' log && ok || no "Abnahme Klasse" "$(cat log)"
+: > m2
+bash "$MESS" --abnahme auf m m2 > log; [ $? != 0 ] && grep -q 'keine Abnahmemessung' log && ok || no "Abnahme leer" "$(cat log)"
+ab neu 10 > m2
+baue p.lyx a --perf-messung=m2 && grep -q 'TARGET_UNKNOWN' log && ok || no "Abnahme waehlt nie" "$(grep LYX log)"
+
+# ── Messauftrag beim Cross-Build ──────────────────────────────────────────
+printf '@performance(target_cycles: 100, evidence: "measured")\nfn calc(n: int64): int64 { return n + 1; }\nfn main(): int64 { return calc(0) - 1; }\n' > x.lyx
+for z in arm64 riscv64; do
+  baue x.lyx x_$z --target=$z --perf-auftrag=auf_$z && grep -q 'TARGET_UNKNOWN' log && [ -f x_$z ] && grep -q 'symbol=calc ziel=100' auf_$z && ok || no "Auftrag $z" "$(grep -m2 -E 'LYX|rror' log)"
+  echo "code=$(sed -n '1s/code=\([0-9a-f]*\).*/\1/p' auf_$z) symbol=calc zaehler=core_cycles klasse=k n=30000 p99=40 zuverlaessig=ja" > m_$z
+  baue x.lyx y_$z --target=$z --perf-messung=m_$z --explain-performance && grep -q 'TARGET_MET.*p99 40' log && ok || no "Messung $z" "$(grep -m2 -E 'LYX|TARGET|rror' log)"
+  baue x.lyx n_$z --target=$z; [ $? != 0 ] && grep -q 'LYX-PERF-001' log && ok || no "ohne Messung $z" "$(grep -m2 -E 'LYX|rror' log)"
+done
+
+# ── gemessener Stapel statt Handeintrag ───────────────────────────────────
+if command -v gdb >/dev/null; then
+  : > ms
+  baue p.lyx s --map-file --perf-auftrag=aufs && bash "$ROOT/tools/perf_stapel.sh" aufs ms s && grep -q ' symbol=calc stack=[1-9][0-9]*$' ms && ok || no Stapelwerkzeug "$(cat ms log)"
+  W="$(sed -n 's/.* stack=//p' ms)"
+  baue p.lyx s2 --perf-messung=ms --explain-performance && ! grep -q 'LYX-PERF-008' log && ok || no "Stapel widerspricht nicht" "w=$W $(grep LYX log)"
+else echo "HINWEIS: gdb fehlt, Stapelwerkzeug nicht gefahren"; fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
