@@ -176,7 +176,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 
 Nicht erfasst:
 
-- Werte, die eine `std`-Funktion in einen übergebenen Puffer schreibt, gelten nicht als unbekannt.
+- Schreibt eine `std`-Funktion in einen Puffer, gilt er nur bei bekannten Lesefunktionen (Datei, Socket, Warteschlange) als unbekannt.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
 - Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
@@ -200,7 +200,7 @@ auch wenn kein Geheimnis im Programm fließt.
 | Berührungspunkt | Entscheidung | Grund | Herkunft |
 |---|---|---|---|
 | Effekt- und Senkentabelle (#3670) | eine Tabelle; IFC ergänzt je Parameter die Senkenklasse | keine zweite Aufzählung | Nutzer |
-| Aufrufgraph (#3671) | ein Graph; IFC ergänzt Label-Zusammenfassungen (#3714) | wie oben | Nutzer |
+| Aufrufgraph (#3671) | Entscheidung: ein Graph. Abweichung in #3714: IFC löst Aufrufe über den Namen in einem eigenen Fixpunkt auf | offen | Nutzer |
 | FFI-Regeln (#3677) | gleiche Erkennung der Grenze, getrennte Vertrauensregeln | Rechte und Daten sind verschiedene Verträge | Entwurf |
 | Bericht (#3680) | ein Schema `lyx.evidence/1.0` | `docs/edp-rahmen.md`, Abschnitt 8 | Entwurf |
 

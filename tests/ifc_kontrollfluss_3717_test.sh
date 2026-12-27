@@ -33,4 +33,8 @@ leck wirft_im_helfer 'fn t(z: Zahl) { if (z == 7) { throw 1; } }
 fn main(): int64 { var z: Zahl := 7; try { t(z); PrintLn("x"c); } catch (e: int64) { } return 0; }'
 leck exit_im_helfer 'fn t(z: Zahl) { if (z == 7) { exit(1); } }
 fn main(): int64 { var z: Zahl := 7; t(z); PrintLn("x"c); return 0; }'
+leck exit_zwei_ebenen 'var g: Zahl := 7;
+fn t() { if (g == 7) { exit(1); } }
+fn u() { t(); }
+fn main(): int64 { u(); PrintLn("x"c); return 0; }'
 exit $FAIL

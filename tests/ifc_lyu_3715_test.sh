@@ -76,4 +76,12 @@ flick version; bau "$ALT"
 if grep -q 'unbekannt: alt' "$TMP/p.log" && grep -q '^LYX-FLOW-004' "$TMP/p.log"; then ok policy_version; else nok "policy_version: $(zeig)"; fi
 cp "$TMP/alt.gut" "$TMP/alt.lyu"; flick kurz; bau "$ALT"
 if [ $RC != 0 ] && grep -q 'LYX-IFC-010' "$TMP/p.log"; then ok kaputt; else nok "kaputt: rc $RC $(zeig)"; fi
+# Unit ohne Angaben: auch ihre Variablen belegen nichts -- nie PASS, mit und
+# ohne Kennzeichnung im Importeur.
+printf '%s\n' 'unit stumm;' 'pub var g: pchar := "g"c;' > "$TMP/stumm.lyx"; unit_bau stumm; rm "$TMP/stumm.lyx"
+for t in "$T" ''; do
+  printf '%s\nimport stumm;\nfn main(): int64 { PrintLn(g); return 0; }\n' "$t" > "$TMP/q.lyx"
+  timeout 120 "$LYXC" "$TMP/q.lyx" --std-path="$ROOT" -I "$TMP" --flow=explicit -o "$TMP/q" > "$TMP/p.log" 2>&1
+  im_bericht "stumm_unproven_${#t}" 'UNPROVEN'
+done
 exit $FAIL
