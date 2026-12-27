@@ -77,6 +77,42 @@ print(tiefe(fn["f"]))
 EOF
 )
 [ "$O" = "$V" ] && ok || no "objdump-Gegenrechnung" "Compiler $V, objdump $O"
+# Beispiel aus Konzept 3.2: 64 B lebend + 8 B Uebergang + max(80, 144) = 216 B.
+# Der Eintrittsuebergang von f selbst (8 B) zaehlt hier zum Wert: 224.
+B='fn h1(x: int64): int64 { var a: int64[1]; return a[0]; }
+fn h2(x: int64): int64 { var a: int64[9]; return a[0]; }
+@performance(max_stack: 224) fn f(x: int64): int64 { var y: int64 := x; return h1(y) + h2(y); }'
+gut "216-Byte-Beispiel" "$B
+$M"
+W=$(wert "$B
+$M" /max_stack)
+[ "$W" = 224 ] && ok || no "216-Byte-Beispiel Wert" "$W"
+lauf "$B
+$M" --emit-asm
+cat > t.py <<'PY'
+import re
+fn=None; d={}; peak={}; ruf={}; fertig=set()
+for l in open("c.asm"):
+    m=re.match(r'^(\w+):',l)
+    if m: fn=m.group(1); d[fn]=0; peak[fn]=0; ruf[fn]=[]; continue
+    if not fn or fn in fertig: continue
+    t=l.split('  ')[-1].strip().replace(',',' ').split()
+    if not t: continue
+    if t[0]=="push": d[fn]+=8
+    elif t[0]=="pop": d[fn]-=8
+    elif t[0]=="sub" and t[1]=="rsp": d[fn]+=int(t[2],0)
+    elif t[0]=="call": ruf[fn].append(d[fn])
+    elif t[0]=="ret": fertig.add(fn)
+    peak[fn]=max(peak[fn],d[fn])
+print(peak["h1"], peak["h2"], ruf["f"][-1])
+PY
+R=$(python3 t.py)
+[ "$R" = "80 144 64" ] && ok || no "216: Rahmen laut Disassemblat (h1 h2 f-lebend)" "$R"
+# zwei Stapelargumente (7. und 8.) getrennt ausgewiesen
+lauf "@performance(max_stack: $BIG) fn f(a: int64, b: int64, c: int64, d: int64, e: int64, g: int64, h: int64, i: int64): int64 { return a+b+c+d+e+g+h+i; }
+fn main(): int64 { return f(1,2,3,4,5,6,7,8) * 0; }" "--evidence-report ev.json"
+grep -q "Stapelargumente 16 B (nicht im Wert)" ev.json && ok || no "Aufruferargumente" "$(grep -m2 -E 'Stapel|error' ev.json log)"
+
 # Laufzeithelfer zaehlen mit (#3731: eingefuegte Aufrufe)
 p() { echo "@performance(max_stack: $BIG) fn f(x: int64): int64 { $1 return x; }"$'\n'"$M"; }
 L=$(wert "$(p '')" /max_stack); P=$(wert "$(p 'PrintInt(x);')" /max_stack)
@@ -164,6 +200,51 @@ EOF
 grep -qE "f scope=closure $S Byte" c.map && ok || no "Bereichskarte" "$(grep -A3 Vertragsbereiche c.map)"
 LO=$(wert "$(cs $BIG ', scope: "local"')" .f/max_code_size)
 [ "$LO" = "$F" ] && ok || no "scope local" "$LO statt $F"
+# Unabhaengig von der Karte (#3734): Funktionen aus objdump -z finden (f an
+# seinem Direktwert), Huelle selbst ablaufen. Die Zahl des Compilers ist die
+# Summe der Funktionsbereiche; abgelaufen sind davon alle Bytes bis auf tote
+# (zweiter Epilog, Fuellbytes).
+OB='fn g(x: int64): int64 { var y: int64 := 0; while (y < x) { y := y + 3; } return y; }
+@performance(max_code_size: 1000000) fn f(x: int64): int64 { return g(x) + 987654321; }
+fn main(): int64 { return f(1) * 0; }'
+OS=$(wert "$OB" .f/max_code_size)
+lauf "$OB"
+cat > u.py <<'PY'
+import re,subprocess,struct
+b=open("c","rb").read()
+entry=struct.unpack_from("<Q",b,24)[0]
+out=subprocess.run(["objdump","-b","binary","-m","i386:x86-64","-M","intel","-D","-z","--insn-width=15",
+    "--adjust-vma=0x400000","c"],capture_output=True,text=True).stdout
+ins={}
+for l in out.splitlines():
+    p=l.split("\t")
+    if len(p)==3: ins[int(p[0].strip()[:-1],16)]=(len(p[1].split()),p[2].split())
+ziele=sorted({int(t[1],16) for n,t in ins.values() if t[:1]==["call"] and len(t)==2 and t[1].startswith("0x")})
+def nach(a): return next(z for z in ziele+[len(b)+0x400000] if z>a)
+def lauf(a):
+    seen=set(); fns=set(); st=[a]
+    while st:
+        a=st.pop()
+        while a in ins and a not in seen:
+            seen.add(a); n,t=ins[a]
+            if a in ziele: fns.add(a)
+            if t[0]=="call": st.append(int(t[1],16))
+            elif t[0].startswith("j") or t[0].startswith("loop"):
+                st.append(int(t[1],16))
+                if t[0]=="jmp": break
+            elif t[0] in ("ret","ud2"): break
+            a+=n
+    return seen,fns
+def bytes_(seen): return sum(ins[a][0] for a in seen)
+f=[z for z in ziele if any("0x3ade68b1" in " ".join(ins[a][1]) for a in ins if z<=a<nach(z))]
+assert len(f)==1, f
+seen,fns=lauf(f[0])
+bereiche=sum(nach(z)-z for z in fns)
+print(bytes_(seen), bereiche, len(fns))
+PY
+read -r AB BE NF < <(python3 u.py)
+# Kein Byte zu wenig; ueberzaehlt wird nur Totes (hoechstens 64 B je Funktion)
+[ "$OS" = "$BE" ] && [ "$NF" = 2 ] && [ "$AB" -le "$OS" ] && [ $((OS - AB)) -le $((64 * NF)) ] && ok || no "objdump ohne Karte" "Compiler $OS, Bereiche ${BE:-?} ($NF Funktionen), abgelaufen ${AB:-?}"
 # local braucht keine geschlossene Huelle
 gut "local mit FFI" "@cap(system.exit) extern fn getpid(): int32 link \"libc.so.6\";
 @performance(max_code_size: $BIG, scope: \"local\") fn f(x: int64): int64 { return getpid() as int64; }
@@ -197,6 +278,14 @@ done
 printf 'unit u;\n@performance(max_heap: 0) pub fn h(): int64 { return 0; }\n' > u.lyx
 rm -f u.lyu; "$LYXC" --std-path="$ROOT" --compile-unit u.lyx -o u.lyu > log 2>&1
 [ $? != 0 ] && [ ! -e u.lyu ] && grep -q 'LYX-PERF-001.*statischen Programms' log && ok || no "compile-unit" "$(grep -m2 error log)"
+
+# gemeinsamer Helfer: der Wert je Vertrag haengt nicht an der Reihenfolge
+H='fn h(x: int64): int64 { var a: int64[4]; a[0] := x; return a[0]; }'
+A='@performance(max_stack: 4096) fn p(x: int64): int64 { return h(x); }'
+B='@performance(max_stack: 4096) fn q(x: int64): int64 { var b: int64[20]; b[0] := h(x); return b[0]; }'
+werte() { printf '%s\n%s\n%s\nfn main(): int64 { return p(0) + q(0); }\n' "$1" "$2" "$H" > o.lyx; "$LYXC" --std-path="$ROOT" o.lyx -o o --explain-performance 2>&1 | grep '^performance:' | sed 's/,.*B, Grenze/ G/' | sort; }
+AB="$(werte "$A" "$B")"; BA="$(werte "$B" "$A")"
+[ "$(printf '%s\n' "$AB" | grep -c performance)" = 2 ] && [ "$AB" = "$BA" ] && ok || no "Reihenfolge" "$AB / $BA"
 
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

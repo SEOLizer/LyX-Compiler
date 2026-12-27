@@ -63,11 +63,17 @@ Schlüssel von `@performance`. Vor dem genannten Paket weist lyxc den Schlüssel
 | `evidence: "measured"` | keine | #3742 |
 | `max_cycles` | kein Zeitnachweis | noch keines: braucht ein Maschinenmodell (PC-10, PC-11 im Konzept) |
 
-Stand: `max_stack`, `max_heap: 0`, `max_code_size` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
+Stand: `max_stack`, `max_heap: 0`, `max_code_size`, `max_rodata`, `max_static` und `scope` prüft lyxc am fertigen Maschinencode (x86-64, `src/frontend/pc_pruefen.lyx`).
 Grenzen dieser Prüfung:
 - Vertragsfunktionen in geschachtelten Funktionen ergeben immer `LYX-PERF-003`.
 - Die Prüfung läuft nur beim Bau eines statischen Programms. `--compile-unit`, `--emit-obj` und `--shared` weisen Verträge ab.
 - Der Stack von Signalbehandlern zählt nicht mit.
+- `max_rodata` und `max_static` zählen die Datenobjekte, auf die der Code verweist, als obere Schranke.
+  `con`, `let` und Literale sind rodata, `var` und Laufzeitzellen static. Objekte unbekannter Herkunft zählen in beiden.
+  Ohne Beleg bleiben Tabellen, deren Anfangswerte erst der Programmstart schreibt.
+- Der Wert von `max_stack` enthält die Rücksprungadresse der Vertragsfunktion (8 Byte).
+  Konzept 3.2 rechnet sie dem Aufrufer zu. Der Beleg nennt sie und die Stapelargumente des Aufrufers getrennt.
+  Das Beispiel mit 216 Byte ergibt darum 224 Byte.
 - Verträge aus Units, die nur als `.lyu` vorliegen, werden nicht geprüft.
 
 Grund für die Reihenfolge: Die Pakete liefern je eine prüfbare Metrik.
@@ -95,6 +101,12 @@ Eine Seitentabelle wäre eine zweite Zuordnung, die jeder Durchlauf mitpflegen m
 
 Gemessen mit lyxc 1.3.9A (`docs/pc-bestand.md`, nicht mit 1.3.15A wiederholt): `calculate` hat mit `@energy(1)` 143 Byte, mit `@energy(5)` 409 Byte.
 `--target-cpu`, `@cpu` und `-O3` ändern die Befehle der Demo nicht.
+Methodentabellen (`new K`) und in den Code eingebettete Meldetexte zählen als `rodata`.
+LYX-PERF-006 vergleicht Code und Datenbereich der Datei. `evidence_check.py --freigabe` sperrt auch einen Bericht ohne Verpflichtung.
+`@energy(N)` ohne `;` vor einer Deklaration, die keine Funktion ist, ist ein Fehler.
+
+**Offen zu #3738:** kein Regelprotokoll (Annahme/Ablehnung je Transformation), keine Schalter je Familie, kein Überlese-Nachweis für die Restlängen.
+
 Neue Varianten brauchen je Familie eine Vorbedingung und einen Wirkungsnachweis (#3738).
 
 ## 5. Konfliktregeln
@@ -136,7 +148,8 @@ Die Familie `LYX-PERF` ist entschieden (Nutzer). Die Zuordnung ist Entwurf.
 | `--explain-performance` | zeigt Auswahl und Ablehnungsgründe | der Entwickler muss die Wahl nachvollziehen | Entwurf |
 | unbekannter Wert | Fehler | kein stiller Default | Entwurf |
 
-Heute weist lyxc `--perf-report` als unbekannten Schalter ab.
+Stand (#3736): `--perf-report` und `--explain-performance` sind gebaut. `--perf-search` folgt mit #3739.
+`tools/evidence_check.py <bericht> <erzeugnis> --freigabe <version>` gibt nur frei, wenn Hash und Compiler-Version stimmen und jede Verpflichtung `PASS` ist.
 
 ## 8. Andere Ziele
 
