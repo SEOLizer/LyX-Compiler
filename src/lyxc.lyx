@@ -4165,7 +4165,125 @@ pub type CompilerConfig = class {
     return "E"c;
   }
 
-  fn _dalKette(parser: Parser, source: pchar, astRoot: int64): int64 {
+  fn _dalGleich(a: int64, b: int64, n: int64): bool {
+    var i: int64 := 0;
+    while (i < n) { if (peek8(a + i) != peek8(b + i)) { return false; } i += 1; }
+    return true;
+  }
+
+  // #4123: Stufe eines Aufrufziels ausserhalb dieser Unit. -1 = kein Ziel einer
+  // importierten Unit (Builtin, Funktionszeiger), 0 = uneingestuft (auch .lyu),
+  // sonst die SCHWAECHSTE Stufe aller gleichnamigen Ziele.
+  fn _dalImportStufe(sema: Sema, parser: Parser, source: pchar, site: int64, nm: pchar, nl: int64): int64 {
+    var sb: int64 := parser.nodes + site * PARSER_NODE_SIZE;
+    var alias: int64 := -1;   // bei `alias.F()` der Import des Alias
+    if (peek64(sb + NODE_OFF_IVAL) == 1) {
+      var recv: int64 := peek64(sb + NODE_OFF_C0);
+      if (recv >= 0) {
+        var rb: int64 := parser.nodes + recv * PARSER_NODE_SIZE;
+        if (peek64(rb) == NK_IDENT) {
+          var i: int64 := 0;
+          while (i < parser.nodeCount) {
+            var ib: int64 := parser.nodes + i * PARSER_NODE_SIZE;
+            var a: int64 := -1;
+            if (peek64(ib) == NK_IMPORT) { a := peek64(ib + NODE_OFF_C0); }
+            if (a >= 0) {
+              var ab: int64 := parser.nodes + a * PARSER_NODE_SIZE;
+              if (peek64(ab + NODE_OFF_SLEN) == peek64(rb + NODE_OFF_SLEN)
+                  && self._dalGleich(source as int64 + peek64(ab + NODE_OFF_SVAL), source as int64 + peek64(rb + NODE_OFF_SVAL), peek64(rb + NODE_OFF_SLEN))) { alias := i; }
+            }
+            i += 1;
+          }
+        }
+      }
+    }
+    var best: int64 := -1;
+    var u: int64 := 0;
+    while (u < pcAnz) {
+      var nimm: bool := true;
+      if (alias >= 0) {
+        var an: int64 := parser.nodes + alias * PARSER_NODE_SIZE;
+        nimm := pcFinden((source as int64 + peek64(an + NODE_OFF_SVAL)) as pchar, peek64(an + NODE_OFF_SLEN)) == u;
+      }
+      if (nimm) { best := self._dalUnitStufe(pcNodes(u), pcSrc(u), pcHead(u), nm, nl, best); }
+      u += 1;
+    }
+    var g: int64 := 0;   // .lyu-Units liegen nicht im Parse-Cache
+    while (g < GvAnzahl()) {
+      var r: int64 := GvSatz(g);
+      var ausQuelle: bool := pcFinden(peek64(r) as pchar, peek64(r + 8)) >= 0;
+      if (!ausQuelle && best < 0) {
+        if (self._dalUnitStufe(peek64(r + 16), peek64(r + 24) as pchar, peek64(r + 104), nm, nl, -1) >= 0) { best := 0; }
+      }
+      g += 1;
+    }
+    return best;
+  }
+
+  fn _dalUnitStufe(nodes: int64, src: pchar, head: int64, nm: pchar, nl: int64, best: int64): int64 {
+    var d: int64 := head;
+    while (d >= 0) {
+      var b: int64 := nodes + d * PARSER_NODE_SIZE;
+      if (peek64(b) == NK_FUNC_DECL && peek64(b + NODE_OFF_ISPUB) != 0 && peek64(b + NODE_OFF_SLEN) == nl
+          && self._dalGleich(src as int64 + peek64(b + NODE_OFF_SVAL), nm as int64, nl)) {
+        var st: int64 := pcDalStufe(b);
+        if (st == 0) { best := 0; }
+        else if (best != 0 && st > best) { best := st; }
+      }
+      d := peek64(b + NODE_OFF_NEXT);
+    }
+    return best;
+  }
+
+  // Urteil ueber EINE Kante; true = Fehler.
+  fn _dalUrteil(nm: pchar, nl: int64, stufe: int64, zp: pchar, zl: int64, zst: int64): bool {
+    if (zst == 0) {
+      // Ziel ohne Einstufung. Unter A und B ist das ein Fehler: dort ist die
+      // Rueckverfolgbarkeit des ganzen Pfades der Zweck der Einstufung. Unter
+      // C..E bleibt es eine Warnung, sonst waere jede Stufe gleich streng --
+      // und dann braeuchte es keine Stufen.
+      if (stufe <= 2) {
+        EPrintStr("error: "c);
+        sys_write(2, nm as int64, nl);
+        EPrintStr(": @dal("c);
+        EPrintStr(self._dalBuchstabe(stufe));
+        EPrintStrLn(") ruft eine Funktion ohne Einstufung"c);
+        EPrintStr("  Ziel: "c);
+        sys_write(2, zp, zl);
+        EPrintStrLn(""c);
+        EPrintStrLn("  Auf Stufe A und B muss der ganze Pfad eingestuft sein, sonst ist die"c);
+        EPrintStrLn("  Zusage an der ersten Funktionsgrenze zu Ende. Ausweg: das Ziel selbst"c);
+        EPrintStrLn("  auszeichnen -- @dal(E) sagt ausdruecklich \"keine Sicherheitsauswirkung\"."c);
+        return true;
+      }
+      EPrintStr("warning: "c);
+      sys_write(2, nm as int64, nl);
+      EPrintStr(": @dal("c);
+      EPrintStr(self._dalBuchstabe(stufe));
+      EPrintStr(") ruft die nicht eingestufte Funktion "c);
+      sys_write(2, zp, zl);
+      EPrintStrLn(""c);
+    } else if (zst > stufe) {
+      // Das Ziel ist WENIGER streng eingestuft als der Aufrufer.
+      EPrintStr("error: "c);
+      sys_write(2, nm as int64, nl);
+      EPrintStr(": @dal("c);
+      EPrintStr(self._dalBuchstabe(stufe));
+      EPrintStr(") ruft @dal("c);
+      EPrintStr(self._dalBuchstabe(zst));
+      EPrintStrLn(") -- das Ziel ist weniger streng eingestuft"c);
+      EPrintStr("  Ziel: "c);
+      sys_write(2, zp, zl);
+      EPrintStrLn(""c);
+      EPrintStrLn("  Eine Funktion erbt die Anforderungen ihrer Aufrufer: was von A aus"c);
+      EPrintStrLn("  gerufen wird, traegt A. Entweder das Ziel hoeher einstufen oder den"c);
+      EPrintStrLn("  Aufruf aus dem eingestuften Pfad herausnehmen."c);
+      return true;
+    }
+    return false;
+  }
+
+  fn _dalKette(parser: Parser, sema: Sema, source: pchar, astRoot: int64): int64 {
     if (parser.DalAnzahl() == 0) { return 0; }
 
     var gr: CallGraph := new CallGraph();
@@ -4191,53 +4309,24 @@ pub type CompilerConfig = class {
                 var zl:  int64 := gr.FuncNameLen(zi);
                 if (zp != 0 && zl > 0 && (zl != nl || zi != idx)) {
                   var zst: int64 := self._dalStufeVonName(parser, source, zp, zl);
-                  if (zst == 0) {
-                    // Ziel ohne Einstufung. Unter A und B ist das ein Fehler:
-                    // dort ist die Rueckverfolgbarkeit des ganzen Pfades der
-                    // Zweck der Einstufung. Unter C..E bleibt es eine Warnung,
-                    // sonst waere jede Stufe gleich streng -- und dann braeuchte
-                    // es keine Stufen.
-                    if (stufe <= 2) {
-                      EPrintStr("error: "c);
-                      sys_write(2, nm as int64, nl);
-                      EPrintStr(": @dal("c);
-                      EPrintStr(self._dalBuchstabe(stufe));
-                      EPrintStrLn(") ruft eine Funktion ohne Einstufung"c);
-                      EPrintStr("  Ziel: "c);
-                      sys_write(2, zp, zl);
-                      EPrintStrLn(""c);
-                      EPrintStrLn("  Auf Stufe A und B muss der ganze Pfad eingestuft sein, sonst ist die"c);
-                      EPrintStrLn("  Zusage an der ersten Funktionsgrenze zu Ende. Ausweg: das Ziel selbst"c);
-                      EPrintStrLn("  auszeichnen -- @dal(E) sagt ausdruecklich \"keine Sicherheitsauswirkung\"."c);
-                      return 1;
-                    }
-                    EPrintStr("warning: "c);
-                    sys_write(2, nm as int64, nl);
-                    EPrintStr(": @dal("c);
-                    EPrintStr(self._dalBuchstabe(stufe));
-                    EPrintStr(") ruft die nicht eingestufte Funktion "c);
-                    sys_write(2, zp, zl);
-                    EPrintStrLn(""c);
-                  } else if (zst > stufe) {
-                    // Das Ziel ist WENIGER streng eingestuft als der Aufrufer.
-                    EPrintStr("error: "c);
-                    sys_write(2, nm as int64, nl);
-                    EPrintStr(": @dal("c);
-                    EPrintStr(self._dalBuchstabe(stufe));
-                    EPrintStr(") ruft @dal("c);
-                    EPrintStr(self._dalBuchstabe(zst));
-                    EPrintStrLn(") -- das Ziel ist weniger streng eingestuft"c);
-                    EPrintStr("  Ziel: "c);
-                    sys_write(2, zp, zl);
-                    EPrintStrLn(""c);
-                    EPrintStrLn("  Eine Funktion erbt die Anforderungen ihrer Aufrufer: was von A aus"c);
-                    EPrintStrLn("  gerufen wird, traegt A. Entweder das Ziel hoeher einstufen oder den"c);
-                    EPrintStrLn("  Aufruf aus dem eingestuften Pfad herausnehmen."c);
-                    return 1;
-                  }
+                  if (self._dalUrteil(nm, nl, stufe, zp as pchar, zl, zst)) { return 1; }
                 }
               }
               i := i + 1;
+            }
+            var si: int64 := 0;
+            while (si < gr.SiteCount()) {
+              if (gr.SiteFrom(si) == idx) {
+                var zb: int64 := parser.nodes + gr.SiteNode(si) * PARSER_NODE_SIZE;
+                var tp: pchar := (source as int64 + peek64(zb + NODE_OFF_SVAL)) as pchar;
+                var tl: int64 := peek64(zb + NODE_OFF_SLEN);
+                // Ein gleichnamiges Ziel dieser Unit beurteilt die Kante oben.
+                if (peek64(zb) == NK_CALL && tl > 0 && (peek64(zb + NODE_OFF_IVAL) == 1 || gr.FuncIndex(tp, tl) < 0)) {
+                  var ist: int64 := self._dalImportStufe(sema, parser, source, gr.SiteNode(si), tp, tl);
+                  if (ist >= 0 && self._dalUrteil(nm, nl, stufe, tp, tl, ist)) { return 1; }
+                }
+              }
+              si += 1;
             }
           }
         }
@@ -5795,7 +5884,7 @@ pub type CompilerConfig = class {
     // #2918: `@dal` entlang des Aufrufgraphen. Zielunabhaengig und vor dem
     // Codegen -- die Einstufung ist eine Aussage ueber den Quelltext, nicht
     // ueber ein Erzeugnis.
-    if self._dalKette(parser, source, astRoot) != 0 {
+    if self._dalKette(parser, sema, source, astRoot) != 0 {
       self.exitCode := 1;
       return self.exitCode;
     }
