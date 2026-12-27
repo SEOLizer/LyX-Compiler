@@ -8,6 +8,9 @@
 # Felder, Reihenfolge und Schreibweise (ohne Leerraum) von `expected`.
 # Die Reihenfolge der Zeilen ist frei.
 #
+# FDC_ARCHIV=<datei>: je Abweichung eine Zeile mit Eingabe, Soll, Ist und
+# SHA-256 des Erzeugnisses (= <kandidat>) (#3775).
+#
 # Exit 0 alle richtig; 1 falsche Ergebnisse; 2 Lauf ungültig (fehlende,
 # doppelte oder zusätzliche Ergebnisse, Kandidat mit rc != 0, Aufruffehler).
 set -u
@@ -34,6 +37,14 @@ falsch=$(comm -23 "$T/soll" "$T/ist" | wc -l)
 if [ "$falsch" -ne 0 ]; then
   echo "FALSCH: $falsch von $(wc -l < "$T/soll")" >&2
   comm -23 "$T/soll" "$T/ist" | head -5 | sed 's/^/  soll: /' >&2
+  if [ -n "${FDC_ARCHIV:-}" ]; then
+    sha="$(sha256sum < "$1" | cut -d" " -f1)"
+    comm -23 "$T/soll" "$T/ist" | while IFS= read -r z; do
+      id="${z#*\"id\":\"}"; id="${id%%\"*}"
+      printf '{"artifact_sha256":"%s","input":%s,"expected":%s,"actual":%s}\n' "$sha" \
+        "$(grep -m1 -F "\"id\":\"$id\"" "$T/eingabe")" "$z" "$(grep -m1 -F "\"id\":\"$id\"" "$T/ist")"
+    done > "$FDC_ARCHIV"
+  fi
   exit 1
 fi
 echo "OK: $(wc -l < "$T/soll") Ergebnisse richtig"
