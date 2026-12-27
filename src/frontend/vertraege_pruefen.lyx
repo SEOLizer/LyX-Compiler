@@ -31,6 +31,8 @@ var vpWurzel: int64 := 0;       // 1: Wurzeldatei (numTab/DAL gibt es nur dort)
 var vpZielOk: int64 := 0;       // 1: x86-64 Linux, 2: arm64/riscv64 Linux (#3745)
 var vpLib:    int64 := 0;       // 1: --compile-unit
 var vpFehler: int64 := 0;
+var vpHatAsm: bool := false;
+pub fn VpHatAsm(): bool { return vpHatAsm; }
 var vpU:      int64 := 0 - 1;   // Unit-Index wie in cg_erreichbar (-1 Wurzel)
 // #3731: Vertragsfunktionen {unit, knoten, pflicht-ab, pflicht-bis, perf} = 40 B
 var vpFn:     int64 := 0;
@@ -178,6 +180,37 @@ fn _vpPerf(fnN: int64, symbol: pchar, perf: int64) {
   }
 }
 
+// #3779: return-Anweisungen mit Wert; jede braucht ihren eigenen Vergleich.
+fn _vpReturnZahl(n: int64): int64 {
+  if (!_vpGueltig(n)) { return 0; }
+  var z: int64 := 0;
+  if (_vpKind(n) == NK_RETURN && _vpGueltig(_vpC(n, 0))) { z := 1; }
+  var c: int64 := 0;
+  while (c < 4) {
+    var x: int64 := _vpC(n, c);
+    while (_vpGueltig(x)) { z := z + _vpReturnZahl(x); x := _vpNext(x); }
+    c := c + 1;
+  }
+  return z;
+}
+
+// #3779: Lockstep-Aussagen je Gegenstand getrennt (Konzept 5.3). Den
+// Rueckgabeausdruck belegt src/lyxc.lyx am fertigen Code, die externe Wirkung
+// VertraegeBilanz an der Aufrufhuelle; der Rest wird nur einmal ausgefuehrt.
+fn _vpLockstep(n: int64, symbol: pchar) {
+  var i: int64 := _vpNeu(n, symbol, "integrity_return"c);
+  if (i >= 0) { PfText(i, PF_VERHALTEN, "Rueckgabeausdruck zweimal berechnet und vor der Rueckgabe verglichen"c); _vpOffen(i, "zweite, byte-gleiche Rechnung nicht am Erzeugnis belegt (nur x86-64; Zugriffe auf Modulvariablen bleiben unbelegt)"c); }
+  if (i >= 0) { PfZahl(i, PF_GRENZE, _vpReturnZahl(_vpC(n, 2))); PfText(i, PF_EINHEIT, "returns"c); }
+  i := _vpNeu(n, symbol, "integrity_intermediate"c);
+  _vpOffen(i, "Zwischenwerte vor dem return werden nur einmal berechnet (adaptive num-Funktionen: nicht belegt)"c);
+  i := _vpNeu(n, symbol, "integrity_control"c);
+  _vpOffen(i, "Steuerfluss und Verzweigungen werden nicht wiederholt"c);
+  i := _vpNeu(n, symbol, "integrity_inputs"c);
+  _vpOffen(i, "beide Berechnungen lesen dieselben gespeicherten Eingaben: ein falscher Eingabewert bleibt unerkannt"c);
+  i := _vpNeu(n, symbol, "integrity_outputs"c);
+  if (i >= 0) { PfText(i, PF_VERHALTEN, "externe Wirkung erst nach dem Vergleich"c); _vpOffen(i, "Aufrufhuelle nicht bestimmt"c); }
+}
+
 // ── Vertraege einer Funktion ──────────────────────────────────────────────
 // iv: iVal des Knotens; methode: dort liegen andere Bits (cg_erreichbar).
 fn _vpFunktion(n: int64, symbol: pchar, methode: bool, capN: int64, uccN: int64) {
@@ -204,6 +237,7 @@ fn _vpFunktion(n: int64, symbol: pchar, methode: bool, capN: int64, uccN: int64)
     if (i >= 0) {
       PfZahl(i, PF_GRENZE, wc);
       PfText(i, PF_EINHEIT, "iterations"c);
+      PfText(i, PF_VERHALTEN, "Iterationsbudget, weder Zeit noch Zyklen"c);
       PfText(i, PF_NACHWEIS_SOLL, "STATIC_BOUND"c);
       if (vpLib == 0) {
         // Der Nachweis (_wcetNachweis) bricht den Build ab, wenn er scheitert;
@@ -222,6 +256,7 @@ fn _vpFunktion(n: int64, symbol: pchar, methode: bool, capN: int64, uccN: int64)
   if (((iv >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK) != 0) {
     i := _vpNeu(n, symbol, "integrity"c);
     _vpOffen(i, "Laufzeitmassnahme, kein statischer Nachweis"c);
+    if (((iv >> ANNO_INTEGRITY_SHIFT) & ANNO_INTEGRITY_MASK) == INTEGRITY_LOCKSTEP) { _vpLockstep(n, symbol); }
   }
   if (vpWurzel != 0) {
     var dal: int64 := vpParser.DalStufe(n);
@@ -256,12 +291,40 @@ fn _vpCaps(cn: int64, symbol: pchar, art: pchar) {
   _vpOffen(i, "Freigaberegel E gegen A noch nicht geprueft (#3669)"c);
 }
 
+// ── #3778: @redundant -- getrennte Pflichten D1..D5 (Konzept 5.3) ─────────
+// D1 und D2 traegt src/lyxc.lyx nach der Codeerzeugung nach; D3..D5 sind ohne
+// Zielbeleg bzw. Ausfuehrung nicht belegbar und bleiben UNPROVEN.
+fn _vpRedPflicht(n: int64, symbol: pchar, art: pchar, verhalten: pchar, offen: pchar) {
+  var i: int64 := _vpNeu(n, symbol, art);
+  if (i < 0) { return; }
+  PfText(i, PF_VERHALTEN, verhalten);
+  PfText(i, PF_NACHWEIS_SOLL, "EXACT_ARTIFACT"c);
+  _vpOffen(i, offen);
+}
+
+fn _vpRedundant(n: int64, symbol: pchar) {
+  if ((_vpF(n, NODE_OFF_IVAL) & VAR_FLAG_REDUNDANT) == 0) { return; }
+  _vpRedPflicht(n, symbol, "redundant_d1"c, "drei nicht ueberlappende Speicherobjekte nach Optimierung und Linken"c,
+    "Platzierung nicht geprueft (nur globale Variablen auf x86-64)"c);
+  _vpRedPflicht(n, symbol, "redundant_d2"c, "alle Leser ueber den Voter, alle Schreiber auf alle Kopien, Aliase und FFI"c,
+    "Zugriffsbilanz verlangt --verify-tmr auf x86-64"c);
+  _vpRedPflicht(n, symbol, "redundant_d3"c, "ein Schreiber, Ausschluss von Lesen und Schreiben; ein Lesezugriff mit Selbstheilung zaehlt als Schreibzugriff"c,
+    "lyxc kennt die Kontexte nicht: Ausschluss nicht belegt"c);
+  _vpRedPflicht(n, symbol, "redundant_d4"c, "eine beschaedigte Kopie: richtiger Wert; drei verschiedene Woerter: Abbruch; Grenze: zwei gleich beschaedigte Kopien oder eine falsche Quelle setzen sich durch"c,
+    "lyxc fuehrt den Voter nicht aus: Stoerungstest noetig"c);
+  _vpRedPflicht(n, symbol, "redundant_d5"c, "physische Trennung (ECC-Wort, Speicherbank)"c,
+    "keine physische Zuordnung fuer das Ziel"c);
+}
+
 // Geschachtelte Funktionen: jede `fn` irgendwo im Rumpf.
 fn _vpGeschachtelt(n: int64, aussen: pchar, tiefe: int64) {
   var cur: int64 := n;
   while (_vpGueltig(cur) && tiefe < VP_MAXTIEFE) {
     if (_vpKind(cur) == NK_FUNC_DECL) {
       _vpFunktion(cur, StrConcat(StrConcat(aussen, "."c), _vpName(cur)), false, 0 - 1, 0 - 1);
+    } else if (_vpKind(cur) == NK_VAR_DECL) {
+      _vpRedundant(cur, StrConcat(StrConcat(aussen, "."c), _vpName(cur)));
+      _vpGeschachtelt(_vpC(cur, 1), aussen, tiefe + 1);
     } else {
       var cmax: int64 := 4;
       if (_vpKind(cur) == NK_BLOCK) { cmax := 1; }
@@ -294,6 +357,9 @@ fn _vpKette(kopf: int64, klasse: pchar) {
         var sym: pchar := _vpName(cur);
         if (StrLen(klasse) > 0) { sym := StrConcat(StrConcat(klasse, "."c), sym); }
         _vpFunktion(cur, sym, StrLen(klasse) > 0, capN, uccN);
+      } else if (k == NK_VAR_DECL) {
+        _vpRedundant(cur, _vpName(cur));
+        if (capN >= 0) { _vpCaps(capN, "unit"c, "capabilities"c); }
       } else if (k == NK_TYPE_DECL || k == NK_CLASS_DECL) {
         if (capN >= 0) { _vpCaps(capN, _vpName(cur), "capabilities"c); }
         // Bit 1 von iVal = Typ-Alias, der hat keine Methoden.
@@ -354,6 +420,10 @@ pub fn VertraegeSammeln(p: Parser, kopf: int64, datei: pchar, wurzelName: pchar)
   vpFnN := 0;
   _vpKette(kopf, ""c);
   _vpNumerik();
+  // #3778: Inline-Assembler der Wurzeldatei kann jede Zelle beschreiben (D2).
+  vpHatAsm := false;
+  var an: int64 := 0;
+  while (an < vpNc) { if (_vpKind(an) == NK_ASM) { vpHatAsm := true; } an := an + 1; }
   vpWurzel := 0;
   var u: int64 := 0;
   while (u < pcAnz) {
@@ -400,6 +470,11 @@ pub fn VertraegeBilanz() {
           && (StrEquals(PfTextVon(i, PF_ART), "wcet"c) || StrEquals(PfTextVon(i, PF_ART), "stack_limit"c))) {
         PfErgebnis(i, PF_UNPROVEN, PF_KEINE_ART, ""c);
         PfText(i, PF_OFFEN, text);
+      }
+      if (StrEquals(PfTextVon(i, PF_ART), "integrity_outputs"c)) {
+        if (bekannt == 0) { PfText(i, PF_OFFEN, text); }
+        else if (efxBilMaske == 0) { PfErgebnis(i, PF_PASS, PF_STATIC_PROOF, "src/cg_effekte.lyx"c); PfText(i, PF_OFFEN, ""c); }
+        else { PfErgebnis(i, PF_FAIL, PF_STATIC_PROOF, "src/cg_effekte.lyx"c); PfText(i, PF_OFFEN, "externe Wirkung in der Aufrufhuelle, vor dem Vergleich"c); }
       }
       if (bekannt == 0) { ExsAnwenden(i, text, VpZielProfil()); }   // #3757
       i := i + 1;

@@ -132,7 +132,8 @@ done 3< "$MATRIX"
 if [ -z "${FDC_MATRIX:-}" ]; then
   while read -r q; do
     [ -n "${GENANNT[$q]:-}" ] || { echo "FAIL Sonde ohne Zeile in der Matrix: $q"; FAIL=$((FAIL+1)); }
-  done < <(cd "$FDC" && find . -name '*.lyx' | sed 's|^\./||' | sort)
+  # pilot/ und stoerung/ gehoeren tests/fdc_pilot_3775 bzw. fdc_stoerung_3780.
+  done < <(cd "$FDC" && find . -name '*.lyx' -not -path './pilot/*' -not -path './stoerung/*' | sed 's|^\./||' | sort)
   # Gegenprobe: eine verfaelschte Erwartung muss das Ziel rot machen.
   printf 'X1\tstack_limit\tfehlerhaft\tlinux\tressourcen/sl_rahmen_zu_klein.lyx\t-\tlauf:0:\tx\t-\nX2\twcet\tgut\tlinux\tzeit/wc_schleife_gut.lyx\t-\tfehler:gibt es nicht\tx\t-\n' > "$TMP/falsch.tsv"
   if FDC_MATRIX="$TMP/falsch.tsv" FDC_BERICHT= bash "$0" > "$TMP/falsch.log" 2>&1 || [ "$(grep -c '^FAIL X' "$TMP/falsch.log")" -ne 2 ]; then

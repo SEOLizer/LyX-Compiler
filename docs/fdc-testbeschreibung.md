@@ -56,6 +56,18 @@ Eine Anweisung je Zeile. `//` beginnt einen Kommentar.
 | `ignore <z> <e> "Begründung"` | bewusst ohne Wirkung |
 | `degrade <z> <e> -> <neu> outputs "…" deadline <n> <einheit> return "…" responsible "…"` | degradierter Betrieb |
 
+## Überwachung, Zeit und Stack
+
+| Anweisung | Pflicht im Bericht |
+| --- | --- |
+| `monitor <id> primary <f> check <g> [accept <name> …]` | `fdc_independent_<id>`: gemeinsamer Helfer, gemeinsame Modulvariable oder externe Wirkung ist `FAIL`; unbekannter Knoten ist `UNPROVEN` |
+| `time <id> exec\|reaction <n> us [measured <m> source "…"]` | `fdc_exec_time_<id>` oder `fdc_reaction_deadline_<id>`: ohne Zielmodell immer `UNPROVEN`, mit Messwert `MEASURED` |
+| `stack <id> local <n> B` | `fdc_stack_local_<id>`: eigener Rahmen der Funktion am x86-64-Erzeugnis |
+
+`@wcet` zählt Iterationen, keine Zeit. Der transitive Stack kommt aus `@performance(max_stack: …)`.
+Erklärt die Beschreibung einen `interrupt`, ergänzen `time` und `stack` die offene Pflicht `fdc_interrupt_depth`.
+Beispiele: `tests/fdc_lockstep_3779_test.sh` und `tests/fdc_zeitbericht_3781_test.sh`.
+
 ## Ausdrücke
 
 Typen: `bool`, `u8` bis `u64`, `i8` bis `i64` (auch `uint…`, `int…`).
