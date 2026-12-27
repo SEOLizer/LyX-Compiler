@@ -73,6 +73,10 @@ IntLiteral          = DecimalLiteral
 - Wertebereich: Ein Ganzzahlliteral ist hoechstens 2^64-1 (18446744073709551615).
   Darueber meldet der Lexer einen Fehler (rc != 0); der Wert laeuft nicht mehr
   still um. Die Grenze gilt fuer alle Basen: 0x, 0b/%, 0o/&, $ (immer Hex-Praefix) und Dezimal.
+- Ein Dezimalliteral ab 2^63 ist ein uint64-Wert. An einem int64-Ziel (Variable,
+  Zuweisung, Feld, Parameter einer Funktion derselben Datei, Rueckgabe, PrintInt)
+  wird es zu einer negativen Zahl;
+  der Compiler warnt dort (#4126). Hex, binaer und oktal sind Bitmuster und bleiben still.
 - Praefixe % und &: Die Grammatik nennt sie als Literalpraefixe. Der Lexer
   wertet sie nur dort als Praefix, wo ein Operand beginnen kann (nach
   `(`, `,`, `=`, `return`, einem Operator). Nach einem Operanden sind sie Rest
