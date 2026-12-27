@@ -93,6 +93,14 @@ pruefe "Annahme nicht akzeptiert" 1 "LYX-EVID-008" r.json c n.json
 richtlinie k.json 'r["ausnahme"]=[]'
 pruefe "Tippfehler in der Richtlinie" 2 "unbekannter Schluessel" r.json c k.json
 
+# @verified (#3758): der Sammeleintrag ist Information und sperrt nichts
+printf '@verified("lyx.effekte@1")\nfn f(a: int64): int64 { return a + 1; }\nfn main(): int64 { return f(0) - 1; }\n' > c.lyx
+timeout 120 "${BAU[@]}" -o c --evidence-report r.json > log 2>&1 || no "Bau verified" "$(tail -3 log)"
+richtlinie v.json ''
+pruefe "@verified frei" 0 "(0 Ausnahme(n))" r.json c v.json
+V="$(python3 -I -c 'import json;print(json.load(open("r.json"))["compiler"]["version"])')"
+timeout 60 python3 -I "$P" r.json c --freigabe "$V" > aus 2>&1 && ok || no "@verified mit --freigabe" "$(head -3 aus)"
+
 # Ausnahmen: @stack_limit ist nie PASS (#3820)
 printf '@stack_limit(4096) fn f(a: int64): int64 { return a + 1; }\nfn main(): int64 { return f(0) - 1; }\n' > c.lyx
 timeout 120 "${BAU[@]}" -o c --evidence-report r.json > log 2>&1 || no "Bau stack_limit" "$(tail -3 log)"

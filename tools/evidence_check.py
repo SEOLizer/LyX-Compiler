@@ -225,8 +225,8 @@ def main():
         if not b["obligations"]:
             print("GESPERRT keine Verpflichtung im Bericht")
             return 1
-        offen = [p for p in b["obligations"] if p["status"] != "PASS"
-                 or (p["enforcement"] != "information" and p["evidence_kind"] not in HART)]
+        offen = [p for p in b["obligations"] if p["enforcement"] != "information"
+                 and (p["status"] != "PASS" or p["evidence_kind"] not in HART)]
         if offen:
             print("GESPERRT " + ", ".join("%s %s" % (p["status"], p["id"]) for p in offen))
             return 1
