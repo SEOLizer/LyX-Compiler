@@ -55,7 +55,12 @@ numeric|@numeric(mode: precision, bits: 53)|fn
 confidential|@confidential|struct alias
 no_log|@no_log|struct alias
 local_only|@local_only|struct alias
-flow_sink|@flow_sink(kind: "log", data: [0])|fn methode extern'
+flow_sink|@flow_sink(kind: "log", data: [0])|fn methode extern
+declassify|@declassify(policy: "a.b")|fn
+personal_data|@personal_data|struct alias
+storage|@storage(eu_only)|struct alias
+retention|@retention(days: 30)|struct alias
+purpose|@purpose("invoice")|struct alias'
 
 # Jedes Vertragsattribut des Registers braucht eine Zeile: ein neues ohne
 # Faelle macht den Test rot.

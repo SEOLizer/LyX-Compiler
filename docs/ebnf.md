@@ -427,7 +427,8 @@ FuncAttr            = EnergyAttr
                     | FpAttr
                     | EffectAttr
                     | FlowSinkAttr
-                    | VerifiedAttr ;
+                    | VerifiedAttr
+                    | FlowReleaseAttr ;
 
 (* #2894: Freigaben fuer den x86-64-Vektorisierer, Standard ist (false), also
    strikt IEEE 754. Funktionsannotation OHNE ';', nur an freien Funktionen
@@ -496,6 +497,15 @@ StackLimitAttr      = "@stack_limit" "(" IntLiteral ")" ;   (* Bytes, 1..1677721
 FlowLabelAttr       = "@confidential" | "@no_log" | "@local_only" ;
 FlowSinkAttr        = "@flow_sink" "(" "kind" ":" ( '"log"' | '"network"' )
                       "," "data" ":" "[" IntLiteral { "," IntLiteral } [ "," ] "]" ")" ;
+
+(* #3721/#3723: Freigabe an einer freien Funktion und Infrastrukturkennzeichen
+   an `type`-Alias oder `struct`. Policy, Zwecke und Regionen stehen nicht im
+   Quelltext, sondern in --flow-trust (docs/ifc-spezifikation.md). *)
+FlowReleaseAttr     = "@declassify" "(" "policy" ":" StringLiteral ")" ;
+FlowInfraAttr       = "@personal_data"
+                    | "@purpose" "(" StringLiteral ")"
+                    | "@storage" "(" ( Ident | StringLiteral ) ")"
+                    | "@retention" "(" "days" ":" IntLiteral [ "," "anchor" ":" StringLiteral ] ")" ;
 
 (* #3730: Vertrag an einer freien, geschachtelten Funktion oder Methode mit
    Rumpf. Grenzen sind Ganzzahlliterale von 0 bis 2^63-1. `max_cycles` und
@@ -683,6 +693,7 @@ Abschnitt 20.1.
 Doppelung (#3753): `@performance`, `@stack_limit`, `@wcet`, `@dal`, `@integrity`,
 `@energy`, `@capabilities`, `@uses_caller_cap`, `@cap`, `@jni`, `@lifecycle`,
 `@operation`, `@confidential`, `@no_log`, `@local_only`, `@flow_sink`,
+`@declassify`, `@personal_data`, `@purpose`, `@storage`, `@retention`,
 `@no_heap` und `@no_network` stehen
 je Deklaration hoechstens einmal (Codes CDC005, LYX-PERF-001, LYX-IFC-001,
 sonst LYX-EVID-001). Alle Attribute stehen im Register
@@ -703,6 +714,8 @@ sagen, wo ein Attribut stehen darf; diese Tabelle schraenkt sie ein.
 | `@capabilities` | Funktion, Methode, extern, `type X = class`, `unit`, `import` |
 | `@confidential` `@no_log` `@local_only` | `type`-Alias, `struct` |
 | `@flow_sink` | Funktion, geschachtelte Funktion, Methode, extern |
+| `@declassify` | freie Funktion |
+| `@personal_data` `@purpose` `@storage` `@retention` | `type`-Alias, `struct` |
 | `@uses_caller_cap` | Funktion, Methode |
 | `@cap` | extern |
 | `@packed` | `struct` |
@@ -959,7 +972,7 @@ ReturnType          = Type | TupleType ;
 # 7. Type Grammar
 
 ```ebnf
-TypeDecl            = [ FlowLabelAttr ] [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
+TypeDecl            = { FlowLabelAttr | FlowInfraAttr } [ Visibility ] "type" Ident [ TypeParamClause ] "=" TypeDef [ ";" ] ;
 
 (* #2134: generische Typen. Mit TypeParamClause ist TypeDef nur StructDef,
    FlatStructDef, PackedStructDef oder ClassDef -- kein Interface, kein

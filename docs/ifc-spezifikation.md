@@ -126,6 +126,8 @@ Entscheidung (Entwurf): Das Register ist diese Tabelle. Es gibt bisher kein `LYX
 | `LYX-FLOW-006` | Speicherregion nicht nachgewiesen | 3 |
 | `LYX-FLOW-007` | nicht autorisierte Herabstufung | 2 |
 
+Die Codes 101 bis 109 meldet der Speicherbroker zur Laufzeit (`docs/ifc-broker.md`).
+
 Laufzeitverletzungen erhalten ab Stufe 3 eigene Codes ab `LYX-FLOW-101`.
 Diagnosen nennen nie Werte.
 
@@ -136,8 +138,7 @@ Diagnosen nennen nie Werte.
 | Schalter | `--flow=off\|report\|explicit\|strict`, Vorgabe `off` | Opt-in | Entwurf |
 | `report` | listet Befunde, der Build läuft weiter; die Ausgabe nennt das Profil | ein Bericht ist kein Nachweis | Entwurf |
 | `explicit` | verbotene explizite Flüsse sind Fehler | erster nutzbarer Fehler | Entwurf |
-| `strict` | zusätzlich Kontrollfluss und geschlossene Grenzen (#3720) | ab Stufe 2 | Entwurf |
-| `strict` heute | `explicit`, dazu Kontrollfluss; `LYX-FLOW-004` bricht den Build (#3717) | Verträge und Ausnahmen folgen mit #3720 | Entwurf |
+| `strict` | zusätzlich Kontrollfluss und geschlossene Grenzen (#3720, Abschnitt 8c) | ab Stufe 2 | Entwurf |
 | zwei verschiedene Angaben oder unbekannter Wert | Fehler | keine Herabstufung | Entwurf |
 | Verhältnis zu `--capability-profile` | unabhängige Achsen; kein Profil schaltet das andere ein | Rechte und Datenfluss sind zwei Fragen | Entwurf |
 | Freigabe | verlangt beide in ihrem strengen Profil (#3756) | ein erlaubter Socket erlaubt keine Daten | Entwurf |
@@ -156,6 +157,91 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Terminierung | nicht erfasst: ob eine Schleife endet, gilt nicht als Kennzeichnung |
 | Laufzeit, Mikroarchitektur | nicht erfasst |
 
+## 8c. Die Policy-Datei `--flow-trust=<Datei>` (#3720, #3721, #3723)
+
+Der Build gibt die Datei vor. Der Quelltext kann sie weder ergänzen noch ersetzen.
+Eine Zeile ist ein Eintrag. `#` leitet einen Kommentar ein. Werte enthalten keine Leerzeichen.
+
+```text
+contract <fn> link=<soname> lib=<Datei> sha256=<hex> abi=sysv64 params=<n> owner=<wer> [log=0,1] [net=0] [write=1] [ret=args|unknown]
+trust <Unit-Pfad> sha256=<hex> owner=<wer>
+exception <Datei>[:<fn>] code=LYX-FLOW-004 owner=<wer> until=JJJJ-MM-TT reason=<Text>
+release <policy> fn=<name> returns=<Typ> lifts=<Dimensionen> sinks=<Senken> purpose=<p> owner=<wer> [sha256=<hex>]
+purpose <name>
+region <name>
+sink <fn> [purpose=<p>] [region=<r>]
+```
+
+Ein unbekanntes Wort, ein unbekannter oder fehlender Schlüssel und ein doppelter Eintrag sind Fehler.
+
+| Eintrag | Wirkung | Grenzen |
+|---|---|---|
+| `contract` | Ein Aufruf der `extern fn` ist keine offene Grenze. `log` und `net` nennen die Parameter, die eine Senke sind. `write` nennt Parameter, in die die Funktion schreibt. | Der Vertrag gilt nur bei passendem Hash der Bibliothek, `link` und `params`. Rückrufe sind nicht erlaubt. |
+| `trust` | `lyxc` meldet in der Unit kein `LYX-FLOW-004`. | Nur bei passendem Hash der Quelldatei. `LYX-FLOW-001` bis `003` bleiben. |
+| `exception` | Ein `LYX-FLOW-004` in Datei oder Funktion bricht den Build nicht. | Nur `004`. Nach `until` bricht jeder Build ab, auch ohne betroffene Stelle. |
+
+`lib=` gilt ab dem Verzeichnis der Policy-Datei.
+`lyxc` prüft die genannte Datei.
+Ob der Lader zur Laufzeit dieselbe Datei nimmt, prüft `lyxc` nicht.
+
+Unter `strict` ist jede Grenze ohne Vertrag ein `LYX-FLOW-004`, auch ohne gekennzeichneten Wert.
+
+## 8d. Freigaben mit `@declassify` (#3721)
+
+`@declassify(policy: "name")` steht an einer freien Funktion.
+Ohne passenden Eintrag `release` meldet ein Aufruf `LYX-FLOW-007`.
+
+Ein Aufruf ist autorisiert, wenn alle Bedingungen gelten:
+
+1. Der Eintrag `release` nennt diese Funktion.
+2. Die Funktion ist eindeutig und gibt den Typ `returns` zurück, nicht `pchar` oder `string`.
+3. Aufrufer und Funktion stehen in verschiedenen Modulen.
+4. `sha256` stimmt mit der Quelldatei der Funktion überein. Ohne `sha256` darf der Rumpf keine Senke, keine ungeprüfte Stelle, keinen Abbruch und keinen Schreibzugriff auf Module, Felder oder Parameter haben.
+
+Das Ergebnis verliert nur die Dimensionen in `lifts` (`confidential`, `no_log`, `local_only`).
+Fehlt `log` oder `network` in `sinks`, darf das Ergebnis dorthin nicht.
+
+Kommt ein Argument aus einem Parameter der aufrufenden Funktion, ist seine Herkunft dort offen.
+Dann gilt jede Einschränkung, die `lifts` nicht nennt.
+Eine Hülle um die Freigabe braucht deshalb alle drei Dimensionen in `lifts`.
+
+Eine Unit, die nur als `.lyu` vorliegt, gibt nichts frei. Ihre Kennzeichnungen bleiben.
+
+## 8e. Infrastrukturkennzeichen (#3723)
+
+`@personal_data`, `@purpose("a,b")`, `@storage(region)` und `@retention(days: n, anchor: "x")` stehen an `type`.
+`anchor` ist ohne Angabe `capture`.
+Zwecke und Regionen müssen als `purpose` und `region` in der Policy-Datei stehen (`LYX-IFC-018`).
+
+| Regel | Verhalten |
+|---|---|
+| Senke | Nur die Policy-Datei sagt mit `sink`, welchen Zweck und welche Region eine Funktion hat. |
+| Zweck | Die Senke muss in der Zweckliste jedes beteiligten Werts stehen, sonst `LYX-FLOW-005`. |
+| Region | Dasselbe für die Region, sonst `LYX-FLOW-006`. |
+| Frist | Bei gleichem Anker gilt die kürzeste Frist. Verschiedene Anker sind `LYX-FLOW-005`. |
+| Durchsetzung | `lyxc` prüft nicht, ob jemand löscht. Die Fristen stehen als Laufzeitanforderung im Bericht. |
+
+Je Übersetzung sind höchstens 9 verschiedene Kombinationen möglich (`LYX-IFC-019`).
+Erreicht eine Funktion mit einem Parameter ohne gekennzeichneten Typ zwei verschiedene Senken, gilt keine davon als freigegeben.
+
+## 8f. Buildmanifest (#3722)
+
+Das Manifest ist der Teil `flow` der Verpflichtung `<unit>.program/flow` in `lyx.evidence/1.0` (`--evidence-report`).
+Es gibt kein zweites Format.
+
+| Feld | Inhalt |
+|---|---|
+| `profile`, `policy_version`, `strict_audit` | `strict_audit` ist nur bei `strict` mit `PASS` wahr |
+| `violations`, `unchecked` | Anzahl |
+| `checked_units` | Dateinamen der geprüften Units, sortiert |
+| `trusted_boundaries`, `exceptions`, `releases` | benutzte Verträge und Units, Ausnahmen, Freigaben |
+| `runtime_requirements` | Kennzeichen und kürzeste Frist je Senke |
+| `uncovered_channels` | nicht erfasste Kanäle |
+
+Artefakt- und Quellhashes stehen in `subject` und `sources`, die Policy-Datei als `flow-trust`.
+Gleiche Eingaben ergeben gleiche Bytes. Der Bericht trägt keine Signatur.
+Verglichen wird nur linux-x86_64, weil `--flow` andere Ziele abweist (`LYX-IFC-008`).
+
 ## 8a. Stand der Umsetzung (#3708 bis #3719)
 
 | Punkt | Verhalten |
@@ -167,7 +253,7 @@ Ein Programm ohne IFC-Attribute erzeugt bytegleiche Artefakte.
 | Funktionsgrenze | Zusammenfassung je Funktionsname; gleiche Namen werden vereinigt |
 | Funktionszeiger | die Senken aller Funktionen mit genommener Adresse; das Ziel bleibt `LYX-FLOW-004` |
 | Alias | zwei Namen für denselben Speicher: ein Schreiben trifft beide |
-| Vertrauensgrenze | FFI, `asm`, Funktionszeiger, Rohspeicher: Zeile `IFC-Vertrauensannahme`; keine Ausnahme |
+| Vertrauensgrenze | FFI, `asm`, Funktionszeiger, Rohspeicher: Zeile `IFC-Vertrauensannahme`; unter `strict` Fehler ohne Vertrag (8c) |
 | `LYX-FLOW-004` | in `explicit` Hinweis (`UNPROVEN`, rc 0), in `strict` Fehler |
 | `std` | aus dem Quelltext zusammengefasst; registrierte Funktionen behalten die Senkenklasse aus dem Register |
 | Meldungen in `std` | `LYX-FLOW-004` ohne Kennzeichnung schweigt dort; `001` bis `003` und Befunde mit Kennzeichnung bleiben |
@@ -184,7 +270,6 @@ Nicht erfasst:
   Betroffen sind Puffer aus Literalen, festen Feldern, eigenen Funktionen und eingebauten Zeichenkettenfunktionen, gelesen als `pchar`.
   Füllt dort ein `sys_read` den Puffer, meldet `lyxc` nichts. Dieser Stand galt auch ohne Zusammenfassung der `std`.
 - Ein Alias über eine Modulvariable zwischen zwei Funktionen wird nicht verfolgt.
-- Die Liste vertrauter Module (Abschnitt 10) gibt es noch nicht; kein Modul ist vertraut (#3720).
 
 Verbleibende Meldungen ohne Geheimnis: Speicherinhalte und Daten von außen bleiben unbekannt.
 Sie erreichen eine Senke als `LYX-FLOW-004`, unter `strict` als Fehler.
@@ -212,6 +297,11 @@ Abschnitt 15.3 verlangt, unmodellierte Grenzen im strikten Profil sichtbar abzuw
 | `LYX-IFC-005` | Wert von `--flow` unbekannt |
 | `LYX-IFC-006` | zwei verschiedene `--flow`-Angaben |
 | `LYX-IFC-010` | IFC-Angaben in einer `.lyu` unlesbar |
+| `LYX-IFC-015` | Policy-Datei nicht lesbar oder falsch aufgebaut |
+| `LYX-IFC-016` | Vertrag oder vertraute Unit passt nicht (Hash, `link`, `params`) |
+| `LYX-IFC-017` | Ausnahme abgelaufen |
+| `LYX-IFC-018` | Zweck oder Region nicht registriert |
+| `LYX-IFC-019` | Form eines Attributs oder mehr als 9 Infrastrukturkennzeichen |
 | `LYX-IFC-008` | Ziel ohne IFC |
 | `LYX-IFC-009` | `--flow` mit `--lint-only` |
 
