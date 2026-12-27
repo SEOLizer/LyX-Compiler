@@ -302,12 +302,13 @@ Messung zu #4131 an allen 354 Programmen mit `main` unter `examples/`, gegen lyx
 
 | Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Meldezeilen, vorher | jetzt |
 |---|---:|---:|---:|---:|
-| `explicit` | 257 | 256 | 1552 | 1598 |
-| `strict` | 271 | 270 | 5250 | 5261 |
+| `explicit` | 257 | 248 | 1552 | 1569 |
+| `strict` | 271 | 263 | 5250 | 5215 |
 
 Die Befunde `001` bis `003` bleiben bei 0. Die zusätzlichen Zeilen sind der Preis für die geschlossenen stillen Fälle.
-Die Lockerung für `std`-Ergebnisse allein entfernt unter `explicit` 5 Meldungen in 4 Programmen.
-Insgesamt ist die Zahl der Meldezeilen gestiegen. Die Messungen liefen auf einer ausgelasteten Maschine mit 120 s Zeitgrenze je Programm.
+`std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
+Die Messungen liefen auf einer ausgelasteten Maschine mit 120 s Zeitgrenze je Programm.
+Ein Programm ohne Übersetzungsergebnis zählt wie ein Programm ohne Meldung.
 
 `LYX-FLOW-004` entfällt nicht, wenn kein gekennzeichneter Wert entstehen kann.
 Grund: Das Konzept, Abschnitt 6.1, sagt: „Ein Typ allein genügt nicht, wenn ein Wert aus einer unmodellierten Quelle kommt.“

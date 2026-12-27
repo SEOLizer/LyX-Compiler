@@ -207,6 +207,21 @@ fn main(): int64 {
   PrintLn(s); //SENKE
   return 0;
 }'
+# Wie durch(): ein Parameter im Feld macht oeffentliche Aufrufe nicht unbekannt.
+rein feld_oeffentlich 'type H = struct { s: pchar; };
+fn halt(s: pchar): pchar { var h: H; h.s := s; return h.s; }
+fn main(): int64 { var p: Geheim := "g"c; PrintLn(halt("x"c)); return 0; }'
+# Ueber einen Funktionszeiger ist nicht zu sehen, wohin der Parameter wandert.
+senke par_zeiger 'var gBuf: int64 := 0;
+fn fuell(s: pchar) { poke8(gBuf, StrCharAt(s, 0)); }
+fn main(): int64 {
+  var buf: int64 := "xxxxxxxxxxxx"c as int64;
+  var t: int64 := "yyyy"c as int64; var n: int64 := sys_read(0, t, 4);
+  var f: fn(pchar) := fuell;
+  gBuf := buf; f(t as pchar);
+  PrintLn(buf as pchar); //SENKE
+  return 0;
+}'
 # Gegenproben: ohne Schreibzugriff bzw. ohne Weg in ein Modul bleibt es still.
 rein modul_ohne_schreiben 'var gMsg: pchar;
 fn main(): int64 { gMsg := "rein"c; PrintLn(gMsg); return 0; }'
