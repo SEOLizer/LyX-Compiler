@@ -180,6 +180,8 @@ def schema(b):
             extra = {"capability"}
             if set(p.get("capability", ())) != CAPABILITY:
                 raise ValueError("Capability-Zusatz von " + p["id"])
+        if art == "flow" and "flow" in p:   # #3722
+            extra = {"flow"}
         if art.startswith("fdc_"):
             extra = {"fdc"}
             f = p.get("fdc")

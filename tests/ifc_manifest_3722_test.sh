@@ -56,4 +56,7 @@ bau "$TMP/a" strict
 if python3 -I -c 'import json,sys
 o=[x for x in json.load(open(sys.argv[1]))["obligations"] if x["kind"]=="flow"][0]
 assert o["status"]=="UNPROVEN" and o["flow"]["strict_audit"] is False and o["flow"]["checked_units"]==[]' "$TMP/a/e-strict.json" 2>/dev/null; then ok ohne_kennzeichnung; else nok ohne_kennzeichnung; fi
+# Der Pruefer nimmt den Bericht mit flow-Zusatz an (er brach frueher mit ERROR ab).
+bau "$TMP/a" explicit
+if (cd "$TMP/a" && timeout 60 python3 -I "$ROOT/tools/evidence_check.py" e-explicit.json p) > "$TMP/p.log" 2>&1; then ok pruefer_flow; else nok pruefer_flow; fi
 exit $FAIL
