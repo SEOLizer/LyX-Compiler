@@ -4,6 +4,7 @@
 //
 //   contract <fn> link=<soname> lib=<Datei> sha256=<hex> abi=sysv64 params=<n> owner=<wer>
 //            [log=0,1] [net=0] [write=1] [ret=args|unknown]
+//            [effects=none|fs.read,...]   (#3686: Effektbeschreibung fuer CDC)
 //   trust <Unit-Pfad> sha256=<hex> owner=<wer>
 //   exception <Datei>[:<fn>] code=LYX-FLOW-004 owner=<wer> until=JJJJ-MM-TT reason=<Text_ohne_Leerzeichen>
 //   release <policy> fn=<name> returns=<Typ> lifts=confidential,... sinks=log,network
@@ -11,6 +12,8 @@
 //   purpose <name>
 //   region <name>
 //   sink <fn> [purpose=<p>] [region=<r>]
+//   worker <absoluter Pfad> sha256=<hex> report=<Datei> owner=<wer>   (#3686: std.worker
+//          unter strict; report = --capability-report des Workers)
 //
 // Unbekannte Woerter und Schluessel sind Fehler. Relative `lib=`-Pfade gelten
 // ab dem Verzeichnis der Datei.
@@ -20,6 +23,11 @@ unit src.frontend.ifc_vertrag;
 import src.std.alloc;
 import src.std.io;
 import src.crypto.lic_hmac;
+import src.security.capabilities;
+
+// #3686: ohne --flow (nur CDC/--effects) bricht ein falscher Bibliothekshash
+// nicht ab: der Vertrag gilt nicht, die extern fn bleibt unbekannt.
+pub var ivNachsichtig: int64 := 0;
 
 pub con IV_CONTRACT: int64 := 1;
 pub con IV_TRUST:    int64 := 2;
@@ -28,6 +36,7 @@ pub con IV_RELEASE:  int64 := 4;
 pub con IV_PURPOSE:  int64 := 5;
 pub con IV_REGION:   int64 := 6;
 pub con IV_SINK:     int64 := 7;
+pub con IV_WORKER:   int64 := 8;
 
 // {art, name, kv-Zahl, kv-Tabelle {key, value}, benutzt}
 con IVE_SZ: int64 := 40;
@@ -168,15 +177,17 @@ fn _ivHeute(): int64 {
 }
 
 fn _ivSchluessel(art: int64): pchar {
-  if (art == IV_CONTRACT) { return "link,lib,sha256,abi,params,owner,log,net,write,ret"c; }
+  if (art == IV_CONTRACT) { return "link,lib,sha256,abi,params,owner,log,net,write,ret,effects"c; }
   if (art == IV_TRUST) { return "sha256,owner"c; }
   if (art == IV_AUSNAHME) { return "code,owner,until,reason"c; }
   if (art == IV_RELEASE) { return "fn,returns,lifts,sinks,purpose,owner,sha256"c; }
   if (art == IV_SINK) { return "purpose,region"c; }
+  if (art == IV_WORKER) { return "sha256,owner,report"c; }
   return ""c;
 }
 
 fn _ivPflicht(art: int64): pchar {
+  if (art == IV_WORKER) { return "sha256,owner,report"c; }
   if (art == IV_CONTRACT) { return "link,lib,sha256,abi,params,owner"c; }
   if (art == IV_TRUST) { return "sha256,owner"c; }
   if (art == IV_AUSNAHME) { return "code,owner,until,reason"c; }
@@ -192,6 +203,7 @@ fn _ivArtVon(w: pchar): int64 {
   if (StrEquals(w, "purpose"c)) { return IV_PURPOSE; }
   if (StrEquals(w, "region"c)) { return IV_REGION; }
   if (StrEquals(w, "sink"c)) { return IV_SINK; }
+  if (StrEquals(w, "worker"c)) { return IV_WORKER; }
   return 0;
 }
 
@@ -222,6 +234,50 @@ fn _ivAbsolut(pfad: pchar): pchar {
   return StrConcat(ivDir, pfad);
 }
 
+// Rechte aus effects= als Bitmaske; "none" = 0, -1 = nicht angegeben oder
+// unbekannter Name (beim Laden abgewiesen).
+pub fn IvEffekte(i: int64): int64 {
+  var s: pchar := IvKv(i, "effects"c);
+  if (StrLen(s) == 0) { return 0 - 1; }
+  if (StrEquals(s, "none"c)) { return 0; }
+  var reg: CapabilityRegistry := new CapabilityRegistry();
+  reg.Init();
+  var bits: int64 := 0;
+  var p: int64 := s as int64;
+  while (true) {
+    var n: int64 := 0;
+    while (peek8(p + n) != 0 && peek8(p + n) != 44) { n := n + 1; }
+    var id: int64 := reg.LookupId(p as pchar, n);
+    if (id < 0) { return 0 - 1; }
+    bits := bits | (1 << id);
+    if (peek8(p + n) == 0) { return bits; }
+    p := p + n + 1;
+  }
+  return bits;
+}
+
+// Parameterzahl aus dem Quelltext ab dem Namen: eine extern fn traegt keine
+// Parameterknoten. Gemeinsam fuer ifc_fluss und cg_effekte.
+pub fn IvParamZahl(p: int64): int64 {
+  while (peek8(p) != 40 && peek8(p) != 0) { p := p + 1; }
+  if (peek8(p) == 0) { return 0 - 1; }
+  p := p + 1;
+  var t: int64 := 0;
+  var kommas: int64 := 0;
+  var inhalt: int64 := 0;
+  while (peek8(p) != 0) {
+    var c: int64 := peek8(p);
+    if (c == 47 && peek8(p + 1) == 47) { while (peek8(p) != 10 && peek8(p) != 0) { p := p + 1; } continue; }
+    if (c == 40 || c == 91 || c == 60) { t := t + 1; }
+    else if (c == 41 && t == 0) { if (inhalt == 0) { return 0; } return kommas + 1; }
+    else if (c == 41 || c == 93 || c == 62) { t := t - 1; }
+    else if (c == 44 && t == 0) { kommas := kommas + 1; }
+    if (c > 32) { inhalt := 1; }
+    p := p + 1;
+  }
+  return 0 - 1;
+}
+
 fn _ivListePruefen(zeile: int64, liste: pchar, erlaubt: pchar) {
   var p: int64 := liste as int64;
   while (peek8(p) != 0) {
@@ -233,6 +289,44 @@ fn _ivListePruefen(zeile: int64, liste: pchar, erlaubt: pchar) {
     p := p + n;
     if (peek8(p) == 44) { p := p + 1; }
   }
+}
+
+// Weicht die Datei vom sha256= ab: unter --flow Abbruch, sonst verfaellt der Eintrag.
+fn _ivHashPruefen(i: int64, zeile: int64, pfad: pchar, was: pchar) {
+  var b: int64 := _ivLesen(_ivAbsolut(pfad));
+  if (b != 0 && StrEquals(IvSha(b, ivLen), IvKv(i, "sha256"c))) { return; }
+  var msg: pchar := StrConcat(was, " nicht lesbar oder SHA-256 weicht ab, Eintrag ungueltig:"c);
+  if (ivNachsichtig == 0) { _ivFehler("LYX-IFC-016"c, zeile, msg, pfad); }
+  EPrintStr("warning: LYX-IFC-016: --flow-trust Zeile "c); EPrintInt(zeile);
+  EPrintStr(": "c); EPrintStr(msg); EPrintStr(" "c); EPrintStrLn(pfad);
+  poke64(ivTab + i * IVE_SZ, 0);   // keine Art: IvSuche findet ihn nicht
+}
+
+// Steht `nadel` im nullterminierten Text ab p?
+fn _ivEnthaelt(p: int64, nadel: pchar): bool {
+  var l: int64 := StrLen(nadel);
+  while (peek8(p) != 0) {
+    var k: int64 := 0;
+    while (k < l && peek8(p + k) == peek8(nadel as int64 + k)) { k := k + 1; }
+    if (k == l) { return true; }
+    p := p + 1;
+  }
+  return false;
+}
+
+// "Begrenzter Prozess" braucht einen Beleg: der Capability-Bericht genau dieses
+// Erzeugnisses muss einen installierten Filter nennen.
+// shortcut: Textsuche statt JSON-Parser -- die Datei kommt wie die Policy vom Build.
+fn _ivWorkerBericht(i: int64, zeile: int64) {
+  if (IvArt(i) != IV_WORKER) { return; }   // Hash passte nicht
+  var b: int64 := _ivLesen(_ivAbsolut(IvKv(i, "report"c)));
+  var s: pchar := StrConcat(StrConcat("\"artifact_sha256\": \""c, IvKv(i, "sha256"c)), "\""c);
+  if (b != 0 && _ivEnthaelt(b, s) && _ivEnthaelt(b, "\"runtime_policy\": {\"installed\": true"c)) { return; }
+  var msg: pchar := "kein Capability-Bericht dieses Workers mit installiertem Filter:"c;
+  if (ivNachsichtig == 0) { _ivFehler("LYX-IFC-016"c, zeile, msg, IvKv(i, "report"c)); }
+  EPrintStr("warning: LYX-IFC-016: --flow-trust Zeile "c); EPrintInt(zeile);
+  EPrintStr(": "c); EPrintStr(msg); EPrintStr(" "c); EPrintStrLn(IvKv(i, "report"c));
+  poke64(ivTab + i * IVE_SZ, 0);
 }
 
 // Semantik eines fertigen Eintrags.
@@ -262,9 +356,12 @@ fn _ivPruefen(i: int64, zeile: int64) {
     if (StrLen(IvKv(i, "write"c)) > 0 && IvBits(IvKv(i, "write"c)) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "write=<Indizes> erwartet"c, ""c); }
     var ret: pchar := IvKv(i, "ret"c);
     if (StrLen(ret) > 0 && !StrEquals(ret, "args"c) && !StrEquals(ret, "unknown"c)) { _ivFehler("LYX-IFC-015"c, zeile, "ret=args|unknown erwartet, nicht"c, ret); }
-    var b: int64 := _ivLesen(_ivAbsolut(IvKv(i, "lib"c)));
-    if (b == 0) { _ivFehler("LYX-IFC-016"c, zeile, "Bibliothek nicht lesbar:"c, IvKv(i, "lib"c)); }
-    if (!StrEquals(IvSha(b, ivLen), IvKv(i, "sha256"c))) { _ivFehler("LYX-IFC-016"c, zeile, "SHA-256 der Bibliothek weicht ab, Vertrag ungueltig:"c, IvKv(i, "lib"c)); }
+    if (StrLen(IvKv(i, "effects"c)) > 0 && IvEffekte(i) < 0) { _ivFehler("LYX-IFC-015"c, zeile, "effects=none|<Rechtenamen> erwartet, nicht"c, IvKv(i, "effects"c)); }
+    _ivHashPruefen(i, zeile, IvKv(i, "lib"c), "Bibliothek"c);
+  } else if (art == IV_WORKER) {
+    if (peek8(IvName(i) as int64) != 47) { _ivFehler("LYX-IFC-015"c, zeile, "worker braucht einen absoluten Pfad, nicht"c, IvName(i)); }
+    _ivHashPruefen(i, zeile, IvName(i), "Worker"c);
+    _ivWorkerBericht(i, zeile);
   } else if (art == IV_RELEASE) {
     _ivListePruefen(zeile, IvKv(i, "lifts"c), "confidential,no_log,local_only"c);
     _ivListePruefen(zeile, IvKv(i, "sinks"c), "log,network"c);
