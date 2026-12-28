@@ -17,6 +17,8 @@ var fehler: int64 := 0;
 fn soll(a: int64, b: int64) { if (a != b) { fehler := fehler + 1; } }
 fn g(p: P): int64 { return p.x + p.w; }
 fn mk(i: int64): P { var p: P; p.x := i; p.w := 1; return p; }
+fn elem(i: int64): P { var a: [4]P; a[1].x := i; return a[1]; }
+fn rueck(i: int64) { var q: P := elem(i); var r: P := elem(i + 5); soll(q.x, i); soll(r.x, i + 5); }
 fn felder(i: int64) {
   var a: [4]P; soll(a[3].x + a[0].w, 0);
   a[1].x := i; a[2].w := 7; soll(a[1].x, i);
@@ -42,7 +44,7 @@ fn structs(i: int64) {
 }
 fn main(): int64 {
   var i: int64 := 0;
-  while (i < @N@) { felder(i); literal(i); structs(i); i := i + 1; }
+  while (i < @N@) { felder(i); literal(i); structs(i); rueck(i); i := i + 1; }
   PrintInt(fehler);
   return 0;
 }
