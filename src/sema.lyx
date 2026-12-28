@@ -380,6 +380,7 @@ pub type Sema = class {
   symNutz: int64;     // Symbol -> enumId+1 (ENUM, VAR) bzw. Mitglied+1 (CON)
   symNutzCap: int64;
   prTab: int64; prN: int64; prCap: int64; prProps: int64;   // #4056
+  prIdx: int64; prIdxCap: int64; prIdxN: int64;   // #4140: Hashindex ueber prTab
   prKlasse: pchar; prKlasseLen: int64;
   nutzUmbau: int64;   // zaehlt Umschreibungen; eine Unit mit solchen nimmt das Backend aus dem Cache
   kompiliereUnit: int64;   // 1 = --compile-unit (eine .lyu traegt keine Nutzlast)
@@ -12010,23 +12011,79 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
   }
 
+  // #4140: offene Adressierung ueber prTab, sonst sucht jeder Zugriff alle
+  // Eintraege aller Klassen. Ein Fach haelt Zeile+1. Drei Schluesselarten:
+  //   0 Klassenkopf (cls)      -- der LETZTE gewinnt (liefert die Basis)
+  //   1 Mitglied    (cls, nm)  -- der ERSTE gewinnt
+  //   3 Property    (nm)
+  fn _propFach(art: int64, cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
+    var h: int64 := art;
+    if (art != 3) { h := h + self._symHashVoll(cls, cl) * 1099511628211; }
+    if (art != 0) { h := h ^ self._symHashVoll(nm, nl); }
+    var i: int64 := h & (self.prIdxCap - 1);
+    while (true) {
+      var f: int64 := self.prIdx + i * 8;
+      var z: int64 := peek64(f);
+      if (z == 0) { return f; }
+      var b: int64 := self.prTab + (z - 1) * 96;
+      var a: int64 := peek64(b + 32) & 255;
+      var passt: int64 := 0;
+      if (art == 0) { passt := a == 0; }
+      else if (art == 1) { passt := a != 0; }
+      else { passt := a == 3; }
+      if (passt != 0 && art != 3) { passt := self._strNEq(peek64(b) as pchar, peek64(b + 8), cls, cl); }
+      if (passt != 0 && art != 0) { passt := self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), nm, nl); }
+      if (passt != 0) { return f; }
+      i := (i + 1) & (self.prIdxCap - 1);
+    }
+    return 0;
+  }
+
+  // Eintrag zum Schluessel, 0 = keiner. Traegt vorher neue Zeilen nach.
+  fn _propSuche(art: int64, cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
+    if (self.prN == 0) { return 0; }
+    // Je Zeile hoechstens zwei Faecher (Mitglied und Property-Name): halb voll.
+    if (self.prN * 4 > self.prIdxCap) {
+      var cap: int64 := 256;
+      while (cap < self.prN * 8) { cap := cap * 2; }
+      self.prIdx := alloc(cap * 8);
+      memset(self.prIdx, 0, cap * 8);
+      self.prIdxCap := cap;
+      self.prIdxN := 0;
+    }
+    while (self.prIdxN < self.prN) {
+      var b: int64 := self.prTab + self.prIdxN * 96;
+      var z: int64 := self.prIdxN + 1;
+      var c: pchar := peek64(b) as pchar;
+      var n: pchar := peek64(b + 16) as pchar;
+      var a: int64 := peek64(b + 32) & 255;
+      if (a == 0) {
+        poke64(self._propFach(0, c, peek64(b + 8), n, 0), z);
+      } else {
+        var f: int64 := self._propFach(1, c, peek64(b + 8), n, peek64(b + 24));
+        if (peek64(f) == 0) { poke64(f, z); }
+        if (a == 3) {
+          f := self._propFach(3, c, 0, n, peek64(b + 24));
+          if (peek64(f) == 0) { poke64(f, z); }
+        }
+      }
+      self.prIdxN += 1;
+    }
+    var t: int64 := peek64(self._propFach(art, cls, cl, nm, nl));
+    if (t == 0) { return 0; }
+    return self.prTab + (t - 1) * 96;
+  }
+
   // Mitglied `nm` der Klasse `cls` oder einer Basis; 0 = keines.
   fn _propMitglied(cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
     var tiefe: int64 := 0;
     while (cl > 0 && tiefe < 32) {
-      var par: int64 := 0;
-      var parL: int64 := 0;
-      var i: int64 := 0;
-      while (i < self.prN) {
-        var b: int64 := self.prTab + i * 96;
-        if (peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
-          if ((peek64(b + 32) & 255) == 0) { par := peek64(b + 48); parL := peek64(b + 56); }
-          else if (peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return b; }
-        }
-        i += 1;
-      }
-      cls := par as pchar;
-      cl := parL;
+      var e: int64 := self._propSuche(1, cls, cl, nm, nl);
+      if (e != 0) { return e; }
+      var k: int64 := self._propSuche(0, cls, cl, ""c, 0);
+      if (k == 0) { return 0; }
+      cls := peek64(k + 48) as pchar;
+      cl := peek64(k + 56);
       tiefe += 1;
     }
     return 0;
@@ -12037,31 +12094,18 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var tiefe: int64 := 0;
     while (cl > 0 && tiefe < 32) {
       if (cl == bl && self._strNEq(cls, cl, basis, bl) != 0) { return 1; }
-      var par: int64 := 0;
-      var parL: int64 := 0;
-      var i: int64 := 0;
-      while (i < self.prN) {
-        var b: int64 := self.prTab + i * 96;
-        if ((peek64(b + 32) & 255) == 0 && peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
-          par := peek64(b + 48); parL := peek64(b + 56);
-        }
-        i += 1;
-      }
-      cls := par as pchar;
-      cl := parL;
+      var k: int64 := self._propSuche(0, cls, cl, ""c, 0);
+      if (k == 0) { return 0; }
+      cls := peek64(k + 48) as pchar;
+      cl := peek64(k + 56);
       tiefe += 1;
     }
     return 0;
   }
 
   fn _propIstName(nm: pchar, nl: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.prN) {
-      var b: int64 := self.prTab + i * 96;
-      if ((peek64(b + 32) & 255) == 3 && peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return 1; }
-      i += 1;
-    }
-    return 0;
+    if (self.prProps == 0) { return 0; }
+    return self._propSuche(3, ""c, 0, nm, nl) != 0;
   }
 
   // Deklarationspruefung einer Klasse (Wurzel und Import).
@@ -20661,6 +20705,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0; self.nutzGen := 0;   // #3840
     self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0; self.fmTab := 0; self.fmN := 0; self.fmCap := 0; self.feldLyu := 0;
     self.prTab := 0; self.prN := 0; self.prCap := 0; self.prProps := 0;
+    self.prIdx := 0; self.prIdxCap := 0; self.prIdxN := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
