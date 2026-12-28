@@ -149,6 +149,8 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   5. Erst nach grüner PR-CI mergen, mit Merge-Commit statt Squash; der Branch
      muss `develop` enthalten. Sonst fährt die CI auf `develop` noch einmal voll
      (`tools/ci_baum_geprueft.sh`).
+  Bump und Seed (Schritt 2) nur, wenn sich das Erzeugnis ändert; reine Doku-
+  oder CI-PRs brauchen beides nicht.
   Hat sich `develop` bewegt, ist ohnehin ein neuer Lauf fällig. Ist die Nummer
   dort schon vergeben, neu bumpen.
 - **lyxc auf LyxOS: `bash tools/lyxos_lyxc_version.sh`** in jedem Nachweislauf,
