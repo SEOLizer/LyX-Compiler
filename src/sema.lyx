@@ -533,6 +533,7 @@ pub type Sema = class {
   fnPtrTab:   int64;   // #2813: Ziel-Kennung der ^T-Parameter/-Rueckgabe je Signatur (Unit-Grenze)
   fnPtrCnt:   int64;
   fnPtrCap:   int64;
+  fnIdx: int64; fnIdxCap: int64; fnIdxN: int64;   // #4151: Hashindex ueber fnPtrTab
   symCount: int64;
   // #1701: Besuchsliste fuer die transitive @flight_crit-Pruefung. Ohne sie
   // laeuft eine gegenseitige Rekursion (A ruft B, B ruft A) endlos.
@@ -6164,14 +6165,47 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   }
 
   // Kennzahl des Ziels oder 0 (kein Eintrag).
-  fn _fnZiel(sgi: int64, pidx: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx) { return peek64(e + 16); }
-      i += 1;
+  // #4151: Fach des Schluessels (sgi, schluessel); ein Fach haelt Zeile+1.
+  fn _fnPtrFach(sgi: int64, schluessel: int64): int64 {
+    var h: int64 := sgi * 1099511628211 + schluessel * 2654435761;
+    var i: int64 := (h ^ (h >> 29)) & (self.fnIdxCap - 1);
+    while (true) {
+      var f: int64 := self.fnIdx + i * 8;
+      var z: int64 := peek64(f);
+      if (z == 0) { return f; }
+      var e: int64 := self.fnPtrTab + (z - 1) * 32;
+      if (peek64(e) == sgi && peek64(e + 8) == schluessel) { return f; }
+      i := (i + 1) & (self.fnIdxCap - 1);
     }
     return 0;
+  }
+
+  // ERSTE Zeile von fnPtrTab zum Schluessel, 0 = keine. Traegt vorher neue Zeilen nach.
+  fn _fnPtrZeile(sgi: int64, schluessel: int64): int64 {
+    if (self.fnPtrCnt == 0) { return 0; }
+    if (self.fnPtrCnt * 2 > self.fnIdxCap) {
+      var cap: int64 := 256;
+      while (cap < self.fnPtrCnt * 4) { cap := cap * 2; }
+      self.fnIdx := alloc(cap * 8);
+      memset(self.fnIdx, 0, cap * 8);
+      self.fnIdxCap := cap;
+      self.fnIdxN := 0;
+    }
+    while (self.fnIdxN < self.fnPtrCnt) {
+      var e: int64 := self.fnPtrTab + self.fnIdxN * 32;
+      var f: int64 := self._fnPtrFach(peek64(e), peek64(e + 8));
+      if (peek64(f) == 0) { poke64(f, self.fnIdxN + 1); }
+      self.fnIdxN += 1;
+    }
+    var t: int64 := peek64(self._fnPtrFach(sgi, schluessel));
+    if (t == 0) { return 0; }
+    return self.fnPtrTab + (t - 1) * 32;
+  }
+
+  fn _fnZiel(sgi: int64, pidx: int64): int64 {
+    var e: int64 := self._fnPtrZeile(sgi, pidx);
+    if (e == 0) { return 0; }
+    return peek64(e + 16);
   }
 
   // #3811: Elementbreite von Array-Parameter pidx (99 = Rueckgabe), in fnPtrTab unter pidx + 2000.
@@ -6212,13 +6246,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return self._fnPtrWert(sgi, pidx + 2000);
   }
   fn _fnPtrWert(sgi: int64, schluessel: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == schluessel) { return peek64(e + 16); }
-      i += 1;
-    }
-    return 0;
+    var e: int64 := self._fnPtrZeile(sgi, schluessel);
+    if (e == 0) { return 0; }
+    return peek64(e + 16);
   }
 
   // #3819: Name des benannten Typs von Parameter pidx (oder der Rueckgabe, 99) einer Funktion, die
@@ -6245,15 +6275,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
 
   // Symbol des benannten Typs von Parameter pidx (99 = Rueckgabe) der importierten Funktion sgi, sonst -1.
   fn _fnTypSym(sgi: int64, pidx: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx + 1000) {
-        return self._userSymVonName(peek64(e + 16) as pchar, peek64(e + 24));
-      }
-      i += 1;
-    }
-    return 0 - 1;
+    var e: int64 := self._fnPtrZeile(sgi, pidx + 1000);
+    if (e == 0) { return 0 - 1; }
+    return self._userSymVonName(peek64(e + 16) as pchar, peek64(e + 24));
   }
 
   // Vergleich eines Arguments (oder Rueckgabewerts) mit der Kennzahl des importierten Ziels.
@@ -9813,16 +9837,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // #4095: Parameter mit Einheit ueber die Unit-Grenze -- dieselbe Dimensionspruefung wie
   // bei einer Zuweisung. Der Typname steht seit #3819 in fnPtrTab.
   fn _checkSigEinheit(sgi: int64, pidx: int64, wert: int64) {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx + 1000) {
-        var tu: int64 := self._utypeDeclOfName(peek64(e + 16) as pchar, peek64(e + 24));
-        if (self._utypeHandleKnown(tu) != 0) { self._checkUtypeZiel(tu, wert, wert); }
-        return;
-      }
-      i += 1;
-    }
+    var e: int64 := self._fnPtrZeile(sgi, pidx + 1000);
+    if (e == 0) { return; }
+    var tu: int64 := self._utypeDeclOfName(peek64(e + 16) as pchar, peek64(e + 24));
+    if (self._utypeHandleKnown(tu) != 0) { self._checkUtypeZiel(tu, wert, wert); }
   }
 
   // Eine Typklasse (tcWant = Klasse+1, 0 = kein Urteil) gegen ein Argument.
@@ -20768,6 +20786,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.fnPtrCap := 16;
     self.fnPtrTab := alloc(self.fnPtrCap * 32);
     self.fnPtrCnt := 0;
+    self.fnIdx := 0; self.fnIdxCap := 0; self.fnIdxN := 0;
     self.schmalOffen := 0;   // #3811
     self.schmalOk := 0;
 
