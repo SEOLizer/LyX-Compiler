@@ -34,6 +34,8 @@ fn structs(i: int64) {
   var u: P := P{x: i + 1, y: 2, z: 3, w: 4};
   var v: P := mk(i + 2);
   soll(t.x, i); soll(u.x + u.w, i + 5); soll(v.x, i + 2); soll(u.y + u.z, 5);
+  var lit: [2]P := [t, v];
+  t.y := 5; soll(lit[0].x, i); soll(lit[0].y, 0); soll(lit[1].x, i + 2);
   var k: int64 := 0;
   while (k < 2) { var s: P := mk(k); soll(s.x, k); k := k + 1; }
 }
