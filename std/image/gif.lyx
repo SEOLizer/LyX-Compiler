@@ -12,15 +12,33 @@ import std.alloc;
 import std.fs;
 
 // ============================================================================
-// LZW decoder
-// Reads GIF LZW sub-block stream and writes decoded indices to out.
-// initCodeSize: initial LZW minimum code size (1 byte from file).
-// sub: pointer to sub-block data (first length byte).
-// outBuf: output pixel indices, outMax: max output bytes.
-// Returns bytes decoded.
+// Bounds (#4142)
 // ============================================================================
 
-fn gifLZW(initCodeSize: int64, sub: int64, subTotal: int64, outBuf: int64, outMax: int64): int64 {
+// Sub-Block-Kette ab pos ueberspringen. Rueckgabe: Position hinter dem
+// Abschlussblock oder -1, wenn die Datei vorher endet. EINE Stelle fuer alle
+// Aufrufer; jeder Schritt rueckt mindestens um 2 vor.
+fn gifSkipBlocks(buf: int64, len: int64, pos: int64): int64 {
+    var p: int64 := pos;
+    while (p < len) {
+        var bt: int64 := peek8(buf + p);
+        if (bt == 0) { return p + 1; }
+        p := p + bt + 1;
+    }
+    return 0 - 1;
+}
+
+// ============================================================================
+// LZW decoder
+// Reads GIF LZW sub-block stream and writes decoded indices to out.
+// initCodeSize: initial LZW minimum code size (1 byte from file), 1..8.
+// sub: pointer to sub-block data (first length byte), avail: bytes left in file.
+// outBuf: output pixel indices, outMax: max output bytes.
+// Returns bytes decoded, or 0 for a corrupt code.
+// ============================================================================
+
+fn gifLZW(initCodeSize: int64, sub: int64, avail: int64, outBuf: int64, outMax: int64): int64 {
+    if (initCodeSize < 1 || initCodeSize > 8 || avail < 1) { return 0; }
     var clearCode: int64 := 1 << initCodeSize;
     var eoiCode:   int64 := clearCode + 1;
     var codeSize:  int64 := initCodeSize + 1;
@@ -44,42 +62,33 @@ fn gifLZW(initCodeSize: int64, sub: int64, subTotal: int64, outBuf: int64, outMa
     // Bitstream reader state
     var bitBuf:  int64 := 0;
     var bitCnt:  int64 := 0;
-    var subPos:  int64 := 0;      // position in subblock stream
     var blockRem: int64 := 0;     // remaining bytes in current sub-block
     var blockOff: int64 := sub;   // pointer to current sub-block
 
-    // Initialize block: first byte is length
-    blockRem := peek8(blockOff);
-    blockOff += 1;
+    var subEnd: int64 := sub + avail;
 
     var outPos: int64 := 0;
     var prevCode: int64 := 0 - 1;
-    var stack: int64 := alloc(4096);
+    // KwKwK legt ein Zeichen VOR die laengste Kette, daher 4097.
+    var stack: int64 := alloc(4097);
     if (stack == 0) { free(dict, 4096 * 24); return 0; }
 
     var running: int64 := 1;
     while (running != 0) {
         // Fill bit buffer
-        while (bitCnt < codeSize && blockRem > 0) {
-            var b: int64 := peek8(blockOff);
-            blockOff += 1;
-            blockRem -= 1;
-            bitBuf := bitBuf | (b << bitCnt);
-            bitCnt += 8;
+        while (bitCnt < codeSize && blockOff < subEnd) {
             if (blockRem == 0) {
-                // Move to next sub-block
-                if (blockOff - sub > subTotal) {
-                    running := 0;
-                    blockRem := 0 - 1;  // signal end
+                blockRem := peek8(blockOff);
+                if (blockRem == 0) {
+                    blockOff := subEnd;        // block terminator
+                } else {
+                    blockOff += 1;
                 }
-                if (running != 0) {
-                    blockRem := peek8(blockOff);
-                    if (blockRem == 0) {
-                        running := 0;  // block terminator
-                    } else {
-                        blockOff += 1;
-                    }
-                }
+            } else {
+                bitBuf := bitBuf | (peek8(blockOff) << bitCnt);
+                blockOff += 1;
+                blockRem -= 1;
+                bitCnt += 8;
             }
         }
 
@@ -100,33 +109,29 @@ fn gifLZW(initCodeSize: int64, sub: int64, subTotal: int64, outBuf: int64, outMa
                 prevCode := 0 - 1;
             } else if (code == eoiCode) {
                 running := 0;
+            } else if (code > dictSize || (code == dictSize && prevCode < 0)) {
+                // Unbekannter Code: ohne diese Sperre verweist ein Eintrag auf
+                // sich selbst, und die Kettenschleifen enden nie.
+                outPos := 0;
+                running := 0;
             } else {
                 // Decode code to pixel sequence
                 var actualCode: int64 := code;
                 var stackTop: int64 := 0;
 
-                if (code >= dictSize) {
+                if (code == dictSize) {
                     // Special case: code == dictSize (KwKwK pattern)
-                    if (prevCode >= 0) {
-                        var pc: int64 := prevCode;
-                        var firstSuffix: int64 := peek64(dict + pc * 24 + 8);
-                        while (peek64(dict + pc * 24) >= 0) {
-                            pc := peek64(dict + pc * 24);
-                        }
-                        firstSuffix := peek64(dict + pc * 24 + 8);
-                        poke8(stack + stackTop, firstSuffix);
-                        stackTop += 1;
-                        actualCode := prevCode;
+                    var pc: int64 := prevCode;
+                    while (peek64(dict + pc * 24) >= 0) {
+                        pc := peek64(dict + pc * 24);
                     }
+                    poke8(stack + stackTop, peek64(dict + pc * 24 + 8));
+                    stackTop += 1;
+                    actualCode := prevCode;
                 }
 
-                // Walk the dictionary chain to decode
-                var dc: int64 := actualCode;
-                while (dc >= 0 && dc < clearCode + 2 && dc >= clearCode + 2) {
-                    dc := 0 - 1;  // unreachable — exit
-                }
                 // Unwind the chain
-                dc := actualCode;
+                var dc: int64 := actualCode;
                 var limit: int64 := 4096;
                 while (dc >= 0 && limit > 0) {
                     poke8(stack + stackTop, peek64(dict + dc * 24 + 8));
@@ -167,7 +172,7 @@ fn gifLZW(initCodeSize: int64, sub: int64, subTotal: int64, outBuf: int64, outMa
         }
     }
 
-    free(stack, 4096);
+    free(stack, 4097);
     free(dict, 4096 * 24);
     return outPos;
 }
@@ -195,8 +200,11 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
     var pos: int64 := 13;
     // Global Color Table
     var gct: int64 := 0;
+    var gctLen: int64 := 0;
     if (hasGCT != 0) {
+        if (pos + gctSize > len) { return 0; }
         gct := buf + pos;
+        gctLen := gctSize;
         pos += gctSize;
     }
 
@@ -213,40 +221,20 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
             running := 0;
         } else if (blockType == 0x21) {
             // Extension
+            if (pos + 1 >= len) { return 0; }
             var extType: int64 := peek8(buf + pos);
             pos += 1;
-            if (extType == 0xF9) {
-                // Graphic Control Extension
-                var subLen: int64 := peek8(buf + pos);
-                pos += 1;
-                if (subLen >= 4) {
-                    var gceFlags: int64 := peek8(buf + pos);
-                    var hasTransp: int64 := gceFlags & 1;
-                    if (hasTransp != 0) {
-                        transIndex := peek8(buf + pos + 3);
-                    } else {
-                        transIndex := 0 - 1;
-                    }
-                }
-                pos += subLen;
-                // Skip block terminator
-                var bt: int64 := peek8(buf + pos);
-                while (bt != 0 && pos < len) {
-                    pos := pos + bt + 1;
-                    bt := peek8(buf + pos);
-                }
-                pos += 1;
-            } else {
-                // Skip other extensions
-                var bt: int64 := peek8(buf + pos);
-                while (bt != 0 && pos < len) {
-                    pos := pos + bt + 1;
-                    bt := peek8(buf + pos);
-                }
-                pos += 1;
+            // Graphic Control Extension
+            if (extType == 0xF9 && peek8(buf + pos) >= 4) {
+                if (pos + 5 > len) { return 0; }
+                transIndex := 0 - 1;
+                if ((peek8(buf + pos + 1) & 1) != 0) { transIndex := peek8(buf + pos + 4); }
             }
+            pos := gifSkipBlocks(buf, len, pos);
+            if (pos < 0) { return 0; }
         } else if (blockType == 0x2C) {
             // Image Descriptor
+            if (pos + 9 > len) { return 0; }
             var imgX: int64 := peek8(buf + pos) | (peek8(buf + pos + 1) << 8);
             var imgY: int64 := peek8(buf + pos + 2) | (peek8(buf + pos + 3) << 8);
             var imgW: int64 := peek8(buf + pos + 4) | (peek8(buf + pos + 5) << 8);
@@ -258,28 +246,20 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
             var interlaced: int64 := (idPacked >> 6) & 1;
             var lctSize: int64 := 3 * (1 << ((idPacked & 7) + 1));
 
-            var lct: int64 := 0;
+            var colorTable: int64 := gct;
+            var colorLen: int64 := gctLen;
             if (hasLCT != 0) {
-                lct := buf + pos;
+                if (pos + lctSize > len) { return 0; }
+                colorTable := buf + pos;
+                colorLen := lctSize;
                 pos += lctSize;
             }
-
-            var colorTable: int64 := gct;
-            if (lct != 0) { colorTable := lct; }
+            if (pos >= len) { return 0; }
 
             var initCodeSize: int64 := peek8(buf + pos);
             pos += 1;
 
-            // Calculate sub-block total size
             var subStart: int64 := pos;
-            var subScan: int64 := pos;
-            while (subScan < len) {
-                var blen: int64 := peek8(buf + subScan);
-                subScan += 1;
-                if (blen == 0) { subScan := len + 1; }  // done
-                if (subScan <= len) { subScan := subScan + blen; }
-            }
-            var subTotal: int64 := subScan - subStart;
 
             if (curFrame == frameIdx) {
                 // Decode this frame
@@ -287,8 +267,9 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
                 var indices: int64 := alloc(pixCount + 16);
                 if (indices == 0) { return 0; }
 
-                var nDecoded: int64 := gifLZW(initCodeSize, buf + subStart, subTotal, indices, pixCount);
-                if (nDecoded <= 0) { free(indices, pixCount + 16); return 0; }
+                var nDecoded: int64 := gifLZW(initCodeSize, buf + subStart, len - subStart, indices, pixCount);
+                // #4142: ein zu kurzer Strom ist eine kaputte Datei.
+                if (nDecoded <= 0 || nDecoded < pixCount) { free(indices, pixCount + 16); return 0; }
 
                 // Handle interlacing
                 var deinterlaced: int64 := indices;
@@ -342,7 +323,7 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
                         var g: int64 := 0;
                         var b: int64 := 0;
                         var a: int64 := 255;
-                        if (colorTable != 0) {
+                        if (idx * 3 < colorLen) {
                             r := peek8(colorTable + idx * 3);
                             g := peek8(colorTable + idx * 3 + 1);
                             b := peek8(colorTable + idx * 3 + 2);
@@ -372,12 +353,8 @@ fn gifDecodeFrame(buf: int64, len: int64, frameIdx: int64, img: int64): int64 {
             }
 
             // Skip image data for other frames
-            var bt2: int64 := peek8(buf + pos);
-            while (bt2 != 0 && pos < len) {
-                pos := pos + bt2 + 1;
-                bt2 := peek8(buf + pos);
-            }
-            pos += 1;
+            pos := gifSkipBlocks(buf, len, pos);
+            if (pos < 0) { return 0; }
             curFrame += 1;
         } else {
             // Unknown block — skip
@@ -431,25 +408,16 @@ pub fn GifGetFrameCount(buf: int64, len: int64): int64 {
         if (blockType == 0x3B) {
             running := 0;
         } else if (blockType == 0x21) {
-            pos += 1;  // ext type
-            var bt: int64 := peek8(buf + pos);
-            while (bt != 0 && pos < len) {
-                pos := pos + bt + 1;
-                bt := peek8(buf + pos);
-            }
-            pos += 1;
+            pos := gifSkipBlocks(buf, len, pos + 1);   // +1: ext type
+            if (pos < 0) { running := 0; pos := len; }
         } else if (blockType == 0x2C) {
+            if (pos + 9 > len) { return count; }
             var idPacked: int64 := peek8(buf + pos + 8);
             pos += 9;
             if ((idPacked >> 7) & 1) { pos := pos + 3 * (1 << ((idPacked & 7) + 1)); }
-            pos += 1;  // skip initial code size
-            // Skip sub-blocks
-            var bt: int64 := peek8(buf + pos);
-            while (bt != 0 && pos < len) {
-                pos := pos + bt + 1;
-                bt := peek8(buf + pos);
-            }
-            pos += 1;
+            // +1: initial code size
+            pos := gifSkipBlocks(buf, len, pos + 1);
+            if (pos < 0) { running := 0; pos := len; }
             count += 1;
         } else {
             running := 0;
