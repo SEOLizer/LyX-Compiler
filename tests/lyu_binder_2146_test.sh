@@ -97,7 +97,7 @@ else
 fi
 
 # 2) GEGENPROBE: ohne Abbild muss es weiter scheitern, und zwar mit Grund.
-baue m basis
+baue m basis --without-objcode
 if ( cd "$T/leer" && "$LYXC" --std-path="$T/nur" -I"$T/nur" "$T/p1.lyx" -o "$T/p1n" ) > "$T/ohne.log" 2>&1; then
   pr no "ohne Objektcode uebersetzt es trotzdem -- der Test misst nicht das Binden"
 else

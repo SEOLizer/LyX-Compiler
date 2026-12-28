@@ -89,8 +89,9 @@ if grep -q "fn cg_patchRel8" "$ROOT/src/codegen_x86.lyx"; then
 else
   no "Waechter cg_patchRel8 ist eingezogen" "fehlt"
 fi
+# Ein geschriebener Opcode (0xE9, rel32) ist keine Sprungweite und zaehlt nicht.
 # Kein roher Sprungpatch mehr — sonst waere der Waechter luecken haft.
-roh=$(grep "poke8(self.code + " "$ROOT/src/codegen_x86.lyx" | grep -vc "cg_patchRel8" || true)
+roh=$(grep "poke8(self.code + " "$ROOT/src/codegen_x86.lyx" | grep -vc "cg_patchRel8\|, 0xE9);" || true)
 if [ "$roh" -le 1 ]; then
   ok "kein roher Sprungpatch mehr (nur der Byte-Emitter)"
 else

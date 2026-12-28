@@ -18,9 +18,11 @@ cat > foo.c <<'EOF'
 #include <sys/socket.h>
 #include <fcntl.h>
 __attribute__((constructor)) static void start(void) {
-  int erbt = fcntl(9, F_GETFD) >= 0;
-  FILE *f = fopen("marke", "w"); if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
-  if (erbt) { FILE *g = fopen("fd9", "w"); if (g) fclose(g); }
+  /* #4132: laeuft unter dem Filter des Workers -- darum nur write(2) */
+  char z[32];
+  int n = snprintf(z, sizeof z, "KONSTRUKTOR %d\n", (int)getpid());
+  write(2, z, n);
+  if (fcntl(9, F_GETFD) >= 0) write(2, "FD9\n", 4);
 }
 long foo_add(long a, long b) { return a + b; }
 long foo_netz(void) { return socket(2, 1, 0); }
@@ -88,13 +90,11 @@ if baue eltern --capability-profile=strict --flow-trust=epol && grep -aqF "CDC-E
 then ok eltern_strict; else nok eltern_strict "$(grep -a 'error\|CDC\|ASSUMED' eltern.log | head -8)"; exit 1; fi
 if readelf -d eltern 2>/dev/null | grep -q libfoo; then nok eltern_ohne_bibliothek "DT_NEEDED"; else ok eltern_ohne_bibliothek; fi
 if readelf -d worker | grep -q libfoo; then ok worker_mit_bibliothek; else nok worker_mit_bibliothek "kein DT_NEEDED"; fi
-rm -f marke
-rm -f fd9
 timeout 30 ./eltern > lauf.log 2>&1 9</etc/passwd & P=$!
 wait $P; RC=$?
 if [ $RC = 0 ] && grep -q 'eltern lebt' lauf.log; then ok lauf; else nok lauf "rc $RC $(head -3 lauf.log)"; fi
-if [ -s marke ] && [ "$(cat marke)" != "$P" ]; then ok konstruktor_nur_im_worker; else nok konstruktor_nur_im_worker "marke $(cat marke 2>/dev/null)"; fi
-if [ ! -e fd9 ]; then ok geerbter_deskriptor_nicht_im_worker; else nok geerbter_deskriptor_nicht_im_worker "fd 9 erreicht den Konstruktor"; fi
+if grep -q '^KONSTRUKTOR ' lauf.log && ! grep -qx "KONSTRUKTOR $P" lauf.log; then ok konstruktor_nur_im_worker; else nok konstruktor_nur_im_worker "$(head -3 lauf.log)"; fi
+if ! grep -qx FD9 lauf.log; then ok geerbter_deskriptor_nicht_im_worker; else nok geerbter_deskriptor_nicht_im_worker "fd 9 erreicht den Konstruktor"; fi
 # Negativfaelle
 schlecht() { local n="$1" text="$2"; shift 2
   if baue eltern --capability-profile=strict "$@" || [ -e eltern ] || ! grep -aqF -- "$text" eltern.log

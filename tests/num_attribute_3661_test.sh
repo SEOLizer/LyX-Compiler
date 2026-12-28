@@ -87,6 +87,9 @@ weist "NUM001 nennt die Funktion" "Funktion: ohneprofil" "$A fn ohneprofil(a: in
 for p in "$P" "$FX" "$AD"; do weist "energy an num" "NUM005" "$A $p @energy(1) $F"$'\n'"$M"; done
 weist "energy unit-weit" "NUM005" '@energy(1);'$'\n'"$A $P $F"$'\n'"$M"
 
+# #4136: die Optimierungsschalter koennen einen num-Rumpf nicht erreichen.
+for o in '@fp_contract(true)' '@fp_reassoc(true)'; do weist "$o an num" "NUM005" "$A $P $o $F"$'\n'"$M"; done
+
 # ── @dal ─────────────────────────────────────────────────────────────────
 N='@dal(B) @accuracy(abs: 0.000001) @numeric(mode: precision, bits: 53)'
 baut "dal statisch" "$N $F"$'\n''@dal(B) fn main(): int64 { if (d(5) == 0.5) { return 42; } return 1; }'

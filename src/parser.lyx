@@ -996,6 +996,9 @@ pub type Parser = class {
   // `delete m[k]` werden schon hier aufgeloest, weil ir_lower Units selbst parst.
   klasse:     int64;   // #3838: Deklaration, in deren Rumpf gelesen wird (-1 = keine)
   dekl:       int64;
+  stKopf:     int64;   // #4134: gehobene `static`, Knotenindex+1 (0 = keine)
+  stEnde:     int64;
+  stParams:   int64;   // #4134: erste Deklaration der laufenden Funktion in dekl
   deklN:      int64;
   // #4036: je Baum (0 = dieser, sonst rv) die Deklarationsknoten fuer _qDekl.
   qdTab:      int64;   // {rv, Liste} je 16 Byte, 64 Plaetze verdoppelnd
@@ -1050,7 +1053,7 @@ pub type Parser = class {
   // auf "Box<int64>" umgestellt (cg_genPatch, _genSubst). Die Instanzen dazu
   // legt _gtAbhInstanzen an — aus den Aufrufen `f<int64>(...)` dieser Unit.
   //   gdBuf: abhaengige Nennungen (Knoten), 8 B je Eintrag
-  //   gfBuf: generische Funktionen (Knoten, Ende des Bereichs), 16 B
+  //   gfBuf: generische Funktionen (Knoten, Ende des Bereichs, Textende), 24 B
   //   gcBuf: generische Aufrufe `f<A>(...)` (Knoten), 8 B
   gdBuf: int64; gdN: int64; gdCap: int64;
   gfBuf: int64; gfN: int64; gfCap: int64;
@@ -8072,6 +8075,10 @@ pub type Parser = class {
       self._skipBraces();
       return self._alloc(NK_BLOCK, ti);
     }
+    if (self.blockDepth == 0) {   // #4134: die Parameter gehoeren zum Rumpf
+      self.stParams := self.deklN;
+      while (self.stParams > 0 && self.NKind(peek64(self.dekl + (self.stParams - 1) * 8)) == NK_PARAM) { self.stParams -= 1; }
+    }
     self.blockDepth += 1;
     var deklMarke: int64 := self.deklN;
     var pzAlt: int64 := self.pzN;   // #2837
@@ -8108,17 +8115,103 @@ pub type Parser = class {
         }
       } else {
         var stmt: int64 := self.ParseStmt();
+        if (stmt >= 0 && self.NKind(stmt) == NK_VAR_DECL && self.TokKind(self.NTokIdx(stmt)) == TK_STATIC) {
+          stmt := self._stHeben(stmt);
+        }
         if (head == -1) { head := stmt; tail := stmt; }
         else { self._sn(tail, stmt); tail := stmt; }
       }
     }
     self.Expect(TK_RBRACE);
     self._sc0(n, head);
+    self._stUmbenennen(head);
     self.pzN := pzAlt;
     self.blockDepth -= 1;
     self.deklN := deklMarke;
     if (self.blockDepth == 0) { self._paramsVergessen(); }
     return n;
+  }
+
+  // #4134: ein `static` im Rumpf ist eine private Modulvariable: EIN Platz, EINE
+  // Initialisierung beim Programmstart. An seiner Stelle bleibt ein leerer Block
+  // (c1 = Deklaration), bis _stUmbenennen die Verwendungen dahinter umstellt.
+  fn _stHeben(d: int64): int64 {
+    var i: int64 := d + 1;
+    while (i < self.nodeCount) {
+      var k: int64 := self.NKind(i);
+      if (k == NK_IDENT || (k == NK_CALL && self.NIVal(i) == 0)) {
+        var j: int64 := self.stParams;
+        while (j < self.deklN) {
+          var l: int64 := peek64(self.dekl + j * 8);
+          if (l != d && self.TokKind(self.NTokIdx(l)) != TK_STATIC && self._rlName(i, self.NSVal(l), self.NSLen(l)) != 0) {
+            self._err("static: der Anfangswert darf keine lokale Variable und keinen Parameter verwenden (er wird einmal beim Programmstart ausgewertet)"c);
+            return d;
+          }
+          j += 1;
+        }
+      }
+      i += 1;
+    }
+    // Eine Modulvariable ohne Typ verliert die Art ihres Werts (f64 laese sich als
+    // Bitmuster): den Typ aus Literal oder `new` ablesen, sonst verlangen.
+    if (self.NChild0(d) < 0 && self._stTyp(d) == 0) {
+      self._err("static ohne Typ: nur bei einem Literal oder `new K()` -- den Typ angeben (`static x: T := ...`)"c);
+      return d;
+    }
+    var leer: int64 := self._alloc(NK_BLOCK, self.NTokIdx(d));
+    self._sc1(leer, d);
+    self._siv(leer, 4134);   // Marke: auch limit-Bloecke tragen ein Kind 1
+    return leer;
+  }
+
+  fn _stTyp(d: int64): int64 {
+    var v: int64 := self.NChild1(d);
+    if (v < 0) { return 0; }
+    if (self.NKind(v) == NK_UNOP && self.NIVal(v) == TK_MINUS) { v := self.NChild0(v); }
+    var k: int64 := self.NKind(v);
+    var nm: pchar := "";
+    if (k == NK_LIT_INT || k == NK_LIT_CHAR) { nm := "int64"c; }
+    else if (k == NK_LIT_FLOAT) { nm := "f64"c; }
+    else if (k == NK_LIT_STR) { nm := "pchar"c; }
+    else if (k == NK_LIT_BOOL) { nm := "bool"c; }
+    else if (k == NK_NEW && (self.NIVal(v) & 8) == 0) { nm := StrSub(self.NSVal(v), 0, self.NSLen(v)); }
+    else { return 0; }
+    var t: int64 := self._alloc(NK_TYPE_NAME, self.NTokIdx(d));
+    self._ssv(t, (nm as int64) - (self.src as int64), StrLen(nm));
+    self._sc0(d, t);
+    return 1;
+  }
+
+  fn _stUmbenennen(head: int64) {
+    var s: int64 := head;
+    while (s >= 0) {
+      var d: int64 := self.NChild1(s);
+      if (self.NKind(s) == NK_BLOCK && self.NIVal(s) == 4134) {
+        self._siv(s, 0);
+        self._sc1(s, 0 - 1);
+        var alt: pchar := self.NSVal(d);
+        var al: int64 := self.NSLen(d);
+        var unm: pchar := "";
+        if (self._unitNameLen > 0) { unm := StrSub(self.src + self._unitNameOff, 0, self._unitNameLen); }
+        var neu: pchar := StrConcat(StrConcat(StrConcat("_st_"c, unm), StrConcat("_"c, IntToStr(d))), StrConcat("_"c, StrSub(alt, 0, al)));
+        var off: int64 := (neu as int64) - (self.src as int64);
+        var nl: int64 := StrLen(neu);
+        var i: int64 := s + 1;
+        while (i < self.nodeCount) {
+          var k: int64 := self.NKind(i);
+          // Deklarationen mit: eine innere Variable gleichen Namens bleibt so gepaart.
+          if ((k == NK_IDENT || k == NK_VAR_DECL || k == NK_PARAM || k == NK_FOR || k == NK_FOR_RANGE
+               || (k == NK_CALL && (self.NIVal(i) == 0 || self.NIVal(i) == 2)))
+              && self._rlName(i, alt, al) != 0) { self._ssv(i, off, nl); }
+          i += 1;
+        }
+        self._ssv(d, off, nl);
+        self._sn(d, 0 - 1);
+        if (self.stKopf == 0) { self.stKopf := d + 1; } else { self._sn(self.stEnde - 1, d); }
+        self.stEnde := d + 1;
+      }
+      s := self.NNext(s);
+    }
   }
 
   // #1261: Steht hinter der Attributkette ab self.cur ein `fn`? Nur dann ist
@@ -8791,6 +8884,9 @@ pub type Parser = class {
     if (self.Match(TK_ASSIGN) != 0) { self._sc1(n, self.ParseExpr()); }
     else if (self.Match(TK_EQ1) != 0) { self._sc1(n, self.ParseExpr()); }
     self._pzDekl(n);
+    self._ansichtTypErgaenzen(n);
+    self._typAusNew(n);   // #4134: die Modulvariable braucht den Typ
+    self._typAusArrayLit(n);
     self._pruefeParallelOhneInit(n);
     self._merkDekl(n);
     self.Match(TK_SEMI);
@@ -9119,12 +9215,13 @@ pub type Parser = class {
       if (self.gfN >= self.gfCap) {
         var gfc: int64 := self.gfCap * 2;
         if (gfc < 8) { gfc := 8; }
-        var gfb: int64 := alloc(gfc * 16);
-        if (self.gfN > 0) { memcpy(gfb, self.gfBuf, self.gfN * 16); }
+        var gfb: int64 := alloc(gfc * 24);
+        if (self.gfN > 0) { memcpy(gfb, self.gfBuf, self.gfN * 24); }
         self.gfBuf := gfb; self.gfCap := gfc;
       }
-      poke64(self.gfBuf + self.gfN * 16, n);
-      poke64(self.gfBuf + self.gfN * 16 + 8, self.nodeCount);
+      poke64(self.gfBuf + self.gfN * 24, n);
+      poke64(self.gfBuf + self.gfN * 24 + 8, self.nodeCount);
+      poke64(self.gfBuf + self.gfN * 24 + 16, self.TokStart(self.cur - 1) + self.TokLen(self.cur - 1));   // #4124: Textende
       self.gfN += 1;
     }
     self.curFnTp := svFnTp;
@@ -10811,7 +10908,7 @@ pub type Parser = class {
         self.Advance();  // #2191: @cpu als Bereichsvorgabe
         decl := self._parseAtCpu();
       } else if (self.Peek() == TK_AT && self.Peek2() == TK_IDENT &&
-                 self._tokTextEq(self.cur + 1, "energy"c) != 0) {
+                 self._tokTextEq(self.cur + 1, "energy"c) != 0 && !self._energyAnFn()) {
         self.Advance();  // WP-EN-02: @energy as top-level directive in block
         decl := self._parseAtEnergyOben();
       } else {
@@ -10910,6 +11007,34 @@ pub type Parser = class {
     self._siv(n, kind);
     self._sc0(n, val);
     return n;
+  }
+
+  // #4135: `@energy(N)` ohne `;` vor einer Funktion (auch mit weiteren
+  // Attributen) ist deren Attribut und geht durch die Attributkette. Als eigene
+  // Anweisung galt es sonst auch fuer alle folgenden Funktionen. self.cur = '@'.
+  fn _energyAnFn(): bool {
+    var i: int64 := self.cur;
+    while (self.TokKind(i) == TK_AT && self.TokKind(i + 1) == TK_IDENT) {
+      // Eine weitere Direktive ist in der Attributkette nicht zulaessig; die
+      // Folge bleibt dann wie bisher eine Reihe von Anweisungen.
+      var t: int64 := i + 1;
+      if (self._tokTextEq(t, "cpu"c) != 0 || self._tokTextEq(t, "io_check"c) != 0
+          || self._tokTextEq(t, "overflow_check"c) != 0 || self._tokTextEq(t, "bounds_check"c) != 0
+          || self._tokTextEq(t, "debug_info"c) != 0 || self._tokTextEq(t, "optimization_level"c) != 0) { return false; }
+      i := i + 2;
+      if (self.TokKind(i) == TK_LPAREN) {
+        var depth: int64 := 1;
+        i := i + 1;
+        while (depth > 0 && self.TokKind(i) != TK_EOF) {
+          if (self.TokKind(i) == TK_LPAREN) { depth := depth + 1; }
+          else if (self.TokKind(i) == TK_RPAREN) { depth := depth - 1; }
+          i := i + 1;
+        }
+      }
+      if (self.TokKind(i) == TK_SEMI) { return false; }
+    }
+    if (self.TokKind(i) == TK_PUB) { i := i + 1; }
+    return self.TokKind(i) == TK_FN;
   }
 
   // #3753: auf oberster Ebene bindet `@energy(N)` ohne `;` an nichts, wenn eine
@@ -11926,8 +12051,8 @@ pub type Parser = class {
       var innen: int64 := 0;
       var fi: int64 := 0;
       while (fi < self.gfN) {
-        var fd: int64 := peek64(self.gfBuf + fi * 16);
-        if (c > fd && c < peek64(self.gfBuf + fi * 16 + 8)) {
+        var fd: int64 := peek64(self.gfBuf + fi * 24);
+        if (c > fd && c < peek64(self.gfBuf + fi * 24 + 8)) {
           var svTp: int64 := self.curFnTp;
           self.curFnTp := self.NChild3(fd);
           var a0: int64 := self.NChild2(c);
@@ -11997,8 +12122,8 @@ pub type Parser = class {
       var g2: int64 := peek64(wl + wi * 24);
       var ab2: int64 := peek64(wl + wi * 24 + 8);
       var an2: int64 := peek64(wl + wi * 24 + 16);
-      var fd2: int64 := peek64(self.gfBuf + g2 * 16);
-      var fe2: int64 := peek64(self.gfBuf + g2 * 16 + 8);
+      var fd2: int64 := peek64(self.gfBuf + g2 * 24);
+      var fe2: int64 := peek64(self.gfBuf + g2 * 24 + 8);
       // Nennungen im Bereich -> Instanzen
       var di: int64 := 0;
       while (di < self.gdN) {
@@ -12111,7 +12236,7 @@ pub type Parser = class {
   fn _gtFnIdx(np: pchar, nl: int64): int64 {
     var i: int64 := 0;
     while (i < self.gfN) {
-      var fd: int64 := peek64(self.gfBuf + i * 16);
+      var fd: int64 := peek64(self.gfBuf + i * 24);
       if (self._gtSeq(self.NSVal(fd), self.NSLen(fd), np, nl) != 0) { return i; }
       i += 1;
     }
@@ -12836,6 +12961,22 @@ pub type Parser = class {
                 weiter := 1;
               }
               n += 1;
+            }
+          }
+          // #4122: `type Q = R` mit R als Bereichstyp: Q IST derselbe Bereichstyp. Ohne das
+          // pruefte niemand (kein Ziel folgt dem Alias), und so auch im Importeur.
+          if (z >= 0 && self.NKind(z) == NK_TYPE_NAME && self.NChild0(z) < 0 && self.NChild1(z) < 0) {
+            var r: int64 := 0;
+            while (r < self.nodeCount) {
+              if (self.NKind(r) == NK_TYPE_DECL && (self.NIVal(r) & 4) != 0
+                  && self._gtSeq(self.NSVal(r), self.NSLen(r), self.NSVal(z), self.NSLen(z)) != 0) {
+                self._sc0(d, self.NChild0(r));
+                self._sc1(d, self.NChild1(r));
+                self._siv(d, self.NIVal(r));
+                weiter := 1;
+                r := self.nodeCount;
+              }
+              r += 1;
             }
           }
         }
@@ -13917,6 +14058,17 @@ pub type Parser = class {
     return h;
   }
 
+  // #4134: die gehobenen `static` hinter `davor` (-1 = an den Anfang) einhaengen.
+  fn _stEinhaengen(head: int64, davor: int64): int64 {
+    var erste: int64 := self.stKopf - 1;
+    var letzte: int64 := self.stEnde - 1;
+    self.stKopf := 0;
+    if (davor < 0) { self._sn(letzte, head); return erste; }
+    self._sn(letzte, self.NNext(davor));
+    self._sn(davor, erste);
+    return head;
+  }
+
   fn _parseDatei(): int64 {
     if (self.lyuDekl != 0) { pKetteOeffentlichAn(); }   // #3534
     _gtIdNext := _gtIdNext + 1;   // #3160: Kennung dieses Parsers
@@ -13926,8 +14078,15 @@ pub type Parser = class {
     var head: int64 := 0 - 1;
     var tail: int64 := 0 - 1;
 
+    var davor: int64 := 0 - 1;
     while (self.Peek() != TK_EOF) {
       if (self.hadError != 0) { return head; }
+      if (self.stKopf != 0) {   // #4134: vor die Funktion, die sie benutzt
+        var stl: int64 := self.stEnde - 1;
+        head := self._stEinhaengen(head, davor);
+        if (self.NNext(stl) < 0) { tail := stl; }
+      }
+      davor := tail;
 
       // WP-CS-02/04: @if and @directive — must check before annotation loop
       if (self.Peek() == TK_AT && self.Peek2() == TK_IF) {
@@ -14004,7 +14163,7 @@ pub type Parser = class {
           tail := cpuDecl;
         }
       } else if (self.Peek() == TK_AT && self.Peek2() == TK_IDENT &&
-                 self._tokTextEq(self.cur + 1, "energy"c) != 0) {
+                 self._tokTextEq(self.cur + 1, "energy"c) != 0 && !self._energyAnFn()) {
         // WP-EN-02: @energy(N); as top-level directive
         self.Advance();  // consume @
         self.numUnitAttr := self.cur;   // #3650: unit-weit, trifft jede num-Funktion
@@ -14028,6 +14187,7 @@ pub type Parser = class {
 
     }
 
+    if (self.stKopf != 0) { head := self._stEinhaengen(head, davor); }   // #4134
     self._numEnde();   // #3648
     if (self.hadError == 0 && self.kfN > 0) { self._kfAlle(head); }   // #3174
     if (self.hadError != 0) { return head; }
@@ -14600,6 +14760,24 @@ pub fn GtVorlageText(p: Parser, i: int64, box: int64): int64 {
   var ende: int64 := peek64(r + GT_REC_OFF_TXTEND);
   if (p.NIsPub(n) == 0 || ende <= 0) { return 0; }
   var anf: int64 := p.TokStart(peek64(p._noff(n) + NODE_OFF_TOKIDX));
+  if (ende <= anf) { return 0; }
+  poke64(box, p.NSVal(n) as int64);
+  poke64(box + 8, p.NSLen(n));
+  poke64(box + 16, (p.src as int64) + anf);
+  poke64(box + 24, ende - anf);
+  return 1;
+}
+
+// #4124: wie GtVorlageText, fuer die i-te generische Funktion (gfBuf); Text ab
+// `fn`. Nur oeffentliche Funktionen auf oberster Ebene (keine Methoden).
+pub fn GtFnVorlageText(p: Parser, wurzel: int64, i: int64, box: int64): int64 {
+  var r: int64 := p.gfBuf + i * 24;
+  var n: int64 := peek64(r);
+  var cur: int64 := wurzel;
+  while (cur >= 0 && cur != n) { cur := p.NNext(cur); }
+  if (cur < 0 || p.NIsPub(n) == 0) { return 0; }
+  var anf: int64 := p.TokStart(peek64(p._noff(n) + NODE_OFF_TOKIDX));
+  var ende: int64 := peek64(r + 16);
   if (ende <= anf) { return 0; }
   poke64(box, p.NSVal(n) as int64);
   poke64(box + 8, p.NSLen(n));

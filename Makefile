@@ -21,7 +21,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.16A
+VERSION   := 1.3.16B
 VERSION_DATE := 2026-12-27
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -58,7 +58,7 @@ LYU_TARGET ?=
 # aus #2146 Stufe C2b waeren es 101 MB im Baum gewesen; DANN war die
 # Voreinstellung "aus" richtig, jetzt nicht mehr.
 #
-# Ueberschreibbar: `make package LYU_OBJCODE=` baut ohne Abbilder.
+# Ueberschreibbar: `make package LYU_OBJCODE=--without-objcode` baut ohne Abbilder.
 LYU_OBJCODE ?= --with-objcode
 
 # #2536: WELCHE Baeume `deb` und `package` ausliefern. Ein Name je Architektur,

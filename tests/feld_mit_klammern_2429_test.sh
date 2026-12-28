@@ -21,10 +21,9 @@
 #   - normaler, GEERBTER und Funktionszeiger-Aufruf bleiben uebersetzbar
 #     UND liefern den richtigen Wert (Wirkung, nicht Vorhandensein)
 #
-# NICHT ABGEDECKT: importierte Klassen. Fuer sie haelt sema nur einen Blob aus
-# Namen (_fldRecord), in dem Felder und Methoden GEMISCHT und OHNE Typ stehen —
-# daraus ist der Fall nicht entscheidbar. Eigenes Issue; der Feldtyp muesste
-# durch das .lyu-Format getragen werden.
+# Klassen- und Struct-Felder, `self` und importierte Klassen: siehe
+# tests/feld_klasse_klammern_4139_test.sh. NICHT ABGEDECKT: ein Empfaenger, der
+# selbst Feld oder Aufrufergebnis ist (`a.b.Text()`, `mk().Text()`).
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT" || exit 1

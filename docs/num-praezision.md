@@ -80,7 +80,7 @@ Importierte Units dürfen `num` benutzen.
 Eine Unit-Direktive gilt nur in ihrer Unit.
 Die Kommandozeile gilt auch für Funktionen importierter Units ohne eigenes Profil.
 `--compile-unit` übersetzt `num`-Units für x86-64, arm64, riscv64 und lyxos.
-Für x86-64 braucht die vorkompilierte Unit (`.lyu`) `--with-objcode`.
+Für x86-64 darf die vorkompilierte Unit (`.lyu`) nicht mit `--without-objcode` gebaut sein.
 Die `.lyu` vermerkt je Funktion Profil, Vertrag, Ziel und Compilerstand.
 `--unit-info` zeigt diese Vermerke.
 Das Einbinden bricht in drei Fällen mit NUM005 ab:
@@ -215,8 +215,8 @@ Die Vorprüfung ist nicht schneller als das Polynom allein (Messwerte unten).
 | `@energy(N);` | gilt; es gibt nur eine Fassung des Vergleichs |
 
 Die Sperre gilt auch für `@integrity(mode: scrubbed)` vor `unit`.
-`@energy(N)` als Attribut vor einer Funktion meldet hier `NUM005`.
-Das gilt auch ohne `@decision(exact)`.
+`@energy(N)` als Attribut an einer `num`-Funktion meldet `NUM005`, auch ohne `@decision(exact)`.
+An der umgebenden Funktion gilt es nur für diese Funktion.
 
 Alles andere endet mit einer Diagnose `DEC001` bis `DEC008`.
 Die Grammatik und die Bedeutung der Codes stehen in `docs/ebnf.md`.

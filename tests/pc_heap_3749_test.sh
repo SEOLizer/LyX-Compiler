@@ -11,7 +11,7 @@ no() { echo "FAIL $1: $2"; FAIL=$((FAIL+1)); }
 # pruefe <name> <grenze> <erwartet: pass|FAIL-Muster> <Programmrumpf>
 pruefe() {
   printf 'import std.alloc;\n%s\n' "${4//LIMIT/$2}" > p.lyx; rm -f p
-  timeout 120 "$LYXC" --std-path="$ROOT" p.lyx -o p > log 2>&1; rc=$?
+  timeout 120 "$LYXC" --std-path="$ROOT" -I . p.lyx -o p > log 2>&1; rc=$?
   if [ "$3" = pass ]; then
     [ $rc = 0 ] && ok || no "$1" "$(grep -m2 LYX log)"
   else
@@ -86,5 +86,22 @@ pruefe "generisch darunter" 4799 'LYX-PERF-002' "$G"
 
 # max_heap: 0 unveraendert
 pruefe "0 verletzt" 0 'max_heap 0 verletzt' "$Z"
+# #4136: eine private gleichnamige Funktion einer fremden Unit ist nicht das Ziel;
+# gleichnamige Methoden zweier Klassen bleiben unbekannt (nie PASS).
+mkdir -p u
+printf 'unit u.a;\nimport std.alloc;\nfn helfer(): int64 { return alloc(80) * 0; }\npub fn x(): int64 { return helfer(); }\n' > u/a.lyx
+N="import u.a;
+fn helfer(): int64 { return alloc(200) * 0; }
+$C
+fn f(n: int64): int64 { return helfer() + n * 0; }
+fn main(): int64 { return f(1) + x(); }"
+pruefe "fremde private gleichnamig: eigene zaehlt" 200 pass "$N"
+pruefe "fremde private gleichnamig: darunter" 100 'LYX-PERF-002.*Bedarf 200 B' "$N"
+K="type A = class { fn w(): int64 { return alloc(80) * 0; } };
+type B = class { fn w(): int64 { return 0; } };
+$C
+fn f(n: int64): int64 { var a: A := new A(); var b: B := new B(); return b.w() + n * 0; }
+fn main(): int64 { return f(1); }"
+pruefe "gleichnamige Methoden" 10000 'LYX-PERF-003' "$K"
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]

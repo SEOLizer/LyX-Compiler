@@ -43,9 +43,10 @@ PASS=0; FAIL=0
 mkdir -p "$TMP/u/probe"
 
 # .lyu bauen und die Quelle entfernen
+VK_FLAGS=""
 vorkompilieren() {   # <name> <quelltext>
   printf '%s' "$2" > "$TMP/u/probe/$1.lyx"
-  if ! "$LYXC" --std-path="$TMP/u" --compile-unit "$TMP/u/probe/$1.lyx" \
+  if ! "$LYXC" --std-path="$TMP/u" --compile-unit $VK_FLAGS "$TMP/u/probe/$1.lyx" \
        -o "$TMP/u/probe/$1.lyu" >"$TMP/vk.log" 2>&1; then
     echo "FAIL $1: --compile-unit scheitert"
     grep -iE "error" "$TMP/vk.log" | head -2 | sed 's/^/    /'
@@ -163,11 +164,11 @@ fn main(): int64 {
   fi
 fi
 
-echo "-- Gegenseite: nicht ausrechenbarer Startwert scheitert LAUT --"
+echo "-- Gegenseite: ohne Abbild scheitert ein Laufzeit-Startwert LAUT --"
 # Den Wert weglassen und den Eintrag trotzdem schreiben waere der stille
 # Fall: der Leser saehe 0, wo 7 steht. Der Schreiber muss den Eintrag
 # deshalb GANZ weglassen, und der Codegen die Quelle verlangen.
-if vorkompilieren pvx 'unit probe.pvx;
+if VK_FLAGS=--without-objcode vorkompilieren pvx 'unit probe.pvx;
 fn _hol(): int64 { return 7; }
 pub var PvBerechnet: int64 := _hol();
 '; then

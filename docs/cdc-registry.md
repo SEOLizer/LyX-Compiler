@@ -143,8 +143,8 @@ Landlock der Grundlinie: handled=WRITE_FILE+READ_FILE, Regeln=-; lyxos-CAPS=0x0.
 | 6 | `system.unsafe.format_string` | - | **nichts** | - | - | 0 (Warnung) | - |
 | 7 | `fs.read` | - | read, open [bedingt(arg1=0x0/0x4/0x8/0xc/0x24/0x28/0x3c)], close, fstat, lseek, pread64, readv, sendfile, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], getcwd, readlink, openat [bedingt(arg2=0x0/0x4/0x8/0xc/0x24/0x28/0x3c)], newfstatat, readlinkat | /:READ_FILE+READ_DIR | - | 0x1 | path: Landlock |
 | 8 | `fs.write` | - | read, open [bedingt(arg1=0x0/0x1/0x2/0x3/0x4/0x5/0x6/0x7)], close, fstat, lseek, pread64, pwrite64, writev, fcntl [bedingt(arg1=0x1/0x2/0x3/0x4/0x5/0x6/0x7/0x24)], fsync, fdatasync, truncate, ftruncate, sync, openat [bedingt(arg2=0x0/0x1/0x2/0x3/0x4/0x5/0x6/0x7)], newfstatat, fallocate | /:WRITE_FILE+READ_DIR | - | 0x2 | path: Landlock |
-| 9 | `fs.create` | - | open [bedingt(arg1=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdir, creat, symlink, openat [bedingt(arg2=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdirat, symlinkat, memfd_create | /:READ_DIR+MAKE_DIR+MAKE_REG+MAKE_SYM | - | 0 (Warnung) | path: Landlock |
-| 10 | `fs.delete` | - | rmdir, unlink, unlinkat | /:READ_DIR+REMOVE_DIR+REMOVE_FILE | - | 0 (Warnung) | path: Landlock |
+| 9 | `fs.create` | - | open [bedingt(arg1=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdir, creat, symlink, openat [bedingt(arg2=0x0/0xc/0x3c/0x58/0x68/0x6c/0x1c8)], mkdirat, symlinkat, memfd_create | /:READ_DIR+MAKE_DIR+MAKE_REG+MAKE_SYM | - | 0x1000 | path: Landlock |
+| 10 | `fs.delete` | - | rmdir, unlink, unlinkat | /:READ_DIR+REMOVE_DIR+REMOVE_FILE | - | 0x2000 | path: Landlock |
 | 11 | `fs.meta` | - | stat, lstat, access, statfs, getdents64, newfstatat, statx | /:READ_DIR | - | 0 (Warnung) | path: Landlock |
 | 12 | `fs.exec` | - | execveat | /:EXECUTE+READ_FILE+READ_DIR | - | 0 (Warnung) | path: Landlock |
 | 13 | `memory.mmap` | - | mprotect, mremap, msync, mincore, madvise | - | - | 0 (Warnung) | - |

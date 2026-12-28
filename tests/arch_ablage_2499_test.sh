@@ -114,7 +114,7 @@ fi
 #    eine .lyu, die ueberhaupt kein Abbild traegt. Sonst schickt die neue
 #    Meldung in die falsche Abhilfe.
 mkdir -p "$T/ohne/$PKG_ARCH/m"
-"$LYXC" --std-path="$T/src" --compile-unit "$T/src/m/basis.lyx" \
+"$LYXC" --std-path="$T/src" --compile-unit --without-objcode "$T/src/m/basis.lyx" \
     -o "$T/ohne/$PKG_ARCH/m/basis.lyu" > "$T/b3.log" 2>&1
 rm -f "$T/po"
 ( cd "$T/leer" && "$LYXC" --std-path="$T/ohne" -I"$T/ohne" "$T/p.lyx" -o "$T/po" ) > "$T/o.log" 2>&1

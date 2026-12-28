@@ -93,7 +93,7 @@ fall() {
 
   if [ "$struktur" != struct ]; then
   # arm-cm4 (qemu-system-arm): der Fall als Lauf() gerufen, main gibt PrintInt aus.
-  # Ein unbehandelter Wurf (erwartet 1) bricht vor der Ausgabe ab: leere Ausgabe.
+  # Ein unbehandelter Wurf (erwartet 1) bricht vor der Ausgabe ab; bkpt meldet sich (#4125).
   if [ -z "$QARM" ]; then echo "SKIP $name [arm-cm4]: qemu-system-arm fehlt"
   else
     { sed 's/^fn main()/fn Lauf()/' "$TMP/c.lyx"
@@ -104,7 +104,7 @@ fall() {
     else
       got="$(timeout 8 "$QARM" -M olimex-stm32-h405 -nographic -semihosting -kernel "$TMP/c_cm.elf" </dev/null 2>&1 | tr -d '\r' | grep -vE 'terminating on signal|^qemu-system-arm:|^qemu:' | head -1)"
       if [ "$erwartet" = 1 ]; then
-        if [ -z "$got" ]; then ok "$name [arm-cm4] bricht ab (keine Ausgabe)"; else no "$name [arm-cm4]" "Ausgabe '$got' trotz Abbruch"; fi
+        if [ "$got" = "error: arm-cm: HardFault" ]; then ok "$name [arm-cm4] bricht ab"; else no "$name [arm-cm4]" "Ausgabe '$got' trotz Abbruch"; fi
       elif [ "$got" = "$erwartet" ]; then ok "$name [arm-cm4] Ausgabe=$got"
       else no "$name [arm-cm4]" "Ausgabe '$got' erwartet '$erwartet'"; fi
     fi

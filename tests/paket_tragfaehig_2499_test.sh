@@ -75,7 +75,7 @@ fi
 mkdir -p "$T/ohne/std"
 for u in io string alloc; do
   [ -f "std/$u.lyx" ] || continue
-  "$LYXC" --std-path=. --compile-unit "std/$u.lyx" -o "$T/ohne/std/$u.lyu" >/dev/null 2>&1
+  "$LYXC" --std-path=. --compile-unit --without-objcode "std/$u.lyx" -o "$T/ohne/std/$u.lyu" >/dev/null 2>&1
 done
 rm -f "$T/po"
 ( cd "$T/leer" && "$LYXC" --std-path="$T/ohne" -I"$T/ohne" "$T/p.lyx" -o "$T/po" ) > "$T/o.log" 2>&1

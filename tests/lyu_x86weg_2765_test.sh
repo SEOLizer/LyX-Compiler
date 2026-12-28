@@ -163,10 +163,10 @@ fi
 # genau darauf bin ich beim Schreiben hereingefallen.
 rm -rf "$T/ohne"; mkdir -p "$T/ohne"
 if ( cd "$T" && timeout 300 "$LYXC" --std-path="$ROOT" --target=win64 \
-       --compile-unit vb.lyx -o "$T/ohne/vb.lyu" ) > "$T/uo.log" 2>&1; then
+       --compile-unit --without-objcode vb.lyx -o "$T/ohne/vb.lyu" ) > "$T/uo.log" 2>&1; then
   info2="$( timeout 120 "$LYXC" --unit-info "$T/ohne/vb.lyu" 2>&1 )"
   if printf '%s' "$info2" | grep >/dev/null -c "Objekt:  keines"; then
-    pr ok "#2765 Gegenprobe: ohne --with-objcode traegt die .lyu kein Abbild"
+    pr ok "#2765 Gegenprobe: mit --without-objcode traegt die .lyu kein Abbild"
   else
     pr no "#2765 Gegenprobe: '$(printf '%s' "$info2" | grep -i 'Objekt:' | head -1)'"
   fi

@@ -13,6 +13,15 @@
 // (Dekodierer) kollidiert.
 //
 // Richtlinie: je Zeile `<recht> [<pfad>]`, `#` = Kommentar.
+//
+// Worker-Ausnahme (#3686/#4132), zwei weitere Zeilen:
+//   worker <pfad> sha256=<hex>  in der Richtlinie des Elternprozesses, neben
+//                               `process.exec <pfad>`: Hash der Datei; der
+//                               Proxy-Kindprozess darf ohne Filter laufen.
+//   fremdcode                   in der Richtlinie des Workers: dynamisch
+//                               gebunden, wenn DT_PREINIT_ARRAY den Filter vor
+//                               den Konstruktoren installiert.
+// Beides sind Annahmen und werden als ANNAHME ausgegeben.
 
 import src.std.alloc;
 import src.std.io;
@@ -29,12 +38,23 @@ con R_CREATE: int64 := 32;
 con R_DELETE: int64 := 64;
 con R_META: int64 := 128;
 con R_TIME: int64 := 256;
+con R_EXEC: int64 := 512;
+con R_SIGNAL: int64 := 1024;
+con R_IOFD: int64 := 2048;
+con R_IOWAIT: int64 := 4096;
 con NR_MAX: int64 := 1024;
 con MAX_REGEL: int64 := 64;
 
 var polRechte: int64 := 0;
 var polPfad: int64 := 0;      // {recht, pfad} je 16 B
 var polPfadN: int64 := 0;
+var execPfad: int64[16];      // `process.exec <pfad>`
+var execN: int64 := 0;
+var workerOk: int64 := 0;     // ein `worker`-Eintrag passt: Proxy-Kind zulassen
+var fremdcode: int64 := 0;
+var gotTab: int64 := 0;       // r_offset je GLOB_DAT
+var gotN: int64 := 0;
+var preOff: int64 := 0 - 1;   // Preinit-Funktion, Offset im Code
 var fehlerN: int64 := 0;
 
 var elf: int64 := 0;
@@ -103,7 +123,37 @@ fn rechtBit(a: int64, l: int64): int64 {
   if (gleich(a, l, "fs.delete"c)) { return R_DELETE; }
   if (gleich(a, l, "fs.meta"c)) { return R_META; }
   if (gleich(a, l, "system.time"c)) { return R_TIME; }
+  if (gleich(a, l, "process.exec"c)) { return R_EXEC; }
+  if (gleich(a, l, "process.signal"c)) { return R_SIGNAL; }
+  if (gleich(a, l, "io.fd"c)) { return R_IOFD; }
+  if (gleich(a, l, "io.wait"c)) { return R_IOWAIT; }
   return 0;
+}
+
+// `<pfad> sha256=<hex>`: die Datei muss dazu passen und unter process.exec stehen.
+fn workerPruefen(z: int64) {
+  var n: int64 := 0;
+  while (peek8(z + n) != 0 && peek8(z + n) != 32) { n := n + 1; }
+  if (peek8(z + n) == 0 || StrLen((z + n + 1) as pchar) != 71) { stirb("worker: erwartet <pfad> sha256=<hex>"c); }
+  poke8(z + n, 0);
+  var h: int64 := z + n + 1;
+  if (!gleich(h, 7, "sha256="c)) { stirb("worker: erwartet <pfad> sha256=<hex>"c); }
+  var len: int64 := alloc(8);
+  var d: int64 := lese(z as pchar, len);
+  if (d == 0) { ab("Worker nicht lesbar"c); return; }
+  var ist: int64 := alloc(32);
+  lic_sha256(d, peek64(len), ist);
+  if (!hexGleich(ist, h + 7, 64)) { ab("Hash des Workers passt nicht zur Richtlinie"c); return; }
+  var i: int64 := 0;
+  while (i < execN) {
+    if (StrEquals(execPfad[i] as pchar, z as pchar)) {
+      workerOk := 1;
+      EPrintStr("ANNAHME: Worker separat pruefen, der Proxy-Kindprozess laeuft ohne Filter: "c); EPrintStrLn(z as pchar);
+      return;
+    }
+    i := i + 1;
+  }
+  ab("worker ohne passende Zeile process.exec davor"c);
 }
 
 fn richtlinie(pfad: pchar) {
@@ -122,12 +172,22 @@ fn richtlinie(pfad: pchar) {
     if (e == a || peek8(t + a) == 35) { continue; }
     var w: int64 := a;
     while (w < e && peek8(t + w) != 32) { w := w + 1; }
+    if (gleich(t + a, w - a, "fremdcode"c)) { fremdcode := 1; continue; }
+    if (gleich(t + a, w - a, "worker"c)) {
+      if (w < e) { workerPruefen(t + w + 1); } else { stirb("worker ohne Pfad"c); }
+      continue;
+    }
     var bit: int64 := rechtBit(t + a, w - a);
     if (bit == 0) {
       EPrintStr("lyxc-capcheck: unbekanntes Recht in der Richtlinie: "c); EPrintStrLn((t + a) as pchar);
       exit(1);
     }
     polRechte := polRechte | bit;
+    if (bit == R_EXEC && w < e) {
+      if (execN >= 16) { stirb("zu viele process.exec-Pfade"c); }
+      execPfad[execN] := t + w + 1; execN := execN + 1;
+      continue;
+    }
     if (w < e) {
       if (polPfadN >= MAX_REGEL) { stirb("zu viele Pfadregeln"c); }
       poke64(polPfad + polPfadN * 16, bit);
@@ -164,7 +224,11 @@ fn elfLesen() {
     var p: int64 := elf + ph + i * sz;
     if (ph + (i + 1) * sz > elfLen) { stirb("ELF: Kopf ausserhalb der Datei"c); }
     var t: int64 := peek32(p) & 0xFFFFFFFF;
-    if (t == 2 || t == 3) { ab("dynamisch gebunden: fremder Code ist nicht pruefbar"c); }
+    if ((t == 2 || t == 3) && fremdcode == 0) { ab("dynamisch gebunden: fremder Code ist nicht pruefbar"c); }
+    if (t == 3 && fremdcode != 0 && (peek64(p + 8) + 28 > elfLen
+        || !gleich(elf + peek64(p + 8), 27, "/lib64/ld-linux-x86-64.so.2"c)
+        || peek8(elf + peek64(p + 8) + 27) != 0)) { ab("fremder Programmlader"c); }
+    if (t == 1 && (peek32(p + 4) & 3) == 3) { ab("Segment schreibbar und ausfuehrbar"c); }
     if (t == 1 && peek64(p + 8) + peek64(p + 32) > elfLen) { stirb("ELF: Segment ausserhalb der Datei"c); }
     if (t == 1 && (peek32(p + 4) & 1) != 0) {
       exec := exec + 1;
@@ -175,6 +239,59 @@ fn elfLesen() {
     i := i + 1;
   }
   if (exec != 1) { stirb("ELF: nicht genau ein ausfuehrbares Segment"c); }
+  if (fremdcode != 0) { dynamikLesen(); }
+}
+
+// Nur GLOB_DAT-Relokationen und genau eine Preinit-Funktion: nichts anderes
+// darf vor dem Filter Code ausfuehren oder ihn umbiegen.
+fn dynamikLesen() {
+  var ph: int64 := elf + peek64(elf + 32);
+  var sz: int64 := peek16(elf + 54) & 65535;
+  var d: int64 := 0;
+  var dn: int64 := 0;
+  var i: int64 := 0;
+  while (i < (peek16(elf + 56) & 65535)) {
+    var p: int64 := ph + i * sz;
+    if ((peek32(p) & 0xFFFFFFFF) == 2 && peek64(p + 8) + peek64(p + 32) <= elfLen) { d := elf + peek64(p + 8); dn := peek64(p + 32) / 16; }
+    i := i + 1;
+  }
+  var pre: int64 := 0;
+  var preN: int64 := 0;
+  var rela: int64 := 0;
+  var relaN: int64 := 0;
+  i := 0;
+  while (i < dn && peek64(d + i * 16) != 0) {
+    var tag: int64 := peek64(d + i * 16);
+    var v: int64 := peek64(d + i * 16 + 8);
+    if (tag == 32) { pre := v; }
+    if (tag == 33) { preN := v; }
+    if (tag == 7) { rela := v; }
+    if (tag == 8) { relaN := v / 24; }
+    // DT_INIT/FINI, INIT_ARRAY/FINI_ARRAY, REL, TEXTREL, JMPREL
+    if (inListe("12 13 17 22 23 25 26"c, tag)) { abZahl("unzulaessiger dynamischer Eintrag "c, tag); }
+    i := i + 1;
+  }
+  var slot: int64 := dateiStelle(pre);
+  if (pre == 0 || preN != 8 || slot == 0) { ab("kein DT_PREINIT_ARRAY: der Filter kaeme nach den Konstruktoren"c); return; }
+  preOff := peek64(slot) - codeV;
+  var r: int64 := dateiStelle(rela);
+  if (relaN > 4096 || (relaN > 0 && r == 0)) { ab("Relokationen nicht lesbar"c); return; }
+  gotTab := alloc(relaN * 8 + 8);
+  while (gotN < relaN) {
+    var ziel_: int64 := peek64(r + gotN * 24);
+    if ((peek64(r + gotN * 24 + 8) & 0xFFFFFFFF) != 6 || ziel_ == pre) { ab("unzulaessige Relokation"c); return; }
+    poke64(gotTab + gotN * 8, ziel_);
+    gotN := gotN + 1;
+  }
+}
+
+fn istGot(adr: int64): bool {
+  var i: int64 := 0;
+  while (i < gotN) {
+    if (peek64(gotTab + i * 8) == adr) { return true; }
+    i := i + 1;
+  }
+  return false;
 }
 
 // Kontrollfluss ab dem Einsprung. Gelesen werden Systemaufrufe, die Installation
@@ -188,17 +305,19 @@ var zCnt: int64 := 0 - 1;
 var zLea: int64 := 0;
 var zPfad: int64 := 0;
 var zMaske: int64 := 0;
+var zFilter: int64 := 0;   // #4132: seccomp auf diesem Weg installiert (0/1)
 var stellen: int64 := 0;      // je Nummer: gesehen
 
 fn ziel(off: int64) {
   if (off < 0 || off >= codeN) { abZahl("Sprung aus dem Code bei Offset "c, off); return; }
   if (arbeitN >= 200000) { stirb("Arbeitsliste voll"c); }
-  var q: int64 := arbeit + arbeitN * 40;
+  var q: int64 := arbeit + arbeitN * 48;
   poke64(q, off);
   poke64(q + 8, zCnt);
   poke64(q + 16, zLea);
   poke64(q + 24, zPfad);
   poke64(q + 32, zMaske);
+  poke64(q + 40, zFilter);
   arbeitN := arbeitN + 1;
 }
 
@@ -234,31 +353,42 @@ fn mussAbbrechen(off: int64, was: pchar) {
   }
 }
 
+// Was der Proxy-Kindprozess fuer process.exec(path:) ruft.
+con PROXY_KIND: pchar := "0 1 3 9 11 33 41 42 46 47 49 57 59 60 61 157 231 292 436"c;
+
 fn lauf(start: int64) {
-  arbeit := alloc(200000 * 40);
-  besucht := alloc(codeN * 8 + 8);
-  memset(besucht, 0, codeN * 8 + 8);
+  arbeit := alloc(200000 * 48);
+  besucht := alloc(codeN * 24 + 8);   // je Offset und Filterstand (2 = Proxy-Kind)
+  memset(besucht, 0, codeN * 24 + 8);
   stellen := alloc(NR_MAX);
   memset(stellen, 0, NR_MAX);
   var aus: DisAus := new DisAus();
-  ziel(start);
+  if (preOff >= 0 && preOff < codeN) {
+    // ld.so hat die Preinit-Funktion vor dem Einsprung ausgefuehrt: dort der
+    // Weg ohne Filter, ab dem Einsprung der Weg mit Filter.
+    zFilter := 1; ziel(start);
+    poke64(besucht + preOff * 24 + 8, 1);
+    zFilter := 0; ziel(preOff);
+  } else { ziel(start); }
   while (arbeitN > 0) {
     arbeitN := arbeitN - 1;
-    var it: int64 := arbeit + arbeitN * 40;
+    var it: int64 := arbeit + arbeitN * 48;
     var off: int64 := peek64(it);
     zCnt := peek64(it + 8);
     zLea := peek64(it + 16);
     zPfad := peek64(it + 24);
     zMaske := peek64(it + 32);
+    zFilter := peek64(it + 40);
     var rax: int64 := 0 - 1;
     var edi: int64 := 0 - 1;
+    var gabel: int64 := 0;
     while (off >= 0 && off < codeN) {
-      var alt: int64 := peek64(besucht + off * 8);
+      var alt: int64 := peek64(besucht + off * 24 + zFilter * 8);
       if (alt != 0) {
         if (alt == 1 || alt == rax + 2) { break; }
         rax := 0 - 1;
       }
-      poke64(besucht + off * 8, rax + 2);
+      poke64(besucht + off * 24 + zFilter * 8, rax + 2);
       aus.len := 0;
       var vorher: int64 := aus.unbekannt;
       var lg: int64 := dis_befehl(aus, code, off, codeN, off);
@@ -291,12 +421,24 @@ fn lauf(start: int64) {
       if (b0 == 0x0F && b1 == 0x05) {
         if (rax < 0 || rax >= NR_MAX) { abZahl("Systemaufruf ohne lesbare Nummer bei Offset "c, off); }
         else {
-          poke8(stellen + rax, 1);
-          if (rax == 157 && edi == 22) {
+          if (zFilter == 1) { poke8(stellen + rax, 1); }
+          // #4132: vor dem Filter nur, was Start und Installation brauchen
+          // (getrandom, prlimit, Speicher, Landlock, prctl, Abbruchmeldung).
+          // 8/257: die Bibliothekspruefung. Mit Worker-Eintrag dazu socketpair
+          // fork und dup3 des Proxys, im Kind dessen Aufrufe.
+          var vorab: bool := inListe("1 3 8 9 10 11 60 157 231 257 302 318 436 444 445 446"c, rax)
+                             || (workerOk != 0 && inListe("53 57 292"c, rax))
+                             || (zFilter == 2 && inListe(PROXY_KIND, rax));
+          if (zFilter != 1 && !vorab) {
+            abZahl("Systemaufruf vor der Installation des Filters: "c, rax);
+          }
+          if (rax == 57 && zFilter == 0 && workerOk != 0) { gabel := 1; }
+          if (rax == 157 && edi == 22 && zFilter != 2) {
             mussAbbrechen(off, "seccomp"c);
             var f: int64 := dateiStelle(zLea);
             if (f == 0 || zCnt <= 0 || zCnt > 4096 || f + zCnt * 8 > elf + elfLen) { ab("Filter nicht lesbar"c); }
             else { bpf := f; bpfN := zCnt; }
+            zFilter := 1;
           }
           if (rax == 445) {
             mussAbbrechen(off, "Landlock-Regel"c);
@@ -323,7 +465,10 @@ fn lauf(start: int64) {
       if (o0 == 0xC3 || o0 == 0xC2 || (o0 == 0x0F && o1 == 0x0B)) { break; }
       if (o0 == 0xFF) {
         var g: int64 := (o1 >> 3) & 7;
-        if (g >= 2 && g <= 5) { abZahl("indirekter Aufruf oder Sprung bei Offset "c, off); if (g >= 4) { break; } }
+        var got: bool := fremdcode != 0 && zFilter == 1 && b0 == 0xFF && b1 == 0x15
+                         && istGot(codeV + off + lg + peek32(q + 2));
+        if (g >= 2 && g <= 5 && !got) { abZahl("indirekter Aufruf oder Sprung bei Offset "c, off); if (g >= 4) { break; } }
+        if (got) { rax := 0 - 1; }
       }
       if (o0 == 0xE8) { ziel(off + lg + peek32(q + k + 1)); rax := 0 - 1; }
       if (o0 == 0xE9) { ziel(off + lg + peek32(q + k + 1)); break; }
@@ -334,6 +479,8 @@ fn lauf(start: int64) {
         if (o0 == 0xEB) { break; }
       }
       if (o0 == 0x0F && o1 >= 0x80 && o1 <= 0x8F) { ziel(off + lg + peek32(q + k + 2)); }
+      // nach fork(): `jne` geht zum Elternprozess, der Durchfall ist das Proxy-Kind
+      if (gabel != 0 && (o0 == 0x75 || (o0 == 0x0F && o1 == 0x85))) { zFilter := 2; gabel := 0; }
       off := off + lg;
     }
   }
@@ -410,6 +557,11 @@ fn gerechtfertigt(nr: int64): bool {
   if ((r & R_CREATE) != 0 && (r & R_DELETE) != 0 && inListe("82 264 316"c, nr)) { return true; }
   if ((r & R_META) != 0 && inListe("332 217 262 4 6 21 137 138"c, nr)) { return true; }
   if ((r & R_TIME) != 0 && inListe("228 96 201 35 230 229"c, nr)) { return true; }
+  // process.exec: nur der Verkehr zum Proxy; execve bleibt im Hauptfilter verboten.
+  if ((r & R_EXEC) != 0 && inListe("46 47 3"c, nr)) { return true; }
+  if ((r & R_SIGNAL) != 0 && inListe("62 234 14 131"c, nr)) { return true; }
+  if ((r & R_IOFD) != 0 && inListe("22 293 32 33 292"c, nr)) { return true; }
+  if ((r & R_IOWAIT) != 0 && inListe("7 271 23 270 291 233 232 281 290 289 283 286 287 14 0 441"c, nr)) { return true; }
   return false;
 }
 

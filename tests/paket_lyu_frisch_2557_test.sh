@@ -125,7 +125,7 @@ if [ -f "$ROOT/std/uuid.lyx" ]; then
   mit="$TMP/mit.lyu"; ohne="$TMP/ohne.lyu"
   ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" $PKG_OBJCODE \
       --compile-unit std/uuid.lyx -o "$mit" ) >/dev/null 2>&1
-  ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" \
+  ( cd "$ROOT" && timeout 300 "$LYXC" --std-path="$ROOT" --without-objcode \
       --compile-unit std/uuid.lyx -o "$ohne" ) >/dev/null 2>&1
   if [ -s "$mit" ] && [ -s "$ohne" ]; then
     h1="$(sha256sum "$mit" | cut -c1-16)"

@@ -101,7 +101,7 @@ grep -qF "AUSNAHME" <<<"$out" && no "Ausnahme ausgewiesen" "$out" || ok
 
 # Helfer aus alter .lyu ohne Metadaten: die Pflicht bleibt offen, die Freigabe gesperrt
 printf 'unit h;\npub fn frei(a: u64, b: u64): u64 { return a - b; }\n' > h.lyx
-mkdir lyu; "$LYXC" --std-path="$ROOT" --compile-unit h.lyx -o lyu/h.lyu > log 2>&1 || no "lyu" "$(tail -3 log)"
+mkdir lyu; "$LYXC" --std-path="$ROOT" --compile-unit --without-objcode h.lyx -o lyu/h.lyu > log 2>&1 || no "lyu" "$(tail -3 log)"
 mv h.lyx h.quelle
 printf 'unit c;\nimport h;\nfn fits(capacity: u64, used: u64, required: u64): bool { return required <= frei(capacity, used); }\nfn main(): int64 { return 0; }\n' > c.lyx
 cp c.fdc.alt c.fdc

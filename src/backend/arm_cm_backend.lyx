@@ -8,10 +8,11 @@
 //
 // .text layout:
 //   +0:  initial SP (4 bytes = 0x20002000, top of 8KB SRAM)
-//   +4:  reset handler VA | 1 = 0x08000009 (Thumb bit for CM4)
-//   +8:  BL main (4 bytes, hardcoded delta=+2 → main at offset 14)
-//   +12: B . (2 bytes = 0xE7FE, infinite loop after main returns)
-//   +14: main() function code (first IR function)
+//   +4:  reset handler VA | 1 = 0x08000041 (Thumb bit for CM4)
+//   +8:  14 Ausnahmevektoren -> Abbruch mit Meldung (#4125)
+//   +64: BL main (4 bytes)
+//   +68: B . (2 bytes = 0xE7FE, infinite loop after main returns)
+//   +70: IR code (CM_CODE_AB)
 //
 // ARM EABI (CM4):
 //   r0-r3 = args/return; r4-r7 = callee-saved
@@ -61,6 +62,9 @@ con CM_PATCH_BNE: int64 := 3;   // BNE.W conditional (T3, cond=1)
 
 // Memory map (STM32F4xx)
 con CM_FLASH_BASE: int64 := 0x08000000;
+// #4125: 16 Vektoren (64 Byte), dann 6 Byte Reset-Rumpf; ab hier der IR-Code.
+con CM_RESET_AB: int64 := 64;
+con CM_CODE_AB:  int64 := 70;
 con CM_RAM_TOP:    int64 := 0x20002000;   // top of 8KB SRAM
 // #1765: Globale Variablen liegen im RAM, je vier Byte, ab dem unteren Ende.
 // Der Stapel waechst vom oberen Ende (CM_RAM_TOP) nach unten — beide treffen
@@ -101,6 +105,7 @@ pub type EmitARMCM = class {
   funcAddrs:  int64;
   funcCount:  int64;
   cmMainOff:  int64;   // #1765: Code-Offset von main (-1 = nicht gefunden)
+  faultOff:   int64;   // #4125: Code-Offset der Ausnahmebehandlung
   spExtra:    int64;   // #1765: zusaetzlicher Abstand, solange Stapelargumente liegen
   slotRecCur: int64;   // #4026: Slot-Abbildung der laufenden Funktion (0 = keine)
   lebendBuf:  int64;   // #4026: je Funktion 1 = erreichbar (0 = alles)
@@ -541,30 +546,30 @@ pub type EmitARMCM = class {
     self.cm_BLzu(self.stapelOff);
   }
 
-  // #4117: Meldung per Semihosting, Exit 134. Zuerst sp an das RAM-Ende, sonst schriebe die
-  // Ausgabe selbst in die Daten. Der Code beginnt an Flash-Adresse 0x0800000E (Vektoren +
-  // Reset-Rumpf, acb.Build), ADR braucht eine 4-Byte-Grenze.
-  fn cm_emitStapelAbbruch() {
-    self.stapelOff := self.codeLen;
+  // #4117/#4125: Meldung per Semihosting, dann Ende. Zuerst sp an das RAM-Ende, sonst schriebe
+  // die Ausgabe selbst in die Daten. Der Code beginnt an Flash-Offset CM_CODE_AB (Vektoren +
+  // Reset-Rumpf, acb.Build), ADR braucht eine 4-Byte-Grenze. Liefert den Code-Offset.
+  fn cm_emitAbbruch(msg: pchar): int64 {
+    var ab: int64 := self.codeLen;
     self.cm_MOVW(12, CM_RAM_TOP & 0xFFFF);
     self.cm_MOVT(12, CM_RAM_TOP >> 16);
     self.cm_e16(0x46E5);                        // MOV sp, r12
-    while ((self.codeLen + 14) & 3) != 0 { self.cm_e16(0xBF00); }
+    while ((self.codeLen + CM_CODE_AB) & 3) != 0 { self.cm_e16(0xBF00); }
     var adrAt: int64 := self.codeLen;
     self.cm_e16(0);                              // ADR r4, Meldung
-    var msg: pchar := "error: arm-cm: Stapelueberlauf\n";
     self.cm_MOVS_imm(CM_R5, StrLen(msg));
     self.emitSemihostWrite();
     self.cm_MOVS_imm(CM_R4, 134);
     self.emitSemihostExit();
     self.cm_e16(0xE7FE);                         // B .
-    while ((self.codeLen + 14) & 3) != 0 { self.cm_e16(0xBF00); }
+    while ((self.codeLen + CM_CODE_AB) & 3) != 0 { self.cm_e16(0xBF00); }
     self.cm_poke16at(adrAt, 0xA400 | (((self.codeLen - (adrAt + 4)) / 4) & 0xFF));
     var i: int64 := 0;
     while i < StrLen(msg) {
       self.cm_e16((peek8(msg + i) & 255) | ((peek8(msg + i + 1) & 255) << 8));
       i := i + 2;
     }
+    return ab;
   }
 
   fn emitEpilogue() {
@@ -1624,6 +1629,7 @@ pub type EmitARMCM = class {
 
   // #1765: Code-Offset von main; -1, wenn das Modul keines hat.
   pub fn getMainOff(): int64 { return self.cmMainOff; }
+  pub fn getFaultOff(): int64 { return self.faultOff; }
 
   fn _builtinUnsupportedCM(id: int64) {
     EPrintStr("error: arm-cm: Builtin-ID "c);
@@ -1757,7 +1763,9 @@ pub type EmitARMCM = class {
     if spAktiv != 0 { gCells := gCells - SpBasisPlaetzeUnter(gCells); }
     self.stapelUnten := CM_GLOBALS_BASE + gCells * 8;
     self.stapelUnten := self.stapelUnten + 128;
-    self.cm_emitStapelAbbruch();
+    self.stapelOff := self.cm_emitAbbruch("error: arm-cm: Stapelueberlauf\n"c);
+    // #4125: ohne Vektor endete jeder Fehler (auch bkpt aus panic/Assert) im Lockup.
+    self.faultOff := self.cm_emitAbbruch("error: arm-cm: HardFault\n"c);
     if brauchtDiv != 0 || brauchtPrintInt != 0 { self.cm_emitUDiv(); }
     if brauchtDiv != 0 { self.cm_emitSDiv(); }
     if brauchtPrintInt != 0 { self.cm_emitPrintIntRoutine(); }
@@ -1820,6 +1828,7 @@ pub type ARMCMBackend = class {
   codeCap: int64;
   stapelOben: int64;  // #4117: initiale sp; --mcdc-laufzeit legt Arena und Zaehler darueber
   mainOff: int64;   // #1765: Code-Offset von main (0 = erste Funktion)
+  faultOff: int64;  // #4125: Code-Offset der Ausnahmebehandlung (-1 = Reset-Endlosschleife)
 
   fn acb_e8(v: int64) {
     poke8(self.code + self.codeLen, v & 0xFF);
@@ -1840,16 +1849,21 @@ pub type ARMCMBackend = class {
     self.codeLen := self.codeLen + 4;
   }
 
-  // Vector table (8 bytes):
-  //   [0] initial SP = 0x20002000 (top of 8KB SRAM)
-  //   [4] reset handler VA | 1 = 0x08000009 (Thumb bit)
+  // Vector table (64 bytes):
+  //   [0]     initial SP (stapelOben)
+  //   [1]     reset handler VA | 1 (Thumb bit)
+  //   [2..15] NMI, HardFault, ... SysTick: derselbe Abbruch (#4125)
   fn acb_emitVectorTable() {
-    self.acb_e32(self.stapelOben);   // initial SP
-    self.acb_e32(0x08000009);   // reset handler addr (Thumb bit set)
+    self.acb_e32(self.stapelOben);
+    self.acb_e32(CM_FLASH_BASE + CM_RESET_AB + 1);
+    var h: int64 := CM_CODE_AB - 2;   // ohne Code: das `B .` des Reset-Rumpfs
+    if self.faultOff >= 0 { h := CM_CODE_AB + self.faultOff; }
+    var i: int64 := 2;
+    while i < 16 { self.acb_e32(CM_FLASH_BASE + h + 1); i := i + 1; }
   }
 
-  // Reset handler (6 bytes at offset 8):
-  //   BL main: delta = +2 → {0xF000, 0xF801}  (main at offset 14, PC=12)
+  // Reset handler (6 bytes at offset CM_RESET_AB):
+  //   BL main: delta = +2 → {0xF000, 0xF801}  (main at offset CM_CODE_AB, PC=CM_RESET_AB+4)
   //   B .    : infinite loop = 0xE7FE
   fn acb_emitResetHandler(mainOff: int64) {
     // #1765: Der Sprung ging fest auf Offset 14, also auf die zuerst erzeugte
@@ -1857,9 +1871,9 @@ pub type ARMCMBackend = class {
     // sonst lief das Programm in eine fremde Funktion und danach in die
     // Endlosschleife darunter, ohne Ausgabe und ohne Meldung.
     //
-    // Der BL steht auf Offset 8, main auf 14 + mainOff; PC ist bei Thumb-2 die
-    // Befehlsadresse + 4.
-    var delta: int64 := (14 + mainOff) - (8 + 4);
+    // Der BL steht auf Offset CM_RESET_AB, main auf CM_CODE_AB + mainOff; PC ist bei Thumb-2
+    // die Befehlsadresse + 4.
+    var delta: int64 := (CM_CODE_AB + mainOff) - (CM_RESET_AB + 4);
     var dh:    int64 := delta >> 1;
     var S:     int64 := (dh >> 23) & 1;
     var I1:    int64 := (dh >> 22) & 1;
@@ -1879,14 +1893,15 @@ pub type ARMCMBackend = class {
     self.code    := alloc(self.codeCap);
     self.codeLen := 0;
     self.mainOff := 0;
+    self.faultOff := 0 - 1;
   }
 
   pub fn Build(irBuf: int64, irLen: int64) {
     // #3831: 64 KB fest; groessere Programme schrieben hinter den Puffer.
-    if irLen + 64 > self.codeCap { self.codeCap := irLen + 64; self.code := alloc(self.codeCap); }
-    self.acb_emitVectorTable();            // 8 bytes  → text[0..7]
-    self.acb_emitResetHandler(self.mainOff);   // 6 bytes  → text[8..13]
-    // IR code: main always starts at text offset 14
+    if irLen + 128 > self.codeCap { self.codeCap := irLen + 128; self.code := alloc(self.codeCap); }
+    self.acb_emitVectorTable();            // 64 bytes → text[0..63]
+    self.acb_emitResetHandler(self.mainOff);   // 6 bytes  → text[64..69]
+    // IR code starts at text offset CM_CODE_AB
     var i: int64 := 0;
     while i < irLen {
       self.acb_e8(peek8(irBuf + i));
@@ -1926,10 +1941,10 @@ pub type ARMCMBackend = class {
     poke16(elfBuf + 18, 0x28);        // e_machine: EM_ARM = 40
     poke32(elfBuf + 20, 1);           // e_version: EV_CURRENT
     // #1744: Das Thumb-Bit gehoert auch an den Einstiegspunkt. Die
-    // Vektortabelle setzt es (0x08000009), e_entry stand ohne — ein Lader, der
+    // Vektortabelle setzt es, e_entry stand ohne — ein Lader, der
     // dorthin springt statt ueber die Tabelle zu booten, startete damit im
     // ARM-Zustand und lief sofort in den Graben.
-    poke32(elfBuf + 24, 0x08000009);  // e_entry: reset handler VA | Thumb
+    poke32(elfBuf + 24, CM_FLASH_BASE + CM_RESET_AB + 1);  // e_entry: reset handler VA | Thumb
     poke32(elfBuf + 28, 52);          // e_phoff: program header after ELF header
     poke32(elfBuf + 32, 0);           // e_shoff: no section headers
     poke32(elfBuf + 36, 0x05000200);  // e_flags: EABI5 | Thumb-interwork
@@ -1967,4 +1982,5 @@ pub type ARMCMBackend = class {
   pub fn SetStapelOben(adr: int64) { self.stapelOben := adr; }   // #4117
 
   pub fn SetMainOff(off: int64) { self.mainOff := off; }
+  pub fn SetFaultOff(off: int64) { self.faultOff := off; }   // #4125
 };

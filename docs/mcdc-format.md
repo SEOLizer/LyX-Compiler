@@ -10,16 +10,22 @@ Handler) als `<programm>.mcdc` neben dem Erzeugnis
 - **lyxos:** Die Datei entsteht nur mit `@capabilities([fs.write])`. Ohne das Recht warnt der
   Übersetzer; das Programm endet dann beim Dump mit 3. `McdcAuswertungen` und `McdcWahr`
   arbeiten auch ohne das Recht.
-- **arm-cm:** Die Arena liegt fest im SRAM ab `0x20001800` (1520 Byte), die Zähler ab
+- **arm-cm:** Eine Arena bis 1520 Byte liegt fest im SRAM ab `0x20001800`. Eine größere liegt
+  ab `0x20002000` (höchstens 32 KiB, #4125). Der Übersetzer nennt dann den SRAM-Bedarf (bis zu
+  40 KiB). Der Baustein braucht diesen SRAM; auf einem mit 8 KiB läuft das
+  Programm nicht. Die Zähler liegen ab
   `0x20001E00` (32 Entscheidungen). Ab 9 Bedingungen hält die Zeilenliste dort 32 Zeilen, ab 32
   Bedingungen n+1 (statt 256). Entscheidungen, deren Block nicht in die Arena passt, erhalten nur
-  den Zähler; der Übersetzer warnt. Gemessen mit einer Entscheidung und Namen wie `b(12)==1`:
-  52 Bedingungen passen, ab 53 bleibt nur der Zähler. 255 Bedingungen brauchen 16 KiB Zeilen.
-  Das SRAM hat 8 KiB. Den Platz vergibt der Übersetzer in
+  den Zähler; der Übersetzer warnt. Eine Entscheidung mit 255 Bedingungen braucht etwa 19 KiB
+  und passt einmal in die große Arena. Den Platz vergibt der Übersetzer in
   Quelltextreihenfolge; mehr als 32 Entscheidungen bleiben ein Fehler. Die Datei entsteht per
   Semihosting auf dem Debug-Rechner; ohne Debugger oder qemu mit `-semihosting` läuft das nicht.
   Der Stapel beginnt unter der Arena. Läuft er in die Modulvariablen, endet das Programm mit
   `error: arm-cm: Stapelueberlauf` (#4117).
+  Jede Ausnahme (Busfehler, ungültiger Befehl, `panic`, Zusicherung, `throw`) endet mit
+  `error: arm-cm: HardFault` (#4125). Die Meldung geht über Semihosting: Ohne Debugger oder qemu
+  mit `-semihosting` bleibt der Kern stehen. Abgedeckt sind die Systemausnahmen, keine
+  Geräte-Interrupts.
 
 ## Aufbau
 

@@ -445,6 +445,8 @@ pub type Sema = class {
   // beantworten": vermerkt wird, solange die fremde Arena noch gilt. Eintrag:
   // {namePtr, nameLen, istReferenz} = 24 Byte, geschluesselt ueber den NAMEN
   // (Symbolindizes werden wiederverwendet).
+  tnP:        pchar;   // #4122: Ergebnis von _typName
+  tnL:        int64;
   klsTab:     int64;
   klsCount:   int64;
   // #3525: Null-Angaben der Felder und Methoden importierter Typen, abgeschrieben
@@ -635,6 +637,8 @@ pub type Sema = class {
   privModLen: int64;
   privCap:    int64;
   privEnforce: int64;   // #1035: nur waehrend Pass2 des Wurzelmoduls pruefen
+  nurTyp: int64;        // #4138: 1 = Lookup ueberspringt alles ausser Typen
+  dfTab: int64; dfCount: int64; dfCap: int64;   // #4139: Datenfelder importierter Klassen
 
   // #1262: Namensraum eines Symbols. symAliasPtr[i]/symAliasLen[i] tragen den
   // Alias des Imports, aus dem das Symbol stammt (`import std.math as m;`),
@@ -1260,6 +1264,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // abwaerts, nur ohne die Symbole anderer Namen. Bis 1.2.18B durchsuchte
   // jeder Aufruf die ganze Tabelle: beim Selbstbau 953 Mio Eintraege in
   // 425 000 Aufrufen, ~35 % der Uebersetzungszeit (#2174).
+  fn _istTypSym(si: int64): int64 {
+    var k: int64 := self.SymKind(si);
+    if (k == SYM_TYPE || k == SYM_STRUCT || k == SYM_ENUM) { return 1; }
+    return 0;
+  }
+
   fn Lookup(name: pchar, nameLen: int64): int64 {
     if (self.zlAktiv != 0) { self.zlLkA += 1; }   // #2174
     var i: int64 := peek64(self.symHHead + self._symHash(name, nameLen) * 8);
@@ -1272,6 +1282,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if (self._strNEq(sName, sLen, name, nameLen)) {
         // #1262: aus einem fremden Namensraum — unsichtbar ohne Qualifizierung.
         if (self._symAliasVisible(i) == 0) { i := iNext; continue; }
+        if (self.nurTyp != 0 && self._istTypSym(i) == 0) { i := iNext; continue; }   // #4138
         // #1035: Ein importiertes Symbol OHNE pub ist unit-intern und fuer den
         // Importeur nicht sichtbar. Es wird uebersprungen, die Suche laeuft
         // weiter — damit bindet `import std.alloc; alloc(16)` an die oeffentliche
@@ -3667,6 +3678,14 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       }
     } else {
       si := self.Lookup(nm, nl);
+      // #4138: in Typposition zaehlt nur ein Typ -- ein gleichnamiger Parameter
+      // oder eine Variable verdeckt ihn nicht.
+      if (si >= 0 && self._istTypSym(si) == 0) {
+        self.nurTyp := 1;
+        var tsi: int64 := self.Lookup(nm, nl);
+        self.nurTyp := 0;
+        if (tsi >= 0) { si := tsi; }
+      }
     }
     if (si >= 0) {
       var sk: int64 := self.SymKind(si);
@@ -5023,6 +5042,13 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       // `path`, das fuer den `.lyu`-Versuch in place umgeschrieben wird.
       pcEintragen(modName, modLen, src, p.nodes, p.nodeCount, head, p.integrityIntervalMs,
                   self.lastReadPath);
+      if (p.DalAnzahl() != 0) {   // #4123
+        var dni: int64 := 0;
+        while (dni < p.nodeCount) {
+          if (p.DalStufe(dni) != 0) { pcDalMerken(p.nodes + dni * PARSER_NODE_SIZE, p.DalStufe(dni)); }
+          dni += 1;
+        }
+      }
     }
     if (p.hadError != 0) {
       PrintStr("sema error: parse error in imported module '"c);
@@ -5285,6 +5311,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           self._klsRecord(self.SymName(si), self.SymNameLen(si), importNi);
           self._nlImpRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #3525
           self._fldRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #1573
+          self._dfRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #4139
           self._mthRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #1710
           self._ifcRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #3053
           self._extRecord(self.SymName(si), self.SymNameLen(si), importNi);   // #3053
@@ -5845,7 +5872,22 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // im Knoten bereits umgebrochen, ein Bereich ist dort nicht entscheidbar
   // (fail-open). Gemeldet wird nur, was sicher bekannt ist: Zieltyp aus
   // Breite+Vorzeichen UND ein konstanter Wert (_constIntOf).
+  // #4126: ein Dezimalliteral ab 2^63 steht umgebrochen im Knoten. In uint64 ist
+  // das der gemeinte Wert, an einem int64-Ziel wird daraus still eine negative
+  // Zahl. Hex/Binaer/Oktal ist ein Bitmuster und bleibt still.
+  fn _pruefeGrossLit(valNi: int64): void {
+    if (valNi < 0 || self.sn_kind(valNi) != 40 || self.sn_iVal(valNi) >= 0) { return; }
+    var tok: int64 := self.sn_tokIdx(valNi);
+    if (tok < 0 || tok >= self.pTokCount) { return; }
+    var off: int64 := peek64(self.pToks + tok * SEMA_TOK_SIZE + TOK_OFF_START_SEMA);
+    var c0: int64 := StrCharAt(self.src, off);
+    var c1: int64 := StrCharAt(self.src, off + 1) | 32;
+    if (c0 < 48 || c0 > 57 || (c0 == 48 && (c1 == 120 || c1 == 98 || c1 == 111))) { return; }
+    self._warnNode("Ganzzahlliteral ab 2^63 passt nicht in int64 und wird zu einer negativen Zahl (uint64 oder Hex schreiben, #4126)"c, valNi);
+  }
+
   fn _checkIntKonstBereich(tid: int64, valNi: int64, atNi: int64): void {
+    if (tid == TY_INT64) { self._pruefeGrossLit(valNi); return; }
     var bits: int64 := 0;
     var sgn: int64 := 0;
     if (tid == TY_INT8)   { bits := 8;  sgn := 1; }
@@ -5950,6 +5992,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if (qt >= 0 && self._intBreite(self.ResolveType(qt)) > bw) { self._engMerke(valNi, want); }
       return;
     }
+    // #4123: `a >> n` in ein schmales Ziel -- nur die Pruefung unter
+    // @overflow_check (der Vergleich "passt der Wert"), kein Hinweis.
+    if (vk == SNK_BINOP && self.sn_iVal(valNi) == 94) { self._engMerke(valNi, want); return; }
     if (vk != SNK_IDENT && vk != SNK_CALL) { return; }
     var bg: int64 := self._intBreite(self._inferExprType(valNi));
     if (bg == 0 || bg <= bw) { return; }
@@ -6130,7 +6175,18 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
 
   // #3811: Elementbreite von Array-Parameter pidx (99 = Rueckgabe), in fnPtrTab unter pidx + 2000.
   fn _fnRecordBreite(sgi: int64, pidx: int64, typeNi: int64) {
-    if (typeNi >= 0 && self.sn_kind(typeNi) == 101 && self.sn_kind(self.sn_c0(typeNi)) != 101) { self._fnPtrEintrag(sgi, pidx + 8000, 1); }   // #4098: `[N]T`, `[N][M]T` liegt flach
+    // #4098: `[N]T` -> 1. #4121: `[N][M]T` liegt flach -> Gestalt, damit das Literal der
+    // Importeure zur selben Kette wird wie beim lokalen Aufruf.
+    if (typeNi >= 0 && self.sn_kind(typeNi) == 101) {
+      var el: int64 := self.sn_c0(typeNi);
+      if (self.sn_kind(el) != 101) { self._fnPtrEintrag(sgi, pidx + 8000, 1); }
+      else if (self.sn_kind(self.sn_c0(el)) != 101) {
+        var n: int64 := self._fixN(typeNi);
+        var m: int64 := self._fixN(el);
+        var br: int64 := self._elemBreiteVon(el);   // Blattbreite, nicht die der Zeile
+        if (n >= 0 && m >= 0) { self._fnPtrEintrag(sgi, pidx + 8000, 2 + n * 16777216 + m + (br & 63) * 281474976710656); }
+      }
+    }
     self._fnBreiteEintrag(sgi, pidx, self._elemBreiteVon(typeNi));
   }
   fn _fnBreiteEintrag(sgi: int64, pidx: int64, b: int64) {
@@ -6846,6 +6902,93 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       m := self.sn_next(m);
     }
     return -1;
+  }
+
+  // #4139: Datenfelder importierter Klassen, je 48 Byte {Klasse, Laenge, Feld,
+  // Laenge, Typname, Laenge}. Eigene Liste statt fldTab: fldTab gibt bei einer Basisklasse aus
+  // derselben Unit auf (_fldZaehle), Vegas `TEdit` erbt aber.
+  fn _dfSatz(cn: pchar, cl: int64, f: pchar, fl: int64): int64 {
+    var i: int64 := self.dfCount - 1;
+    while (i >= 0) {
+      var e: int64 := self.dfTab + i * 48;
+      if (self._strNEq(peek64(e) as pchar, peek64(e + 8), cn, cl) != 0
+          && self._strNEq(peek64(e + 16) as pchar, peek64(e + 24), f, fl) != 0) { return e; }
+      i -= 1;
+    }
+    return 0;
+  }
+
+  fn _dfFind(cn: pchar, cl: int64, f: pchar, fl: int64): int64 {
+    if (self._dfSatz(cn, cl, f, fl) != 0) { return 1; }
+    return 0;
+  }
+
+  // Klassenname eines Empfaengers, auch ueber Felder importierter Klassen
+  // (`s.e.Text()`). box = {Name, Laenge}; 0 = nicht entscheidbar.
+  fn _empfKlasse(e: int64, box: int64, tiefe: int64): int64 {
+    if (e < 0 || tiefe > 16) { return 0; }
+    var si: int64 := self._exprUserSym(e);
+    if (si >= 0) { poke64(box, self.SymName(si) as int64); poke64(box + 8, self.SymNameLen(si)); return 1; }
+    if (self.sn_kind(e) != SNK_FIELD || self._empfKlasse(self.sn_c0(e), box, tiefe + 1) == 0) { return 0; }
+    var s: int64 := self._dfSatz(peek64(box) as pchar, peek64(box + 8), self.sn_sVal(e), self.sn_sLen(e));
+    if (s == 0 || peek64(s + 40) == 0) { return 0; }
+    poke64(box, peek64(s + 32)); poke64(box + 8, peek64(s + 40));
+    return 1;
+  }
+
+  fn _dfAdd(cn: pchar, cl: int64, f: pchar, fl: int64, tn: pchar, tl: int64): void {
+    if (self.dfCount >= self.dfCap) {
+      var nc: int64 := self.dfCap * 2 + 32;
+      var nb: int64 := alloc(nc * 48);
+      if (self.dfCount > 0) { memcpy(nb, self.dfTab, self.dfCount * 48); }
+      self.dfTab := nb; self.dfCap := nc;
+    }
+    var e: int64 := self.dfTab + self.dfCount * 48;
+    poke64(e, self._fldKopie(cn, cl)); poke64(e + 8, cl);
+    poke64(e + 16, self._fldKopie(f, fl)); poke64(e + 24, fl);
+    poke64(e + 32, 0); poke64(e + 40, 0);
+    if (tl > 0) { poke64(e + 32, self._fldKopie(tn, tl)); poke64(e + 40, tl); }
+    self.dfCount += 1;
+  }
+
+  // Hat die Deklaration selbst eine Methode dieses Namens?
+  fn _hatEigeneMethode(declNi: int64, nm: pchar, nl: int64): int64 {
+    var m: int64 := self.sn_c1(declNi);
+    while (m >= 0) {
+      if (self._strNEq(self.sn_sVal(m), self.sn_sLen(m), nm, nl) != 0) { return 1; }
+      m := self.sn_next(m);
+    }
+    return 0;
+  }
+
+  // Abschreiben, solange die fremde Arena gilt: eigene Datenfelder und die der
+  // Basisklasse (die steht vorher im Quelltext, also schon in der Liste).
+  fn _dfRecord(cn: pchar, cl: int64, declNi: int64): void {
+    if (self.sn_kind(declNi) != SNK_TYPE_DECL || (self.sn_iVal(declNi) & 34) != 0) { return; }
+    var f: int64 := self.sn_c0(declNi);
+    while (f >= 0) {
+      if (self.sn_kind(f) == 7 && self._feldTypAufrufbar(self.sn_c0(f)) == 0
+          && self._hatEigeneMethode(declNi, self.sn_sVal(f), self.sn_sLen(f)) == 0) {
+        var ft: int64 := self.sn_c0(f);
+        var tn: pchar := "";
+        var tl: int64 := 0;
+        if (ft >= 0 && self.sn_kind(ft) == SNK_TYPE_NAME && self.sn_c1(ft) < 0) { tn := self.sn_sVal(ft); tl := self.sn_sLen(ft); }
+        self._dfAdd(cn, cl, self.sn_sVal(f), self.sn_sLen(f), tn, tl);
+      }
+      f := self.sn_next(f);
+    }
+    var pn: int64 := self.sn_c2(declNi);
+    if (pn < 0) { return; }
+    var i: int64 := 0;
+    var ende: int64 := self.dfCount;
+    while (i < ende) {
+      var e: int64 := self.dfTab + i * 48;
+      if (self._strNEq(peek64(e) as pchar, peek64(e + 8), self.sn_sVal(pn), self.sn_sLen(pn)) != 0
+          && self._hatEigeneMethode(declNi, peek64(e + 16) as pchar, peek64(e + 24)) == 0) {
+        self._dfAdd(cn, cl, peek64(e + 16) as pchar, peek64(e + 24), peek64(e + 32) as pchar, peek64(e + 40));
+      }
+      i += 1;
+    }
   }
 
   // 1 = Feld existiert oder ist nicht entscheidbar, 0 = existiert nachweislich nicht.
@@ -9440,7 +9583,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var declNi: int64 := self.SymNodeIdx(si);
     if (declNi < 0) { return 0 - 1; }
     var vt: int64 := self.sn_c0(declNi);
-    if (vt < 0 || self.sn_kind(vt) != SNK_TYPE_NAME) { return 0 - 1; }
+    if (vt < 0 && self.sn_kind(declNi) == SNK_VAR_DECL && self.sn_c1(declNi) >= 0 && self.sn_kind(self.sn_c1(declNi)) == SNK_NEW
+        && (self.sn_iVal(self.sn_c1(declNi)) & 8) == 0) { vt := self.sn_c1(declNi); }   // #4122: `var h := new H()`
+    if (vt < 0 || (self.sn_kind(vt) != SNK_TYPE_NAME && self.sn_kind(vt) != SNK_NEW)) { return 0 - 1; }
     var ts: int64 := self.Lookup(self.sn_sVal(vt), self.sn_sLen(vt));
     if (ts < 0) { return 0 - 1; }
     var td: int64 := self.SymNodeIdx(ts);
@@ -9716,6 +9861,14 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       }
       var si: int64 := self.Lookup(self.sn_sVal(recv), self.sn_sLen(recv));
       if (si >= 0 && self.SymKind(si) == SYM_TYPE) { poke64(lenCell, self.sn_sLen(recv)); return self.sn_sVal(recv); }
+      if (si >= 0) {   // #4121: `var o := new C()` hat keinen Typknoten
+        var d: int64 := self.SymNodeIdx(si);
+        if (d >= 0 && d < self.pNodeCount && self.sn_kind(d) == SNK_VAR_DECL && self.sn_c0(d) < 0
+            && self.sn_c1(d) >= 0 && self.sn_kind(self.sn_c1(d)) == SNK_NEW && (self.sn_iVal(self.sn_c1(d)) & 8) == 0) {
+          var nw: int64 := self.sn_c1(d);
+          poke64(lenCell, self.sn_sLen(nw)); return self.sn_sVal(nw);
+        }
+      }
     }
     var tn: int64 := self._nlTypVon(recv);
     if (tn <= -2) {
@@ -9857,6 +10010,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var sgi: int64 := self._fnFindSig(mg, mgLen);
     if (sgi < 0 || (peek64(self.fnSigTab + sgi * 64 + 32) & 1) != 0) { return 1; }
     self._checkSigTypen(sgi, peek64(self.sn_off(callNi) + off), callNi, m, mLen, 0, ei);
+    var fa: int64 := peek64(self.sn_off(callNi) + off);   // #4121: auch ohne bekannten Empfaengertyp (statisch, `var o := new C()`)
+    var fi: int64 := 0;
+    while (fa >= 0 && fi < 16) { self._argFest(sgi, fi, fa); fa := self.sn_next(fa); fi += 1; }
     return 1;
   }
 
@@ -10050,6 +10206,26 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.sn_set_c0(ni, liveHead);
   }
 
+  // #4133: Modulebene nach _pruneAtIf. Die Deklarationen des gewaehlten Zweigs
+  // kommen in die Modulkette, hinter den jetzt leeren Block -- jede Analyse, die
+  // die Kette ablaeuft (Effekte, FDC, CDC, DEC, Vertraege, Linter), sieht sie
+  // damit ohne eigenen Abstieg. Der Block bleibt stehen (Kopf der Kette, tote
+  // Zweige fuer den Linter). Auch der Zweigblock wird geleert: sonst gaebe es
+  // einen zweiten Weg, der ab dort in den Rest des Moduls liefe.
+  fn _atIfEinhaengen(ni: int64): void {
+    var kopf: int64 := self.sn_c0(ni);
+    if (kopf < 0) { return; }
+    var t: int64 := kopf;
+    while (self.sn_next(t) >= 0) { t := self.sn_next(t); }
+    self.sn_set_next(t, self.sn_next(ni));
+    self.sn_set_next(ni, kopf);
+    var b1: int64 := self.sn_c1(ni);
+    if (b1 >= 0 && self.sn_c0(b1) == kopf) { self.sn_set_c0(b1, -1); }
+    var b2: int64 := self.sn_c2(ni);
+    if (b2 >= 0 && self.sn_c0(b2) == kopf) { self.sn_set_c0(b2, -1); }
+    self.sn_set_c0(ni, -1);
+  }
+
   // ------------------------------------------------------------------
   // Pass 1: collect top-level declarations
   // ------------------------------------------------------------------
@@ -10063,6 +10239,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       // #3878: Rueckgabe `^T` einer importierten freien Funktion.
       if (self.istImportPass1 != 0 && self._nlZeigerZiel(self.sn_c1(ni)) >= 0 && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
         self._nlImpEintrag("#fn"c, 3, ni, self.sn_c1(ni), 0, 0);
+      }
+      // #4122: benannter Rueckgabetyp (`var o := mk(); var q := o.p`) -- eigener Schluessel,
+      // "#fn" heisst "gibt ^T zurueck".
+      if (self.istImportPass1 != 0 && self.sn_c1(ni) >= 0 && self.sn_kind(self.sn_c1(ni)) == SNK_TYPE_NAME
+          && peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0) {
+        self._nlImpEintrag("#rt"c, 3, ni, self.sn_c1(ni), 0, 0);
       }
       // #2948: Eine eigene Funktion MIT RUMPF verdeckt ein Builtin gleichen
       // Namens vollstaendig (ebnf.md 15.4, #2082) -- das ist festgelegt und
@@ -10281,7 +10463,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       self._utRecordDim(name, nlen, ni);   // #1295
     } else if (k == SNK_AT_IF) {
       self._pruneAtIf(ni);
-      self._p1Decl(ni);  // recurse — ni is now SNK_BLOCK
+      self._atIfEinhaengen(ni);   // #4133: die Schleife des Aufrufers erreicht den Zweig
     } else if (k == SNK_BLOCK) {  // inlined @if branch
       var child: int64 := self.sn_c0(ni);
       while (child >= 0) {
@@ -10435,6 +10617,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       self._nlAufruf(ni);   // #2830
       var isMethod: int64 := self.sn_iVal(ni);
       if (isMethod == 1) { self._checkFnDimension(ni); }   // #4042
+      if (isMethod == 0 && (self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "PrintInt"c, 8)
+                            || self._strNEq(self.sn_sVal(ni), self.sn_sLen(ni), "EPrintInt"c, 9))) {
+        self._pruefeGrossLit(self.sn_c0(ni));   // #4126
+      }
       // #3169: Ansicht erzeugen bzw. an einen Ansichts-Parameter uebergeben.
       var aNm: pchar := self.sn_sVal(ni);
       var aNl: int64 := self.sn_sLen(ni);
@@ -10645,6 +10831,16 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         }
         // #4068: Argumenttypen EINMAL fuer jede Empfaengerform (vorher nur an der Stelligkeit).
         var atKl: int64 := self._argKlasse(recv);
+        // #4139: `a.b.Text()`, `self.b.Text()`, `mk().Text()` -- Feld statt Methode.
+        if (recv >= 0 && self.sn_kind(recv) != SNK_IDENT) {
+          if (atKl >= 0 && atKl < self.pNodeCount && self.sn_kind(atKl) == SNK_TYPE_DECL) {
+            self._pruefFeldStattMethode(ni, atKl, self.sn_sVal(ni), self.sn_sLen(ni));
+          } else {
+            var fsBox: int64 := alloc(16);
+            if (self._empfKlasse(recv, fsBox, 0) != 0) { self._pruefFeldStattMethodeKlasse(ni, peek64(fsBox) as pchar, peek64(fsBox + 8)); }
+            free(fsBox, 16);
+          }
+        }
         if (atKl >= 0 && atKl < self.pNodeCount && self.sn_kind(atKl) == SNK_TYPE_DECL) {
           var atMd: int64 := self._methodDeclNi(atKl, self.sn_sVal(ni), self.sn_sLen(ni));
           if (atMd >= 0) { self._checkArgBereiche(self.sn_c0(atMd), self.sn_c1(ni), ni, self.sn_sVal(ni), self.sn_sLen(ni)); }
@@ -10685,6 +10881,18 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
             // This is a generic call - resolve type arguments and check instantiation
             self._resolveGenericCall(nm, nl, typeArgs);
             self._utGenerikArgs(ni);   // #4042
+            // #4121: eine importierte Vorlage geht nicht durch den Signaturweg unten.
+            var gsg: int64 := self._fnFindSig(nm, nl);
+            var gla: int64 := self.sn_c0(ni);
+            var gli: int64 := 0;
+            while (gsg >= 0 && gla >= 0 && gli < 16) {
+              if (self.sn_kind(gla) == SNK_ARRAY_LIT) {
+                self._argFest(gsg, gli, gla);
+                self._argBreite(self._fnBreite(gsg, gli), gla);
+              }
+              gla := self.sn_next(gla);
+              gli += 1;
+            }
           }
           // WP-ARITY: Argument-Anzahl gegen Deklaration prüfen. Nur einfache User-/Extern-
           // Funktionen (SYM_FUNC), nicht-variadisch, nicht-generisch. Builtins (SYM_BUILTIN,
@@ -13029,6 +13237,12 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var n: int64 := self._fixN(zielTn);
     var m: int64 := self._fixN(el);
     if (n < 0 || m < 0) { return el; }   // Groesse nicht konstant: meldet die Typpruefung
+    if (self._flachKette(n, m, lit) == 0) { return el; }
+    return blatt;
+  }
+
+  // Die Kette selbst, auch fuer importierte Parameter (#4121), wo nur N und M vorliegen.
+  fn _flachKette(n: int64, m: int64, lit: int64): int64 {
     var zeilen: int64 := 0;
     var lits: int64 := 0;
     var z: int64 := self.sn_c0(lit);
@@ -13037,7 +13251,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if (self.sn_kind(z) == SNK_ARRAY_LIT) { lits += 1; }
       z := self.sn_next(z);
     }
-    if (lits == 0 && (zeilen == 0 || zeilen == n * m)) { return blatt; }   // schon flach geschrieben
+    if (lits == 0 && (zeilen == 0 || zeilen == n * m)) { return 1; }   // schon flach geschrieben
     var passt: int64 := 0;
     if (lits == zeilen && zeilen == n) { passt := 1; }
     z := self.sn_c0(lit);
@@ -13050,7 +13264,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
     if (passt == 0) {
       self._errorNode("Literal fuer [N][M]T braucht N ausgeschriebene Zeilen mit je M Elementen (#4061)"c, lit);
-      return el;
+      return 0;
     }
     var erst: int64 := 0 - 1;
     var letzt: int64 := 0 - 1;
@@ -13066,7 +13280,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.sn_set_iVal(lit, self.sn_iVal(lit) | 256);
     self.nutzUmbau += 1;
     pcMarkiert(self.pNodes);
-    return blatt;
+    return 1;
   }
 
   // #4112: Werttyp einer Map-Schreibstelle in c2 -- beide Codegens kuerzen/runden danach.
@@ -13115,7 +13329,11 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     // Auch eine Unit, die selbst kein schmales Array nennt, kann ein Literal an eines geben.
     if (self._istSchmalBreite(self._elemBreiteVon(zielTn))) { pcMarkiert(self.pNodes); }
     var e: int64 := self.sn_c0(lit);
-    while (e >= 0) { self._litElemArt(el, e); e := self.sn_next(e); }
+    var istName: bool := el >= 0 && self.sn_kind(el) == SNK_TYPE_NAME;
+    while (e >= 0) {
+      if (istName) { self._checkRangeAssign(el, e, e); }   // #4122: konstantes Element
+      self._litElemArt(el, e); e := self.sn_next(e);
+    }
   }
 
   // Ziel und Wert: beide Arrays -> Breiten muessen gleich sein. Ein Literal und null haben
@@ -13329,7 +13547,17 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // #4098: Literal an einen importierten `[N]S`-Parameter -- dieselbe Marke wie in _litElemArt.
   fn _argFest(sgi: int64, pidx: int64, a: int64) {
     if (self.sn_kind(a) != SNK_ARRAY_LIT || (self.sn_iVal(a) & 256) != 0) { return; }
-    if (self._fnPtrWert(sgi, pidx + 8000) == 0) { return; }
+    var g: int64 := self._fnPtrWert(sgi, pidx + 8000);
+    if (g == 0) { return; }
+    if (g >= 2) {
+      var br: int64 := (g - 2) / 281474976710656;
+      var nm: int64 := (g - 2) % 281474976710656;
+      if (self._flachKette(nm / 16777216, nm % 16777216, a) != 0 && self._istSchmalBreite(br)) {
+        poke64(self.sn_off(a) + NODE_OFF_C2, 0 - 100 - br);   // wie in _argBreite
+        pcMarkiert(self.pNodes);
+      }
+      return;
+    }
     self.sn_set_iVal(a, self.sn_iVal(a) | 256);
     pcMarkiert(self.pNodes);
   }
@@ -13815,6 +14043,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       }
       var typeNi: int64 := self.sn_c0(ni);
       var initNi: int64 := self.sn_c1(ni);
+      if (typeNi < 0) { typeNi := self._klassenFeldTyp(ni, initNi); }   // #4122
       self._nutzZiel(initNi, typeNi);   // #4015
       self._nutzTypPruefen(ni, initNi);   // #3840
       var tid: int64 := self.ResolveType(typeNi);
@@ -14080,6 +14309,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       if (self.sn_kind(lval) == SNK_INDEX) {   // #4088: Verengung auch ins Element
         var eeT: int64 := self._elemTypKnoten(self.sn_c0(lval), 0);
         if (eeT >= 0) { self._checkEngung(self.ResolveType(eeT), self.sn_c1(ni), self.sn_c1(ni)); }
+        self._bereichElem(ni, self._bereichBasis(self.sn_c0(lval), eeT), self.sn_c1(ni));   // #4122
       }
       // #4042: Element einer Einheit prueft die Dimension wie eine Variable.
       if (self.sn_kind(lval) == SNK_INDEX) {
@@ -16482,6 +16712,133 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return 0 - 1;
   }
 
+  // #4122: `var q := o.p` mit Klassenfeld: ohne Typknoten kannte kein Codegen die Klasse
+  // von `q`, und `q.x` scheiterte (#2134). Das Local bekommt den Typ des Felds als Namen --
+  // wie `var q: P := o.p`, auch wenn die Klasse aus einer importierten Unit kommt.
+  fn _klassenFeldTyp(ni: int64, initNi: int64): int64 {
+    var f: int64 := initNi;
+    if (f >= 0 && self.sn_kind(f) == SNK_NOT_NULL) { f := self.sn_c0(f); }
+    if (f < 0 || self.sn_kind(f) != SNK_FIELD || self._typName(f, 0) == 0) { return 0 - 1; }
+    var nm: pchar := self.tnP;
+    var nl: int64 := self.tnL;
+    var d: int64 := self._nlDeklVonName(nm, nl);
+    if (d >= 0) {
+      if ((self.sn_iVal(d) & (2 | 32)) != 0) { return 0 - 1; }   // Alias, Interface
+    } else if (self._nlImpHatTyp(nm, nl) == 0) { return 0 - 1; }   // keine Klasse/kein Struct
+    var tn: int64 := self._neuerKnoten(SNK_TYPE_NAME, self.sn_tokIdx(ni));
+    self.sn_set_sVal(tn, nm, nl);
+    self.sn_set_c0(ni, tn);
+    self.nutzUmbau += 1;
+    pcMarkiert(self.pNodes);
+    return tn;
+  }
+
+  fn _nlImpHatTyp(nm: pchar, nl: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.nlTabN) {
+      var b: int64 := self.nlTab + i * 64;
+      if (self._strNEq(peek64(b) as pchar, peek64(b + 8), nm, nl) != 0) { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
+  // Typname des Ausdrucks `e` nach tnP/tnL, auch ueber Units und untypisierte Locals. 0 = unbekannt.
+  fn _typName(e: int64, tiefe: int64): int64 {
+    if (e < 0 || tiefe > 16) { return 0; }
+    var k: int64 := self.sn_kind(e);
+    if (k == SNK_NOT_NULL) { return self._typName(self.sn_c0(e), tiefe + 1); }
+    if (k == SNK_NEW) {
+      if ((self.sn_iVal(e) & 8) != 0) { return 0; }
+      self.tnP := self.sn_sVal(e); self.tnL := self.sn_sLen(e); return 1;
+    }
+    var t: int64 := 0 - 1;
+    var fi: int64 := 0 - 1;
+    if (k == SNK_IDENT) {
+      if (self._nlIstSelf(e) != 0) {
+        if (self.curClassNi < 0) { return 0; }
+        self.tnP := self.sn_sVal(self.curClassNi); self.tnL := self.sn_sLen(self.curClassNi); return 1;
+      }
+      var si: int64 := self.Lookup(self.sn_sVal(e), self.sn_sLen(e));
+      if (si >= 0 && self.SymKind(si) == SYM_VAR) {
+        var vd: int64 := self.SymNodeIdx(si);
+        if (vd >= 0 && vd < self.pNodeCount && self.sn_kind(vd) == SNK_VAR_DECL && self.sn_c0(vd) < 0
+            && self._strNEq(self.sn_sVal(vd), self.sn_sLen(vd), self.sn_sVal(e), self.sn_sLen(e)) != 0) {
+          return self._typName(self.sn_c1(vd), tiefe + 1);
+        }
+      }
+      t := self._nlTypVon(e);
+    } else if (k == SNK_FIELD) {
+      if (self._typName(self.sn_c0(e), tiefe + 1) == 0) { return 0; }
+      var d: int64 := self._nlDeklVonName(self.tnP, self.tnL);
+      if (d >= 0) { t := self._feldTypNodeInDecl(d, self.sn_sVal(e), self.sn_sLen(e)); }
+      else { fi := self._nlImpFind(self.tnP, self.tnL, self.sn_sVal(e), self.sn_sLen(e), 0); }
+    } else if (k == SNK_CALL && self.sn_iVal(e) == 0 && self._nlFnDekl(e) < 0) {
+      fi := self._nlImpFind("#rt"c, 3, self.sn_sVal(e), self.sn_sLen(e), 0);
+    } else {
+      t := self._nlTypVon(e);
+    }
+    if (t <= -2) { fi := 0 - t - 2; }
+    if (fi >= 0) {
+      var b: int64 := self.nlTab + fi * 64;
+      self.tnP := peek64(b + 40) as pchar; self.tnL := peek64(b + 48);
+      return self.tnL > 0;
+    }
+    if (t < 0 || self.sn_kind(t) != SNK_TYPE_NAME) { return 0; }
+    self.tnP := self.sn_sVal(t); self.tnL := self.sn_sLen(t);
+    return 1;
+  }
+
+  // #4122: Klasse/Struct eines Ausdrucks, auch wenn das Local ohne Typangabe deklariert ist
+  // (`var o := new C()`, `var o := mk()`). _nlKlasse kennt nur ausgeschriebene Typen.
+  fn _klsVon(e: int64, tiefe: int64): int64 {
+    if (e < 0 || tiefe > 16) { return 0 - 1; }
+    var k: int64 := self._nlKlasse(e);
+    if (k >= 0) { return k; }
+    var ek: int64 := self.sn_kind(e);
+    if (ek == SNK_NOT_NULL) { return self._klsVon(self.sn_c0(e), tiefe + 1); }
+    if (ek == SNK_FIELD) {
+      var ft: int64 := self._feldTn(e, tiefe + 1);
+      if (ft < 0 || self.sn_kind(ft) != SNK_TYPE_NAME) { return 0 - 1; }
+      return self._nlDeklVonName(self.sn_sVal(ft), self.sn_sLen(ft));
+    }
+    if (ek != SNK_IDENT) { return 0 - 1; }
+    var si: int64 := self.Lookup(self.sn_sVal(e), self.sn_sLen(e));
+    if (si < 0 || self.SymKind(si) != SYM_VAR) { return 0 - 1; }
+    var vd: int64 := self.SymNodeIdx(si);
+    if (vd < 0 || vd >= self.pNodeCount || self.sn_kind(vd) != SNK_VAR_DECL || self.sn_c0(vd) >= 0) { return 0 - 1; }
+    return self._klsVon(self.sn_c1(vd), tiefe + 1);
+  }
+
+  fn _feldTn(f: int64, tiefe: int64): int64 {
+    var cls: int64 := self._klsVon(self.sn_c0(f), tiefe);
+    if (cls < 0) { return 0 - 1; }
+    return self._feldTypNodeInDecl(cls, self.sn_sVal(f), self.sn_sLen(f));
+  }
+
+  // Elementtyp einer Array-Basis fuer die Bereichspruefung: auch `self.a`, `o.h.a`, `h.a`
+  // mit untypisiertem `h` (_elemTypKnoten kennt nur Bezeichner mit einfachem Feld).
+  fn _bereichBasis(basis: int64, bekannt: int64): int64 {
+    if (bekannt >= 0 || basis < 0) { return bekannt; }
+    if (self.sn_kind(basis) == SNK_FIELD) { return self._ansElemTyp(self._feldTn(basis, 0)); }
+    if (self.sn_kind(basis) == SNK_INDEX) { return self._ansElemTyp(self._bereichBasis(self.sn_c0(basis), 0 - 1)); }
+    return self._ansElemTyp(self._nlTypVon(basis));
+  }
+
+  // #4122: Element eines Bereichstyps. Konstanten meldet schon die Uebersetzung; sonst
+  // traegt der Knoten (Zuweisung, push) den Elementtyp in c2 und die Codegens pruefen zur
+  // Laufzeit -- ein Name ohne Bereich bleibt dort folgenlos.
+  fn _bereichElem(ni: int64, elTn: int64, wert: int64) {
+    if (elTn < 0 || elTn >= self.pNodeCount || self.sn_kind(elTn) != SNK_TYPE_NAME) { return; }
+    var ts: int64 := self.Lookup(self.sn_sVal(elTn), self.sn_sLen(elTn));
+    if (ts < 0) { return; }   // eingebauter Typ: kein Bereich, c2 bleibt unberuehrt
+    var td: int64 := self.SymNodeIdx(ts);
+    if (td >= 0 && td < self.pNodeCount && self.sn_kind(td) == SNK_TYPE_DECL && (self.sn_iVal(td) & (2 | 4)) == 0) { return; }
+    self._checkRangeAssign(elTn, wert, wert);
+    poke64(self.sn_off(ni) + NODE_OFF_C2, elTn);
+    pcMarkiert(self.pNodes);
+  }
+
   // #4078: 1 = beide Typknoten beschreiben denselben Typ (Arrays elementweise).
   fn _typGleich(a: int64, b: int64, tiefe: int64): int64 {
     if (a < 0 || b < 0 || tiefe > 8) { return 0; }
@@ -16526,6 +16883,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
     if (b < 0) { return; }
     var ea: int64 := self._elemTypKnoten(a, 0);
+    if (self.sn_kind(b) != SNK_ARRAY_LIT) { self._bereichElem(ni, self._bereichBasis(a, ea), b); }   // #4122
     var nackt: int64 := self._istNackterArray(a);   // `array`: Elemente gelten als int64 (#3516)
     if (ea < 0 && nackt == 0) { return; }
     var doppelt: int64 := 0;
@@ -18520,10 +18878,35 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     if (k != SNK_TYPE_NAME) { return 1; }
     if (self.sn_c1(typeNi) >= 0) { return 1; }
     var pt: int64 := self.ResolveType(typeNi);
+    if (pt == TY_USER && self._istDatentyp(self.sn_sVal(typeNi), self.sn_sLen(typeNi)) != 0) { return 0; }   // #4139
     if (pt == TY_INT64 || pt == TY_INT32 || pt == TY_INT16 || pt == TY_INT8) { return 0; }
     if (pt == TY_UINT64 || pt == TY_UINT32 || pt == TY_UINT16 || pt == TY_UINT8) { return 0; }
     if (pt == TY_BOOL || pt == TY_FLOAT64 || pt == TY_CHAR || pt == TY_PCHAR) { return 0; }
     return 1;
+  }
+
+  // #4139: 1 = der Name ist sicher eine Klasse, ein Struct, ein Interface oder
+  // ein Enum (auch ueber Aliase); 0 = Funktionstyp oder nicht entscheidbar.
+  fn _istDatentyp(nm: pchar, nl: int64): int64 {
+    var tiefe: int64 := 0;
+    while (tiefe < 16) {
+      var si: int64 := self.Lookup(nm, nl);
+      if (si < 0 || self._istTypSym(si) == 0) { return 0; }
+      if (self.SymKind(si) == SYM_ENUM) { return 1; }
+      var d: int64 := self.SymNodeIdx(si);
+      // Schon abgeschriebener Import: nur eine Klasse/Struct/Enum hat einen Satz.
+      if (d == -2 && self._fldFind(nm, nl) >= 0) { return 1; }
+      // Ein Index aus einem fremden Baum passt nicht zum Namen (#1221).
+      if (d < 0 || d >= self.pNodeCount || self.sn_kind(d) != SNK_TYPE_DECL
+          || self._strNEq(self.sn_sVal(d), self.sn_sLen(d), nm, nl) == 0) { return 0; }
+      if ((self.sn_iVal(d) & 2) == 0) { return 1; }
+      var z: int64 := self.sn_c0(d);
+      if (z < 0 || self.sn_kind(z) != SNK_TYPE_NAME || self.sn_c1(z) >= 0) { return 0; }
+      nm := self.sn_sVal(z);
+      nl := self.sn_sLen(z);
+      tiefe += 1;
+    }
+    return 0;
   }
 
   // Laeuft die Vererbungskette hoch (c2 = Elterntyp) und meldet NUR dann,
@@ -18559,22 +18942,51 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       else {
         var ps: int64 := self.Lookup(self.sn_sVal(p), self.sn_sLen(p));
         if (ps < 0) { cur := -1; } else { cur := self.SymNodeIdx(ps); }
+        if (cur < 0 && feldTyp == 0 - 2 && self._dfFind(self.sn_sVal(p), self.sn_sLen(p), nm, nl) != 0) {   // #4139
+          self._meldeFeldStattMethode(nm, nl, self.sn_sVal(p), self.sn_sLen(p));
+          return;
+        }
       }
       depth := depth + 1;
     }
     if (feldTyp == 0 - 2) { return; }
     if (self._feldTypAufrufbar(feldTyp) != 0) { return; }
+    var bn: pchar := 0 as pchar;
+    var bl: int64 := 0;
+    if (besitzer >= 0) { bn := self.sn_sVal(besitzer); bl := self.sn_sLen(besitzer); }
+    self._meldeFeldStattMethode(nm, nl, bn, bl);
+  }
+
+  fn _meldeFeldStattMethode(nm: pchar, nl: int64, bn: pchar, bl: int64): void {
     EPrintStr("sema error: '"c);
     sys_write(2, nm as int64, nl);
     EPrintStr("' ist ein Feld"c);
-    if (besitzer >= 0 && self.sn_sLen(besitzer) > 0) {
+    if (bl > 0) {
       EPrintStr(" von "c);
-      sys_write(2, self.sn_sVal(besitzer) as int64, self.sn_sLen(besitzer));
+      sys_write(2, bn as int64, bl);
     }
     EPrintStrLn(" und keine Methode -- die Klammern entfernen."c);
     EPrintStrLn("  Mit Klammern springt der Lauf auf den FELDWERT als Codeadresse (#2429)."c);
     self.hadError   := 1;
     self.errorCount += 1;
+  }
+
+  // #2429/#4139: Feld-statt-Methode zu einem Klassennamen, lokal oder importiert.
+  fn _pruefFeldStattMethodeKlasse(callNi: int64, cn: pchar, cl: int64): void {
+    var mname: pchar := self.sn_sVal(callNi);
+    var mlen:  int64 := self.sn_sLen(callNi);
+    var tsi: int64 := self.Lookup(cn, cl);
+    if (tsi >= 0) {
+      var d: int64 := self.SymNodeIdx(tsi);
+      if (d >= 0 && d < self.pNodeCount && self.sn_kind(d) == SNK_TYPE_DECL
+          && self._strNEq(self.sn_sVal(d), self.sn_sLen(d), cn, cl) != 0) {
+        self._pruefFeldStattMethode(callNi, d, mname, mlen);
+        return;
+      }
+    }
+    if (self._dfFind(cn, cl, mname, mlen) != 0) {
+      self._meldeFeldStattMethode(mname, mlen, cn, cl);
+    }
   }
 
   // #2673: Die Stelligkeitsrechnung gegen eine Klassendeklaration, EINMAL.
@@ -18674,7 +19086,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var aa: int64 := self.sn_c1(callNi);
     while (aa >= 0) { ac := ac + 1; aa := self.sn_next(aa); }
     var owner: int64 := self._methodOwnerNi(self.curClassNi, mname, mlen);
-    if (owner < 0) { owner := self.curClassNi; }
+    if (owner < 0) {
+      owner := self.curClassNi;
+      self._pruefFeldStattMethode(callNi, owner, mname, mlen);   // #4139: `self.Text()`
+    }
     self._methodArityGegenKlasse(callNi, owner, mname, mlen, ac);
   }
 
@@ -18684,7 +19099,14 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var vKind: int64 := self.sn_kind(vDecl);
     if (vKind != SNK_VAR_DECL && vKind != SNK_PARAM) { return; }
     var tNode: int64 := self.sn_c0(vDecl);
-    if (tNode < 0) { return; }
+    if (tNode < 0) {
+      // #4139: `var e := new TEdit();` -- die Klasse steht am `new`.
+      var init: int64 := self.sn_c1(vDecl);
+      if (vKind == SNK_VAR_DECL && init >= 0 && self.sn_kind(init) == SNK_NEW) {
+        self._pruefFeldStattMethodeKlasse(callNi, self.sn_sVal(init), self.sn_sLen(init));
+      }
+      return;
+    }
     if (self.sn_kind(tNode) != SNK_TYPE_NAME) { return; }
 
     var mname: pchar := self.sn_sVal(callNi);
@@ -18711,12 +19133,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
 
     // #2429: kein Methodeneintrag gefunden — steht statt dessen ein FELD
     // dieses Namens da? Dann ist der Aufruf ein Sprung auf den Feldwert.
-    if (tsi >= 0) {
-      var cFeld: int64 := self.SymNodeIdx(tsi);
-      if (cFeld >= 0 && self.sn_kind(cFeld) == SNK_TYPE_DECL) {
-        self._pruefFeldStattMethode(callNi, cFeld, mname, mlen);
-      }
-    }
+    self._pruefFeldStattMethodeKlasse(callNi, self.sn_sVal(tNode), self.sn_sLen(tNode));
 
     // Weg 2: #1626 — ueber eine Unit-Grenze hinweg zeigt SymNodeIdx auf einen
     // fremden Baum; weder die Knotenart noch die Methodenliste sind dort
@@ -20298,6 +20715,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.expSymCount := 0;
     self.expScanned  := 0;
     self.privEnforce := 0;
+    self.nurTyp := 0;
+    self.dfTab := 0; self.dfCount := 0; self.dfCap := 0;
     self.tpCap   := 32;
     self.tpNames := alloc(self.tpCap * 8);
     self.tpLens  := alloc(self.tpCap * 8);
@@ -21404,6 +21823,22 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   }
 
   // WP-BC-45: print all non-builtin symbols; builtins are listed at the end as a count
+  // #4123: gibt es ein Builtin dieses Namens? Lookup liefert bei einem
+  // gleichnamigen Import dessen Symbol, das Builtin gewinnt aber (#2103).
+  pub fn IstBuiltinName(nm: pchar, nl: int64): bool {
+    var i: int64 := 0;
+    while (i < self.symCount) {
+      if (self.SymKind(i) == SYM_BUILTIN && self.SymNameLen(i) == nl) {
+        var p: pchar := self.SymName(i);
+        var k: int64 := 0;
+        while (k < nl && peek8(p as int64 + k) == peek8(nm as int64 + k)) { k += 1; }
+        if (k == nl) { return true; }
+      }
+      i += 1;
+    }
+    return false;
+  }
+
   pub fn DumpSymbols(): void {
     PrintStr("=== SYMBOL TABLE ===\n"c);
     var i: int64 := 0;
@@ -22017,6 +22452,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     while (p >= 0 && a >= 0) {
       var tn: int64 := p;
       if (istTyp == 0) { tn := self.sn_c0(p); }
+      if (tn >= 0 && self.sn_kind(tn) == 101 && self.sn_kind(self.sn_c0(tn)) == 101 && self.sn_kind(a) == SNK_ARRAY_LIT) {
+        self._litElemArt(tn, a);   // #4121: flache Kette wie beim direkten Aufruf
+      }
       if (tn >= 0 && self.sn_kind(tn) == 101 && self.sn_kind(self.sn_c0(tn)) != 101 && self.sn_kind(a) == SNK_ARRAY_LIT && (self.sn_iVal(a) & 256) == 0) {
         self.sn_set_iVal(a, self.sn_iVal(a) | 256);
         pcMarkiert(self.pNodes);

@@ -101,7 +101,7 @@ fi
 # Die Gegenprobe ist der Kern: ein Fix, der den Stub generell weglaesst, waere
 # von Pruefung 1 allein erfuellt -- und wuerde aus einer erkannten Luecke einen
 # Sprung nach 0 machen. Ohne Abbild MUSS die Meldung kommen.
-if baue ""; then
+if baue "--without-objcode"; then
   ( ulimit -v 2000000; cd "$T/nur" && timeout 60 ./wirt ) > "$T/ohne.out" 2>&1
   rc2=$?
   if [ "$rc2" -ne 0 ] && grep -q "liegt nur als .lyu vor" "$T/ohne.out"; then

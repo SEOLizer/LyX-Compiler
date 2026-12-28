@@ -75,6 +75,9 @@ con STORE_CAP: int64 := 1048576;
 
 // Netzpuffer je Richtung.
 con NETZ_CAP: int64 := 24576;
+// #4137: ein Block traegt Sendepuffer, Empfangspuffer und dessen offenen Rest
+// (Position, Laenge). Der Rest darf nicht im Sendepuffer liegen.
+con NETZ_BLOCK: int64 := 49168;   // 2 * NETZ_CAP + 16
 
 pub type TLSContext = struct {
   trust: int64;        // Feld mit MAX_CA Paaren (Zeiger, Laenge)
@@ -86,7 +89,7 @@ pub type TLSContext = struct {
 pub type TLSConn = struct {
   c: int64;            // Verbindungsblock von std.net.tls13
   cfg: int64;          // dessen Konfiguration
-  netz: int64;         // Netzpuffer
+  netz: int64;         // Netzpuffer (Aufbau: NETZ_BLOCK)
   fd: int64;           // Socket des Aufrufers
   connected: int64;    // 1 = Handschlag fertig
   // Warum es NICHT geklappt hat. Der OpenSSL-Wrapper gab nur connected == 0
@@ -206,6 +209,26 @@ fn storeLaden(ctx: int64): int64 {
   return anz;
 }
 
+// #4137: TlsFuetter nimmt nur an, was in den Eingangspuffer passt. Der Rest
+// bleibt liegen und geht beim naechsten Aufruf hinein; gelesen wird erst, wenn
+// nichts mehr offen ist. Rueckgabe 1, sonst das Ergebnis von read (0 oder <0).
+fn netzFuettern(c: int64, fd: int64, netz: int64): int64 {
+  var rx: int64 := netz + NETZ_CAP;
+  var stand: int64 := netz + 2 * NETZ_CAP;
+  var pos: int64 := peek64(stand);
+  var len: int64 := peek64(stand + 8);
+  if (len <= 0) {
+    var r: int64 := read(fd, rx, NETZ_CAP);
+    if (r <= 0) { return r; }
+    pos := 0;
+    len := r;
+  }
+  var fr: int64 := TlsFuetter(c, rx + pos, len);
+  poke64(stand, pos + fr);
+  poke64(stand + 8, len - fr);
+  return 1;
+}
+
 // ── API ────────────────────────────────────────────────────────────────────
 
 // Einmal je Prozess. Laedt den CA-Store; ohne ihn ist der Kontext NICHT
@@ -276,13 +299,15 @@ pub fn TLSConnect(ctx: TLSContext, fd: int64, hostname: pchar): TLSConn {
     conn.rc := TLSC_KEIN_SPEICHER;
     return conn;
   }
-  var netz: int64 := alloc(NETZ_CAP);
+  var netz: int64 := alloc(NETZ_BLOCK);
   if (netz == 0) {
     TlsFrei(c);
     free(cfg, TlsConfigGroesse());
     conn.rc := TLSC_KEIN_SPEICHER;
     return conn;
   }
+  poke64(netz + 2 * NETZ_CAP, 0);
+  poke64(netz + 2 * NETZ_CAP + 8, 0);
 
   // Blockierender Handschlag auf einer nichtblockierenden Zustandsmaschine:
   // schreiben, was sie ausgibt, lesen, was kommt, bis sie fertig ist. Die
@@ -304,19 +329,14 @@ pub fn TLSConnect(ctx: TLSContext, fd: int64, hostname: pchar): TLSConn {
       }
       if (TlsFertig(c)) { ok := true; }
       else {
-        var r: int64 := read(fd, netz, NETZ_CAP);
-        if (r <= 0) { grund := TLSC_NETZ; runden := 64; }
-        else {
-          var fr: int64 := TlsFuetter(c, netz, r);
-          if (fr < 0) { grund := fr; runden := 64; }
-        }
+        if (netzFuettern(c, fd, netz) <= 0) { grund := TLSC_NETZ; runden := 64; }
       }
       runden := runden + 1;
     }
   }
 
   if (!ok) {
-    free(netz, NETZ_CAP);
+    free(netz, NETZ_BLOCK);
     TlsFrei(c);
     free(cfg, TlsConfigGroesse());
     conn.rc := grund;
@@ -346,10 +366,9 @@ pub fn TLSRead(conn: TLSConn, buf: int64, bufsize: int64): int64 {
       // negative Wert ist ein Urteil und wird weitergegeben.
       if (n != TlsWantRead()) { return n; }
     }
-    var r: int64 := read(conn.fd, conn.netz, NETZ_CAP);
+    var r: int64 := netzFuettern(conn.c, conn.fd, conn.netz);
     if (r == 0) { return 0; }
     if (r < 0) { return -1; }
-    if (TlsFuetter(conn.c, conn.netz, r) < 0) { return -1; }
     versuche := versuche + 1;
   }
   return -1;
@@ -383,7 +402,7 @@ pub fn TLSClose(conn: TLSConn) {
   TlsSchliessen(conn.c);
   var raus: int64 := TlsAusgabe(conn.c, conn.netz, NETZ_CAP);
   if (raus > 0) { write(conn.fd, conn.netz, raus); }
-  free(conn.netz, NETZ_CAP);
+  free(conn.netz, NETZ_BLOCK);
   TlsFrei(conn.c);
   free(conn.cfg, TlsConfigGroesse());
 }

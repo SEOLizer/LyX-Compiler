@@ -194,6 +194,15 @@ $AN
   $AB
 }"
 pruefe "bedingte Freigabe im Fremdpfad" UNPROVEN - "ausserhalb der Sperre"
+# #4135: Schreiben ueber Zeigerrechnung, ohne den Stand zu nennen
+sperr "$SICHER" "var pad: int64 := 0;
+fn roh() { poke64(@pad + 8, 9); }"
+pruefe "Zeigerrechnung von Nachbarvariable" UNPROVEN - "Adresse der Modulvariable pad"
+sperr "$SICHER" "var feld: [4]int64;
+fn roh() { poke64(@feld[0] - 8, 9); }"
+pruefe "Zeigerrechnung von Feldelement" UNPROVEN - "Adresse der Modulvariable feld"
+sperr "$SICHER" "fn roh(): int64 { var l: int64 := 0; poke64(@l, 9); return l; }"
+pruefe "Adresse eines Locals bleibt erlaubt" PASS STATIC_PROOF ""
 sperr "$SICHER" "" "var lk: u32 := 0;"
 pruefe "Sperre u32" UNPROVEN - "8 Byte"
 sperr "$SICHER" ""; sed -i 's/^var used/pub var used/' g.lyx

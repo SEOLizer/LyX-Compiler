@@ -148,7 +148,7 @@ laut "Einheit durch Builtin verloren" 'fn main(): int64 { var a: Km := 2; var m:
 laut "Funktionswert ohne passenden fn-Typ" 'fn d(x: M): M { return x; } fn main(): int64 { var f := d; return 0; }'
 laut "fn-Typ mit anderer Einheit" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(Km): M := d; return 0; }'
 gleich "fn-Variable kopiert (#4113)" 'fn d(x: M): M { return x; } fn main(): int64 { var f: fn(M): M := d; var g := f; var a: Km := 2; PrintLn(g(a) as int64); return 0; }' "2000" "$ALLE"
-laut "Methodenwert" 'type K = class { fn m(x: M): int64 { return 1; } }; fn main(): int64 { var k: K := new K(); var f := k.m; return 0; }'
+gleich "Methodenwert (#4125)" 'type K = class { fn m(x: M): M { return x; } }; fn main(): int64 { var k: K := new K(); var f := k.m; var a: Km := 2; PrintLn(f(a) as int64); return 0; }' "2000" "$ALLE"
 gleich "fn-Feld mit Einheit (#4113)" 'type S = struct { h: fn(M): M; }; fn d(x: M): M { return x; } fn main(): int64 { var s: S; s.h := d; var a: Km := 2; PrintLn(s.h(a) as int64); return 0; }' "2000" "$ALLE"
 mkdir -p "$TMP/u"
 printf 'unit u.einh;\npub dim L;\npub utype M: L = 1;\npub utype Km: L = 1000;\n' > "$TMP/u/einh.lyx"
