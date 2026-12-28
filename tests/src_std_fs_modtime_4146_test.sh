@@ -31,7 +31,7 @@ for ziel in x86_64 arm64 riscv64; do
     command -v "$q" >/dev/null || { echo "SKIP $ziel ($q fehlt)"; continue; }
     flag=(--target="$ziel"); lauf=("$q")
   fi
-  if ! "$LYXC" --std-path="$ROOT" "${flag[@]}" "$TMP/z.lyx" -o "$TMP/z_$ziel" > "$TMP/bau.log" 2>&1; then
+  if ! ( cd "$ROOT" && "$LYXC" --std-path="$ROOT" "${flag[@]}" "$TMP/z.lyx" -o "$TMP/z_$ziel" ) > "$TMP/bau.log" 2>&1; then
     echo "FAIL $ziel Uebersetzung"; tail -5 "$TMP/bau.log"; FEHL=1; continue
   fi
   ( cd "$TMP" && timeout 60 "${lauf[@]}" "./z_$ziel" ); rc=$?

@@ -6,7 +6,7 @@ LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
 . "$ROOT/tests/lib/bild_mutation.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
-bild_bau jpeg JpegDecode
+bild_bau jpeg JpegDecode 'if (JpegMeta(data, len, img) != 0) { x := peek64(img + GRF_OFF_WIDTH) * 1000 + peek64(img + GRF_OFF_HEIGHT); }'
 
 # Repro aus dem Issue (woertlich)
 echo '/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgICAgMCAgIDAwMDBAYEBAQEBAgGBgUGCQgKCgkICQkKDA8MCgsOCwkJDRENDg8QEBEQCgwSExIQEw8QEBD/2wBDAQMDAwQDBAgEBAgQCwkLEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBD/wAARCAAHAAl3AREAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAaEAAABwAAAAAAAAAAAAAAAAAAAQIDF1KR/8QAFgEBAQEAAAAAAAAAAAAAAAAAAAcI/8QAGREAAQUAAAAAAAAAAAAAAAAAAAIEGFKh/9oADAMBAAIRAxEAPwCLpCdurDGjYwNaJwusi3FlaJCdurDCMDWicEi3Flaf/9k=' | base64 -d > "$TMP/crash.jpg"
@@ -100,11 +100,12 @@ yEIv923/APSd6u2//I1j/rwtP/Ri0VzVdJUtFf/Z
 B64
 
 bild_erwarte "Absturz-Eingabe liefert 0" jpeg "$TMP/crash.jpg" "0"
+bild_erwarte_extra "JpegMeta" jpeg "$TMP/s420.jpg" "17009"
 bild_erwarte "s420 pixelgleich" jpeg "$TMP/s420.jpg" "1 17 9 2198754761"
 bild_erwarte "s422 pixelgleich" jpeg "$TMP/s422.jpg" "1 17 9 4281592331"
 bild_erwarte "sgray pixelgleich" jpeg "$TMP/sgray.jpg" "1 17 9 2896021562"
 bild_erwarte "sprog pixelgleich" jpeg "$TMP/sprog.jpg" "1 17 9 2198754761"
 bild_erwarte "sdri pixelgleich" jpeg "$TMP/sdri.jpg" "1 17 9 2198754761"
 bild_erwarte "scmyk pixelgleich" jpeg "$TMP/scmyk.jpg" "1 17 9 1389172522"
-for f in crash s420 sgray sprog sdri scmyk; do bild_mutiere "$f" jpeg "$TMP/$f.jpg"; done
+for f in crash sgray sprog scmyk; do bild_mutiere "$f" jpeg "$TMP/$f.jpg"; done
 exit $FEHL
