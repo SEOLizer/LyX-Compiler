@@ -73,6 +73,16 @@ run gruen 'f(0);'
 run gruen 'f(av);'
 run gruen 'lf(c.S);'
 run gruen 'm.m(c.S); lm.m(c.S); fp(c.S);'
+# #4149: dieselbe Regel ohne Aufruf -- Initialisierung, Zuweisung, Feld, Element.
+run rot 'var p: pchar := c.T;'
+run rot 'var p: pchar := a[0];'
+run rot 'var p: pchar := "x"; p := v;'
+run rot 'var p: pchar := "x"; p := c.T;'
+run rot 'c.S := c.T;'
+run rot 'pa[0] := c.T;'
+run gruen 'var p: pchar := c.S; p := c.D.S; c.S := p; pa[0] := c.S;'
+printf '%s\nfn r(c: C): pchar { return c.T; }\nfn main(): int64 { return 0; }\n' "$hdr" > "$TMP/r.lyx"
+if ! "$LYXC" "$TMP/r.lyx" --std-path="$ROOT" -I "$TMP" -o "$TMP/r" >"$TMP/log" 2>&1 && grep -q 'pchar erwartet, Struct/Klasse gegeben' "$TMP/log"; then echo "PASS rot return c.T"; PASS=$((PASS+1)); else echo "FAIL return c.T"; FAIL=$((FAIL+1)); fi
 # `self` braucht eine eigene Datei: der Fehler steht in der Klasse, nicht in main.
 printf 'fn f(s: pchar): void { }\ntype R = class { fn go(): void { f(self); } };\nfn main(): int64 { return 0; }\n' > "$TMP/s.lyx"
 if ! "$LYXC" "$TMP/s.lyx" --std-path="$ROOT" -o "$TMP/s" >"$TMP/log" 2>&1 && grep -q 'pchar erwartet, Struct/Klasse gegeben' "$TMP/log"; then echo "PASS rot f(self)"; PASS=$((PASS+1)); else echo "FAIL f(self)"; FAIL=$((FAIL+1)); fi
