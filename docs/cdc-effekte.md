@@ -180,12 +180,16 @@ Fehlt ein Recht, beendet der Kernel das Programm mit `SIGSYS`.
 Kennt der Lader `DT_PREINIT_ARRAY` nicht, installiert `main` beide Filter selbst.
 Die Konstruktoren laufen dann ohne Filter.
 
-Vor dem Filter laufen weiterhin:
+Vor dem Filter laufen:
 
 - IFUNC-Auflöser (sie laufen beim Relozieren),
 - Konstruktoren einer Bibliothek, die mit `-z initfirst` gebunden ist.
 
-`lyxc` prüft keinen der beiden Fälle.
+Bei einem Bau mit Filter weist `lyxc` eine Bibliothek mit `contract`-Eintrag deshalb mit `LYX-IFC-016` ab,
+wenn sie ein IFUNC-Symbol definiert, eine `IRELATIVE`-Relokation hat oder `DF_1_INITFIRST` setzt.
+Die GNU-C-Bibliothek enthält IFUNC-Symbole.
+Ein `contract`-Eintrag auf `libc.so.6` baut deshalb nur ohne Filter.
+Nicht geprüft werden Bibliotheken ohne `contract`-Eintrag und die Abhängigkeiten einer Bibliothek.
 Den Hash jeder Bibliothek mit `contract`-Eintrag prüft das Programm beim Start erneut (#4132).
 Die Prüfung liest die Datei, die der Lader benutzt, und läuft vor den Konstruktoren.
 Bei Abweichung meldet das Programm `lyx: Bibliothek weicht vom SHA-256 des Vertrags ab -- Abbruch` und endet mit 126.
@@ -196,7 +200,7 @@ Grenzen:
 - Nicht geprüft werden Bibliotheken ohne `contract`-Eintrag und die Abhängigkeiten einer Bibliothek.
 - Geprüft wird die Datei nach dem Einblenden. Wer die Datei dazwischen austauscht, wird nicht erkannt.
 - Kennt der Lader `DT_PREINIT_ARRAY` nicht, läuft die Prüfung erst in `main`, nach den Konstruktoren.
-- IFUNC-Resolver und Bibliotheken mit `-z initfirst` laufen vor der Prüfung.
+- Wird eine Bibliothek nach dem Bau gegen eine mit IFUNC oder `-z initfirst` getauscht, läuft deren Code vor der Prüfung.
 
 ## Fremder Code im Worker-Prozess (#3686)
 
@@ -252,11 +256,11 @@ Gleichwertigkeit nachgewiesen. Die Meldung nennt den Grund je verbotenem und je 
 | `process.exec`, `process.fork` | 8 | EXEC, PROC | grob; Start über 91, 200, 215, 217 |
 | andere `process.*` | keines | keines | nicht durchgesetzt |
 | `ki.graph` | 32 | KIGRAPH | schreibende Graph-Aufrufe 2063 bis 2065 |
-| `ki.embed` | 16 | keines | der Kern hat keinen Aufruf dafür |
+| `ki.embed` | 16 | keines | der Kern hat keinen Aufruf dafür (lyx-os `bdeaa7f`, `syscall_capability_class`); `--target=lyxos` warnt |
 | `system.config` | 128 | CONFIG | Vollständigkeit nicht nachgewiesen |
 | `hardware.block` | 64 | BLOCK | Vollständigkeit nicht nachgewiesen |
 | `hardware.gpio`, `.i2c`, `.spi`, `.usb` | 256 | DEVICE | ein Bit für vier Rechte |
-| `audio.mic` | 512 (`0x200`) | keines | der Kern hat keinen Aufruf für Aufnahme |
+| `audio.mic` | 512 (`0x200`) | keines | der Kern hat keinen Aufruf für Aufnahme; `--target=lyxos` warnt |
 | `audio.play` | 1024 | AUDIO | Vollständigkeit nicht nachgewiesen |
 | `ui.notify` | 2048 | TOAST | Vollständigkeit nicht nachgewiesen |
 | alle anderen | keines | keines | nicht durchgesetzt |
@@ -390,7 +394,7 @@ beweist nichts, weil Inlining Code verlegt.
 `make capcheck` baut den Prüfer. Das mit `make deb` gebaute Debian-Paket liefert ihn mit, `make package` nicht.
 
 ```
-lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass]
+lyxc-capcheck --artifact <elf> --report <json> --policy <datei> [--require-pass] [--befehle]
 ```
 
 Die Richtlinie legt fest, was erlaubt ist. Je Zeile steht ein Recht, wahlweise mit Pfad:
@@ -405,6 +409,9 @@ Exit-Code 0 heißt angenommen, 1 abgelehnt, 2 Aufruf- oder Lesefehler. Ohne Rich
 Er prüft am Erzeugnis: Hash gegen den Bericht, Systemaufrufe im Code, den installierten seccomp-Filter gegen die Richtlinie und die Landlock-Pfade.
 Er verlangt außerdem, dass ein Installationsfehler den Start abbricht. Ein Build mit `audit` besteht darum nicht.
 Er benutzt keine Analyse des Compilers. Gemeinsam ist nur der Befehlsdekodierer in `src/tools/disasm`.
+Den Dekodierer prüft `tools/befehlsgrenzen.sh <elf> <liste>` gegen GNU `objdump`.
+Die Liste ist die Ausgabe mit `--befehle`.
+Exit-Code 0 heißt, dass `objdump` jeden gelesenen Befehl an derselben Stelle beginnt und beendet (#4132).
 
 Grenzen:
 
