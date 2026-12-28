@@ -222,6 +222,7 @@ for n in "${ALLE[@]}"; do
   uebersetzt "$n" "" "$a" && continue          # x86 kennt ihn auch -> zielneutral
   grep -q "gibt es nur mit --target=lyxos" "$TMP/u.log" && continue   # Gate (kann nicht sein, s.o.)
   grep -q "erwartet auf Linux genau" "$TMP/u.log" && continue        # #3480: x86 kennt ihn, nur andere Stelligkeit
+  grep -q "die Ziel-CPU deckt es nicht" "$TMP/u.log" && continue   # #2669: x86 kennt ihn mit --target-cpu (v_shuffle8)
   nachzutragen="$nachzutragen $n"
 done
 if [ -z "$nachzutragen" ]; then
