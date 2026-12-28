@@ -88,10 +88,10 @@ if os.path.exists(ci):
     if m:
         komp('platform', 'github-runner-image', m.group(1), 'https://github.com/actions/runner-images',
              ['MIT'], anmerkung='Liefert python3, postgresql, qemu und gcc der Laeufe.')
-    for mo in re.finditer(r'uses:\s*([^@\s]+)@([0-9a-f]{40})\s*#\s*(\S+)', t):
-        komp('application', mo.group(1), mo.group(3),
-             f'https://github.com/{mo.group(1)}/tree/{mo.group(2)}', ['MIT'],
-             anmerkung=f'Auf Commit-SHA gepinnt: {mo.group(2)}')
+    # dict.fromkeys: dieselbe Action in zwei Jobs ist EINE Komponente.
+    for name, sha, tag in dict.fromkeys(re.findall(r'uses:\s*([^@\s]+)@([0-9a-f]{40})\s*#\s*(\S+)', t)):
+        komp('application', name, tag, f'https://github.com/{name}/tree/{sha}', ['MIT'],
+             anmerkung=f'Auf Commit-SHA gepinnt: {sha}')
     for mo in re.finditer(r'uses:\s*([^@\s]+)@(?!\s*[0-9a-f]{40})(\S+)', t):
         komp('application', mo.group(1), mo.group(2), f'https://github.com/{mo.group(1)}',
              ['MIT'], anmerkung='NICHT auf Commit-SHA gepinnt -- ein verschobener Tag aendert den Lauf.')
