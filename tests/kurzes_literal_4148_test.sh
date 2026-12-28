@@ -21,7 +21,6 @@ fn main(): int64 {
 }
 LYX
 fall kurz 202020990992284 "x86_64 arm64 riscv64" "quelle"
-# `return [..]`: nur IR-Ziele -- auf x86 ueberschreibt das eine fremde Variable (offen).
 quelle ret m.lyx <<'LYX'
 import std.io;
 fn mk(): [8]int64 { return [1, 2]; }
@@ -30,10 +29,13 @@ fn main(): int64 {
   var c: [4]int64 := [5, 5, 5, 5];
   r[7] := 99;
   PrintInt(c[0] + c[1] + c[2] + c[3]); PrintInt(r[7]);
+  var k: int64 := 0; var s: int64 := 0;
+  while (k < 3) { var a: [8]int64 := [1, 2]; s := s + a[0] + a[1] + a[5]; a[5] := 7; k := k + 1; }
+  PrintInt(s);
   return 0;
 }
 LYX
-fall ret 2099 "arm64 riscv64" "quelle"
+fall ret 20999 "x86_64 arm64 riscv64" "quelle"
 # Der Name `m` hat in einer Funktion ein kurzes Literal, in der anderen ist er 2D.
 quelle zwei m.lyx <<'LYX'
 import std.io;
