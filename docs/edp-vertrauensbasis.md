@@ -38,17 +38,19 @@ Für Verträge am fertigen Code ist keine nötig: Die Prüfung läuft nach dem l
 
 Die Belege auf der Quelle prüft `lyxc` nach der Optimierung **nicht** erneut.
 Es gibt auch keinen Prüfer, der diese drei Zusagen am fertigen Code nachweist (#4136).
-Ob eine Optimierung sie erhält, ist durch Lesen der Durchläufe ermittelt und gehört zur Vertrauensbasis:
+Ob eine Optimierung sie erhält, gehört zur Vertrauensbasis. Der Stand der Prüfung:
 
-| Durchlauf | `@wcet` (Schleifendurchläufe) | `@accuracy` (Rundung) | Informationsfluss |
-|---|---|---|---|
-| GVN, SCCP, DCE (IR-Ziele) | entfernt oder ersetzt Rechnungen, fügt keine Schleife hinzu | faltet `+ - * /` mit derselben IEEE-Rundung, keine Umordnung | fügt keinen Aufruf und keinen Systemaufruf hinzu |
-| LICM (IR-Ziele) | verschiebt Befehle aus Schleifen | verschiebt nur ganze Befehle | hebt nur Rechnungen einer Positivliste, keine Aufrufe |
-| Autovektorisierung (x86-64) | weniger Durchläufe, Rest höchstens einmal je Element | `num`-Rümpfe haben keine Schleifen | schreibt dieselben Werte an dieselben Ziele |
-| FMA-Verschmelzung | - | kein Backend verschmilzt von selbst; `@fp_contract` wirkt nur in vektorisierten Schleifen | - |
+| Durchlauf | Stelle | Geprüft |
+|---|---|---|
+| Konstantenfaltung von `f64` in GVN | `src/ir_gvn.lyx` | gelesen: `+ - * /` mit derselben IEEE-Rundung, `NaN` bleibt stehen |
+| LICM | `src/ir_licm.lyx`, `_stelligkeit` | gelesen: hebt nur eine Positivliste, keine Aufrufe |
+| SCCP, Konstantenfaltung, Kopienfortpflanzung, Stärkereduktion, CSE, tote und unerreichbare Befehle | `src/ir_optimize.lyx`, `src/ir_sccp.lyx` | nicht geprüft |
+| Autovektorisierung, Suchschleifen, Schleifenabwicklung, Division durch Konstanten (x86-64) | `src/codegen_x86.lyx` | nicht geprüft |
+| Verschmelzung zu FMA | Backends arm64 und riscv64 | nur nach Befehlsnamen durchsucht: FMA entsteht beim Builtin `fma()` |
 
-`tests/num_optimierung_4136_test.sh` prüft an einem Beispiel auf x86-64, arm64 und riscv64,
+`tests/num_optimierung_4136_test.sh` ist ein Wächter. Er prüft an einem Beispiel auf x86-64, arm64 und riscv64,
 dass Multiplikation und Subtraktion eines `num`-Rumpfs getrennt gerundet werden.
+Er war nie rot, weil kein Fehler vorlag. LyxOS deckt er nicht ab.
 Für `@wcet` und den Informationsfluss gibt es keinen solchen Lauftest.
 Keine Zusage betrifft Laufzeit in Takten oder das Löschen von Speicher.
 

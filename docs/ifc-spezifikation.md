@@ -276,12 +276,10 @@ Modul- und Feldspeicher über Funktionsgrenzen (#4131):
 
 Senkenregister (#4131): `tests/ifc_senken_std.txt` führt jede öffentliche Funktion der `std`, die schreibt oder sendet.
 `tests/ifc_senken_register_4131_test.sh` meldet eine neue ungeführte Funktion.
-Die Liste enthält auch die Konsolenausgabe, aber keine Klassenmethoden.
+Die Liste enthält auch die Konsolenausgabe, aber keine Klassenmethoden und keine Funktionen, die nur `panic` erreichen.
 `python3 -I tools/ifc_senken_sonde.py` setzt an jeden `pchar`-Parameter jeder geführten Funktion einen `@confidential`-Wert.
 Gemessen sind 1620 Stellen. 12 bleiben still, ohne Fluss zu einer Senke; `tests/ifc_senken_still.txt` nennt sie mit Grund.
 Funktionen ohne `pchar`-Parameter und Klassenmethoden sind nicht geprüft.
-
-Status-Ergebnisse von Syscalls wie `sys_sendto`, `sys_connect` und `sys_read` gelten nicht mehr als unbekannt (#4131).
 
 Ursachen der `LYX-FLOW-004`-Zeilen an `examples/`, gemessen an 83 Programmen mit 529 Zeilen.
 Je Messung war nur eine Ursache eingeschaltet. Eine Zeile hat meist mehrere Ursachen, darum ist die Summe größer als 529.
@@ -296,8 +294,8 @@ Ohne alle Ursachen blieb keine Zeile. Eine einzelne Ursache abzuschalten, entfer
 | `extern` oder nicht aufgelöster Aufruf beschreibt Argumente | 32 |
 | Aufruf ohne Zusammenfassung | 25 |
 
-An allen 354 Programmen: vor der Status-Änderung 247 Programme mit 1568 Zeilen, danach 246 mit 1567.
-Weniger Meldungen brauchen eine Verfolgung, welcher Speicher welchen Inhalt hält.
+An allen 354 Programmen: 247 Programme mit 1568 Zeilen.
+Ob eine genauere Beschreibung einzelner Builtins Zeilen entfernt, ist nicht gemessen.
 
 `std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
 Sie folgen derselben Regel wie Modul- und Feldspeicher.

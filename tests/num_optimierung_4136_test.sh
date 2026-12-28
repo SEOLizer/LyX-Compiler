@@ -59,7 +59,8 @@ lauf() {   # lauf NAME QEMU SCHALTER...
 lauf x86_ohne_opt "" --no-opt
 lauf x86_O3       "" -O3
 lauf arm64        qemu-aarch64 --target=arm64
-# riscv64 hat kein fma-Builtin fuer die Gegenprobe: nur der num-Rumpf zaehlt.
+# riscv64: ein Programm mit fma() endet dort ohne Ausgabe mit Exit 1; darum
+# zaehlt nur die erste Zahl, der num-Rumpf.
 lauf riscv64      qemu-riscv64 --target=riscv64
 [ $FAIL = 0 ] && echo "ALL PASS"
 exit $FAIL
