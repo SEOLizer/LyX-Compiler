@@ -61,9 +61,15 @@ for weg in "-I imp"; do
 done
 
 "$LYXC" --std-path="$ROOT" --compile-unit imp/ui.lyx -o lyu/ui.lyu >log 2>&1 || fail "ui.lyu: $(grep -m2 -i error log)"
+printf 'unit k;\nimport ui;\npub type TSub = class { e: TEdit; }\n' > imp/k.lyx
+printf 'unit main;\nimport ui;\nimport k;\nfn main(): int64 { var s: TSub := new TSub(); s.e.Text(); return 0; }\n' > x.lyx
+nein "Kette ueber importierte Klasse" "-I imp" Text
+
 for weg in imp lyu; do
   printf 'unit main;\nimport ui;\nfn main(): int64 { var e: TEdit := new TEdit(); e.Text(); return 0; }\n' > x.lyx
   nein "$weg geerbt" "-I $weg" Text
+  printf 'unit main;\nimport ui;\ntype TS = class { e: TEdit; }\nfn main(): int64 { var s: TS := new TS(); s.e := new TEdit(); s.e.Text(); return 0; }\n' > x.lyx
+  nein "$weg Feld einer lokalen Klasse" "-I $weg" Text
   printf 'unit main;\nimport ui;\nfn main(): int64 { var e: TEdit := new TEdit(); e.z(); return 0; }\n' > x.lyx
   nein "$weg int64" "-I $weg" z
 done
