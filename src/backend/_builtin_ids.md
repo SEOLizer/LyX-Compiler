@@ -759,4 +759,13 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | 870 | #2901 Stufe 3: gepackter Schnellweg atan2 | `v_atan2_kern_f64(y, x, aus, n)` (VIER Argumente, andere ABI: rdi = y, rsi = x, rdx = aus, rcx = n) | wie 866, src/backend/vlibm_atan2.s (hält vor 0, Inf, NaN, \|y/x\| > 2^66; 128 Byte Stapel) | #2901 |
 | 871 | #2901 Stufe 3: gepackter Schnellweg pow | `v_pow_kern_f64(x, y, aus, n)` (VIER Argumente wie 870) | wie 866, src/backend/vlibm_pow.s (rechnet nur x > 0 normal, x != 1, 2 und y nicht ganzzahlig in [-64, 64]; 528 Byte Stapel) | #2901 |
 | 872 | ARM-Semihosting mit Parameterblock (BKPT 0xAB) | `__lyx_mcdc_semi(op, block)`, nur arm-cm mit `--mcdc-laufzeit` | von der MC/DC-Laufzeit zum Schreiben der `.mcdc`-Datei | #4028 |
+| 873 | #2669 Vektor-Builtin | `v_add_i16` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 874 | #2669 Vektor-Builtin | `v_sub_i16` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 875 | #2669 Vektor-Builtin | `v_mulhi_i16` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 876 | #2669 Vektor-Builtin | `v_min_u8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 877 | #2669 Vektor-Builtin | `v_max_u8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 878 | #2669 Vektor-Builtin | `v_movemask8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 880 | #2669 Vektor-Builtin | `v_unpack_lo8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 881 | #2669 Vektor-Builtin | `v_unpack_hi8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
+| 882 | #2669 Vektor-Builtin | `v_pack_u8s` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
 | 869 | #2901 Stufe 3: gepackter Schnellweg tanh | `v_tanh_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_tanh.s (hält vor |x| < 1e-8, > 20, NaN, Inf; braucht 32 Byte Stapel) | #2901 |

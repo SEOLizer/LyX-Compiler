@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.17A — Zehn neue Vektor-Builtins (#2669)
+
+- `v_add_i16`, `v_sub_i16`, `v_mulhi_i16`, `v_min_u8`, `v_max_u8`, `v_movemask8`.
+- `v_shuffle8`, `v_unpack_lo8`, `v_unpack_hi8`, `v_pack_u8s`.
+- Jede Operation nimmt Adressen und arbeitet auf 16 Byte: `v_add_i16(a, b, ziel)`. `v_movemask8(a)` liefert die Bitmaske.
+- `v_shuffle8` braucht auf x86-64 `sse4`. Ohne diese Zusage übersetzt der Compiler nicht.
+- Die skalare Fassung liest zuerst beide Operanden. `ziel` darf `a` oder `b` überlappen.
+
 ### 1.3.16B — Sammeländerung: Verträge, `.lyu`, Sprache und Standardbibliothek
 
 **Brechende Änderungen: Diese Programme übersetzte der Compiler bisher, jetzt weist er sie ab.**

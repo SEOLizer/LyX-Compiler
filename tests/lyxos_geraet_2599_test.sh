@@ -102,10 +102,9 @@ fahre() {
   mcopy -o -i "$TMP/disk.img@@1048576" "$lbf" ::/vega.elf 2>"$TMP/mcopy.log" || return 92
   [ "$(mtype -i "$TMP/disk.img@@1048576" ::/vega.elf 2>/dev/null | head -c4)" = "LYX!" ] || return 93
   : > "$ziel"
-  # #3788: -smp 1. Der LyxOS-Kern serialisiert die serielle Leitung nicht
-  # zwischen den Kernen: mit -smp 4 mischten sich die Meldungen der Nebenkerne
-  # zeichenweise in die Marken (5 von 12 Laeufen Start- oder Endmarke zerrissen,
-  # mit -smp 1 0 von 13). Dieser Test misst Uebersetzer und Lader, nicht SMP.
+  # -smp 1: dieser Test misst Uebersetzer und Lader, nicht SMP. Die zerrissenen
+  # Marken unter -smp 4 (#3788) behebt die Zeilensperre in lyx-os (#3825);
+  # aeltere Abbilder haben sie noch.
   timeout "$GRENZE" qemu-system-x86_64 \
       $KVM -smp 1 -machine pc -m 512M \
       -drive if=pflash,format=raw,unit=0,file="$OVMF_CODE",readonly=on \
