@@ -276,11 +276,28 @@ Modul- und Feldspeicher über Funktionsgrenzen (#4131):
 
 Senkenregister (#4131): `tests/ifc_senken_std.txt` führt jede öffentliche Funktion der `std`, die schreibt oder sendet.
 `tests/ifc_senken_register_4131_test.sh` meldet eine neue ungeführte Funktion.
-Die Liste enthält keine Klassenmethoden und keine reine Konsolenausgabe.
-Sie ist eine Bestandsliste, kein Messnachweis: Nur ein Teil der Funktionen ist mit einer Sonde geprüft.
-Mit gekennzeichneten `pchar`-Argumenten sind 790 von 1545 Argumentstellen geprüft.
-Fünf Funktionen blieben still und stehen jetzt im Register.
-Die übrigen Argumentstellen und alle Funktionen ohne `pchar`-Parameter sind nicht geprüft.
+Die Liste enthält auch die Konsolenausgabe, aber keine Klassenmethoden.
+`python3 -I tools/ifc_senken_sonde.py` setzt an jeden `pchar`-Parameter jeder geführten Funktion einen `@confidential`-Wert.
+Gemessen sind 1620 Stellen. 12 bleiben still, ohne Fluss zu einer Senke; `tests/ifc_senken_still.txt` nennt sie mit Grund.
+Funktionen ohne `pchar`-Parameter und Klassenmethoden sind nicht geprüft.
+
+Status-Ergebnisse von Syscalls wie `sys_sendto`, `sys_connect` und `sys_read` gelten nicht mehr als unbekannt (#4131).
+
+Ursachen der `LYX-FLOW-004`-Zeilen an `examples/`, gemessen an 83 Programmen mit 529 Zeilen.
+Je Messung war nur eine Ursache eingeschaltet. Eine Zeile hat meist mehrere Ursachen, darum ist die Summe größer als 529.
+Ohne alle Ursachen blieb keine Zeile. Eine einzelne Ursache abzuschalten, entfernte höchstens 35 Zeilen.
+
+| Ursache | Zeilen allein durch diese Ursache |
+|---|---:|
+| Argument eines nicht modellierten Builtins gilt als beschrieben | 481 |
+| Ergebnis eines Builtins, das Speicher oder Eingaben liefert (`mmap`, `peek64`, `atomic_load`, `sys_read`) | 463 |
+| Puffer aus `read`, `sys_read`, `sys_recvfrom` | 382 |
+| Modul- und Feldspeicher als gemeinsame Klasse | 299 |
+| `extern` oder nicht aufgelöster Aufruf beschreibt Argumente | 32 |
+| Aufruf ohne Zusammenfassung | 25 |
+
+An allen 354 Programmen: vor der Status-Änderung 247 Programme mit 1568 Zeilen, danach 246 mit 1567.
+Weniger Meldungen brauchen eine Verfolgung, welcher Speicher welchen Inhalt hält.
 
 `std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
 Sie folgen derselben Regel wie Modul- und Feldspeicher.
