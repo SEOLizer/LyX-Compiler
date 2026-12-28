@@ -6,14 +6,14 @@
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
-LYXC_TIMEOUT=1800; LYXC_VM_KB=$((8 * 1024 * 1024))
+LYXC_TIMEOUT=600; LYXC_VM_KB=$((8 * 1024 * 1024))
 . "$ROOT/tests/lib/lyxc_guard.sh"
 . "$ROOT/tests/lib/qemu.sh"
 [ -n "$QEMU_ARM64" ] || { echo "SKIP: qemu fuer arm64 fehlt"; exit 77; }
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 printf 'import std.io;\nfn main(): int64 { PrintStrLn("hallo"c); return 0; }\n' > "$TMP/y.lyx"
 cd "$ROOT" || exit 1
-(ulimit -v 8000000; timeout 1800 "$LYXC" --std-path="$ROOT" src/lyxc.lyx --target=arm64 -o "$TMP/lyxc.a64") >"$TMP/log" 2>&1 \
+(ulimit -v 8000000; timeout 600 "$LYXC" --std-path="$ROOT" src/lyxc.lyx --target=arm64 -o "$TMP/lyxc.a64") >"$TMP/log" 2>&1 \
   || { echo "FAIL Bau: rc=$? $(tail -3 "$TMP/log")"; exit 1; }
 (ulimit -c 0 -v 8000000; timeout 300 "$QEMU_ARM64" "$TMP/lyxc.a64" --std-path="$ROOT" "$TMP/y.lyx" --target=arm64 -o "$TMP/y.a64") >"$TMP/log" 2>&1 \
   || { echo "FAIL arm64-lyxc endet nicht oder bricht ab (rc=$?)"; exit 1; }
