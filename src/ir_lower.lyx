@@ -2525,6 +2525,7 @@ pub type IRLower = class {
   arrFreiTab: int64;
   arrFreiN:   int64;
   arrFreiCap: int64;
+  feldTiefe: int64;     // #4149: Schachtelung von _feldSlotsFuellen
   arrFreiObjG: int64;   // #3419: vom naechsten _arrFreiAnmelden zu uebernehmen: Blockgroesse der Elementobjekte
   arrFreiObjN: int64;   //        und ihre Anzahl
   // #3590: das gerade geprueftes Struct hat ein inline `[N]T`-Feld. Ein bloesses
@@ -16764,6 +16765,43 @@ self.irAliasRuf := 0;
     self.irEmitLabel(lEnd);
   }
 
+  // #4149: `[N]Klasse`-FELDER (methodenlose Klasse) brauchen beim Anlegen des Objekts je
+  // Slot ein Objekt, sonst schreibt `h.a[0].v := 4` nach 0. x86 tut das in
+  // cg_emitFeldArrayObjekte; die beiden muessen uebereinstimmen. `gAbg` ist die
+  // angelegte Klasse (ihre Versaetze), `gHier` das Glied der Kette, dessen Felder
+  // gerade dran sind. `tiefe` bricht Selbstbezug ab (`type E = class { n: [2]E }`).
+  fn _feldSlotsFuellen(obj: int64, gAbg: int64, gHier: int64, tiefe: int64) {
+    if gHier < 0 || tiefe > 3 { return; }
+    var sS: pchar := self.src; var sN: int64 := self.nodes; var sC: int64 := self.nodeCount;
+    self.src := peek64(self._tregSrc + gHier * 8) as pchar; self.nodes := peek64(self._tregNodes + gHier * 8); self.nodeCount := peek64(self._tregCnt + gHier * 8);
+    var d: int64 := peek64(self._tregIdx + gHier * 8);
+    var pn: int64 := self.nodeC2(d);
+    if pn >= 0 { self._feldSlotsFuellen(obj, gAbg, self._tregFind(self.nodeSVal(pn), self.nodeSLen(pn)), tiefe); }
+    var fd: int64 := self.nodeC0(d);
+    while fd >= 0 {
+      var ft: int64 := self.nodeC0(fd);
+      if ft >= 0 && self.nodeKind(ft) == NK_TYPE_ARRAY_FIXED && self.nodeC1(ft) >= 0 && self.nodeKind(self.nodeC1(ft)) == NK_LIT_INT {
+        var et: int64 := self.nodeC0(ft);
+        var n: int64 := self.nodeIVal(self.nodeC1(ft));
+        var eg: int64 := 0 - 1;
+        if et >= 0 && n > 0 && self.nodeKind(et) == NK_TYPE_NAME { eg := self._tregFind(self.nodeSVal(et), self.nodeSLen(et)); }
+        if eg >= 0 && self._tregIstMethodlosG(eg) != 0 {
+          var off: int64 := self._tregFieldOffG(gAbg, self.nodeSVal(fd), self.nodeSLen(fd));
+          if off >= 0 {
+            if self._tregHasVmtG(gAbg) != 0 { off := off + self._vmtBytes(); }
+            // _arrKlassenObjekte schreibt nach p+16+8*i.
+            var basis: int64 := self._t1Rechnung(IRO_ADD, obj, self._konst(off - 16));
+            self.feldTiefe := tiefe + 1;
+            self._arrKlassenObjekte(basis, self._konst(n), self.nodeSVal(et), self.nodeSLen(et));
+            self.feldTiefe := tiefe;
+          }
+        }
+      }
+      fd := self.nodeNext(fd);
+    }
+    self.src := sS; self.nodes := sN; self.nodeCount := sC;
+  }
+
   // #3419: `[N]Klasse` (Klasse, kein Wert-Struct): jeder Slot bekommt ein frisches, genulltes
   // Objekt aus _objAlloc. Liefert die Blockgroesse des Objekts, 0 = Elementtyp ist keine
   // bekannte Klasse (dann bleiben die Slots null wie bisher).
@@ -16788,6 +16826,7 @@ self.irAliasRuf := 0;
     if self._tregHasVmtG(g) != 0 {   // #3475: type-id wie bei `new`, sonst scheitert ein richtiger Downcast
       self.irAddInstrDirect(IRO_STORE_FIELD, 0, self._konst(self._tregTid(g)), obj, self._vmtArt());
     }
+    self._feldSlotsFuellen(obj, g, g, self.feldTiefe);   // #4149: [N]Klasse im Element selbst
     self.irAddInstrDirect(IRO_STORE_IDX, i, obj, b16, 8);
     self.irAddInstrDirect(IRO_STORE_LOCAL, iS, self._t1Rechnung(IRO_ADD, i, self._konst(1)), -1, 0);
     self.irEmitJmp(lTop);
@@ -18694,6 +18733,7 @@ self.irAliasRuf := 0;
       self.irAddInstrDirect(IRO_CONST_INT, tidTemp, -1, -1, self._tregTid(g));
       self.irAddInstrDirect(IRO_STORE_FIELD, 0, tidTemp, dest, self._vmtArt());   // STORE_FIELD(off=0, value=tid, base=obj, Feldart)
     }
+    self._feldSlotsFuellen(dest, g, g, 0);   // #4149, vor dem Konstruktor wie x86
     // WP-CTOR-lyxos: Konstruktor `ClassName_Create(self, args...)` aufrufen falls definiert
     // (Konvention wie ELF codegen_x86 #683). Vorher wurden Konstruktor-Args ignoriert →
     // new C(11) ließ Felder 0. Args = NK_NEW.c0-Chain; self = neues Objekt @ argBase[0].
@@ -19396,6 +19436,10 @@ self.irAliasRuf := 0;
             }
             self.irAddInstrDirect(IRO_STORE_LOCAL, vdSlot, vdSt, -1, 0);
             if vdTid >= 0 { self.irAddInstrDirect(IRO_STORE_FIELD, 0, self._konst(vdTid), vdSt, self._vmtArt()); }
+            if self.nodeKind(vdType) == NK_TYPE_NAME {   // #4149
+              var vdFg: int64 := self._tregFind(self.nodeSVal(vdType), self.nodeSLen(vdType));
+              self._feldSlotsFuellen(vdSt, vdFg, vdFg, 0);
+            }
             if vdFr > 0 { self._arrFreiAnmelden(vdSlot, 1, vdFr); }
           }
         }
@@ -24756,6 +24800,12 @@ self.irAliasRuf := 0;
             if gEs > 0 {
               if reg != 0 { self._arrObjekteIn(wert, gN, gEs, self._regionAdr(d, gN * gEs)); }   // #4021
               else { self._arrFrischeObjekte(wert, gN, gEs); }
+            } else if reg == 0 && gEt2 >= 0 && self.nodeKind(gEt2) == NK_TYPE_NAME {
+              // #4149: `var g: [N]K;` mit methodenloser Klasse -- je Slot ein Objekt (wie x86).
+              var gKg: int64 := self._tregFind(self.nodeSVal(gEt2), self.nodeSLen(gEt2));
+              if gKg >= 0 && self._tregIstMethodlosG(gKg) != 0 {
+                self._arrKlassenObjekte(wert, self._konst(gN), self.nodeSVal(gEt2), self.nodeSLen(gEt2));
+              }
             }
           } else if reg != 0 {
             wert := self._regionAdr(d, gr);
@@ -24766,6 +24816,11 @@ self.irAliasRuf := 0;
             self.irAddInstrDirect(IRO_CONST_INT, grT2, -1, -1, gr);
             wert := self.allocTemp();
             self.irAddInstrDirect(IRO_ALLOC, wert, grT2, -1, ausr);
+          }
+          // #4149: `var s: S;` mit `[N]Klasse`-Feld -- Slot-Objekte wie beim Local.
+          if gN < 0 && reg == 0 && self.nodeKind(ty) == NK_TYPE_NAME {
+            var gSg: int64 := self._tregFind(self.nodeSVal(ty), self.nodeSLen(ty));
+            self._feldSlotsFuellen(wert, gSg, gSg, 0);
           }
         }
         if mW > 0 {
