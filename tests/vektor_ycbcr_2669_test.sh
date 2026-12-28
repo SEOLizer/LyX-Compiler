@@ -6,6 +6,9 @@ set -u
 cd "$(dirname "$0")/.."
 LYXC=${LYXC:-./lyxc}
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] && . "$_g"
+_lw="$(dirname "$0")/lib/lastwache.sh"; . "$_lw"
+if ! lastwache_ruhig; then echo "SKIP: $LASTWACHE_GRUND"; exit 0; fi
+lastwache_bericht
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 cat > "$T/y.lyx" <<'EOF'
 unit main;
