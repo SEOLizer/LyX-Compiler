@@ -2382,6 +2382,8 @@ pub type IRLower = class {
   // in codegen_x86.lyx, dieselbe Regel).
   poolDepth: int64;
   slZiel: int64;        // #4122: Zielobjekt+1 des naechsten `var __sl: S` eines Struct-Literals
+  litObj: int64;        // #4148: Knoten+1 eines Array-Literals, dessen Block aus der Freiliste kommt
+  aeKopie: int64;       // #4148: _arrElemEigen fuer Struct-Elemente (Kopie beim Empfaenger erlaubt)
   pushBereich: int64;   // #4122: Elementtyp+1 des laufenden push (0 = keiner)
   // #4088: aus Sema, {Knotenadresse, Zielart} der impliziten Verengungen.
   pub engKnoten: int64;
@@ -2992,6 +2994,8 @@ pub type IRLower = class {
     self.arrFreiN   := 0;
     self.arrFreiObjG := 0;
     self.arrFreiObjN := 0;
+    self.litObj := 0;
+    self.aeKopie := 0;
     self.loopMarkCap := 32;
     self.loopMarkTab := alloc(32 * 16);
     self.loopMarkN   := 0;
@@ -16837,13 +16841,76 @@ self.irAliasRuf := 0;
   // #3419: wie cg_arrElemEigen (x86): 0 = jedes Element kommt im Rumpf nur als Basis eines
   // Feldzugriffs `a[i].f` vor (sonst `len(a)`, `a.len`, `dispose a`), die Objekte gehoeren
   // also sicher dem Array; 1 = der Name kommt anders vor.
+  // #4148: Blockgroesse, wenn `var a: [N]<Grundtyp> := [..]` am Blockende zurueck darf.
+  fn _litFreiBytes(stmt: int64, init: int64): int64 {
+    var tn: int64 := self.nodeC0(stmt);
+    if tn < 0 || self.arrBody < 0 || self.poolDepth > 0 || self._statInit != 0 { return 0; }
+    tn := self._genSubst(tn);
+    if self.nodeKind(tn) != NK_TYPE_ARRAY_FIXED || self.nodeKind(init) != NK_ARRAY_LIT { return 0; }
+    var et: int64 := self._arrElemTyp(tn);
+    if et < 0 || self.nodeKind(et) != NK_TYPE_NAME || self._skalarName(self.nodeSVal(et), self.nodeSLen(et)) == 0
+       || self._elemSchritt(et) != 8 { return 0; }
+    if self._arrFluchtAdr(self.arrBody, stmt, et) != 0 { return 0; }
+    var n: int64 := 0;
+    var el: int64 := self.nodeC0(init);
+    while el >= 0 { n += 1; el := self.nodeNext(el); }
+    if n > 500 { return 0; }
+    return (16 + n * 8 + 15) / 16 * 16;
+  }
+
+  // #4148: ist `a` ein `nm[i]`?  Dann nur den Index weiter pruefen.
+  fn _aeElement(a: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if a < 0 || self.nodeKind(a) != NK_INDEX || self._istName(self.nodeC0(a), nm, nl) == 0 { return 0; }
+    if self._arrElemEigen(self.nodeC1(a), nm, nl, tiefe + 1) != 0 { return 0; }
+    return 1;
+  }
+
+  // #4148: Struct-Element an eine freie Funktion (Parameter per Wert: der Gerufene
+  // kopiert beim Eintritt) oder als Startwert eines Struct-Locals (Kopie). 0 = erlaubt.
+  fn _aeKopierend(cur: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if self.nodeKind(cur) == NK_VAR_DECL {
+      if self.nodeC0(cur) >= 0 && self._wertStructBytes(self._genSubst(self.nodeC0(cur))) > 0
+         && self._aeElement(self.nodeC1(cur), nm, nl, tiefe) != 0 { return 0; }
+      return 1;
+    }
+    var d: int64 := self._nurFreieFunk(self.nodeSVal(cur), self.nodeSLen(cur));
+    if d < 0 || self._keinRefFunk(self.nodeSVal(cur), self.nodeSLen(cur)) == 0 { return 1; }
+    var p: int64 := self.nodeC0(d);
+    var a: int64 := self.nodeC0(cur);
+    while a >= 0 {
+      var ok: int64 := 0;
+      if p >= 0 && self.nodeC0(p) >= 0 && self._wertStructBytes(self.nodeC0(p)) > 0 { ok := self._aeElement(a, nm, nl, tiefe); }
+      if ok == 0 {
+        // Einzelnes Argument ohne Geschwister pruefen.
+        var k: int64 := self.nodeKind(a);
+        if k == NK_IDENT && self._istName(a, nm, nl) != 0 { return 1; }
+        if k == NK_INDEX && self._istName(self.nodeC0(a), nm, nl) != 0 { return 1; }
+        if self._arrElemEigenKnoten(a, nm, nl, tiefe + 1) != 0 { return 1; }
+      }
+      if p >= 0 { p := self.nodeNext(p); }
+      a := self.nodeNext(a);
+    }
+    return 0;
+  }
+
   fn _arrElemEigen(ni: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
     if tiefe > 200 { return 1; }
     var cur: int64 := ni;
     while cur >= 0 {
+      if self._arrElemEigenKnoten(cur, nm, nl, tiefe) != 0 { return 1; }
+      cur := self.nodeNext(cur);
+    }
+    return 0;
+  }
+
+  // Ein Knoten samt Kindern, ohne Geschwister.
+  fn _arrElemEigenKnoten(cur: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
       var k: int64 := self.nodeKind(cur);
       var c0: int64 := self.nodeC0(cur);
       if k == NK_IDENT && self.nodeSLen(cur) == nl && self.seq(self.nodeSVal(cur), nl, nm, nl) { return 1; }
+      if self.aeKopie != 0 && (k == NK_VAR_DECL || (k == NK_CALL && self.nodeIVal(cur) == 0)) {
+        if self._aeKopierend(cur, nm, nl, tiefe) == 0 { return 0; }
+      }
       if k == NK_FIELD && c0 >= 0 && self.nodeKind(c0) == NK_INDEX {
         var ib: int64 := self.nodeC0(c0);
         if ib >= 0 && self.nodeKind(ib) == NK_IDENT && self.nodeSLen(ib) == nl
@@ -16866,9 +16933,7 @@ self.irAliasRuf := 0;
       if self._arrElemEigen(self.nodeC1(cur), nm, nl, tiefe + 1) != 0 { return 1; }
       if self._arrElemEigen(self.nodeC2(cur), nm, nl, tiefe + 1) != 0 { return 1; }
       if self._arrElemEigen(self.nodeC3(cur), nm, nl, tiefe + 1) != 0 { return 1; }
-      cur := self.nodeNext(cur);
-    }
-    return 0;
+      return 0;
   }
 
   // #2147: `bytes` Byte ab src wortweise nach dst kopieren (dst existiert).
@@ -19178,7 +19243,20 @@ self.irAliasRuf := 0;
         else { vdSig := self._utVarSig(vdInit); }
         var vdTemp: int64 := 0;
         var vdSf: int64 := self._structFeldFrei(stmt, vdInit);   // #4122: Bytes der Elementobjekte
-        if vdSf > 0 { vdTemp := self._structFeldLit(stmt, vdInit, vdSf); }
+        // #4148: `var a: [N]int64 := [..]` ohne Flucht -- der Block muss aus der Freiliste
+        // kommen, ein IRO_FREE auf Arena-Speicher gibt nichts zurueck.
+        var vdLf: int64 := self._litFreiBytes(stmt, vdInit);
+        if vdLf > 0 { self.litObj := vdInit + 1; }
+        // #4148: `var t: S := S{..}` ohne Flucht -- das Literal fuellt den Block des
+        // Locals selbst, sonst blieb sein eigener Satz je Durchlauf in der Arena.
+        var vdSl: int64 := 0;
+        var vdSlG: int64 := 0;
+        if self.nodeKind(vdInit) == NK_STRUCT_LIT && self.poolDepth == 0 && self.nodeC0(stmt) >= 0 {
+          vdSlG := self._strukFreiWenn(self.arrBody, self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt));
+          if vdSlG > 0 { vdSl := self._objAlloc(vdSlG); }
+        }
+        if vdSl > 0 { self.slZiel := vdSl + 1; self.lowerExpr(vdInit); self.slZiel := 0; vdTemp := vdSl; }
+        else if vdSf > 0 { vdTemp := self._structFeldLit(stmt, vdInit, vdSf); }
         else if self._clTypIstClosure(self.nodeC0(stmt)) != 0 { vdTemp := self._clAlsSatz(vdInit); }   // #3171
         else { vdTemp := self.lowerExpr(vdInit); }
         self.litIdxW := 0;
@@ -19204,7 +19282,8 @@ self.irAliasRuf := 0;
           }
         }
         var vdKf: int64 := 0;
-        if vdWs > 0 && self.nodeKind(vdInit) != NK_CAST && self.nodeKind(vdInit) != NK_NEW {
+        if vdSl > 0 { vdKf := vdSlG; }
+        else if vdWs > 0 && self.nodeKind(vdInit) != NK_CAST && self.nodeKind(vdInit) != NK_NEW {
           vdKf := self._strukFreiWenn(self.arrBody, self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt));
           // #3589: das Ergebnis eines Aufrufs ist der frische Block aus dem Rueckgabepfad
           // (lowerReturn); nach dem Kopieren gehoert er niemandem mehr.
@@ -19229,7 +19308,8 @@ self.irAliasRuf := 0;
         // #3419: ein frisch belegtes Array (Literal, `new T[n]`) geht am Blockende zurueck,
         // wenn der Name den Rahmen nicht verlaesst -- wie `var a: array<T>;` (art 2).
         // Aufrufergebnisse bleiben aussen vor: wem der Block gehoert, ist nicht zu sehen.
-        if vdSf == 0 && self.arrBody >= 0 && self._arrFrisch(stmt, vdInit) != 0
+        if vdLf > 0 { self._arrFreiAnmelden(vdSlot, 1, vdLf); }
+        if vdLf == 0 && vdSf == 0 && self.arrBody >= 0 && self._arrFrisch(stmt, vdInit) != 0
            && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 1) == 0
            && self._arrInlineFreiOk(self._genSubst(self.nodeC0(stmt)), self.nodeSVal(stmt), self.nodeSLen(stmt)) != 0 {
           // #3527: die von `new K[n]` angelegten Objekte gehoeren dem Array, wenn nur
@@ -19285,6 +19365,21 @@ self.irAliasRuf := 0;
                && self._arrFluchtAdr(self.arrBody, stmt, vdEt) == 0 {
               vdImpl := 1;
             }
+            // #4148: `var a: [N]S` -- Elemente gehen mit zurueck, wenn der Rumpf keins
+            // herausgibt (Felder, Kopien). Alle Objekte liegen in EINEM Block.
+            var vdSb: int64 := 0;
+            var vdEs0: int64 := self._wertStructBytes(vdEt);
+            if vdAlign <= 16 && self.arrBody >= 0 && vdZ == 0 && vdEs0 > 0 && self.poolDepth == 0
+               && self._strukFreiBytes(vdEt) > 0 && self.strukArrFeld == 0
+               && (vdN * vdEs0 + 15) / 16 * 16 <= 262144
+               && self._arrFlucht(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0, 0, 0) == 0 {
+              self.aeKopie := 1;
+              if self._arrElemEigen(self.arrBody, self.nodeSVal(stmt), self.nodeSLen(stmt), 0) == 0 {
+                vdImpl := 1;
+                vdSb := (vdN * vdEs0 + 15) / 16 * 16;
+              }
+              self.aeKopie := 0;
+            }
             if vdImpl != 0 {
               vdP := self._objAlloc((16 + vdB + 15) / 16 * 16);
             } else if vdAlign <= 16 {
@@ -19305,7 +19400,8 @@ self.irAliasRuf := 0;
             self._arrKopfSchreiben(vdP, vdN);
             // #3272: Struct-Elemente -- frische Objekte in den Zeiger-Slots.
             var vdEs: int64 := self._wertStructBytes(vdEt);
-            if vdEs > 0 { self._arrFrischeObjekte(vdP, vdN, vdEs); }
+            if vdSb > 0 { self._arrObjekteIn(vdP, vdN, vdEs, self._objAlloc(vdSb)); }
+            else if vdEs > 0 { self._arrFrischeObjekte(vdP, vdN, vdEs); }
             // #3419: `[N]Klasse` -- jeder Slot bekommt ein frisches, genulltes Objekt (ohne
             // Create, mit type-id), wie auf x86. Bis 1.3.6A blieben die Slots null
             // (`a[i].x := v` faultete). Gehoeren die Objekte dem Array (nur `a[i].f` im Rumpf),
@@ -19320,6 +19416,7 @@ self.irAliasRuf := 0;
                 self.arrFreiObjG := vdOg;
                 self.arrFreiObjN := vdN;
               }
+              if vdSb > 0 { self.arrFreiObjG := vdSb; self.arrFreiObjN := 0 - 2; }
               self._arrFreiAnmelden(vdSlot, 1, (16 + vdB + 15) / 16 * 16);
             }
           }
@@ -20117,7 +20214,8 @@ self.irAliasRuf := 0;
       if st == 0 && k == NK_VAR_DECL && c0 >= 0 && self._istName(self.nodeC1(cur), nm, nl) != 0
          && self._wertStructBytes(self._genSubst(c0)) > 0 { skip1 := 1; }
       // `nm.feld(..)` -- ein Aufruf ueber den Namen kann `self` weiterreichen
-      if k == NK_CALL && c0 >= 0 && self.nodeKind(c0) == NK_FIELD && self._istName(self.nodeC0(c0), nm, nl) != 0 { return 1; }
+      // #4148: nur bei Methodenaufrufen -- in `f(nm.feld, ..)` ist das ein Argument.
+      if k == NK_CALL && self.nodeIVal(cur) != 0 && c0 >= 0 && self.nodeKind(c0) == NK_FIELD && self._istName(self.nodeC0(c0), nm, nl) != 0 { return 1; }
       if st == 0 && self._istName(c0, nm, nl) != 0 {
         if k == NK_FIELD || (k == NK_THROW && exn_typisiert != 0 && self.nodeC1(cur) >= 0) { c0 := self.nodeNext(c0); }
       }
@@ -20530,7 +20628,11 @@ self.irAliasRuf := 0;
       lsz := 0;
     }
     if lsz > 0 { litSt := lsz; if litSt < 8 { litSt := 8; } }
-    var p: int64 := self._litBlock(16 + (cnt * litSt + 7) / 8 * 8);
+    var p: int64 := 0;
+    if self.litObj == expr + 1 {   // #4148: wie _litBlock, aber rueckgebbar (_objFrei)
+      self.litObj := 0;
+      p := self._objAlloc((16 + (cnt * litSt + 7) / 8 * 8 + 15) / 16 * 16);
+    } else { p := self._litBlock(16 + (cnt * litSt + 7) / 8 * 8); }
     var cntT: int64 := self.allocTemp();
     self.irAddInstrDirect(IRO_CONST_INT, cntT, -1, -1, cnt);
     var ix: int64 := self.allocTemp();
@@ -21315,6 +21417,15 @@ self.irAliasRuf := 0;
   // Return Statement Lowering
   // ------------------------------------------------------------------
   
+  fn _hatDefer(): int64 {
+    var i: int64 := 0;
+    while i < self.deferCount {
+      if peek64(self.deferBuf + i * 8) >= 0 { return 1; }
+      i += 1;
+    }
+    return 0;
+  }
+
   fn lowerReturn(stmt: int64) {
     // #3159: return verlaesst einen try-Rumpf mit finally, das finally laeuft
     // auf dem IR-Weg nicht mit -- laut ablehnen statt still ueberspringen.
@@ -21362,7 +21473,9 @@ self.irAliasRuf := 0;
         // #3544: Ein Wertstruct geht als Zeiger auf seinen Satz zurueck. Stehen
         // noch defers aus, veraendern sie den Satz nach dem return -- der Aufrufer
         // sah 100 statt 2 (x86 kopiert vor den defers). Darum Kopie vor dem Abwickeln.
-        if self.curFunc >= 0 && self.nodeKind(self.curFunc) == NK_FUNC_DECL && self.deferCount > 0 {
+        // #4148: nur fuer ECHTE defers. Die Blockfreigaben (negative Eintraege) aendern
+        // den Satz nicht, die Kopie blieb aber je Aufruf in der Arena liegen.
+        if self.curFunc >= 0 && self.nodeKind(self.curFunc) == NK_FUNC_DECL && self._hatDefer() != 0 {
           var rtBytes: int64 := self._wertStructBytes(self._genSubst(self.nodeC1(self.curFunc)));
           if rtBytes > 0 { retTemp := self._structKopie(retTemp, rtBytes); }
         }
