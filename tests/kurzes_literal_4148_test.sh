@@ -34,4 +34,12 @@ fn main(): int64 {
 }
 LYX
 fall ret 2099 "arm64 riscv64" "quelle"
+# Der Name `m` hat in einer Funktion ein kurzes Literal, in der anderen ist er 2D.
+quelle zwei m.lyx <<'LYX'
+import std.io;
+fn a(): int64 { var m: [4]int64 := [1]; return len(m); }
+fn b(): int64 { var m: [2][3]int64; return len(m); }
+fn main(): int64 { PrintInt(a()); PrintInt(b()); return 0; }
+LYX
+fall zwei 12 "x86_64 arm64 riscv64" "quelle"
 ende
