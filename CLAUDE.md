@@ -146,9 +146,11 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
      `make sbom`, `.lyu`, CHANGELOG samt `changelog.gz`.
   3. Einen lokalen Volllauf fahren.
   4. Erst bei Grün pushen.
-  5. Erst nach grüner PR-CI mergen.
-  Eine Version je PR: nach einem roten Lauf Seed neu verankern, nicht neu
-  bumpen. Hat sich `develop` bewegt, ist ohnehin ein neuer Lauf fällig.
+  5. Erst nach grüner PR-CI mergen, mit Merge-Commit statt Squash; der Branch
+     muss `develop` enthalten. Sonst fährt die CI auf `develop` noch einmal voll
+     (`tools/ci_baum_geprueft.sh`).
+  Hat sich `develop` bewegt, ist ohnehin ein neuer Lauf fällig. Ist die Nummer
+  dort schon vergeben, neu bumpen.
 - **lyxc auf LyxOS: `bash tools/lyxos_lyxc_version.sh`** in jedem Nachweislauf,
   bei Codegen-, Backend- und Versionsänderungen immer. Es baut `lyxc` für
   `--target=lyxos`, legt es in eine KOPIE des LyxOS-Abbilds (Nachbarprojekt
