@@ -7,6 +7,7 @@ set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
+. "$ROOT/tests/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 FAIL=0
 cat > "$TMP/m.lyx" <<'LYX'
@@ -47,8 +48,8 @@ fn main(): int64 {
 }
 LYX
 for t in arm64 riscv64; do
-  case $t in arm64) q=qemu-aarch64;; *) q=qemu-riscv64;; esac
-  command -v $q >/dev/null || { echo "SKIP: $q fehlt"; continue; }
+  case $t in arm64) q=$QEMU_ARM64;; *) q=$QEMU_RISCV64;; esac
+  [ -n "$q" ] || { echo "SKIP: qemu fuer $t fehlt"; continue; }
   k=""
   for n in 2000 100000; do
     sed "s/@N@/$n/" "$TMP/m.lyx" > "$TMP/n.lyx"
