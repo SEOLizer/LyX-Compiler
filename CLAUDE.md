@@ -9,12 +9,15 @@ Korrektheit gekostet. Ausführliche Belege im Bug-Store — hier nur der Auslös
   verstandenen Fix `bug_record` mit der Ursache, nicht dem Symptom.
 - **Herkunft des Artefakts vor dem Code prüfen.** „Regression" mit Disassembly
   wie der alte Bug = alte Binary, bis das Gegenteil belegt ist.
-- **`make bootstrap`, nie `make clean`.** Default-Ziel von `make` ist
-  `lic_build_flags`, baut also keinen Compiler; der Seed-Build scheitert
-  ASLR-bedingt sporadisch (`singularity` macht deshalb fünf Anläufe).
-- **Patch bricht den Selbstbau:** erst `git stash` + beiseitegelegte
-  Compiler-Kopie (Flakiness vs. Regress trennen), dann halbieren
-  (Aufrufstelle aus → Rumpf tot → Rumpf in Hälften).
+- **`make bootstrap`, nie `make clean`.** `make clean` löscht `./lyxc`; danach
+  fängt `bootstrap` wieder beim Seed an. Ein nacktes `make` baut seit #3101 den
+  Compiler aus dem Seed (`build`). Der Seed-Build scheitert ASLR-bedingt
+  sporadisch (`singularity` macht deshalb fünf Anläufe).
+- **Patch bricht den Selbstbau:** erst eine beiseitegelegte Compiler-Kopie
+  dagegenhalten (Flakiness vs. Regress trennen), dann halbieren
+  (Aufrufstelle aus → Rumpf tot → Rumpf in Hälften). Kein `git stash`: die
+  Stash-Liste gilt für alle Worktrees gemeinsam. Alten Stand per
+  `git show <rev>:<datei>` ins Scratchpad holen.
 - **Ältere Meldung erst nachmessen, Prämisse eingeschlossen.** Von fünf Issues
   einer Runde war genau eines ein offener Defekt in der beschriebenen Form:
   #1815 war kernelseitig behoben, #1748 nicht mehr reproduzierbar, #1823 nannte
@@ -109,28 +112,47 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   `tests/` nach ihrer Issue-Nummer und nach „meldet", „weist ab", „laut"
   suchen. Tragfähiger ist der Nachweis am **Erzeugnis** (`e_machine == 94`)
   oder an der **Wirkung** (Zusicherung löst aus, rc 132).
-- **Ein Test, der nicht läuft, ist schlimmer als keiner.** Neue Suiten ins
-  `test`-Target bzw. in `tests/suite-*.txt`; `test_coverage_test.sh` wacht —
+- **Ein Test, der nicht läuft, ist schlimmer als keiner.** Shell-Tests in
+  `tests/liste-parallel.txt` oder `tests/liste-seriell.txt` eintragen,
+  `.lyx`-Suiten in `tests/suite-*.txt`; `tests/test_coverage_test.sh` wacht —
   seit #1112 rekursiv, denn davor sah er nur `tests/*.sh` und übersah damit
   621 Dateien in Unterverzeichnissen. Ein *Runner*, der an keinem Ziel hängt,
   ist derselbe Verfall; die Prüfung erkennt ein Verzeichnis nur dann als
   abgedeckt, wenn sein Runner im Makefile aufgerufen wird.
 - **Roter Test bleibt im Lauf.** Wer ihn aus dem Ziel nimmt, macht ihn
-  unsichtbar. `tests/known-red.txt` führt ihn mit Issue weiter mit; wird er
-  wieder grün, wird das Ziel rot, damit der Eintrag verschwindet.
+  unsichtbar. `tests/known-red.txt` führt ihn mit Issue weiter mit. Wird er
+  wieder grün, wird `test-known-red` (`.sh`) bzw. `test-lyx-integration`
+  (`tests/lyx/`) rot, damit der Eintrag verschwindet; Ausnahme `!flaky`.
+  `make test` fährt die `.sh`-Einträge nicht mit.
 - **Erwartete Ausgaben ohne Versionsbanner.** Snapshot-Erwartungen, die die
   Copyright-Zeile enthielten, verrotteten bei jedem Bump (`0.9.1A`).
 - **Kein Test darf an einem fremden offenen Defekt hängen** — sonst ist unklar,
   was er misst. Rest als eigenes Issue.
 - **Repro wörtlich übernehmen**, nicht in die eigene Schreibweise übersetzen.
 - Erfolgskonvention im Bestand uneinheitlich (0, 42, „ALL PASS" + Exit 1) —
-  `run_lyx_suite.sh` urteilt nach der Ausgabe, rc ≥ 128 immer rot. Jeder
-  `KNOWN_RED`-Eintrag braucht ein Issue.
+  `tests/run_lyx_suite.sh` urteilt nach der Ausgabe, rc ≥ 128 immer rot. Jeder
+  Eintrag in dessen `KNOWN_RED` braucht ein Issue.
 
 ## Nachweis vor dem PR
 
-- **Fixpunkt gen2 == gen3** (SHA-256), `make test` 0 FAIL, `make test-lyx`
-  0 unerwartet rot; bei Codegen-Änderungen zusätzlich der Beispiel-Sweep.
+- **Fixpunkt gen2 == gen3** (SHA-256), alle Testziele der CI
+  (`.github/workflows/ci.yml`) grün, nicht nur `make test` und `make test-lyx`:
+  eine neue sema-Regel fiel erst in `test-lyx-integration` auf (PR #2091). Bei
+  Codegen-Änderungen zusätzlich der Beispiel-Sweep.
+- **Version vor dem Nachweislauf bumpen, nie danach** — sie steckt im Binary,
+  ein späterer Bump heißt: alles noch einmal. Reihenfolge je PR:
+  1. `develop` holen.
+  2. Version setzen (`tools/next_version.sh`), bauen, Seed, `.sha256`,
+     `make sbom`, `.lyu`, CHANGELOG samt `changelog.gz`.
+  3. Einen lokalen Volllauf fahren.
+  4. Erst bei Grün pushen.
+  5. Erst nach grüner PR-CI mergen, mit Merge-Commit statt Squash; der Branch
+     muss `develop` enthalten. Sonst fährt die CI auf `develop` noch einmal voll
+     (`tools/ci_baum_geprueft.sh`).
+  Bump und Seed (Schritt 2) nur, wenn sich das Erzeugnis ändert; reine Doku-
+  oder CI-PRs brauchen beides nicht.
+  Hat sich `develop` bewegt, ist ohnehin ein neuer Lauf fällig. Ist die Nummer
+  dort schon vergeben, neu bumpen.
 - **lyxc auf LyxOS: `bash tools/lyxos_lyxc_version.sh`** in jedem Nachweislauf,
   bei Codegen-, Backend- und Versionsänderungen immer. Es baut `lyxc` für
   `--target=lyxos`, legt es in eine KOPIE des LyxOS-Abbilds (Nachbarprojekt
@@ -140,7 +162,8 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   Abbild und KVM). Stand 2026-12-17: PASS (1.3.6B und 1.3.6C; #3239 ist behoben).
   Tesseract liest `lyxc` im Terminal gelegentlich als `lyxe`; das Werkzeug prüft
   deshalb zusätzlich die serielle Konsole (Zeile `lyxc <VERSION>` im Klartext)
-  und hält das Bild mit `KEEP=1` fest — bei Rot zuerst `scr.png` ansehen. Zwei Fallen aus dem Aufbau: das Abbild bringt sein eigenes
+  und hält das Bild mit `KEEP=1` fest — bei Rot zuerst `scr.png` ansehen.
+  Zwei Fallen aus dem Aufbau: das Abbild bringt sein eigenes
   `/bin/lyxc.lbf` mit (eine Kopie nach `::/` lief nie, die ersten Messungen
   haben das alte Programm gemessen); darum prüft das Werkzeug am Kernelprotokoll,
   dass die eigene Datei geladen wurde, und fährt ein Nullprogramm als Gegenprobe.
@@ -160,16 +183,20 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   vollständige Lauf**. Wer einen Test hinzufügt, trägt ihn in
   `tests/liste-parallel.txt` ein — oder, mit Grund, in `tests/liste-seriell.txt`
   (Zeiturteil, Selbstbau, fester Port). `tests/test_coverage_test.sh` wacht.
-- **Die Rangliste steht in `build/testzeiten.tsv`**, nicht im Bauchgefühl:
-  `make test TESTRUNNER="bash tools/testzeit.sh"` protokolliert ms und rc je
-  Test (mit `TESTZEIT_WEITER=1` läuft der Messlauf über rote Tests hinweg).
-  Eine `sleep`- oder `timeout`-Summe aus `grep` ist eine **Obergrenze über alle
-  Zweige**, keine Laufzeit: `tls12_interop` trägt 89 s `sleep` im Text und
-  braucht 2,1 s.
-- **Codegen-Änderung heißt Seed neu verankern.** `make singularity` (S3 == S4)
-  wird sonst rot: S3 trägt die Bytes des alten Seeds. Fixpunkt nach
-  `src/lyxc_bootstrap` kopieren, `make singularity` muss SINGULAR melden.
-  Der Seed stand bis 1.0.12A auf 1.0.7B und belegte nichts mehr (#1167).
+- **Die Rangliste steht in `build/test-logs/ergebnis.tsv`** (ms, rc, Skript,
+  Protokoll), nicht im Bauchgefühl. Jeder Lauf überschreibt sie, auch
+  `test-schnell`: sichern oder `TEST_LOGDIR` setzen. `tools/testzeit.sh` über
+  `TESTRUNNER="bash tools/testzeit.sh"` wirkt nur auf Ziele, die `$(TESTRUNNER)`
+  aufrufen, nicht auf `make test`. Eine `sleep`- oder `timeout`-Summe aus `grep`
+  ist eine **Obergrenze über alle Zweige**, keine Laufzeit: `tls12_interop`
+  trägt 89 s `sleep` im Text und braucht 2,1 s.
+- **Codegen-Änderung oder Versionsbump heißt Seed neu verankern** — drei
+  Handgriffe, sonst wird `singularity` bzw. `tests/sbom_test.sh` rot:
+  Fixpunkt nach `src/lyxc_bootstrap` kopieren,
+  `sha256sum src/lyxc_bootstrap > src/lyxc_bootstrap.sha256` (#2955),
+  `make sbom`. Danach muss `make singularity` SINGULAR melden
+  (`docs/BOOTSTRAP.md`). Der Seed stand bis 1.0.12A auf 1.0.7B und belegte
+  nichts mehr (#1167).
 
 ## Versionsschema
 
@@ -182,10 +209,10 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
 - **Reihenfolge: erst bumpen, dann verankern.** Die Version steckt im Binary,
   ein Bump erzeugt also einen neuen Fixpunkt — umgekehrt ist `singularity`
   sofort wieder rot.
-- Vier lebende Stellen (Makefile, README-Badge, vier Strings in `lyxc.lyx`,
-  docs/ebnf.md-Kopf); `tests/version_consistency_test.sh` hält sie zusammen.
-  **Historische Angaben bleiben stehen** — „bis 1.0.11D war das so" nennt
-  einen Zeitpunkt.
+- Die lebenden Versionsstellen setzt `tools/next_version.sh` (Kopfkommentar
+  nennt sie), `tests/version_consistency_test.sh` hält sie zusammen. Nicht von
+  Hand pflegen. **Historische Angaben bleiben stehen** — „bis 1.0.11D war das
+  so" nennt einen Zeitpunkt.
 - **Verbleibende Fehlschläge gegen den Vorgängerstand belegen**, statt sie als
   vorbestehend abzutun.
 - Bei **Semantikänderungen** zusätzlich der Gegenbeleg, dass sich der Bestand
@@ -202,12 +229,16 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
   unbegrenzte Speicherbelegung gelaufen. 64-Bit-Werte ohnehin hexadezimal
   ausgeben: es sind fast immer Adressen oder Bitmuster.
 - **String-Literale sind keine Schreibpuffer** (Speicherkorruption); `alloc()`.
-- **Zwei Allokatoren:** `std/alloc.lyx` (mmap je Allokation, `free` muss
-  munmappen) vs. `src/std/alloc.lyx` (Arena, `free` korrekt No-op, vom Compiler
-  benutzt). „Den" Allokator gibt es nicht.
-- **stdlib liegt doppelt** (`std/**` + `lyx-compiler/usr/include/...`), Resolver
-  bevorzugt `.lyx` vor `.lyu` → Divergenz ist ein Korrektheitsproblem;
-  `make sync-units-src`.
+- **Zwei Allokatoren:** `std/alloc.lyx` (Pool für kleine Stücke, eigenes `mmap`
+  über 4096 Byte, `free` gibt zurück) vs. `src/std/alloc.lyx` (Arena, `free`
+  korrekt No-op, vom Compiler benutzt). „Den" Allokator gibt es nicht.
+- **stdlib liegt als Quelle und als Vorkompilat vor** (`std/**` +
+  `lyx-compiler/usr/include/lyx/units/`, seit #2447 nur `.lyu`). Resolver
+  bevorzugt `.lyx` vor `.lyu` → Divergenz ist ein Korrektheitsproblem. Neue oder
+  geänderte Unit → `.lyu` neu erzeugen und mit einchecken. `make` urteilt nach
+  Zeitstempel und überspringt eine jüngere, aber veraltete `.lyu`: betroffene
+  Dateien vorher löschen, dann `make units-baeume`.
+  `tests/paket_lyu_frisch_2557_test.sh` prüft nur eine Stichprobe.
 - **sema-Prüfungen über Typdeklarationen fail-open.** `SymNodeIdx == -1` bei
   importiertem Typ heißt „unentscheidbar", nicht „existiert nicht" — sonst gilt
   jedes geerbte Feld als unbekannt.
@@ -226,6 +257,9 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
   Ganzzahlfälle so messen; sonst am Erzeugnis prüfen (Bytemuster, siehe
   `tests/lyxos_builtin_ids_test.sh`) oder arm64/riscv nehmen — gemeinsamer
   IR-Weg. Beim Vorbereiten von #1834 fiel die Sonde in beiden Formen aus.
+  `make test-geraet` (#2599) läuft auf LyxOS in QEMU, fährt aber nur seine feste
+  Nutzlast (`tests/lyxos_geraet/`) — ein grüner Lauf belegt den eigenen Fall
+  nicht; SKIP ist gar kein Nachweis.
 - **`--seccomp-trap` (#1348) ist der erste Griff bei SIGSYS** unter
   `@capabilities`. Von außen ist die verworfene Nummer nicht bestimmbar: KILL
   tötet vor dem ptrace-Stop, gdb bekommt keinen Stop, `dmesg` ist restricted.
@@ -243,20 +277,22 @@ Suffix auf `A`. Der **Suffix** zählt die Kompilate innerhalb des Tages —
 - **Issues immer von Hand schließen.** `Closes #N` greift nur beim Merge in den
   Default-Branch (`main`) — gearbeitet wird gegen `develop`, also nie. Nach dem
   Merge Status prüfen und mit Ursache, Fix und Nachweis schließen.
-- **Issue mit falscher Prämisse: schließen und neu aufsetzen**, nicht
-  korrigiert offenlassen — wer später sucht, liest den Titel.
+- **Issue mit falscher Prämisse:** im Issue richtigstellen. Ist auch der Titel
+  falsch, schließen und neu aufsetzen — wer später sucht, liest den Titel.
 - Versionsbump umfasst `docs/ebnf.md` bei Grammatikänderungen, aber **historische
   Angaben bleiben stehen** (Rückblicke, Standvermerke unter `work/`).
-- `gh` kann keine Dateien unter `/tmp` oder dem Scratchpad lesen → Text inline
-  statt `--body-file`.
+- `gh` ist ein Snap: Es liest nichts unter `/tmp` oder im Scratchpad und
+  erkennt das Repo nicht in jedem Worktree. Text inline übergeben (Backticks:
+  `"$(cat datei)"`), bei Bedarf im Haupt-Checkout mit `--repo`, `--base develop`
+  und `--head`.
 
 ## Sprachen und Toolchain
 
-Welche Sprachen und Werkzeuge in diesem Baum vorkommen duerfen und woran jeder
-Bestand haengt, steht in `docs/sprachen-und-toolchain.md` (#2957). Kurz: Lyx und
+Welche Sprachen und Werkzeuge in diesem Baum vorkommen dürfen und woran jeder
+Bestand hängt, steht in `docs/sprachen-und-toolchain.md` (#2957). Kurz: Lyx und
 Shell sind Kernbestand und laufen in der CI; jeder andere Bestand ist
 **gebaut und getestet**, **nur Quelle ohne Bau** (dann auch nicht ausgeliefert)
-oder **archiviert** — „ausgeliefert, aber ungeprueft" ist kein zulaessiger
+oder **archiviert** — „ausgeliefert, aber ungeprüft" ist kein zulässiger
 Zustand. Fremdbestandteile tragen Herkunft und Lizenz in einer Datei daneben,
 wie `share/pci.ids.LICENSE` es vormacht.
 
