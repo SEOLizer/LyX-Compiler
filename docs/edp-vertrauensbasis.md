@@ -37,7 +37,20 @@ Für Verträge am fertigen Code ist keine nötig: Die Prüfung läuft nach dem l
 `--check-binary` und der Abbildvergleich (#3736) prüfen danach das geschriebene Erzeugnis.
 
 Die Belege auf der Quelle prüft `lyxc` nach der Optimierung **nicht** erneut.
-Ob eine Optimierung die Schranke erhält, gehört hier zur Vertrauensbasis.
+Es gibt auch keinen Prüfer, der diese drei Zusagen am fertigen Code nachweist (#4136).
+Ob eine Optimierung sie erhält, ist durch Lesen der Durchläufe ermittelt und gehört zur Vertrauensbasis:
+
+| Durchlauf | `@wcet` (Schleifendurchläufe) | `@accuracy` (Rundung) | Informationsfluss |
+|---|---|---|---|
+| GVN, SCCP, DCE (IR-Ziele) | entfernt oder ersetzt Rechnungen, fügt keine Schleife hinzu | faltet `+ - * /` mit derselben IEEE-Rundung, keine Umordnung | fügt keinen Aufruf und keinen Systemaufruf hinzu |
+| LICM (IR-Ziele) | verschiebt Befehle aus Schleifen | verschiebt nur ganze Befehle | hebt nur Rechnungen einer Positivliste, keine Aufrufe |
+| Autovektorisierung (x86-64) | weniger Durchläufe, Rest höchstens einmal je Element | `num`-Rümpfe haben keine Schleifen | schreibt dieselben Werte an dieselben Ziele |
+| FMA-Verschmelzung | - | kein Backend verschmilzt von selbst; `@fp_contract` wirkt nur in vektorisierten Schleifen | - |
+
+`tests/num_optimierung_4136_test.sh` prüft an einem Beispiel auf x86-64, arm64 und riscv64,
+dass Multiplikation und Subtraktion eines `num`-Rumpfs getrennt gerundet werden.
+Für `@wcet` und den Informationsfluss gibt es keinen solchen Lauftest.
+Keine Zusage betrifft Laufzeit in Takten oder das Löschen von Speicher.
 
 ## Externe Bibliotheken
 
