@@ -44,9 +44,13 @@ Ob eine Optimierung sie erhält, gehört zur Vertrauensbasis. Der Stand der Prü
 |---|---|---|
 | Konstantenfaltung von `f64` in GVN | `src/ir_gvn.lyx` | gelesen: `+ - * /` mit derselben IEEE-Rundung, `NaN` bleibt stehen |
 | LICM | `src/ir_licm.lyx`, `_stelligkeit` | gelesen: hebt nur eine Positivliste, keine Aufrufe |
-| SCCP, Konstantenfaltung, Kopienfortpflanzung, Stärkereduktion, CSE, tote und unerreichbare Befehle | `src/ir_optimize.lyx`, `src/ir_sccp.lyx` | nicht geprüft |
-| Autovektorisierung, Suchschleifen, Schleifenabwicklung, Division durch Konstanten (x86-64) | `src/codegen_x86.lyx` | nicht geprüft |
+| SCCP, Konstantenfaltung, Kopienfortpflanzung, Stärkereduktion, CSE, tote und unerreichbare Befehle | `src/ir_optimize.lyx`, `src/ir_sccp.lyx` | nur `f64` gelesen: SCCP kennt keine `f64`-Befehle; `ir_optimize` fasst sie allein in der Liste der wiederverwendbaren Befehle (gleiche Operanden, gleiches Ergebnis) und vertauscht ihre Operanden nicht |
+| Autovektorisierung (x86-64) | `src/codegen_x86.lyx` | nur FMA gelesen: verschmilzt Multiplikation und Addition ausschließlich mit `@fp_contract(true)` an der Funktion |
+| Suchschleifen, Schleifenabwicklung, Division durch Konstanten (x86-64) | `src/codegen_x86.lyx` | nicht geprüft |
 | Verschmelzung zu FMA | Backends arm64 und riscv64 | nur nach Befehlsnamen durchsucht: FMA entsteht beim Builtin `fma()` |
+
+Ein `num`-Rumpf unter `@accuracy` hat keine Schleifen, Verzweigungen oder Aufrufe.
+Die Schleifenoptimierungen erreichen ihn deshalb nicht.
 
 `tests/num_optimierung_4136_test.sh` ist ein Wächter. Er prüft an einem Beispiel auf x86-64, arm64 und riscv64,
 dass Multiplikation und Subtraktion eines `num`-Rumpfs getrennt gerundet werden.
