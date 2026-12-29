@@ -24,5 +24,9 @@ bau dritt;  erwarte dritt "Unit neu gebaut"
 dep="$(sed -nE 's/^import (src\.[A-Za-z0-9_.]+).*/\1/p' src/codegen_x86.lyx | head -1 | tr . /).lyx"
 echo "// Abhaengigkeit" >> "$dep"
 bau viert;  erwarte viert "Unit neu gebaut"
+# ungueltiger Eintrag: Quellbau statt Abbruch, danach wieder ein Compiler
+for f in build/devbau/units/*.lyu; do truncate -s 100 "$f"; done
+bau fuenft
+grep -q 'aus den Quellen' fuenft.log && ./fuenft src/lyxc.lyx -o c > c.log 2>&1 && ok kaputter_eintrag || nok kaputter_eintrag "$(grep devbau fuenft.log)"
 [ $FAIL = 0 ] && echo "ALL PASS"
 exit $FAIL
