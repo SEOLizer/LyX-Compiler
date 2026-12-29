@@ -37,6 +37,15 @@ fn margm(i: int64): M { var a: [4]M; a[3].x := i; return inm(a[3]); }
 fn tief(i: int64): int64 { var out: I; if (i >= 0) { var a: [2]O; a[0].sub.v := i; out := a[0].sub; } muell(i); return out.v; }
 fn tiefg(i: int64) { var a: [2]O; a[1].sub.v := i; gi := a[1].sub; }
 fn tiefr(i: int64): I { var a: [2]O; a[1].sub.v := i; var t: I := a[1].sub; return t; }
+// Aggregatfelder, die als WERT hinausgehen.
+fn sub_lok(i: int64): I { var o: O; o.sub.v := i; var s: I := o.sub; o.sub.v := 0; return s; }
+fn sub_ret(i: int64): I { var o: O; o.sub.v := i; return o.sub; }
+fn sub_elem(i: int64): I { var a: [2]O; a[1].sub.v := i; var s: I := a[1].sub; return s; }
+fn ganz(i: int64): O { var o: O; o.sub.v := i; var p: O; p := o; o.sub.v := 0; return p; }
+// Das Aggregatfeld als ADRESSE hinaus: der Block muss stehen bleiben.
+fn adr_elem(i: int64): int64 { var a: [2]O; a[1].sub.v := i; return a[1].sub as int64; }
+fn muell2() { var a: [2]O; a[1].sub.v := 0 - 7; soll(a[1].sub.v, 0 - 7); }
+fn umbiegen(i: int64): int64 { var z: P; z.x := 1; gp.x := i; z := gp as P; return z.x; }
 fn main(): int64 {
   var h: H := new H();
   var i: int64 := 1;
@@ -54,6 +63,10 @@ fn main(): int64 {
     soll(meth(i), i * 1000000 + (i + 1) * 1000 + i);
     muell(i); soll(gm.x, i);
     soll(tief(i), i); tiefg(i + 7); var t: I := tiefr(i + 8); muell(i); soll(gi.v, i + 7); soll(t.v, i + 8);
+    var s1: I := sub_lok(i + 10); var s2: I := sub_ret(i + 11); var s3: I := sub_elem(i + 12); var o1: O := ganz(i + 13);
+    soll(umbiegen(i + 14), i + 14); muell(i);
+    soll(s1.v, i + 10); soll(s2.v, i + 11); soll(s3.v, i + 12); soll(o1.sub.v, i + 13); soll(gp.x, i + 14);
+    var q2: int64 := adr_elem(i + 16); muell2(); soll(peek64(q2), i + 16);
     if (fehler != 0) { PrintInt(i); return 1; }
     i := i + 1;
   }
@@ -62,4 +75,24 @@ fn main(): int64 {
 }
 LYX
 fall alias 0
+# Nur IR-Ziele: dort liegen Struct-Locals in der Arena. Auf x86 liegen sie im Rahmen,
+# die Adresse waere nach der Rueckkehr ohnehin tot.
+quelle adr m.lyx <<'LYX'
+type I = struct { v: int64; u: int64; };
+type O = struct { sub: I; k: int64; };
+type A = struct { f: [8]int64; k: int64; };
+fn adr_lok(i: int64): int64 { var o: O; o.sub.v := i; return o.sub as int64; }
+fn adr_feld(i: int64): int64 { var o: A; o.f[0] := i; return o.f as int64; }
+fn muell() { var o: O; o.sub.v := 0 - 7; var q: A; q.f[0] := 0 - 7; }
+fn main(): int64 {
+  var i: int64 := 1; var bad: int64 := 0;
+  while (i < 300) {
+    var p: int64 := adr_lok(i); var q: int64 := adr_feld(i + 1); muell();
+    if (peek64(p) != i || peek64(q) != i + 1) { bad := bad + 1; }
+    i := i + 1;
+  }
+  PrintInt(bad); return 0;
+}
+LYX
+fall adr 0 "arm64 riscv64"
 ende
