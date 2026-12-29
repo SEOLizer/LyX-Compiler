@@ -317,8 +317,8 @@ Messung zu #4131 an allen 354 Programmen mit `main` unter `examples/`, gegen lyx
 
 | Profil | Programme mit `LYX-FLOW-004`, vorher | jetzt | Meldezeilen, vorher | jetzt |
 |---|---:|---:|---:|---:|
-| `explicit` | 257 | 248 | 1552 | 1569 |
-| `strict` | 271 | 263 | 5250 | 5215 |
+| `explicit` | 257 | 247 | 1552 | 1568 |
+| `strict` | 271 | 262 | 5250 | 5214 |
 
 Die Befunde `001` bis `003` bleiben bei 0. Die zusätzlichen Zeilen sind der Preis für die geschlossenen stillen Fälle.
 `std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
