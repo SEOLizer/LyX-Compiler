@@ -295,7 +295,9 @@ Ohne alle Ursachen blieb keine Zeile. Eine einzelne Ursache abzuschalten, entfer
 | Aufruf ohne Zusammenfassung | 25 |
 
 An allen 354 Programmen: 247 Programme mit 1568 Zeilen.
-Ob eine genauere Beschreibung einzelner Builtins Zeilen entfernt, ist nicht gemessen.
+Obergrenze, gemessen an allen 354 Programmen: Die beiden ersten Ursachen gemeinsam abzuschalten,
+senkt `explicit` von 247 Programmen und 1568 Zeilen auf 197 Programme und 1413 Zeilen.
+Eine genauere Beschreibung dieser Builtins entfernt darum höchstens rund ein Zehntel der Zeilen.
 
 `std`-Ergebnisse, die ein Puffer sein können, gelten nicht mehr pauschal als unbekannt.
 Sie folgen derselben Regel wie Modul- und Feldspeicher.
