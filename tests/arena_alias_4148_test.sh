@@ -12,6 +12,7 @@ type M = struct { x: int64; y: int64; z: int64; w: int64;
   fn get(): int64 { return self.x; }
   fn me(): M { return self; }
   fn merk(): int64 { gm := self; return self.x; }
+  fn adr(): int64 { return self as int64; }
 };
 type H = class { p: P; };
 var gp: P;
@@ -33,6 +34,8 @@ fn kla(h: H, i: int64) { var a: [4]P; a[3].x := i; ins(h, a[3]); }
 fn zuw(i: int64): int64 { var z: P; if (i >= 0) { var a: [4]P; a[2].x := i; z := a[2]; a[2].x := 0; } muell(i); return z.x; }
 fn kop(i: int64): int64 { var a: [4]P; var s: P; s.x := i + 3; a[0].x := i; a[1] := a[0]; a[0].x := 1; a[2] := s; s.x := 0; a[3] := durch(a[2]); return a[1].x * 1000000 + a[2].x * 1000 + a[3].x; }
 fn meth(i: int64): int64 { var a: [4]M; a[1].x := i; a[2].x := i + 1; var q: M := a[2].me(); var r: int64 := a[1].merk(); return r * 1000000 + q.x * 1000 + a[1].get(); }
+// `self` als Adresse hinaus (x86 hat vor x einen 8-Byte-Kopf, die IR-Ziele nicht).
+fn sadr(i: int64): int64 { var a: [4]M; a[1].x := i; return a[1].adr(); }
 fn margm(i: int64): M { var a: [4]M; a[3].x := i; return inm(a[3]); }
 fn tief(i: int64): int64 { var out: I; if (i >= 0) { var a: [2]O; a[0].sub.v := i; out := a[0].sub; } muell(i); return out.v; }
 fn tiefg(i: int64) { var a: [2]O; a[1].sub.v := i; gi := a[1].sub; }
@@ -66,6 +69,7 @@ fn main(): int64 {
     var s1: I := sub_lok(i + 10); var s2: I := sub_ret(i + 11); var s3: I := sub_elem(i + 12); var o1: O := ganz(i + 13);
     soll(umbiegen(i + 14), i + 14); muell(i);
     soll(s1.v, i + 10); soll(s2.v, i + 11); soll(s3.v, i + 12); soll(o1.sub.v, i + 13); soll(gp.x, i + 14);
+    var sa: int64 := sadr(i + 18); muell(i); muell(i); soll((peek64(sa) == i + 18 || peek64(sa + 8) == i + 18) as int64, 1);
     var q2: int64 := adr_elem(i + 16); muell2(); soll(peek64(q2), i + 16);
     if (fehler != 0) { PrintInt(i); return 1; }
     i := i + 1;
