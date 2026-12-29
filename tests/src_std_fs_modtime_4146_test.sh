@@ -6,6 +6,7 @@ set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 . "$ROOT/tests/lib/lyxc_guard.sh"
+. "$ROOT/tests/lib/qemu.sh"
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 ulimit -c 0
 
@@ -27,7 +28,7 @@ FEHL=0
 for ziel in x86_64 arm64 riscv64; do
   flag=(); lauf=()
   if [ "$ziel" != x86_64 ]; then
-    q=qemu-aarch64; [ "$ziel" = riscv64 ] && q=qemu-riscv64
+    q="${QEMU_ARM64:-fehlt_arm64}"; [ "$ziel" = riscv64 ] && q="${QEMU_RISCV64:-fehlt_riscv64}"
     command -v "$q" >/dev/null || { echo "SKIP $ziel ($q fehlt)"; continue; }
     flag=(--target="$ziel"); lauf=("$q")
   fi

@@ -1,4 +1,5 @@
 # Gemeinsam fuer die Dekoder-Tests #4142-#4145. Erwartet ROOT, LYXC, TMP.
+. "$ROOT/tests/lib/lyxc_guard.sh"
 FEHL=0
 bild_bau() { # unit dekoder [weitere Aufrufe]
   sed "s/@F@/$1/g; s/@D@/$2/g; s|@E@|${3:-}|g" "$ROOT/tests/lib/bild_mutation.lyx.in" > "$TMP/$1.lyx"

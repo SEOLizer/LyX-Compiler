@@ -87,8 +87,9 @@ E
 { kopf ub ua; rumpf; } > "$TMP/ba.lyx"
 SOLL="24 7 8 6 left-right 2.500000 11 4.000000 6.000000 priv! s 9 42 42 x-main 5 4.000000 "
 
+. "$ROOT/tests/lib/qemu.sh"
 for t in x86_64 arm64 riscv64; do
-  case $t in x86_64) Q=; Z=;; arm64) Q=qemu-aarch64; Z=--target=$t;; riscv64) Q=qemu-riscv64; Z=--target=$t;; esac
+  case $t in x86_64) Q=; Z=;; arm64) Q=${QEMU_ARM64:-fehlt_arm64}; Z=--target=$t;; riscv64) Q=${QEMU_RISCV64:-fehlt_riscv64}; Z=--target=$t;; esac
   if [ -n "$Q" ] && ! command -v $Q >/dev/null; then echo "SKIP $t: $Q fehlt"; continue; fi
   for m in ab ba; do
     if ! "$LYXC" "$TMP/$m.lyx" --std-path="$ROOT" -I "$TMP" $Z -o "$TMP/$m.$t" >"$TMP/log" 2>&1; then

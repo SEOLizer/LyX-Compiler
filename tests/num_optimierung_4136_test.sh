@@ -46,6 +46,7 @@ fn main(): int64 {
     return 0;
 }
 LYX
+. "$ROOT/tests/lib/qemu.sh"
 lauf() {   # lauf NAME QEMU SCHALTER...
   local n="$1" q="$2"; shift 2
   if [ -n "$q" ] && ! command -v "$q" >/dev/null 2>&1; then echo "HINWEIS: $q fehlt, $n ungeprueft"; return; fi
@@ -60,9 +61,9 @@ lauf() {   # lauf NAME QEMU SCHALTER...
 }
 lauf x86_ohne_opt "" --no-opt
 lauf x86_O3       "" -O3
-lauf arm64        qemu-aarch64 --target=arm64
+lauf arm64        "${QEMU_ARM64:-fehlt_arm64}" --target=arm64
 # riscv64: ein Programm mit fma() endet dort ohne Ausgabe mit Exit 1; darum
 # zaehlt nur die erste Zahl, der num-Rumpf.
-lauf riscv64      qemu-riscv64 --target=riscv64
+lauf riscv64      "${QEMU_RISCV64:-fehlt_riscv64}" --target=riscv64
 [ $FAIL = 0 ] && echo "ALL PASS"
 exit $FAIL
