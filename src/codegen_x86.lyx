@@ -1384,6 +1384,8 @@ pub type Codegen = class {
   litZielN:  int64;
   arrNeuObjekte: int64;   // #3527: das anzumeldende Local kommt aus `new K[n]`
   adrOk:           int64;  // #4122: 1 = `@nm[i]` an einen nicht behaltenden Parameter ist keine Flucht
+  aeKopie:         int64;  // #4148: Elementklasse+1, solange kopierende Verwendungen von `a[i]` erlaubt sind
+  curRetTy:        int64;  // #4148: Rueckgabetypknoten der laufenden Funktion
   arrPushOk:       int64;  // #3387: 1 = cg_arrFlucht lasse `push(a, x)`/`pop(a)` auf dem Array zu (Freigabe am Blockende)
   efxRumpfAdr:     int64;  // --effects: Rumpf der laufenden Funktion (0 = keiner)
   efxImHelfer:     int64;  // --effects: fester Helferblock, zaehlt nicht
@@ -16872,12 +16874,26 @@ pub type Codegen = class {
     if (tiefe > 200) { return 1; }
     var cur: int64 := ni;
     while (cur >= 0) {
+      if (self.cg_arrElemKnoten(cur, nm, nl, tiefe) != 0) { return 1; }
+      cur := self.cg_nnext(cur);
+    }
+    return 0;
+  }
+
+  // Ein Knoten samt Kindern, ohne Geschwister (wie _arrElemEigenKnoten, ir_lower).
+  fn cg_arrElemKnoten(cur: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
       var k: int64 := self.cg_nkind(cur);
       var c0: int64 := self.cg_nc0(cur);
       var c1: int64 := self.cg_nc1(cur);
       var c2: int64 := self.cg_nc2(cur);
       var c3: int64 := self.cg_nc3(cur);
       if (k == CGN_IDENT && self.cg_nslen(cur) == nl && self.cg_seq(self.cg_nsval(cur), nl, nm, nl)) { return 1; }
+      // Lambda/innere Funktion: ihr `return` kopiert nicht in diesen Rahmen.
+      var aeAlt: int64 := self.aeKopie;
+      if (k == CGN_CLOSURE || k == CGN_FUNC_DECL || k == CGN_ASM) { self.aeKopie := 0; }
+      if (self.aeKopie != 0 && (k == CGN_VAR_DECL || k == CGN_RETURN || k == CGN_ASSIGN || k == CGN_CALL)) {
+        if (self.cg_aeKopierend(cur, nm, nl, tiefe) == 0) { return 0; }
+      }
       // `a[i].f`: den Index pruefen, die Basis `a` selbst ist erlaubt
       // #3476: ebenso `a[i][j].f` -- die Indexkette bis zur Basis absteigen. Eine
       // Zeile als Wert (`a[i]`) steht nicht unter einem Feld und bleibt eine Flucht.
@@ -16909,6 +16925,106 @@ pub type Codegen = class {
       if (self.cg_arrElemEigen(c1, nm, nl, tiefe + 1) != 0) { return 1; }
       if (self.cg_arrElemEigen(c2, nm, nl, tiefe + 1) != 0) { return 1; }
       if (self.cg_arrElemEigen(c3, nm, nl, tiefe + 1) != 0) { return 1; }
+      self.aeKopie := aeAlt;
+      return 0;
+  }
+
+  // #4148: ist `a` ein `nm[i]`?  Dann nur den Index weiter pruefen.
+  fn cg_aeElement(a: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    if (a < 0 || self.cg_nkind(a) != CGN_INDEX) { return 0; }
+    var b: int64 := self.cg_nc0(a);
+    if (b < 0 || self.cg_nkind(b) != CGN_IDENT || self.cg_nslen(b) != nl || self.cg_seq(self.cg_nsval(b), nl, nm, nl) == 0) { return 0; }
+    if (self.cg_arrElemEigen(self.cg_nc1(a), nm, nl, tiefe + 1) != 0) { return 0; }
+    return 1;
+  }
+
+  // #4148: kopierende Verwendungen eines Struct-Elements -- Argument einer freien
+  // Funktion ohne ref-Parameter (der Gerufene kopiert beim Eintritt), Startwert oder
+  // Zuweisungsquelle eines Struct-Locals, `return`, `nm[j] := ..` (kopiert in das
+  // vorhandene Objekt) und eine Methode, die `self` nicht behaelt. 0 = erlaubt.
+  // Dieselbe Aufzaehlung wie _aeKopierend (ir_lower).
+  fn cg_aeKopierend(cur: int64, nm: pchar, nl: int64, tiefe: int64): int64 {
+    var k: int64 := self.cg_nkind(cur);
+    if (k == CGN_VAR_DECL) {
+      if (self.cg_typeIstWertStruct(self.cg_nc0(cur)) != 0 && self.cg_aeElement(self.cg_nc1(cur), nm, nl, tiefe) != 0) { return 0; }
+      return 1;
+    }
+    if (k == CGN_RETURN) {
+      if (self.cg_typeIstWertStruct(self.curRetTy) != 0 && self.cg_aeElement(self.cg_nc0(cur), nm, nl, tiefe) != 0) { return 0; }
+      return 1;
+    }
+    if (k == CGN_ASSIGN) {
+      var z: int64 := self.cg_nc0(cur);
+      var q: int64 := self.cg_nc1(cur);
+      if (z < 0 || q < 0) { return 1; }
+      if (self.cg_aeElement(z, nm, nl, tiefe) != 0) {
+        if (self.cg_aeElement(q, nm, nl, tiefe) != 0) { return 0; }
+        return self.cg_arrElemKnoten(q, nm, nl, tiefe + 1);
+      }
+      if (self.cg_nkind(z) == CGN_IDENT && !(self.cg_nslen(z) == nl && self.cg_seq(self.cg_nsval(z), nl, nm, nl) != 0)
+          && self.cg_localWertStructBytes(self.cg_nsval(z), self.cg_nslen(z)) > 0
+          && self.cg_aeElement(q, nm, nl, tiefe) != 0) { return 0; }
+      return 1;
+    }
+    var a: int64 := self.cg_nc0(cur);
+    if (self.cg_nival(cur) == 1) {   // `nm[i].m(..)`
+      if (self.cg_aeElement(a, nm, nl, tiefe) == 0) { return 1; }
+      if (self.cg_methodeBehaeltSelf(self.aeKopie - 1, self.cg_nsval(cur), self.cg_nslen(cur)) != 0) { return 1; }
+      return self.cg_arrElemEigen(self.cg_nc1(cur), nm, nl, tiefe + 1);
+    }
+    if (self.cg_nival(cur) != 0 || self.cg_eigeneUnitDefiniert(self.cg_nsval(cur), self.cg_nslen(cur)) == 0) { return 1; }
+    var d: int64 := self.cg_nurFreieFunk(self.cg_nsval(cur), self.cg_nslen(cur));
+    if (d < 0) { return 1; }
+    var p: int64 := self.cg_nc0(d);
+    while (p >= 0) {
+      if ((self.cg_nival(p) & PARAM_FLAG_REF) != 0) { return 1; }
+      p := self.cg_nnext(p);
+    }
+    p := self.cg_nc0(d);
+    while (a >= 0) {
+      if (!(p >= 0 && self.cg_typeIstWertStruct(self.cg_nc0(p)) != 0 && self.cg_aeElement(a, nm, nl, tiefe) != 0)) {
+        if (self.cg_arrElemKnoten(a, nm, nl, tiefe + 1) != 0) { return 1; }
+      }
+      if (p >= 0) { p := self.cg_nnext(p); }
+      a := self.cg_nnext(a);
+    }
+    return 0;
+  }
+
+  // #4148: 1 = die Methode `mn` des Structs `ci` kann `self` behalten (oder unklar):
+  // erlaubt ist `self` nur als Basis eines Feldzugriffs; `@`, asm und Lambda nie.
+  // Der Aufrufer stellt sicher, dass alle Felder skalar sind (cg_strukNurSkalar).
+  fn cg_methodeBehaeltSelf(ci: int64, mn: pchar, ml: int64): int64 {
+    var i: int64 := 0;
+    while (i < self.pNodeCount) {
+      var k: int64 := self.cg_nkind(i);
+      if ((k == CGN_STRUCT_DECL || k == CGN_TYPE_DECL) && self.cg_findClass(self.cg_nsval(i), self.cg_nslen(i)) == ci) {
+        var m: int64 := self.cg_nc1(i);
+        while (m >= 0) {
+          if (self.cg_nslen(m) == ml && self.cg_seq(self.cg_nsval(m), ml, mn, ml) != 0) {
+            return self.cg_selfFlucht(self.cg_nc2(m), 0);
+          }
+          m := self.cg_nnext(m);
+        }
+      }
+      i += 1;
+    }
+    return 1;
+  }
+
+  fn cg_selfFlucht(ni: int64, tiefe: int64): int64 {
+    if (tiefe > 200) { return 1; }
+    var cur: int64 := ni;
+    while (cur >= 0) {
+      var k: int64 := self.cg_nkind(cur);
+      if (k == CGN_CLOSURE || k == CGN_FUNC_DECL || k == CGN_ASM || k == CGN_UNOP && self.cg_nival(cur) == 111) { return 1; }
+      var c0: int64 := self.cg_nc0(cur);
+      if (k != CGN_FIELD && self.cg_nslen(cur) == 4 && self.cg_nsval(cur) != 0 as pchar && self.cg_seq(self.cg_nsval(cur), 4, "self"c, 4) != 0) { return 1; }
+      if (k == CGN_FIELD && c0 >= 0 && self.cg_nkind(c0) == CGN_IDENT && self.cg_nslen(c0) == 4 && self.cg_seq(self.cg_nsval(c0), 4, "self"c, 4) != 0) { c0 := 0 - 1; }
+      if (self.cg_selfFlucht(c0, tiefe + 1) != 0) { return 1; }
+      if (self.cg_selfFlucht(self.cg_nc1(cur), tiefe + 1) != 0) { return 1; }
+      if (self.cg_selfFlucht(self.cg_nc2(cur), tiefe + 1) != 0) { return 1; }
+      if (self.cg_selfFlucht(self.cg_nc3(cur), tiefe + 1) != 0) { return 1; }
       cur := self.cg_nnext(cur);
     }
     return 0;
@@ -17094,7 +17210,7 @@ pub type Codegen = class {
         // Innere sein kann (geschachteltes Struct, Inline-Array).
         if (eci >= 0 && ((self.cg_istWertStruct(eci) == 0 && self.cg_elemInlineStruct(eci) == 0
               && (anz > 0 || self.cg_nurKleineFelder(eci) != 0))
-            || (self.cg_istWertStruct(eci) != 0 && anz > 0 && self.cg_strukNurSkalar(eci) != 0))) {
+            || (self.cg_istWertStruct(eci) != 0 && anz > 0 && (eigen == 3 || self.cg_strukNurSkalar(eci) != 0)))) {
           var eg: int64 := self.cg_classStructSize(eci);
           if (eg < 8) { eg := 8; }
           if (eg % 16 != 0) { eg := eg + (16 - eg % 16); }
@@ -23563,6 +23679,7 @@ pub type Codegen = class {
     // #2245: vor dem Prolog entscheiden — der Epilog liest dasselbe Feld.
     self.canaryAn := self.cg_funcBrauchtCanary(self.cg_nc2(ni));
     self.curBodyNode := self.cg_nc2(ni);   // #3202
+    self.curRetTy := self.cg_nc1(ni);   // #4148
     var prologuePatch: int64 := self.cg_emitPrologue();
     // #1140: @flight_crit an einer METHODE. Ohne diese Stelle gaelte die
     // Zusicherung fuer freie Funktionen und nicht fuer Methoden — sie haenge
@@ -36823,8 +36940,20 @@ pub type Codegen = class {
       var ci: int64 := self.cg_findClass(peek64(tb) as pchar, peek64(tb + CG_LOCTYPE_OFF_LEN));
       if (self.cg_arrAggEntweicht(self.curBodyNode, name, nlen, ci, 0, 0) != 0) { return; }
     }
+    // #4148: bei Wert-Struct-Elementen eines festen Arrays sind kopierende Verwendungen erlaubt.
+    var wci: int64 := 0 - 1;
+    if (peek64(self.localArraySize + localIdx * 8) != 0) {
+      var wt: int64 := self.localTypes + localIdx * CG_LOCTYPE_SZ;
+      if (peek64(wt) != 0 && peek64(wt + CG_LOCTYPE_OFF_LEN) > 0) { wci := self.cg_findClass(peek64(wt) as pchar, peek64(wt + CG_LOCTYPE_OFF_LEN)); }
+      if (wci >= 0 && (self.cg_istWertStruct(wci) == 0 || peek64(self.localArrayRow + localIdx * 8) != 0)) { wci := 0 - 1; }
+    }
+    var nurSkalar: int64 := 0;
+    if (wci >= 0) { nurSkalar := self.cg_strukNurSkalar(wci); }
+    if (nurSkalar != 0) { self.aeKopie := wci + 1; }
     if (self.cg_arrElemEigen(self.curBodyNode, name, nlen, 0) == 0) { eigen := 1; }   // #3419
+    self.aeKopie := 0;
     if (eigen == 1 && self.arrNeuObjekte != 0) { eigen := 2; }                        // #3527
+    if (eigen == 1 && wci >= 0 && nurSkalar == 0 && self.cg_arrAggEntweicht(self.curBodyNode, name, nlen, wci, 0, 0) == 0) { eigen := 3; }
     self.cg_deferEintragAnmelden(0 - (localIdx + eigen * 1048576) - 2);
   }
 
@@ -45310,6 +45439,7 @@ pub type Codegen = class {
     // #2245: vor dem Prolog entscheiden — der Epilog liest dasselbe Feld.
     self.canaryAn := self.cg_funcBrauchtCanary(self.cg_nc2(ni));
     self.curBodyNode := self.cg_nc2(ni);   // #3202
+    self.curRetTy := self.cg_nc1(ni);   // #4148
 
     // Emit prologue, capture patch position for sub rsp imm32
     var prologuePatch: int64 := self.cg_emitPrologue();
