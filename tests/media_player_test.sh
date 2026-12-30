@@ -119,6 +119,14 @@ if command -v cc >/dev/null \
   script "$C/film.mp4" "1000 key 27;3000 quit"
   within wall_ms 900 2000 "Esc quits in a window"
 
+  # the pointer hides with the bar in full screen only, and comes back on movement
+  cursor() { tr '\n' ' ' < "$TMP/cursor" 2>/dev/null; }
+  SDL_CURSOR="$TMP/cursor" script "$C/film.mp4" "$dc;3300 move 50 50;3600 quit"
+  [ "$(cursor)" = "0 1 " ] || fail "cursor in full screen: '$(cursor)'"
+  rm -f "$TMP/cursor"
+  SDL_CURSOR="$TMP/cursor" script "$C/film.mp4" "500 move 50 50;3600 quit"
+  [ -z "$(cursor)" ] || fail "cursor in a window: '$(cursor)'"
+
   # progress bar: played part red, rest not
   SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 135 230;950 up 135 230;1500 quit"
   px() { od -An -tu1 -j $(( (230 * 320 + $1) * 4 )) -N3 "$TMP/bar.raw" 2>/dev/null; }

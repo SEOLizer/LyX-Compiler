@@ -3,6 +3,7 @@
  *   SDL_SCRIPT="ms key CODE;ms down X Y;ms dbl X Y;ms up X Y;ms move X Y;ms quit"
  *   SDL_DUMP=file   RGBA pixels of the last presented picture
  *   SDL_TIMES=file  tick in ms of every presented picture, one per line
+ *   SDL_CURSOR=file every SDL_ShowCursor argument, one per line
  * Coordinates are picture pixels. Offsets follow SDL2's event structs. */
 #define _GNU_SOURCE
 #include <dlfcn.h>
@@ -41,6 +42,15 @@ int SDL_PollEvent(void *ev) {
     put(ev, 20, a);
     put(ev, 24, b);
     return 1;
+}
+
+int SDL_ShowCursor(int toggle) {
+    static int (*real)(int);
+    if (!real) real = (int (*)(int))dlsym(RTLD_NEXT, "SDL_ShowCursor");
+    const char *path = getenv("SDL_CURSOR");
+    FILE *f = path ? fopen(path, "a") : NULL;
+    if (f) { fprintf(f, "%d\n", toggle); fclose(f); }
+    return real(toggle);
 }
 
 void SDL_RenderPresent(void *r) {
