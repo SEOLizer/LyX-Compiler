@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### `std.media`: Medien lesen und dekodieren
+
+- Neue Units: `std.media`, `std.media.source`, `std.media.file`, `std.media.demux`, `std.media.decode`, `std.media.convert`.
+- Demux und Dekodierung laufen über die C-Bibliothek `liblyxmedia` (FFmpeg). Sie gehört nicht zu diesem Repository.
+- `examples/media_probe.lyx` liest eine Datei und dekodiert sie vollständig.
+- `media_probe` deklariert `process.sched`. `libgomp` fragt beim Laden die CPU-Zuordnung ab.
+- `tests/media_backend_test.sh` überspringt ohne `LYX_MEDIA_LIB` und `LYX_MEDIA_CORPUS`. Die CI dieses Repositorys führt ihn nicht aus.
+
 ### 1.3.17A — Zehn neue Vektor-Builtins (#2669)
 
 - `v_add_i16`, `v_sub_i16`, `v_mulhi_i16`, `v_min_u8`, `v_max_u8`, `v_movemask8`.
