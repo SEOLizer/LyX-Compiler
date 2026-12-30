@@ -15,6 +15,12 @@ neu="$(LC_ALL=C comm -13 "$TMP/soll" "$TMP/ist")"
 weg="$(LC_ALL=C comm -23 "$TMP/soll" "$TMP/ist")"
 if [ -z "$neu" ]; then ok keine_ungefuehrte; else nok keine_ungefuehrte "$neu"; fi
 if [ -z "$weg" ]; then ok keine_verwaiste; else nok keine_verwaiste "$weg"; fi
+# Die Konsolennamen der Ableitung sind die der Effekttabelle (ohne panic).
+fehlt=""
+for n in $(sed -n '/fn EffektSenke(/,/sys_open/s/.*_efIn(" \(.*\) "c, nm, nl).*/\1/p' "$ROOT/src/security/effekte.lyx" | head -1); do
+  [ "$n" = panic ] || grep -qE "[\" ]$n " "$ROOT/tools/ifc_senken_std.awk" || fehlt="$fehlt $n"
+done
+if [ -z "$fehlt" ]; then ok konsolennamen; else nok konsolennamen "$fehlt"; fi
 # Gegenprobe: eine neue sendende Funktion (direkt und ueber einen Aufruf) wird gemeldet.
 cp -r "$ROOT/std" "$TMP/std"
 printf '\nfn zz_roh(s: pchar) { sys_write(1, s as int64, 1); }\npub fn ZzNeuSenden(s: pchar) { zz_roh(s); }\n' >> "$TMP/std/base64.lyx"

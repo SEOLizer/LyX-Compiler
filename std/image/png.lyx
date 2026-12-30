@@ -1,5 +1,5 @@
 // std/image/png.lyx — GRF-02: PNG Decoder/Encoder (store-only)
-// Supports color types 0/2/4/6, bit depth 8+16, all 5 filter types.
+// Decoding: std.image.png_mem (all colour types and bit depths, Adam7).
 
 @description("PNG image decoder and store-only encoder")
 @author("Andreas Röne")
@@ -10,7 +10,6 @@ unit std.image.png;
 import std.image.core;
 import std.alloc;
 import std.fs;
-import std.zlib;
 import std.image.png_mem;
 
 // ============================================================================
@@ -28,173 +27,49 @@ import std.image.png_mem;
 // ============================================================================
 
 pub fn PngDecode(buf: int64, len: int64, img: int64): int64 {
-    if (len < 33) { return 0; }
-    // PNG signature: 89 50 4E 47 0D 0A 1A 0A
-    if (peek8(buf)     != 0x89) { return 0; }
-    if (peek8(buf + 1) != 0x50) { return 0; }
-    if (peek8(buf + 2) != 0x4E) { return 0; }
-    if (peek8(buf + 3) != 0x47) { return 0; }
-    if (peek8(buf + 4) != 0x0D) { return 0; }
-    if (peek8(buf + 5) != 0x0A) { return 0; }
-    if (peek8(buf + 6) != 0x1A) { return 0; }
-    if (peek8(buf + 7) != 0x0A) { return 0; }
+    // #4144/#4145: Pruefungen und Dekodierung stehen EINMAL, in png_mem. Hier
+    // kommen nur die Puffer und die Aufloesung dazu.
+    var info: int64 := alloc(PNGM_INFO_SIZE);
+    if (info == 0) { return 0; }
+    var rc: int64 := PngMemInfo(buf, len, info);
+    var w:       int64 := 0;
+    var h:       int64 := 0;
+    var pixLen:  int64 := 0;
+    var workLen: int64 := 0;
+    if (rc > 0) {
+        w       := peek64(info + PNGM_INFO_WIDTH);
+        h       := peek64(info + PNGM_INFO_HEIGHT);
+        pixLen  := peek64(info + PNGM_INFO_DSTLEN);
+        workLen := peek64(info + PNGM_INFO_WORKLEN);
+    }
+    free(info, PNGM_INFO_SIZE);
+    if (rc < 0) { return 0; }
 
-    // First chunk must be IHDR at offset 8
-    // IHDR length field = 13
-    var ihdrLen: int64 := pngGet32(buf, 8);
-    if (ihdrLen != 13) { return 0; }
-    // Type must be 'I' 'H' 'D' 'R'
-    if (peek8(buf + 12) != 0x49) { return 0; }
-    if (peek8(buf + 13) != 0x48) { return 0; }
-    if (peek8(buf + 14) != 0x44) { return 0; }
-    if (peek8(buf + 15) != 0x52) { return 0; }
+    var pixels: int64 := alloc(pixLen);
+    if (pixels == 0) { return 0; }
+    var work: int64 := alloc(workLen);
+    if (work == 0) { free(pixels, pixLen); return 0; }
+    var n: int64 := PngDecodeFromMemory(buf, len, pixels, pixLen, work, workLen);
+    free(work, workLen);
+    if (n != pixLen) { free(pixels, pixLen); return 0; }
 
-    var w:         int64 := pngGet32(buf, 16);
-    var h:         int64 := pngGet32(buf, 20);
-    var bitDepth:  int64 := peek8(buf + 24);
-    var ctype:     int64 := peek8(buf + 25);
-    var interlace: int64 := peek8(buf + 28);
-
-    if (w <= 0 || h <= 0) { return 0; }
-    if (interlace != 0) { return 0; }
-    if (bitDepth != 8 && bitDepth != 16) { return 0; }
-    if (ctype != 0 && ctype != 2 && ctype != 4 && ctype != 6) { return 0; }
-
-    var bps: int64 := 1;
-    if (bitDepth == 16) { bps := 2; }
-
-    var channels: int64 := 1;
-    if (ctype == 2) { channels := 3; }
-    if (ctype == 4) { channels := 2; }
-    if (ctype == 6) { channels := 4; }
-    var bpp:  int64 := channels * bps;
-    var rowW: int64 := w * bpp;
-
-    // First pass: count total IDAT bytes
-    // Chunk layout: [len:4][type:4][data:len][crc:4], starting at offset 33
-    // (8 sig + 4+4+13+4 IHDR = 33)
-    var pos:       int64 := 33;
-    var idatTotal: int64 := 0;
-    var running:   int64 := 1;
-    var cLen:  int64 := 0;
-    var ct0:   int64 := 0;
-    var ct1:   int64 := 0;
-    var ct2:   int64 := 0;
-    var ct3:   int64 := 0;
-    // #2787: was ein pHYs-Block hergibt. 0/0/0 heisst "keiner da".
+    // #2787: pHYs = 'p','H','Y','s'; 0/0/0 heisst "keiner da". PngMemInfo hat
+    // alle Chunks bis IEND bereits gegen len geprueft.
     var physX: int64 := 0;
     var physY: int64 := 0;
     var physE: int64 := 0;
-
-    while (running != 0 && pos + 8 <= len) {
-        cLen := pngGet32(buf, pos);
-        ct0  := peek8(buf + pos + 4);
-        ct1  := peek8(buf + pos + 5);
-        ct2  := peek8(buf + pos + 6);
-        ct3  := peek8(buf + pos + 7);
-        // IDAT = 0x49 0x44 0x41 0x54
-        if (ct0 == 0x49 && ct1 == 0x44 && ct2 == 0x41 && ct3 == 0x54) {
-            idatTotal += cLen;
-        }
-        // #2787: pHYs = 'p','H','Y','s'. Gelesen wird er im ERSTEN Durchgang,
-        // der ohnehin ueber alle Bloecke laeuft -- ein zweiter Durchlauf waere
-        // eine zweite Stelle, die mit der ersten uebereinstimmen muesste.
-        if (ct0 == 0x70 && ct1 == 0x48 && ct2 == 0x59 && ct3 == 0x73 && cLen == 9) {
+    var pos: int64 := 33;
+    while (pos + 12 <= len) {
+        var cLen: int64 := pngGet32(buf, pos);
+        var typ:  int64 := pngGet32(buf, pos + 4);
+        if (typ == 0x70485973 && cLen == 9) {
             physX := pngGet32(buf, pos + 8);
             physY := pngGet32(buf, pos + 12);
             physE := peek8(buf + pos + 16);
         }
-        // IEND = 0x49 0x45 0x4E 0x44
-        if (ct0 == 0x49 && ct1 == 0x45 && ct2 == 0x4E && ct3 == 0x44) {
-            running := 0;
-        }
-        pos := pos + 12 + cLen;
+        if (typ == 0x49454E44) { pos := len; }      // IEND
+        else { pos := pos + 12 + cLen; }
     }
-
-    if (idatTotal <= 2) { return 0; }
-
-    var idatBuf: int64 := alloc(idatTotal);
-    if (idatBuf == 0) { return 0; }
-
-    // Second pass: concatenate all IDAT chunk data
-    var idatPos: int64 := 0;
-    pos     := 33;
-    running := 1;
-    while (running != 0 && pos + 8 <= len) {
-        cLen := pngGet32(buf, pos);
-        ct0  := peek8(buf + pos + 4);
-        ct1  := peek8(buf + pos + 5);
-        ct2  := peek8(buf + pos + 6);
-        ct3  := peek8(buf + pos + 7);
-        if (ct0 == 0x49 && ct1 == 0x44 && ct2 == 0x41 && ct3 == 0x54) {
-            var ci: int64 := 0;
-            while (ci < cLen) {
-                poke8(idatBuf + idatPos + ci, peek8(buf + pos + 8 + ci));
-                ci += 1;
-            }
-            idatPos += cLen;
-        }
-        if (ct0 == 0x49 && ct1 == 0x45 && ct2 == 0x4E && ct3 == 0x44) {
-            running := 0;
-        }
-        pos := pos + 12 + cLen;
-    }
-
-    // Decompress: idatBuf starts with 2-byte zlib header, then DEFLATE data.
-    // InflateDEFLATE expects raw DEFLATE — skip the 2-byte zlib header.
-    var filtBufSz: int64 := h * (rowW + 1) + 64;
-    var filtBuf:   int64 := alloc(filtBufSz);
-    if (filtBuf == 0) { free(idatBuf, idatTotal); return 0; }
-
-    // #1343: beide Puffer sind rohe Zeiger in int64; InflateDEFLATE benennt
-    // sie als pchar.
-    // #1951: MIT Schranke. filtBufSz ist aus Breite und Hoehe des IHDR
-    // gerechnet; die IDAT-Daten muessen dazu nicht passen. Ein PNG mit
-    // kleinem Kopf und grossem Strom schrieb bis 1.2.1A ueber den Puffer
-    // hinaus.
-    var nDecomp: int64 := InflateDEFLATEBounded((idatBuf + 2) as pchar,
-                                                idatTotal - 2,
-                                                filtBuf as pchar,
-                                                filtBufSz, 0);
-    free(idatBuf, idatTotal);
-    if (nDecomp <= 0) { free(filtBuf, filtBufSz); return 0; }
-
-    // Allocate RGBA8 output
-    var pixLen: int64 := w * h * 4;
-    var pixels: int64 := alloc(pixLen);
-    if (pixels == 0) { free(filtBuf, filtBufSz); return 0; }
-
-    // Row reconstruction buffers: two alternating rows
-    var rowBufA: int64 := alloc(rowW + 1);
-    var rowBufB: int64 := alloc(rowW + 1);
-    if (rowBufA == 0 || rowBufB == 0) {
-        free(filtBuf, filtBufSz);
-        free(pixels, pixLen);
-        if (rowBufA != 0) { free(rowBufA, rowW + 1); }
-        if (rowBufB != 0) { free(rowBufB, rowW + 1); }
-        return 0;
-    }
-
-    var filtPos: int64 := 0;
-    var curBuf:  int64 := rowBufA;
-    var prevBuf: int64 := 0;
-    var y: int64 := 0;
-    while (y < h) {
-        var ftype: int64 := peek8(filtBuf + filtPos);
-        filtPos += 1;
-        pngReconRow(ftype, filtBuf + filtPos, prevBuf, curBuf, rowW, bpp);
-        filtPos += rowW;
-        pngConvertRow(curBuf, pixels + y * w * 4, w, ctype, bps);
-        // Swap buffers
-        var tmp: int64 := curBuf;
-        if (curBuf == rowBufA) { curBuf := rowBufB; } else { curBuf := rowBufA; }
-        prevBuf := tmp;
-        y += 1;
-    }
-
-    free(rowBufA, rowW + 1);
-    free(rowBufB, rowW + 1);
-    free(filtBuf, filtBufSz);
 
     poke64(img + GRF_OFF_WIDTH,    w);
     poke64(img + GRF_OFF_HEIGHT,   h);

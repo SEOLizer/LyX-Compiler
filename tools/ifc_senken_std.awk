@@ -2,8 +2,8 @@
 # (auch ueber Aufrufe in derselben oder einer importierten Unit) schreibt oder
 # sendet. Ausgabe je Zeile: "<unit> <funktion>". Aufruf mit ALLEN std-Dateien:
 #   awk -f tools/ifc_senken_std.awk $(find std -name '*.lyx' | sort) | sort
-# Nicht erfasst: Konsolenausgabe (Print..., panic) und Klassenmethoden.
-BEGIN{n=split("write write_raw sys_write sys_writev sys_pwrite64 sys_send sys_sendto sys_sendmsg sys_sendmmsg sys_sendfile sys_msgsnd sys_mq_timedsend sys_execve FileWriteAll rename sys_rename symlink mkdir sys_mkdir rmdir unlink sys_unlink chmod chown truncate sys_truncate sys_setxattr",a," "); for(i in a)B[a[i]]=1}
+# Nicht erfasst: panic und Klassenmethoden.
+BEGIN{n=split("EPrintBool EPrintFloat Inspect trace trace_int trace_str Print PrintStr PrintStrLn PrintLn Println PrintInt Printf PrintFloat PrintChar PrintF64 PrintBool EPrint EPrintStr EPrintStrLn EPrintInt EPrintLn sys_connect sys_bind sys_setsockopt write write_raw sys_write sys_writev sys_pwrite64 sys_send sys_sendto sys_sendmsg sys_sendmmsg sys_sendfile sys_msgsnd sys_mq_timedsend sys_execve FileWriteAll rename sys_rename symlink mkdir sys_mkdir rmdir unlink sys_unlink chmod chown truncate sys_truncate sys_setxattr",a," "); for(i in a)B[a[i]]=1}
 FNR==1{cur=""; u=FILENAME; sub(/\.lyx$/,"",u); gsub(/\//,".",u); IMP[u" "u]=1}
 {l=$0; gsub(/"([^"\\]|\\.)*"/,"\"\"",l); sub(/\/\/.*/,"",l)}
 l ~ /^import [A-Za-z_0-9.]+/ {z=l; sub(/^import /,"",z); sub(/[^A-Za-z_0-9.].*/,"",z); IMP[u" "z]=1}

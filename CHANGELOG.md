@@ -2,6 +2,18 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.18A — Übersetzungszeit, Speicher, Klassen, Bilddecoder (#4140, #4151, #4148, #4149)
+
+- Die Übersetzungszeit wächst linear mit der Zahl der Properties (#4140).
+- Selbstbau: Hashindex für Signaturen, `K * x` als `imul` mit Immediate, neu `tools/devbau.sh` (#4151).
+- `[N]Struct` und Aggregatfelder geben ihren Speicher am Blockende zurück (#4148).
+- Abstürze und Abweichungen bei Klassen, `.lyu` und Zielen behoben (#4149). Offen: private Namen aus generischer `.lyu`.
+- GIF-, JPEG- und PNG-Decoder weisen beschädigte Dateien ab; PNG liest Palette, 1/2/4 Bit und Adam7 (#4142, #4143, #4144, #4145).
+- `FileModTime` liest die Änderungszeit (#4146).
+- Private Funktionen gleichen Namens typen nicht mehr den fremden Aufruf (#4152).
+- Eine Klasse als `pchar`-Argument wird aus jeder Herkunft gemeldet (#4141).
+- Verträge, CDC und IFC: Nacharbeit zu #4131, #4132, #4136.
+
 ### 1.3.17A — Zehn neue Vektor-Builtins (#2669)
 
 - `v_add_i16`, `v_sub_i16`, `v_mulhi_i16`, `v_min_u8`, `v_max_u8`, `v_movemask8`.

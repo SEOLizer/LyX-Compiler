@@ -24,16 +24,16 @@
 // unten, ohne Zeilenabstand. Die Zeilenrekonstruktion und Farbumsetzung unten
 // benutzt auch std.image.png — es gibt sie nur einmal.
 //
-// Unterstuetzt wie PngDecode: Farbtypen 0/2/4/6, Bittiefe 8 und 16 (16 Bit
-// wird auf das hoeherwertige Byte gekuerzt), Filter 0..4, kein Interlacing.
-// NICHT unterstuetzt: Palette (Farbtyp 3), Bittiefen 1/2/4, Adam7 — diese
-// liefern PNGM_ERR_UNSUPPORTED, nicht ein falsches Bild.
+// Unterstuetzt (PngDecode benutzt seit #4144/#4145 genau diesen Dekoder):
+// Farbtyp 0 mit 1/2/4/8/16 Bit, Farbtyp 3 (Palette, mit tRNS) mit 1/2/4/8 Bit,
+// Farbtypen 2/4/6 mit 8/16 Bit (16 Bit wird auf das hoeherwertige Byte
+// gekuerzt), Filter 0..4, ohne Interlacing und Adam7. tRNS bei Grau und RGB
+// (Farbschluessel) wird nicht ausgewertet.
 //
-// Strenger als PngDecode, weil ein Kern keine zweite Chance hat: jeder Chunk
-// muss vollstaendig in der Eingabe liegen, der zlib-Kopf und die Adler-32-
-// Pruefsumme muessen stimmen, der entpackte Strom muss GENAU die Groesse aus
-// dem Kopf haben, und ein Filtertyp > 4 ist ein Fehler (PngDecode behandelt
-// ihn still wie 0).
+// Streng, weil ein Kern keine zweite Chance hat: jeder Chunk muss vollstaendig
+// in der Eingabe liegen, der zlib-Kopf und die Adler-32-Pruefsumme muessen
+// stimmen, der entpackte Strom muss GENAU die Groesse aus dem Kopf haben, und
+// ein Filtertyp > 4 oder ein Index hinter der Palette ist ein Fehler.
 
 @description("Freestanding PNG decoder into caller-provided buffers")
 @author("Andreas Röne")
@@ -159,21 +159,87 @@ fn _pngmIsType(src: int64, pos: int64, t0: int64, t1: int64, t2: int64, t3: int6
     return 1;
 }
 
-// Byte pro Pixel aus Farbtyp und Bittiefe; negativ = Fehlercode.
-fn _pngmBpp(ctype: int64, bitDepth: int64): int64 {
-    var ch: int64 := 0;
-    if (ctype == 0) { ch := 1; }
-    if (ctype == 2) { ch := 3; }
-    if (ctype == 4) { ch := 2; }
-    if (ctype == 6) { ch := 4; }
-    if (ctype == 3) { return PNGM_ERR_UNSUPPORTED; }
-    if (ch == 0) { return PNGM_ERR_FORMAT; }
-    if (bitDepth == 8) { return ch; }
-    if (bitDepth == 16) { return ch * 2; }
-    if (bitDepth == 1 || bitDepth == 2 || bitDepth == 4) {
-        if (ctype == 0) { return PNGM_ERR_UNSUPPORTED; }
+// Bit pro Pixel aus Farbtyp und Bittiefe; negativ = Fehlercode.
+fn _pngmBits(ctype: int64, bitDepth: int64): int64 {
+    var low: int64 := 0;
+    if (bitDepth == 1 || bitDepth == 2 || bitDepth == 4) { low := 1; }
+    if (low == 0 && bitDepth != 8 && bitDepth != 16) { return PNGM_ERR_FORMAT; }
+    if (ctype == 0) { return bitDepth; }
+    if (ctype == 3) {
+        if (bitDepth == 16) { return PNGM_ERR_FORMAT; }
+        return bitDepth;
     }
+    if (low != 0) { return PNGM_ERR_FORMAT; }
+    if (ctype == 2) { return 3 * bitDepth; }
+    if (ctype == 4) { return 2 * bitDepth; }
+    if (ctype == 6) { return 4 * bitDepth; }
     return PNGM_ERR_FORMAT;
+}
+
+// Durchgang i (Adam7 0..6, ohne Interlacing nur 0) als
+// xStart + yStart*16 + xSchritt*256 + ySchritt*4096.
+fn _pngmPass(interlace: int64, i: int64): int64 {
+    if (interlace == 0) { return 1 * 256 + 1 * 4096; }
+    if (i == 0) { return 8 * 256 + 8 * 4096; }
+    if (i == 1) { return 4 + 8 * 256 + 8 * 4096; }
+    if (i == 2) { return 4 * 16 + 4 * 256 + 8 * 4096; }
+    if (i == 3) { return 2 + 4 * 256 + 4 * 4096; }
+    if (i == 4) { return 2 * 16 + 2 * 256 + 4 * 4096; }
+    if (i == 5) { return 1 + 2 * 256 + 2 * 4096; }
+    return 1 * 16 + 1 * 256 + 2 * 4096;
+}
+
+// Laenge des gefilterten Stroms. Ein leerer Durchgang hat auch keine Filterbytes.
+fn _pngmFiltLen(w: int64, h: int64, bits: int64, interlace: int64): int64 {
+    var total: int64 := 0;
+    var i: int64 := 0;
+    while (i < 1 + 6 * interlace) {
+        var ps: int64 := _pngmPass(interlace, i);
+        var dx: int64 := (ps >> 8) & 15;
+        var dy: int64 := ps >> 12;
+        var pw: int64 := (w - (ps & 15) + dx - 1) / dx;
+        var ph: int64 := (h - ((ps >> 4) & 15) + dy - 1) / dy;
+        if (pw > 0 && ph > 0) { total := total + ph * ((pw * bits + 7) / 8 + 1); }
+        i += 1;
+    }
+    return total;
+}
+
+// Eine entfilterte Zeile aus n Pixeln nach RGBA8; das naechste Pixel liegt in
+// dst jeweils `step` Pixel weiter. 0 = Index hinter der Palette.
+fn _pngmPutRow(src: int64, dst: int64, n: int64, step: int64, ctype: int64, bitDepth: int64,
+               plte: int64, plteN: int64, trns: int64, trnsN: int64): int64 {
+    var x: int64 := 0;
+    if (ctype != 3 && bitDepth >= 8) {
+        var bps: int64 := bitDepth / 8;
+        if (step == 1) { pngConvertRow(src, dst, n, ctype, bps); return 1; }
+        var bytes: int64 := _pngmBits(ctype, bitDepth) / 8;
+        while (x < n) {
+            pngConvertRow(src + x * bytes, dst + x * step * 4, 1, ctype, bps);
+            x += 1;
+        }
+        return 1;
+    }
+    var maxv: int64 := (1 << bitDepth) - 1;
+    while (x < n) {
+        var bit: int64 := x * bitDepth;
+        var v: int64 := (peek8(src + bit / 8) >> (8 - bitDepth - bit % 8)) & maxv;
+        var d: int64 := dst + x * step * 4;
+        var a: int64 := 255;
+        if (ctype == 3) {
+            if (v >= plteN) { return 0; }
+            if (v < trnsN) { a := peek8(trns + v); }
+            poke8(d,     peek8(plte + v * 3));
+            poke8(d + 1, peek8(plte + v * 3 + 1));
+            poke8(d + 2, peek8(plte + v * 3 + 2));
+        } else {
+            var gray: int64 := v * (255 / maxv);
+            poke8(d, gray); poke8(d + 1, gray); poke8(d + 2, gray);
+        }
+        poke8(d + 3, a);
+        x += 1;
+    }
+    return 1;
 }
 
 // Alle Chunks ab Offset 33 durchgehen; liefert die Summe der IDAT-Laengen
@@ -219,16 +285,18 @@ pub fn PngMemInfo(src: int64, srcLen: int64, info: int64): int64 {
     if (w <= 0 || h <= 0) { return PNGM_ERR_FORMAT; }
     if (w > PNGM_MAX_EDGE || h > PNGM_MAX_EDGE) { return PNGM_ERR_UNSUPPORTED; }
     if (peek8(src + 26) != 0 || peek8(src + 27) != 0) { return PNGM_ERR_FORMAT; }
-    if (interlace == 1) { return PNGM_ERR_UNSUPPORTED; }
-    if (interlace != 0) { return PNGM_ERR_FORMAT; }
-    var bpp: int64 := _pngmBpp(ctype, bitDepth);
-    if (bpp < 0) { return bpp; }
+    if (interlace != 0 && interlace != 1) { return PNGM_ERR_FORMAT; }
+    var bits: int64 := _pngmBits(ctype, bitDepth);
+    if (bits < 0) { return bits; }
 
     var idat: int64 := _pngmIdatTotal(src, srcLen);
     if (idat < 0) { return idat; }
     if (idat < 6) { return PNGM_ERR_DATA; }
 
-    var filtLen: int64 := h * (w * bpp + 1);
+    var filtLen: int64 := _pngmFiltLen(w, h, bits, interlace);
+    // #4144: DEFLATE dehnt hoechstens 1032-fach. Mehr kann der Kopf nicht
+    // verlangen -- sonst reservierten wenige Byte Eingabe hunderte MB.
+    if (filtLen > idat * 1032) { return PNGM_ERR_DATA; }
     poke64(info + PNGM_INFO_WIDTH,   w);
     poke64(info + PNGM_INFO_HEIGHT,  h);
     poke64(info + PNGM_INFO_DSTLEN,  w * h * 4);
@@ -259,13 +327,15 @@ pub fn PngDecodeFromMemory(src: int64, srcLen: int64, dst: int64, dstLen: int64,
     if (dst == 0 || dstLen < needDst) { return PNGM_ERR_DST; }
     if (workLen < needWrk) { return PNGM_ERR_WORK; }
 
-    var bitDepth: int64 := peek8(src + 24);
-    var ctype:    int64 := peek8(src + 25);
-    var bpp:      int64 := _pngmBpp(ctype, bitDepth);
-    var bps:      int64 := 1;
-    if (bitDepth == 16) { bps := 2; }
-    var rowW:     int64 := w * bpp;
-    var filtLen:  int64 := h * (rowW + 1);
+    var bitDepth:  int64 := peek8(src + 24);
+    var ctype:     int64 := peek8(src + 25);
+    var interlace: int64 := peek8(src + 28);
+    var bits:      int64 := _pngmBits(ctype, bitDepth);
+    var bpp:       int64 := bits / 8;                 // Filterabstand in Byte
+    if (bpp < 1) { bpp := 1; }
+    var filtLen:   int64 := _pngmFiltLen(w, h, bits, interlace);
+    var plte: int64 := 0;  var plteN: int64 := 0;
+    var trns: int64 := 0;  var trnsN: int64 := 0;
 
     // IDAT-Daten hintereinander in den Arbeitsbereich: der zlib-Strom darf
     // auf beliebig viele Chunks verteilt sein.
@@ -275,6 +345,17 @@ pub fn PngDecodeFromMemory(src: int64, srcLen: int64, dst: int64, dstLen: int64,
     var running: int64 := 1;
     while (running != 0) {
         var cLen: int64 := pngGet32(src, pos);
+        // PLTE und tRNS zaehlen nur vor dem ersten IDAT.
+        if (idatLen == 0 && _pngmIsType(src, pos, 0x50, 0x4C, 0x54, 0x45) != 0) {
+            if (cLen < 3 || cLen > 768 || cLen % 3 != 0) { return PNGM_ERR_FORMAT; }
+            plte := src + pos + 8;
+            plteN := cLen / 3;
+        }
+        if (idatLen == 0 && ctype == 3 && _pngmIsType(src, pos, 0x74, 0x52, 0x4E, 0x53) != 0) {
+            if (cLen > 256) { return PNGM_ERR_FORMAT; }
+            trns := src + pos + 8;
+            trnsN := cLen;
+        }
         if (_pngmIsType(src, pos, 0x49, 0x44, 0x41, 0x54) != 0) {
             var ci: int64 := 0;
             while (ci < cLen) {
@@ -287,23 +368,41 @@ pub fn PngDecodeFromMemory(src: int64, srcLen: int64, dst: int64, dstLen: int64,
         pos := pos + 12 + cLen;
     }
 
+    if (ctype == 3 && plte == 0) { return PNGM_ERR_FORMAT; }
+
     var filtBuf: int64 := idatBuf + idatLen;
     var n: int64 := InflateZlibToBuffer(idatBuf, idatLen, filtBuf, filtLen,
                                         work, INFLATE_WORK_SIZE);
     if (n == INFLATE_ERR_FULL) { return PNGM_ERR_DATA; }   // mehr Daten als der Kopf sagt
     if (n != filtLen) { return PNGM_ERR_DATA; }            // kaputt oder zu kurz
 
-    // Entfiltern an Ort und Stelle, dann umsetzen.
-    var y: int64 := 0;
-    var prior: int64 := 0;
-    while (y < h) {
-        var row: int64 := filtBuf + y * (rowW + 1);
-        var ftype: int64 := peek8(row);
-        if (ftype > 4) { return PNGM_ERR_DATA; }
-        pngReconRow(ftype, row + 1, prior, row + 1, rowW, bpp);
-        pngConvertRow(row + 1, dst + y * w * 4, w, ctype, bps);
-        prior := row + 1;
-        y += 1;
+    // Entfiltern an Ort und Stelle, dann umsetzen -- je Durchgang.
+    var row: int64 := filtBuf;
+    var i: int64 := 0;
+    while (i < 1 + 6 * interlace) {
+        var ps: int64 := _pngmPass(interlace, i);
+        var xs: int64 := ps & 15;
+        var ys: int64 := (ps >> 4) & 15;
+        var dx: int64 := (ps >> 8) & 15;
+        var dy: int64 := ps >> 12;
+        var pw: int64 := (w - xs + dx - 1) / dx;
+        var ph: int64 := (h - ys + dy - 1) / dy;
+        if (pw > 0 && ph > 0) {
+            var rowW: int64 := (pw * bits + 7) / 8;
+            var prior: int64 := 0;
+            var y: int64 := 0;
+            while (y < ph) {
+                var ftype: int64 := peek8(row);
+                if (ftype > 4) { return PNGM_ERR_DATA; }
+                pngReconRow(ftype, row + 1, prior, row + 1, rowW, bpp);
+                if (_pngmPutRow(row + 1, dst + ((ys + y * dy) * w + xs) * 4, pw, dx, ctype, bitDepth,
+                                plte, plteN, trns, trnsN) == 0) { return PNGM_ERR_DATA; }
+                prior := row + 1;
+                row := row + rowW + 1;
+                y += 1;
+            }
+        }
+        i += 1;
     }
     return needDst;
 }
