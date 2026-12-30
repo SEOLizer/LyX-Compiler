@@ -127,6 +127,80 @@ if command -v cc >/dev/null \
   SDL_CURSOR="$TMP/cursor" script "$C/film.mp4" "500 move 50 50;3600 quit"
   [ -z "$(cursor)" ] || fail "cursor in a window: '$(cursor)'"
 
+  # ---- menu: a fake kdialog stands in. It fails without the environment, takes
+  # one line of $TMP/picks per file dialog and logs what it was asked.
+  mkdir -p "$TMP/bin"
+  cat > "$TMP/bin/kdialog" <<'FAKE'
+#!/bin/sh
+[ "$FAKE_ENV" = yes ] || exit 3
+[ -z "$FAKE_MISSING" ] || exit 127
+printf '%s\n' "$*" >> "$FAKE_DIR/dlg.log"
+case "$1" in --getopenfilename)
+  [ -z "$FAKE_SLEEP" ] || exec sleep "$FAKE_SLEEP"
+  pick="$(head -1 "$FAKE_DIR/picks" 2>/dev/null)"; sed -i 1d "$FAKE_DIR/picks" 2>/dev/null
+  [ -n "$pick" ] || exit 1
+  printf '%s\n' "$pick" ;;
+esac
+FAKE
+  cat > "$TMP/bin/zenity" <<'FAKE'
+#!/bin/sh
+printf 'zenity %s\n' "$*" >> "$FAKE_DIR/dlg.log"
+FAKE
+  chmod +x "$TMP/bin/kdialog" "$TMP/bin/zenity"
+  export FAKE_ENV=yes FAKE_DIR="$TMP" PATH="$TMP/bin:$PATH"
+  pick() { : > "$TMP/dlg.log"; printf '%s\n' "$@" > "$TMP/picks"; }
+  asked() { grep -c -- "$1" "$TMP/dlg.log" >/dev/null || fail "$2: dialog log '$(cat "$TMP/dlg.log")'"; }
+  field_is() { [ "$(num "$1")" = "$2" ] || fail "$3: $1 is not $2: $out"; }
+  # menu: Datei 0..50, Hilfe 50..100 at y 0..20; rows of 20 px below
+  open="300 down 10 10;400 down 10 30"
+
+  pick "$C/vfr.mp4"
+  script "$C/film.mp4" "$open" --exit=end
+  asked getopenfilename "open"; within frames 80 100 "open vfr"; within pos_ms 3700 4000 "open vfr"; field_is handles 0 "open vfr"
+
+  pick "$C/vfr.mp4" "$C/film.mp4"
+  script "$C/film.mp4" "$open;1500 down 10 10;1600 down 10 30" --exit=end
+  within frames 130 175 "open twice"; within samples 200000 260000 "sound is back"; field_is handles 0 "open twice"
+
+  cp "$C/film.mp4" "$TMP/Mein Film (ü) [1].mp4"
+  pick "$TMP/Mein Film (ü) [1].mp4"
+  script "$C/vfr.mp4" "$open" --exit=end
+  within samples 192000 193000 "odd path"; field_is handles 0 "odd path"
+
+  pick ""
+  script "$C/film.mp4" "$open" --exit=end
+  field_is frames 100 "cancel while playing"; within wall_ms 3700 8000 "cancel while playing"
+  pick ""
+  script "$C/film.mp4" "1000 key 32;1100 down 10 10;1200 down 10 30;2500 quit"
+  within pos_ms 800 1300 "cancel while paused"
+
+  pick "$C/abgeschnitten.mp4"
+  script "$C/film.mp4" "$open" --exit=end
+  asked msgbox "broken file"; field_is frames 100 "broken file keeps the old one"; field_is handles 0 "broken file"
+
+  : > "$TMP/dlg.log"
+  FAKE_SLEEP=2 script "$C/film.mp4" "$open" --exit=end
+  field_is frames 100 "slow dialog"; within wall_ms 5600 9000 "playback holds while the dialog is open"
+  FAKE_SLEEP=20 script "$C/film.mp4" "$open;1500 quit"
+  within wall_ms 1400 3000 "quit while the dialog is open"
+
+  script "$C/film.mp4" "500 down 10 10;600 down 10 50"
+  within wall_ms 500 1600 "menu Beenden"
+  script "$C/film.mp4" "500 down 10 10;600 key 27;1500 quit"
+  within wall_ms 1400 3000 "Esc closes the menu first"
+  script "$C/film.mp4" "500 down 10 10;600 key 27;800 key 27;3000 quit"
+  within wall_ms 700 1800 "second Esc quits"
+  script "$C/film.mp4" "500 down 10 10;600 down 200 150;700 down 200 10" --exit=end
+  within wall_ms 3700 5000 "clicks around the menu do not pause"
+
+  : > "$TMP/dlg.log"
+  script "$C/film.mp4" "500 down 60 10;600 down 60 30" --exit=end
+  asked "msgbox media_player" "about"; field_is frames 100 "about"
+
+  : > "$TMP/dlg.log"
+  FAKE_MISSING=1 script "$C/film.mp4" "500 down 60 10;600 down 60 30" --exit=end
+  asked "zenity --info" "zenity fallback"
+
   # progress bar: played part red, rest not
   SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 135 230;950 up 135 230;1500 quit"
   px() { od -An -tu1 -j $(( (230 * 320 + $1) * 4 )) -N3 "$TMP/bar.raw" 2>/dev/null; }
