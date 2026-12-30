@@ -7,7 +7,10 @@
 // Keys: space play/pause, left/right 10 s back/forward, Esc or q quit. A click
 // on the picture toggles play/pause, a double click full screen; Esc leaves
 // full screen before it quits. In full screen the mouse pointer hides together
-// with the bar. At the end the player stays open, paused.
+// with the bar.
+// A menu (Datei: Öffnen..., Beenden; Hilfe: Info über) sits at the top and shows
+// with the bar. File dialog and messages come from kdialog, else zenity; playback
+// holds while one is open. A file opened from the menu needs a picture. At the end the player stays open, paused.
 // --exit=end quits there instead. --shot=OUT writes the pixels of the 10th
 // shown picture (without the bar) as raw RGBA.
 // Files without a known duration (some WebM) cannot be navigated; files without
@@ -21,7 +24,7 @@
 // Output at the end:
 //   video frames=<n> shown=<n> dropped=<n> max_late_ms=<n>
 //   audio samples=<n> rate=<hz> channels=<n>
-//   wall_ms=<n> pos_ms=<position when quitting>
+//   wall_ms=<n> pos_ms=<position when quitting> handles=<media handles left>
 
 unit media_player;
 
@@ -34,6 +37,8 @@ import std.media.file;
 import std.media.demux;
 import std.media.decode;
 import std.media.convert;
+import std.pipe;
+import std.process;
 
 @cap(network.unix)
 extern fn SDL_Init(flags: int64): int32 link "libSDL2-2.0.so.0";
@@ -53,6 +58,12 @@ extern fn SDL_CreateWindow(title: int64, x: int64, y: int64, w: int64, h: int64,
 extern fn SDL_SetWindowFullscreen(window: int64, flags: int64): int32 link "libSDL2-2.0.so.0";
 @cap(network.unix)
 extern fn SDL_ShowCursor(toggle: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_SetWindowSize(window: int64, w: int64, h: int64) link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_DestroyTexture(t: int64) link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_CloseAudioDevice(dev: int64) link "libSDL2-2.0.so.0";
 @cap(network.unix)
 extern fn SDL_CreateRenderer(window: int64, index: int64, flags: int64): int64 link "libSDL2-2.0.so.0";
 @cap(network.unix)
@@ -117,6 +128,11 @@ con EV_MOUSEUP: int64 := 1026;
 con BLEND: int64 := 1;
 con CH_COLON: int64 := 10;
 con CH_SLASH: int64 := 11;
+con MENU_FILE: int64 := 1;
+con MENU_HELP: int64 := 2;
+con DLG_OPEN: int64 := 1;                  // file chooser
+con DLG_TEXT: int64 := 2;                  // about or error message
+con PATH_MAX: int64 := 4096;
 con FULLSCREEN_DESKTOP: int64 := 4097;     // keeps the video mode
 
 con PIX_YUV420P: int64 := 0;               // FFmpeg pixel format numbers
@@ -193,6 +209,17 @@ var _logW: int64 := 0;                     // logical render size
 var _logH: int64 := 0;
 var _rect: int64 := 0;
 
+var _menu: int64 := 0;                     // open menu or 0
+var _mouseX: int64 := -1;
+var _mouseY: int64 := -1;
+var _dialog: int64 := 0;                   // DLG_* while a helper runs
+var _dialogPid: int64 := 0;
+var _dialogFd: int64 := 0;
+var _dialogText: pchar := ""c;
+var _zenity: bool := false;                // kdialog is missing
+var _quit: bool := false;
+var _path: pchar := ""c;                   // the file being played
+
 fn field(name: pchar, v: int64): void { PrintStr(name); PrintInt(v); }
 
 fn sdlError(what: pchar): void {
@@ -202,11 +229,11 @@ fn sdlError(what: pchar): void {
   PrintStr("\n");
 }
 
-fn streamNew(track: int64): int64 {
+fn streamNew(dmx: int64, track: int64, video: bool): int64 {
   // the player has no seccomp filter; video needs more than one core at 1080p
   var threads: int64 := 1;
-  if (track == _vIdx) { threads := VIDEO_THREADS; }
-  var d: int64 := MediaDecoderOpenThreads(_dmx, track, threads);
+  if (video) { threads := VIDEO_THREADS; }
+  var d: int64 := MediaDecoderOpenThreads(dmx, track, threads);
   if (d < 0) { _err := d; return 0; }
   var s: int64 := alloc(S_SIZE);
   poke64(s + S_DEC, d);
@@ -314,7 +341,7 @@ fn queuedUs(): int64 {
 fn applyPause(): void {
   if (_dev == 0) { return; }
   var hold: int64 := 0;
-  if (_paused || _catching) { hold := 1; }
+  if (_paused || _catching || _dialog != 0) { hold := 1; }
   SDL_PauseAudioDevice(_dev, hold);
 }
 
@@ -358,7 +385,8 @@ fn feedAudio(): void {
 }
 
 // ---- picture ----------------------------------------------------------------
-fn openWindow(f: int64): bool {
+// Picture and window size for the file that frame f belongs to.
+fn sizeTo(f: int64): void {
   // the display size honours a non-square pixel aspect
   var w: int64 := MediaFrameInfo(f, MEDIA_FI_WIDTH);
   var h: int64 := MediaFrameInfo(f, MEDIA_FI_HEIGHT);
@@ -371,15 +399,24 @@ fn openWindow(f: int64): bool {
   var ww: int64 := w;
   var wh: int64 := h;
   if (ww > 1280) { wh := wh * 1280 / ww; ww := 1280; }
-  _window := SDL_CreateWindow("Lyx media_player"c as int64, POS_CENTERED, POS_CENTERED, ww, wh, WINDOW_SHOWN | WINDOW_RESIZABLE);
-  if (_window == 0) { sdlError("no window"c); return false; }
-  _renderer := SDL_CreateRenderer(_window, -1, 0);
-  if (_renderer == 0) { sdlError("no renderer"c); return false; }
-  var rl: int32 := SDL_RenderSetLogicalSize(_renderer, w, h);
-  var bm: int32 := SDL_SetRenderDrawBlendMode(_renderer, BLEND);
   _logW := w;
   _logH := h;
-  return true;
+  if (_window != 0) {
+    if (!_fullscreen) { SDL_SetWindowSize(_window, ww, wh); }
+    var rs: int32 := SDL_RenderSetLogicalSize(_renderer, w, h);
+    return;
+  }
+  _window := SDL_CreateWindow("Lyx media_player"c as int64, POS_CENTERED, POS_CENTERED, ww, wh, WINDOW_SHOWN | WINDOW_RESIZABLE);
+  if (_window == 0) { sdlError("no window"c); return; }
+  _renderer := SDL_CreateRenderer(_window, -1, 0);
+  if (_renderer == 0) { sdlError("no renderer"c); return; }
+  var rl: int32 := SDL_RenderSetLogicalSize(_renderer, w, h);
+  var bm: int32 := SDL_SetRenderDrawBlendMode(_renderer, BLEND);
+}
+
+fn openWindow(f: int64): bool {
+  sizeTo(f);
+  return _renderer != 0;
 }
 
 // Upload one frame and show it. YUV 4:2:0 goes to the GPU as it is, anything
@@ -428,7 +465,7 @@ fn barHeight(): int64 {
 }
 
 fn barVisible(): bool {
-  return _paused || _dragging || SDL_GetTicks64() < _barUntil;
+  return _paused || _dragging || _menu != 0 || _dialog != 0 || SDL_GetTicks64() < _barUntil;
 }
 
 fn color(r: int64, g: int64, b: int64, a: int64): void {
@@ -560,6 +597,110 @@ fn drawBar(): void {
   }
 }
 
+// ---- menu ---------------------------------------------------------------
+// 5x7 glyphs, only the letters the menu needs.
+fn letter(c: int64): pchar {
+  if (c == 'B') { return "####.#...##...#####.#...##...#####."c; }
+  if (c == 'D') { return "####.#...##...##...##...##...#####."c; }
+  if (c == 'H') { return "#...##...##...#######...##...##...#"c; }
+  if (c == 'I') { return ".###...#....#....#....#....#...###."c; }
+  if (c == 'a') { return "...........###.....#.#####...#.####"c; }
+  if (c == 'b') { return "#....#....####.#...##...##...#####."c; }
+  if (c == 'd') { return "....#....#.#####...##...##...#.####"c; }
+  if (c == 'e') { return "...........###.#...#######.....###."c; }
+  if (c == 'f') { return "..##..#..#.#...####..#....#....#..."c; }
+  if (c == 'i') { return "..#.........##....#....#....#...###."c; }
+  if (c == 'l') { return ".##....#....#....#....#....#...###."c; }
+  if (c == 'n') { return "..........#.##.##..##...##...##...#"c; }
+  if (c == 'o') { return "...........###.#...##...##...#.###."c; }
+  if (c == 'r') { return "..........#.##.##..##....#....#...."c; }
+  if (c == 't') { return ".#....#...###...#....#....#..#..##."c; }
+  if (c == '.') { return "..........................##...##.."c; }
+  if (c == 1) { return ".#.#..###.#...##...##...##...#.###."c; }    // O umlaut
+  return ".#.#.......#...##...##...##..##.##.#"c;                 // u umlaut
+}
+
+fn textScaleMenu(): int64 {
+  var s: int64 := barHeight() / 14;
+  if (s < 1) { s := 1; }
+  return s;
+}
+
+// Draws UTF-8 text made of the letters above; a space stays empty.
+fn putText(x: int64, y: int64, s: int64, text: pchar): void {
+  var i: int64 := 0;
+  while (peek8(text as int64 + i) != 0) {
+    var c: int64 := peek8(text as int64 + i) & 255;
+    if (c == 195) {                         // first byte of O/u umlaut
+      i := i + 1;
+      c := 2;
+      if ((peek8(text as int64 + i) & 255) == 150) { c := 1; }
+    }
+    if (c != ' ') {
+      var g: int64 := letter(c) as int64;
+      var p: int64 := 0;
+      while (p < 35) {
+        if (peek8(g + p) == '#') { fill(x + (p % 5) * s, y + (p / 5) * s, s, s); }
+        p := p + 1;
+      }
+    }
+    x := x + 6 * s;
+    i := i + 1;
+  }
+}
+
+fn titleWidth(): int64 { return 5 * 6 * textScaleMenu() + barHeight(); }   // "Datei", "Hilfe"
+fn dropWidth(): int64 { return 9 * 6 * textScaleMenu() + barHeight(); }    // "Öffnen..."
+
+// MENU_* whose title is at x, y, or 0.
+fn titleAt(x: int64, y: int64): int64 {
+  if (x < 0 || y < 0 || y >= barHeight()) { return 0; }
+  if (x < titleWidth()) { return MENU_FILE; }
+  if (x < 2 * titleWidth()) { return MENU_HELP; }
+  return 0;
+}
+
+// Row of the open menu at x, y, or -1.
+fn rowAt(x: int64, y: int64): int64 {
+  if (_menu == 0) { return -1; }
+  var left: int64 := (_menu - 1) * titleWidth();
+  var rows: int64 := 1;
+  if (_menu == MENU_FILE) { rows := 2; }
+  var bh: int64 := barHeight();
+  if (x < left || x >= left + dropWidth() || y < bh || y >= bh + rows * bh) { return -1; }
+  return (y - bh) / bh;
+}
+
+fn entry(x: int64, y: int64, w: int64, text: pchar, lit: bool): void {
+  var bh: int64 := barHeight();
+  var s: int64 := textScaleMenu();
+  if (lit) { color(255, 255, 255, 60); fill(x, y, w, bh); }
+  color(255, 255, 255, 255);
+  putText(x + bh / 2, y + (bh - 7 * s) / 2, s, text);
+}
+
+fn drawMenu(): void {
+  var bh: int64 := barHeight();
+  var tw: int64 := titleWidth();
+  color(0, 0, 0, 160);
+  fill(0, 0, _logW, bh);
+  var over: int64 := titleAt(_mouseX, _mouseY);
+  entry(0, 0, tw, "Datei"c, _menu == MENU_FILE || over == MENU_FILE);
+  entry(tw, 0, tw, "Hilfe"c, _menu == MENU_HELP || over == MENU_HELP);
+  if (_menu == 0) { return; }
+  var left: int64 := (_menu - 1) * tw;
+  var row: int64 := rowAt(_mouseX, _mouseY);
+  color(0, 0, 0, 200);
+  if (_menu == MENU_FILE) {
+    fill(left, bh, dropWidth(), 2 * bh);
+    entry(left, bh, dropWidth(), "Öffnen..."c, row == 0);
+    entry(left, 2 * bh, dropWidth(), "Beenden"c, row == 1);
+  } else {
+    fill(left, bh, dropWidth(), bh);
+    entry(left, bh, dropWidth(), "Info über"c, row == 0);
+  }
+}
+
 // Picture plus bar. shot != "" saves the picture before the bar is drawn.
 fn draw(shot: pchar): void {
   if (_renderer == 0 || _texture == 0) { return; }
@@ -568,7 +709,7 @@ fn draw(shot: pchar): void {
   var cp: int32 := SDL_RenderCopy(_renderer, _texture, 0, 0);
   if (shot != 0 && peek8(shot as int64) != 0) { writeShot(shot); }
   _barShown := barVisible();
-  if (_barShown) { drawBar(); }
+  if (_barShown) { drawBar(); drawMenu(); }
   SDL_RenderPresent(_renderer);
   _dirty := false;
 }
@@ -663,6 +804,74 @@ fn dragTo(x: int64): void {
   _dirty := true;
 }
 
+
+// ---- dialogs ------------------------------------------------------------
+// Start kdialog or zenity through /usr/bin/env, which searches PATH. They need
+// the real environment (display, runtime directory). Everything is prepared
+// before fork: the child of a threaded process only makes system calls.
+fn launch(kind: int64, text: pchar): bool {
+  var argv: int64 := alloc(8 * 8);
+  var n: int64 := 0;
+  var tool: pchar := "kdialog"c;
+  if (_zenity) { tool := "zenity"c; }
+  poke64(argv, "env"c as int64);
+  poke64(argv + 8, tool as int64);
+  if (kind == DLG_OPEN) {
+    if (_zenity) {
+      poke64(argv + 16, "--file-selection"c as int64);
+      poke64(argv + 24, StrConcat("--filename="c, _path) as int64);
+      n := 4;
+    } else {
+      poke64(argv + 16, "--getopenfilename"c as int64);
+      poke64(argv + 24, _path as int64);
+      n := 4;
+    }
+  } else {
+    if (_zenity) {
+      poke64(argv + 16, "--info"c as int64);
+      poke64(argv + 24, "--no-markup"c as int64);
+      poke64(argv + 32, StrConcat("--text="c, text) as int64);
+      n := 5;
+    } else {
+      poke64(argv + 16, "--msgbox"c as int64);
+      poke64(argv + 24, text as int64);
+      n := 4;
+    }
+  }
+  poke64(argv + n * 8, 0);
+  var envp: int64 := EnvBase();
+  var fds: int64 := alloc(16);
+  if (PipeCreate(fds, fds + 8) < 0) { return false; }
+  var rd: int64 := peek64(fds);
+  var wr: int64 := peek64(fds + 8);
+  var pid: int64 := sys_fork();
+  if (pid == 0) {
+    sys_dup2(wr, 1);
+    close(rd);
+    close(wr);
+    sys_execve("/usr/bin/env"c as int64, argv, envp);
+    exit(127);
+  }
+  close(wr);
+  free(fds, 16);
+  free(argv, 8 * 8);
+  if (pid < 0) { close(rd); return false; }
+  _dialog := kind;
+  _dialogPid := pid;
+  _dialogFd := rd;
+  _dialogText := text;
+  return true;
+}
+
+fn showDialog(kind: int64, text: pchar): void {
+  if (_fullscreen) { toggleFullscreen(); }
+  _menu := 0;
+  _dragging := false;
+  if (!launch(kind, text)) { PrintStr("cannot start a dialog\n"); }
+  _dirty := true;
+  applyPause();
+}
+
 fn toggleFullscreen(): void {
   var flags: int64 := 0;
   if (!_fullscreen) { flags := FULLSCREEN_DESKTOP; }
@@ -674,6 +883,29 @@ fn toggleFullscreen(): void {
 // Mouse coordinates arrive in logical (picture) pixels.
 fn click(x: int64, y: int64, clicks: int64): void {
   var bh: int64 := barHeight();
+  if (_menu != 0) {
+    var row: int64 := rowAt(x, y);
+    var title: int64 := titleAt(x, y);
+    if (row >= 0) {
+      if (_menu == MENU_HELP) {
+        showDialog(DLG_TEXT, "media_player\n\nSpielt Videos mit std.media (FFmpeg) und SDL2.\nEin Beispielprogramm der Sprache Lyx."c);
+      } else if (row == 0) {
+        showDialog(DLG_OPEN, ""c);
+      } else {
+        _quit := true;
+      }
+      _menu := 0;
+    } else if (title != 0 && title != _menu) {
+      _menu := title;
+    } else {
+      _menu := 0;                           // a click elsewhere only closes
+    }
+    return;
+  }
+  if (y >= 0 && y < bh) {                   // menu bar, never pauses
+    _menu := titleAt(x, y);
+    return;
+  }
   if (y < _logH - bh) {
     // the second click of a double click takes back the pause of the first
     togglePause();
@@ -705,10 +937,15 @@ fn quitRequested(): bool {
     var t: int64 := peek32(_event);
     if (t == EV_QUIT) { quit := true; }
     if (t == EV_WINDOW) { _dirty := true; }
+    if (_dialog != 0) { continue; }         // only the window itself while asking
     if (t == EV_KEYDOWN) {
       var key: int64 := peek32(_event + 20);
-      if (key == KEY_Q || (key == KEY_ESC && !_fullscreen)) { quit := true; }
-      if (key == KEY_ESC && _fullscreen) { toggleFullscreen(); }
+      if (key == KEY_Q) { quit := true; }
+      if (key == KEY_ESC) {
+        if (_menu != 0) { _menu := 0; _dirty := true; }
+        else if (_fullscreen) { toggleFullscreen(); }
+        else { quit := true; }
+      }
       if (key == KEY_SPACE) { togglePause(); }
       if (key == KEY_LEFT && _durUs > 0) { seek(relative(_posUs) - STEP_US); }
       if (key == KEY_RIGHT && _durUs > 0) { seek(relative(_posUs) + STEP_US); }
@@ -718,6 +955,10 @@ fn quitRequested(): bool {
       var y: int64 := peek32(_event + 24) as int32;
       _barUntil := SDL_GetTicks64() + BAR_MS;
       _dirty := true;
+      _mouseX := x;
+      _mouseY := y;
+      // with a menu open, moving onto the other title opens that one
+      if (t == EV_MOUSEMOTION && _menu != 0 && titleAt(x, y) != 0) { _menu := titleAt(x, y); }
       var left: bool := (peek8(_event + 16) & 255) == 1;
       if (t == EV_MOUSEDOWN && left) { click(x, y, peek8(_event + 18) & 255); }
       if (t == EV_MOUSEMOTION && _dragging) { dragTo(x); }
@@ -729,10 +970,145 @@ fn quitRequested(): bool {
     }
   }
   updateCursor();
-  return quit;
+  return quit || _quit;
 }
 
 // ---- main loop: sound is the master clock ------------------------------------
+// ---- files --------------------------------------------------------------
+fn freeStream(s: int64): void {
+  if (s == 0) { return; }
+  resetStream(s);
+  var r: int64 := MediaRelease(peek64(s + S_DEC));
+  free(s, S_SIZE);
+}
+
+fn closeMedia(): void {
+  if (_pending != 0) { var rp: int64 := MediaRelease(_pending); _pending := 0; }
+  if (_held != 0) { var rh: int64 := MediaRelease(_held); _held := 0; }
+  freeStream(_v);
+  freeStream(_a);
+  _v := 0;
+  _a := 0;
+  if (_dmx > 0) { var r: int64 := MediaRelease(_dmx); }
+  _dmx := 0;
+}
+
+// Opens path and replaces the current file: MEDIA_OK, or an error code and the
+// current file stays. needPicture refuses sound only files.
+fn openMedia(path: pchar, needPicture: bool): int64 {
+  var src: int64 := MediaFileOpen(path);
+  if (src < 0) { return src; }
+  var dmx: int64 := MediaDemuxOpen(src, 0);
+  var rc: int64 := MediaSourceClose(src);   // the demuxer keeps it alive
+  if (dmx < 0) { return dmx; }
+
+  var vIdx: int64 := -1;
+  var aIdx: int64 := -1;
+  var n: int64 := MediaDemuxTrackCount(dmx);
+  var i: int64 := 0;
+  while (i < n) {
+    var kind: int64 := MediaDemuxTrack(dmx, i, MEDIA_TI_KIND);
+    if (kind == MEDIA_TRACK_VIDEO && vIdx < 0) { vIdx := i; }
+    if (kind == MEDIA_TRACK_AUDIO && aIdx < 0) { aIdx := i; }
+    i := i + 1;
+  }
+  var mask: int64 := 0;
+  if (vIdx >= 0) { mask := mask | (1 << vIdx); }
+  if (aIdx >= 0) { mask := mask | (1 << aIdx); }
+  var err: int64 := MEDIA_OK;
+  if (mask == 0 || (needPicture && vIdx < 0)) { err := MEDIA_E_UNSUPPORTED; }
+  var v: int64 := 0;
+  var a: int64 := 0;
+  if (err == MEDIA_OK) {
+    var sel: int64 := MediaDemuxSelect(dmx, mask);
+    _err := MEDIA_OK;
+    if (vIdx >= 0) { v := streamNew(dmx, vIdx, true); }
+    if (aIdx >= 0) { a := streamNew(dmx, aIdx, false); }
+    err := _err;
+  }
+  if (err != MEDIA_OK) {
+    freeStream(v);
+    freeStream(a);
+    var rd: int64 := MediaRelease(dmx);
+    _err := MEDIA_OK;
+    return err;
+  }
+
+  closeMedia();
+  _dmx := dmx;
+  _v := v;
+  _a := a;
+  _vIdx := vIdx;
+  _aIdx := aIdx;
+  _path := path;
+  var main: int64 := vIdx;
+  if (main < 0) { main := aIdx; }
+  var num: int64 := MediaDemuxTrack(dmx, main, MEDIA_TI_TB_NUM);
+  var den: int64 := MediaDemuxTrack(dmx, main, MEDIA_TI_TB_DEN);
+  var start: int64 := MediaDemuxTrack(dmx, main, MEDIA_TI_START);
+  var dur: int64 := MediaDemuxTrack(dmx, main, MEDIA_TI_DURATION);
+  _startUs := 0;
+  _durUs := 0;
+  if (start != MEDIA_TIME_UNKNOWN) { _startUs := MediaTimeRescale(start, num, den, 1, 1000000); }
+  if (dur != MEDIA_TIME_UNKNOWN && dur > 0) { _durUs := MediaTimeRescale(dur, num, den, 1, 1000000); }
+
+  if (_dev != 0) { SDL_CloseAudioDevice(_dev); _dev := 0; }   // rate may differ
+  _eof := 0;
+  _posUs := _startUs;
+  _audioEndUs := _startUs;
+  _lastUs := _startUs;
+  _targetUs := NO_TARGET;
+  _skipped := 0;
+  _started := false;
+  _ended := false;
+  _paused := false;
+  _catching := false;
+  _dragging := false;
+  return MEDIA_OK;
+}
+
+// A file chosen in the dialog.
+fn switchTo(path: pchar): void {
+  if (openMedia(path, true) != MEDIA_OK) {
+    showDialog(DLG_TEXT, StrConcat("Datei lässt sich nicht als Video öffnen:\n"c, path));
+    return;
+  }
+  if (_texture != 0) { SDL_DestroyTexture(_texture); _texture := 0; }
+  _pending := nextFrame(_v);
+  if (_pending != 0) {
+    _pendingUs := ptsUs(_pending, _startUs);
+    _lastUs := _pendingUs;
+    sizeTo(_pending);
+    _catching := true;                      // show it at once
+  }
+  _dirty := true;
+}
+
+// Looks after a running dialog; playback holds meanwhile.
+fn pollDialog(): void {
+  var code: int64 := try_wait(_dialogPid);
+  if (code == -2) { return; }               // still open
+  var kind: int64 := _dialog;
+  var buf: int64 := alloc(PATH_MAX);
+  var got: int64 := read(_dialogFd, buf as pchar, PATH_MAX - 1);
+  close(_dialogFd);
+  _dialog := 0;
+  if (code == 127 && !_zenity) {            // no kdialog
+    _zenity := true;
+    showDialog(kind, _dialogText);
+    return;
+  }
+  if (code == 127) { PrintStr("neither kdialog nor zenity found\n"); }
+  _started := false;                        // the clock starts again from here
+  _dirty := true;
+  if (kind == DLG_OPEN && code == 0 && got > 0) {
+    if (peek8(buf + got - 1) == 10) { got := got - 1; }
+    poke8(buf + got, 0);
+    switchTo(buf as pchar);                 // the buffer stays: it is _path now
+  }
+  applyPause();
+}
+
 fn showPending(shot: pchar): bool {
   _posUs := _pendingUs;
   var ok: bool := show(_pending, shot);
@@ -758,6 +1134,12 @@ fn play(shot: pchar, exitAtEnd: bool): void {
 
   while (true) {
     if (quitRequested()) { break; }
+    if (_dialog != 0) {
+      if (_dirty) { draw(""c); }
+      SDL_Delay(20);
+      pollDialog();
+      continue;
+    }
     demux();
     feedAudio();
     if (_pending == 0 && _v != 0) {
@@ -863,36 +1245,8 @@ pub fn main(argc: int64, argv: pchar): int64 {
     return 2;
   }
   var shot: pchar := ArgvGetStr(argc, argv, "shot"c);
-  var src: int64 := MediaFileOpen(ArgvGet(argv, 1));
-  if (src < 0) { field("error=", src); PrintStr("\n"); return 1; }
-  _dmx := MediaDemuxOpen(src, 0);
-  if (_dmx < 0) { field("error=", _dmx); PrintStr("\n"); return 1; }
-
-  var n: int64 := MediaDemuxTrackCount(_dmx);
-  var i: int64 := 0;
-  while (i < n) {
-    var kind: int64 := MediaDemuxTrack(_dmx, i, MEDIA_TI_KIND);
-    if (kind == MEDIA_TRACK_VIDEO && _vIdx < 0) { _vIdx := i; }
-    if (kind == MEDIA_TRACK_AUDIO && _aIdx < 0) { _aIdx := i; }
-    i := i + 1;
-  }
-  var mask: int64 := 0;
-  if (_vIdx >= 0) { mask := mask | (1 << _vIdx); }
-  if (_aIdx >= 0) { mask := mask | (1 << _aIdx); }
-  if (mask == 0) { field("error=", MEDIA_E_UNSUPPORTED); PrintStr("\n"); return 1; }
-  var sel: int64 := MediaDemuxSelect(_dmx, mask);
-  if (_vIdx >= 0) { _v := streamNew(_vIdx); }
-  if (_aIdx >= 0) { _a := streamNew(_aIdx); }
-  if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
-  var main: int64 := _vIdx;
-  if (main < 0) { main := _aIdx; }
-  var num: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_TB_NUM);
-  var den: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_TB_DEN);
-  var start: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_START);
-  var dur: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_DURATION);
-  if (start != MEDIA_TIME_UNKNOWN) { _startUs := MediaTimeRescale(start, num, den, 1, 1000000); }
-  if (dur != MEDIA_TIME_UNKNOWN && dur > 0) { _durUs := MediaTimeRescale(dur, num, den, 1, 1000000); }
-  _posUs := _startUs;
+  var rc: int64 := openMedia(ArgvGet(argv, 1), false);
+  if (rc != MEDIA_OK) { field("error=", rc); PrintStr("\n"); return 1; }
 
   if (SDL_Init(INIT_VIDEO | INIT_AUDIO) != 0) { sdlError("SDL_Init"c); return 1; }
   SDL_SetYUVConversionMode(YUV_AUTOMATIC);    // default is BT.601 for all sizes
@@ -901,6 +1255,8 @@ pub fn main(argc: int64, argv: pchar): int64 {
   var t0: int64 := SDL_GetTicks64();
   play(shot, ArgvGetStr(argc, argv, "exit"c) != 0);
   var wall: int64 := SDL_GetTicks64() - t0;
+  if (_dialog != 0) { var k: int64 := proc_kill(_dialogPid, SIGTERM); }
+  closeMedia();
   SDL_Quit();
 
   field("video frames=", _frames);
@@ -912,6 +1268,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
   field(" channels=", _channels);
   field("\nwall_ms=", wall);
   field(" pos_ms=", (_posUs - _startUs) / 1000);
+  field(" handles=", MediaHandleCount());
   PrintStr("\n");
   if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
   return 0;
