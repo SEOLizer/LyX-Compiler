@@ -40,6 +40,18 @@ play "$C/film.mp4" --shot="$TMP/shot.raw"
 read -r r g b _ <<<"$(od -An -tu1 -j $(( (200 * 320 + 10) * 4 )) -N4 "$TMP/shot.raw" 2>/dev/null)"
 [ "${r:-0}" -gt 200 ] && [ "${g:-255}" -lt 60 ] && [ "${b:-255}" -lt 60 ] || fail "shot colour r=$r g=$g b=$b"
 
+# HD material is BT.709. SDL converts with BT.601 unless told otherwise, which
+# turns pure green into roughly r=20 b=9.
+if command -v ffmpeg >/dev/null; then
+  ffmpeg -v error -f lavfi -i color=c=0x00ff00:size=1280x720:rate=25:duration=1 \
+    -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -colorspace bt709 -c:v libx264 -qp 0 "$TMP/hd.mp4"
+  play "$TMP/hd.mp4" --shot="$TMP/hd.raw"
+  read -r r g b _ <<<"$(od -An -tu1 -j $(( (360 * 1280 + 640) * 4 )) -N4 "$TMP/hd.raw" 2>/dev/null)"
+  [ "${r:-255}" -lt 8 ] && [ "${g:-0}" -gt 247 ] && [ "${b:-255}" -lt 8 ] || fail "BT.709 colour r=$r g=$g b=$b"
+else
+  echo "SKIP BT.709 colour check: no ffmpeg"
+fi
+
 for c in "$C/abgeschnitten.mp4 -100" "$TMP/missing -115"; do
   read -r file code <<<"$c"
   play "$file"
