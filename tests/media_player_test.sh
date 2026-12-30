@@ -120,7 +120,7 @@ if command -v cc >/dev/null \
   within wall_ms 900 2000 "Esc quits in a window"
 
   # the pointer hides with the bar in full screen only, and comes back on movement
-  cursor() { tr '\n' ' ' < "$TMP/cursor" 2>/dev/null; }
+  cursor() { tr '\n' ' ' 2>/dev/null < "$TMP/cursor"; }
   SDL_CURSOR="$TMP/cursor" script "$C/film.mp4" "$dc;3300 move 50 50;3600 quit"
   [ "$(cursor)" = "0 1 " ] || fail "cursor in full screen: '$(cursor)'"
   rm -f "$TMP/cursor"
