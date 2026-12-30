@@ -1,0 +1,500 @@
+// examples/media_player.lyx — play a media file with picture and sound on Linux.
+//
+//   media_player FILE [--shot=OUT]
+//
+// Esc, q or closing the window ends playback. No pause, no seek.
+// --shot=OUT writes the rendered pixels of the 10th shown picture as raw RGBA.
+// Needs liblyxmedia.so.1 (std.media) and libSDL2-2.0.so.0.
+//
+// Runs WITHOUT @capabilities, so there is no seccomp filter: SDL, the GPU driver
+// and the sound server need a very wide set of system calls. Do not use it on
+// files you do not trust.
+//
+// Output at the end:
+//   video frames=<n> shown=<n> dropped=<n> max_late_ms=<n>
+//   audio samples=<n> rate=<hz> channels=<n>
+//   wall_ms=<n>
+
+unit media_player;
+
+import std.alloc;
+import std.env;
+import std.fs;
+import std.media;
+import std.media.source;
+import std.media.file;
+import std.media.demux;
+import std.media.decode;
+import std.media.convert;
+
+@cap(network.unix)
+extern fn SDL_Init(flags: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_Quit() link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_GetError(): int64 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_GetTicks64(): int64 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_Delay(ms: int64) link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_PollEvent(event: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_CreateWindow(title: int64, x: int64, y: int64, w: int64, h: int64, flags: int64): int64 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_CreateRenderer(window: int64, index: int64, flags: int64): int64 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderSetLogicalSize(r: int64, w: int64, h: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_CreateTexture(r: int64, format: int64, access: int64, w: int64, h: int64): int64 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_UpdateTexture(t: int64, rect: int64, pixels: int64, pitch: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderClear(r: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderCopy(r: int64, t: int64, src: int64, dst: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderReadPixels(r: int64, rect: int64, format: int64, pixels: int64, pitch: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_GetRendererOutputSize(r: int64, w: int64, h: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderPresent(r: int64) link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_OpenAudioDevice(device: int64, iscapture: int64, desired: int64, obtained: int64, changes: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_QueueAudio(dev: int64, data: int64, len: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_GetQueuedAudioSize(dev: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_PauseAudioDevice(dev: int64, pause: int64) link "libSDL2-2.0.so.0";
+
+// @cap only satisfies the FFI sandbox; without a main @capabilities nothing is
+// filtered.
+// values printed from SDL 2.32 headers
+con INIT_AUDIO: int64 := 16;
+con INIT_VIDEO: int64 := 32;
+con POS_CENTERED: int64 := 805240832;
+con WINDOW_SHOWN: int64 := 4;
+con WINDOW_RESIZABLE: int64 := 32;
+con FMT_IYUV: int64 := 1448433993;
+con FMT_RGBA: int64 := 376840196;          // ABGR8888: bytes R,G,B,A in memory
+con TEXTURE_STREAMING: int64 := 1;
+con AUDIO_S16: int64 := 32784;
+con EV_QUIT: int64 := 256;
+con EV_KEYDOWN: int64 := 768;
+con KEY_ESC: int64 := 27;
+con KEY_Q: int64 := 113;
+
+con PIX_YUV420P: int64 := 0;               // FFmpeg pixel format numbers
+con PIX_YUVJ420P: int64 := 12;
+
+con QCAP: int64 := 1024;                   // packets per track
+con AUDIO_AHEAD_US: int64 := 500000;
+con LATE_US: int64 := 50000;
+
+// ---- one track: packet queue and decoder ----------------------------------
+con S_DEC: int64 := 0;
+con S_HEAD: int64 := 8;
+con S_COUNT: int64 := 16;
+con S_DRAINED: int64 := 24;
+con S_DONE: int64 := 32;
+con S_Q: int64 := 40;
+con S_SIZE: int64 := 8232;                 // S_Q + QCAP * 8
+
+var _dmx: int64 := 0;
+var _v: int64 := 0;                        // video stream or 0
+var _a: int64 := 0;                        // audio stream or 0
+var _vIdx: int64 := -1;
+var _aIdx: int64 := -1;
+var _eof: int64 := 0;
+var _err: int64 := 0;
+
+var _window: int64 := 0;
+var _renderer: int64 := 0;
+var _texture: int64 := 0;
+var _texW: int64 := 0;
+var _texH: int64 := 0;
+var _texFmt: int64 := 0;
+var _event: int64 := 0;
+var _buf: int64 := 0;                      // frame copy buffer
+var _bufLen: int64 := 0;
+
+var _dev: int64 := 0;                      // audio device or 0
+var _rate: int64 := 0;
+var _channels: int64 := 0;
+var _samples: int64 := 0;
+var _audioEndUs: int64 := 0;               // presentation end of the queued audio
+
+var _shown: int64 := 0;
+var _frames: int64 := 0;
+var _dropped: int64 := 0;
+var _maxLateUs: int64 := 0;
+
+fn field(name: pchar, v: int64): void { PrintStr(name); PrintInt(v); }
+
+fn sdlError(what: pchar): void {
+  PrintStr(what);
+  PrintStr(": ");
+  PrintStr(SDL_GetError() as pchar);
+  PrintStr("\n");
+}
+
+fn streamNew(track: int64): int64 {
+  var d: int64 := MediaDecoderOpen(_dmx, track);
+  if (d < 0) { _err := d; return 0; }
+  var s: int64 := alloc(S_SIZE);
+  poke64(s + S_DEC, d);
+  poke64(s + S_HEAD, 0);
+  poke64(s + S_COUNT, 0);
+  poke64(s + S_DRAINED, 0);
+  poke64(s + S_DONE, 0);
+  return s;
+}
+
+fn starving(s: int64): bool {
+  if (s == 0) { return false; }
+  return peek64(s + S_COUNT) == 0 && peek64(s + S_DONE) == 0;
+}
+
+fn full(s: int64): bool {
+  if (s == 0) { return false; }
+  return peek64(s + S_COUNT) >= QCAP;
+}
+
+// Fill the queues while one of them is empty. Stops at QCAP so a badly
+// interleaved file cannot use up the handle table.
+fn demux(): void {
+  while (_eof == 0 && (starving(_v) || starving(_a)) && !full(_v) && !full(_a)) {
+    var p: int64 := MediaReadPacket(_dmx);
+    if (p == MEDIA_EOF) { _eof := 1; return; }
+    if (p < 0) { _err := p; _eof := 1; return; }
+    var t: int64 := MediaPacketInfo(p, MEDIA_PI_TRACK);
+    var s: int64 := 0;
+    if (t == _vIdx) { s := _v; }
+    if (t == _aIdx) { s := _a; }
+    if (s == 0) {
+      var r: int64 := MediaRelease(p);
+    } else {
+      var at: int64 := (peek64(s + S_HEAD) + peek64(s + S_COUNT)) % QCAP;
+      poke64(s + S_Q + at * 8, p);
+      poke64(s + S_COUNT, peek64(s + S_COUNT) + 1);
+    }
+  }
+}
+
+// Next decoded frame of a stream: handle, 0 if none is available now. Sets
+// S_DONE after the decoder has been drained.
+fn nextFrame(s: int64): int64 {
+  if (s == 0 || peek64(s + S_DONE) != 0) { return 0; }
+  var dec: int64 := peek64(s + S_DEC);
+  while (true) {
+    var f: int64 := MediaDecoderReceive(dec);
+    if (f > 0) { return f; }
+    if (f == MEDIA_EOF) { poke64(s + S_DONE, 1); return 0; }
+    if (f != MEDIA_AGAIN) { _err := f; poke64(s + S_DONE, 1); return 0; }
+    if (peek64(s + S_COUNT) == 0) {
+      demux();
+      if (peek64(s + S_COUNT) == 0) {
+        if (_eof != 0 && peek64(s + S_DRAINED) == 0) {
+          poke64(s + S_DRAINED, 1);
+          var rd: int64 := MediaDecoderDrain(dec);
+          continue;
+        }
+        if (_eof != 0) { poke64(s + S_DONE, 1); }
+        return 0;
+      }
+    }
+    var head: int64 := peek64(s + S_HEAD);
+    var p: int64 := peek64(s + S_Q + head * 8);
+    var sent: int64 := MediaDecoderSend(dec, p);
+    if (sent != MEDIA_AGAIN) {
+      // a damaged packet is skipped, the decoder goes on
+      var r: int64 := MediaRelease(p);
+      poke64(s + S_HEAD, (head + 1) % QCAP);
+      poke64(s + S_COUNT, peek64(s + S_COUNT) - 1);
+    }
+  }
+  return 0;
+}
+
+// Raw PTS in microseconds on the file's common time line. MediaFramePtsUs
+// would subtract each track's own start and lose the offset between tracks.
+fn ptsUs(f: int64, fallback: int64): int64 {
+  var pts: int64 := MediaFrameInfo(f, MEDIA_FI_PTS);
+  if (pts == MEDIA_TIME_UNKNOWN) { return fallback; }
+  return MediaTimeRescale(pts, MediaFrameInfo(f, MEDIA_FI_TB_NUM), MediaFrameInfo(f, MEDIA_FI_TB_DEN), 1, 1000000);
+}
+
+fn copyFrame(f: int64): int64 {
+  var n: int64 := MediaFrameBytes(f);
+  if (n <= 0) { return 0; }
+  if (n > _bufLen) {
+    if (_buf != 0) { free(_buf, _bufLen); }
+    _buf := alloc(n);
+    _bufLen := n;
+  }
+  if (MediaFrameCopy(f, _buf, n) != n) { return 0; }
+  return n;
+}
+
+// ---- sound ------------------------------------------------------------------
+fn queuedUs(): int64 {
+  if (_dev == 0) { return 0; }
+  var bytes: int64 := (SDL_GetQueuedAudioSize(_dev) as int64) & 0xFFFFFFFF;
+  return bytes * 1000000 / (_rate * _channels * 2);
+}
+
+fn openAudio(rate: int64, channels: int64): void {
+  var spec: int64 := alloc(32);
+  var i: int64 := 0;
+  while (i < 32) { poke8(spec + i, 0); i := i + 1; }
+  poke32(spec, rate);
+  poke16(spec + 4, AUDIO_S16);
+  poke8(spec + 6, channels);
+  poke16(spec + 8, 2048);
+  // obtained = 0: SDL converts rate and channel layout (5.1 to stereo) itself
+  var dev: int64 := SDL_OpenAudioDevice(0, 0, spec, 0, 0) as int64;
+  free(spec, 32);
+  if (dev <= 0) { sdlError("no audio device"c); return; }
+  _dev := dev;
+  _rate := rate;
+  _channels := channels;
+  SDL_PauseAudioDevice(dev, 0);
+}
+
+fn feedAudio(): void {
+  while (_a != 0 && peek64(_a + S_DONE) == 0 && queuedUs() < AUDIO_AHEAD_US) {
+    var f: int64 := nextFrame(_a);
+    if (f == 0) { return; }
+    var rate: int64 := MediaFrameInfo(f, MEDIA_FI_RATE);
+    var channels: int64 := MediaFrameInfo(f, MEDIA_FI_CHANNELS);
+    var count: int64 := MediaFrameInfo(f, MEDIA_FI_SAMPLES);
+    if (_dev == 0) { openAudio(rate, channels); }
+    var n: int64 := copyFrame(f);
+    var start: int64 := ptsUs(f, _audioEndUs);
+    var r: int64 := MediaRelease(f);
+    if (_dev == 0) { poke64(_a + S_DONE, 1); _a := 0; return; }   // play silent
+    if (n > 0 && rate == _rate && channels == _channels) {
+      var q: int32 := SDL_QueueAudio(_dev, _buf, n);
+      _samples := _samples + count;
+      _audioEndUs := start + count * 1000000 / rate;
+    }
+  }
+}
+
+// ---- picture ----------------------------------------------------------------
+fn openWindow(f: int64): bool {
+  // the display size honours a non-square pixel aspect
+  var w: int64 := MediaFrameInfo(f, MEDIA_FI_WIDTH);
+  var h: int64 := MediaFrameInfo(f, MEDIA_FI_HEIGHT);
+  var img: int64 := MediaScaleToRGBA(f, w, h, MEDIA_FIT);
+  if (img > 0) {
+    w := MediaImageWidth(img);
+    h := MediaImageHeight(img);
+    var r: int64 := MediaRelease(img);
+  }
+  var ww: int64 := w;
+  var wh: int64 := h;
+  if (ww > 1280) { wh := wh * 1280 / ww; ww := 1280; }
+  _window := SDL_CreateWindow("Lyx media_player"c as int64, POS_CENTERED, POS_CENTERED, ww, wh, WINDOW_SHOWN | WINDOW_RESIZABLE);
+  if (_window == 0) { sdlError("no window"c); return false; }
+  _renderer := SDL_CreateRenderer(_window, -1, 0);
+  if (_renderer == 0) { sdlError("no renderer"c); return false; }
+  var rl: int32 := SDL_RenderSetLogicalSize(_renderer, w, h);
+  return true;
+}
+
+// Upload one frame and show it. YUV 4:2:0 goes to the GPU as it is, anything
+// else through the RGBA converter.
+fn show(f: int64, shot: pchar): bool {
+  var w: int64 := MediaFrameInfo(f, MEDIA_FI_WIDTH);
+  var h: int64 := MediaFrameInfo(f, MEDIA_FI_HEIGHT);
+  var pix: int64 := MediaFrameInfo(f, MEDIA_FI_PIXFMT);
+  var fmt: int64 := FMT_RGBA;
+  var pixels: int64 := 0;
+  var pitch: int64 := w * 4;
+  var img: int64 := 0;
+  if (pix == PIX_YUV420P || pix == PIX_YUVJ420P) {
+    fmt := FMT_IYUV;
+    if (copyFrame(f) == 0) { return false; }
+    pixels := _buf;
+    pitch := w;
+  } else {
+    img := MediaScaleToRGBA(f, w, h, MEDIA_FIT);
+    if (img <= 0) { _err := img; return false; }
+    w := MediaImageWidth(img);
+    h := MediaImageHeight(img);
+    pitch := w * 4;
+    pixels := MediaImageData(img);
+  }
+  if (_texture == 0 || w != _texW || h != _texH || fmt != _texFmt) {
+    _texture := SDL_CreateTexture(_renderer, fmt, TEXTURE_STREAMING, w, h);
+    _texW := w;
+    _texH := h;
+    _texFmt := fmt;
+    if (_texture == 0) { sdlError("no texture"c); return false; }
+  }
+  var u: int32 := SDL_UpdateTexture(_texture, 0, pixels, pitch);
+  if (img > 0) { var r: int64 := MediaRelease(img); }
+  var c: int32 := SDL_RenderClear(_renderer);
+  var cp: int32 := SDL_RenderCopy(_renderer, _texture, 0, 0);
+  _shown := _shown + 1;
+  if (shot != 0 && _shown == 10) { writeShot(shot); }
+  SDL_RenderPresent(_renderer);
+  return true;
+}
+
+fn writeShot(path: pchar): void {
+  var size: int64 := alloc(16);
+  poke64(size, 0);
+  poke64(size + 8, 0);
+  var rs: int32 := SDL_GetRendererOutputSize(_renderer, size, size + 8);
+  var w: int64 := peek32(size);
+  var h: int64 := peek32(size + 8);
+  free(size, 16);
+  if (w <= 0 || h <= 0) { return; }
+  var px: int64 := alloc(w * h * 4);
+  if (SDL_RenderReadPixels(_renderer, 0, FMT_RGBA, px, w * 4) == 0) {
+    var rc: int64 := WriteFile(path, px as pchar, w * h * 4);
+    field("shot=", w);
+    field("x", h);
+    field(" bytes=", rc);
+    PrintStr("\n");
+  }
+  free(px, w * h * 4);
+}
+
+fn quitRequested(): bool {
+  var quit: bool := false;
+  while (SDL_PollEvent(_event) != 0) {
+    var t: int64 := peek32(_event);
+    if (t == EV_QUIT) { quit := true; }
+    if (t == EV_KEYDOWN) {
+      var key: int64 := peek32(_event + 20);
+      if (key == KEY_ESC || key == KEY_Q) { quit := true; }
+    }
+  }
+  return quit;
+}
+
+// ---- main loop: sound is the master clock ------------------------------------
+fn play(shot: pchar): void {
+  var pending: int64 := 0;          // next video frame
+  var pendingUs: int64 := 0;
+  var lastUs: int64 := 0;
+  var anchorUs: int64 := 0;         // clock value at anchorTick
+  var anchorTick: int64 := 0;
+  var started: bool := false;
+  var skipped: int64 := 0;
+
+  // Creating the window takes a few hundred ms. Do it before sound and clock
+  // start, otherwise the first pictures are already late.
+  if (_v != 0) {
+    pending := nextFrame(_v);
+    if (pending != 0) {
+      _frames := 1;
+      pendingUs := ptsUs(pending, 0);
+      lastUs := pendingUs;
+      if (!openWindow(pending)) { _err := MEDIA_E_UNSUPPORTED; var rf: int64 := MediaRelease(pending); return; }
+    }
+  }
+
+  while (true) {
+    if (quitRequested()) { break; }
+    demux();
+    feedAudio();
+    if (pending == 0 && _v != 0) {
+      pending := nextFrame(_v);
+      if (pending != 0) {
+        _frames := _frames + 1;
+        pendingUs := ptsUs(pending, lastUs + 40000);
+        lastUs := pendingUs;
+      }
+    }
+
+    var now: int64 := SDL_GetTicks64();
+    var queued: int64 := queuedUs();
+    var clock: int64 := anchorUs + (now - anchorTick) * 1000;
+    if (queued > 0) {
+      // shortcut: the sound card's own buffer (about 40 ms) is not subtracted
+      clock := _audioEndUs - queued;
+      anchorUs := clock;
+      anchorTick := now;
+      started := true;
+    } else if (!started && pending != 0) {
+      anchorUs := pendingUs;
+      anchorTick := now;
+      clock := pendingUs;
+      started := true;
+    }
+
+    if (pending != 0 && pendingUs <= clock) {
+      var late: int64 := clock - pendingUs;
+      // never drop more than 10 in a row, so a slow machine still shows motion
+      if (late > LATE_US && skipped < 10) {
+        _dropped := _dropped + 1;
+        skipped := skipped + 1;
+      } else {
+        if (late > _maxLateUs) { _maxLateUs := late; }
+        if (!show(pending, shot)) { if (_err == MEDIA_OK) { _err := MEDIA_E_UNSUPPORTED; } break; }
+        skipped := 0;
+      }
+      var r: int64 := MediaRelease(pending);
+      pending := 0;
+    } else {
+      var videoDone: bool := _v == 0 || (pending == 0 && peek64(_v + S_DONE) != 0);
+      var audioDone: bool := _a == 0 || (peek64(_a + S_DONE) != 0 && queued == 0);
+      if (videoDone && audioDone) { break; }
+      SDL_Delay(2);
+    }
+  }
+  if (pending != 0) { var rp: int64 := MediaRelease(pending); }
+}
+
+pub fn main(argc: int64, argv: pchar): int64 {
+  if (argc < 2) {
+    PrintStr("usage: media_player FILE [--shot=OUT]\n");
+    return 2;
+  }
+  var shot: pchar := ArgvGetStr(argc, argv, "shot"c);
+  var src: int64 := MediaFileOpen(ArgvGet(argv, 1));
+  if (src < 0) { field("error=", src); PrintStr("\n"); return 1; }
+  _dmx := MediaDemuxOpen(src, 0);
+  if (_dmx < 0) { field("error=", _dmx); PrintStr("\n"); return 1; }
+
+  var n: int64 := MediaDemuxTrackCount(_dmx);
+  var i: int64 := 0;
+  while (i < n) {
+    var kind: int64 := MediaDemuxTrack(_dmx, i, MEDIA_TI_KIND);
+    if (kind == MEDIA_TRACK_VIDEO && _vIdx < 0) { _vIdx := i; }
+    if (kind == MEDIA_TRACK_AUDIO && _aIdx < 0) { _aIdx := i; }
+    i := i + 1;
+  }
+  var mask: int64 := 0;
+  if (_vIdx >= 0) { mask := mask | (1 << _vIdx); }
+  if (_aIdx >= 0) { mask := mask | (1 << _aIdx); }
+  if (mask == 0) { field("error=", MEDIA_E_UNSUPPORTED); PrintStr("\n"); return 1; }
+  var sel: int64 := MediaDemuxSelect(_dmx, mask);
+  if (_vIdx >= 0) { _v := streamNew(_vIdx); }
+  if (_aIdx >= 0) { _a := streamNew(_aIdx); }
+  if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
+
+  if (SDL_Init(INIT_VIDEO | INIT_AUDIO) != 0) { sdlError("SDL_Init"c); return 1; }
+  _event := alloc(56);
+  var t0: int64 := SDL_GetTicks64();
+  play(shot);
+  var wall: int64 := SDL_GetTicks64() - t0;
+  SDL_Quit();
+
+  field("video frames=", _frames);
+  field(" shown=", _shown);
+  field(" dropped=", _dropped);
+  field(" max_late_ms=", _maxLateUs / 1000);
+  field("\naudio samples=", _samples);
+  field(" rate=", _rate);
+  field(" channels=", _channels);
+  field("\nwall_ms=", wall);
+  PrintStr("\n");
+  if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
+  return 0;
+}

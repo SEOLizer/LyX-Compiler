@@ -7,6 +7,7 @@
 - Neue Units: `std.media`, `std.media.source`, `std.media.file`, `std.media.demux`, `std.media.decode`, `std.media.convert`.
 - Demux und Dekodierung laufen über die C-Bibliothek `liblyxmedia` (FFmpeg). Sie gehört nicht zu diesem Repository.
 - `examples/media_probe.lyx` liest eine Datei und dekodiert sie vollständig.
+- `examples/media_player.lyx` spielt eine Datei mit Bild und Ton ab. Es braucht `libSDL2` und läuft ohne seccomp-Filter.
 - `media_probe` deklariert `process.sched`. `libgomp` fragt beim Laden die CPU-Zuordnung ab.
 - `tests/media_backend_test.sh` überspringt ohne `LYX_MEDIA_LIB` und `LYX_MEDIA_CORPUS`. Die CI dieses Repositorys führt ihn nicht aus.
 
