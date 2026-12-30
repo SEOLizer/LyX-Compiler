@@ -2,6 +2,11 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.19A — std.codec.h264: Parametersätze und Slice-Köpfe (#4170)
+
+- Neue Unit `std.codec.h264`: liest NAL-Einheiten (Annex B und avcC), SPS, PPS und Slice-Kopf.
+- Bilder werden noch nicht dekodiert (#4171 und folgende, Epic #4169).
+
 ### 1.3.18A — Übersetzungszeit, Speicher, Klassen, Bilddecoder (#4140, #4151, #4148, #4149)
 
 - Die Übersetzungszeit wächst linear mit der Zahl der Properties (#4140).
