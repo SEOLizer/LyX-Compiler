@@ -61,7 +61,7 @@ done
 
 # ---- control bar -------------------------------------------------------------
 # film.mp4 is 320x240 and 4 s: the bar is 20 px high, play button x 0..20, stop
-# 20..40, progress track 45..310.
+# 20..40, progress track 45..225, time display from x 235.
 if command -v cc >/dev/null \
    && cc -shared -fPIC -O1 -o "$TMP/script.so" "$ROOT/tests/media/sdl_script.c" \
         "$(ldconfig -p | sed -n 's/.*libSDL2-2\.0\.so\.0 .*=> //p' | head -1)" -ldl 2>"$TMP/cc.log"; then
@@ -81,28 +81,28 @@ if command -v cc >/dev/null \
   script "$C/film.mp4" "6000 quit"                       # the end does not close
   within wall_ms 5900 9000 "stays open"; within pos_ms 3900 4000 "stays open"
 
-  script "$C/film.mp4" "500 down 244 230;550 up 244 230" --exit=end      # 75 %
+  script "$C/film.mp4" "500 down 180 230;550 up 180 230" --exit=end      # 75 %
   within wall_ms 1200 3000 "forward"; within frames 30 50 "forward"; within pos_ms 3900 4000 "forward"
 
   script "$C/film.mp4" "2500 key 1073741904" --exit=end                  # left
   within wall_ms 6200 9000 "back"; within frames 150 175 "back"
 
-  script "$C/film.mp4" "500 key 32;800 down 177 230;850 up 177 230;2000 quit"   # 50 %
+  script "$C/film.mp4" "500 key 32;800 down 135 230;850 up 135 230;2000 quit"   # 50 %
   within pos_ms 1960 2040 "seek while paused"; within wall_ms 1900 3500 "seek while paused"
 
-  script "$C/film.mp4" "500 key 32;800 down 111 230;900 move 244 230;1000 up 244 230;2000 quit"
+  script "$C/film.mp4" "500 key 32;800 down 90 230;900 move 180 230;1000 up 180 230;2000 quit"
   within pos_ms 2960 3040 "drag"
 
   script "$C/film.mp4" "1500 down 30 230;1550 up 30 230;2500 quit"       # stop
   within pos_ms 0 0 "stop"
 
-  script "$C/film.mp4" "5000 down 111 230;5050 up 111 230;5300 key 32;9000 quit"  # after the end
+  script "$C/film.mp4" "5000 down 90 230;5050 up 90 230;5300 key 32;9000 quit"  # after the end
   within frames 170 180 "seek after end"; within pos_ms 3900 4000 "seek after end"
 
   script "$C/film.mp4" "500 key 32;800 down 100 100;3000 quit" --exit=end # click on the picture plays again
   within frames 40 75 "click picture"
 
-  script "$C/vfr.mp4" "500 key 32;800 down 177 230;850 up 177 230;1500 quit"
+  script "$C/vfr.mp4" "500 key 32;800 down 135 230;850 up 135 230;1500 quit"
   within pos_ms 1700 2300 "vfr seek"
 
   # double click: full screen (the dummy display is larger than the video) and
@@ -120,10 +120,20 @@ if command -v cc >/dev/null \
   within wall_ms 900 2000 "Esc quits in a window"
 
   # progress bar: played part red, rest not
-  SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 177 230;950 up 177 230;1500 quit"
+  SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 135 230;950 up 135 230;1500 quit"
   px() { od -An -tu1 -j $(( (230 * 320 + $1) * 4 )) -N3 "$TMP/bar.raw" 2>/dev/null; }
   read -r r g b <<<"$(px 100)"; [ "${r:-0}" -gt 200 ] && [ "${g:-255}" -lt 60 ] || fail "bar played r=$r g=$g b=$b"
-  read -r r g b <<<"$(px 280)"; [ "${g:-0}" -gt 60 ] || [ "${r:-255}" -lt 180 ] || fail "bar rest r=$r g=$g b=$b"
+  read -r r g b <<<"$(px 200)"; [ "${g:-0}" -gt 60 ] || [ "${r:-255}" -lt 180 ] || fail "bar rest r=$r g=$g b=$b"
+
+  # time display, paused at 2 s of 4: read the last digit of both times back as
+  # 3x5 bits (digit 8 starts at x 263, digit 19 at x 307, both at y 227)
+  digit() { local bits=0 y x v
+    for y in 0 1 2 3 4; do for x in 0 1 2; do
+      read -r v _ <<<"$(od -An -tu1 -j $(( ((227 + y) * 320 + $1 + x) * 4 )) -N3 "$TMP/bar.raw")"
+      bits=$(( bits * 2 + (v > 230) ))
+    done; done; echo "$bits"; }
+  [ "$(digit 263)" = 29671 ] || fail "position digit is not 2: $(digit 263)"
+  [ "$(digit 307)" = 23497 ] || fail "total digit is not 4: $(digit 307)"
 else
   echo "SKIP control bar: no C compiler or SDL2 library -- the bar was NOT tested"
 fi
