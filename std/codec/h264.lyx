@@ -1,0 +1,949 @@
+// std/codec/h264.lyx — H.264 (ITU-T H.264 06/26): NAL units, SPS, PPS, slice header.
+//
+// Works on memory only: no file, no allocation, no capability. The caller owns
+// every buffer. Picture decoding is not part of this unit yet (#4171 ff.).
+//
+//     H264Init(ctx);                              // ctx: H264_CTX_SIZE bytes
+//     var p: int64 := H264AnnexBNext(buf, n, 0);  // first NAL unit
+//     var e: int64 := H264AnnexBEnd(buf, n, p);
+//     var t: int64 := H264ParseNal(ctx, buf + p, e - p, sh);
+//
+// H264ParseNal returns H264_NAL_SLICE/IDR/SPS/PPS, H264_SKIPPED for NAL units
+// a decoder of the base layer ignores, or a negative error. A failed SPS or
+// PPS leaves the stored set unchanged.
+
+@description("H.264 parser: NAL units, parameter sets and slice headers")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.codec.h264;
+
+pub con H264_SKIPPED:       int64 := 0;
+pub con H264_NAL_SLICE:     int64 := 1;
+pub con H264_NAL_IDR:       int64 := 5;
+pub con H264_NAL_SPS:       int64 := 7;
+pub con H264_NAL_PPS:       int64 := 8;
+
+pub con H264_E_DATA:        int64 := -1;   // damaged or out of range
+pub con H264_E_UNSUPPORTED: int64 := -2;   // valid syntax this unit cannot read
+pub con H264_E_NO_PARAMS:   int64 := -3;   // refers to a missing SPS or PPS
+
+// SPS fields, as word index: peek64(H264Sps(ctx, id) + H264_SPS_x * 8).
+pub con H264_SPS_VALID:            int64 := 0;
+pub con H264_SPS_PROFILE:          int64 := 1;
+pub con H264_SPS_CONSTRAINTS:      int64 := 2;   // set0 is bit 5, set5 is bit 0
+pub con H264_SPS_LEVEL:            int64 := 3;
+pub con H264_SPS_CHROMA_FORMAT:    int64 := 4;
+pub con H264_SPS_SEPARATE_PLANES:  int64 := 5;
+pub con H264_SPS_DEPTH_LUMA:       int64 := 6;   // bits, 8..14
+pub con H264_SPS_DEPTH_CHROMA:     int64 := 7;
+pub con H264_SPS_BYPASS:           int64 := 8;
+pub con H264_SPS_SCALING:          int64 := 9;   // seq_scaling_matrix_present_flag
+pub con H264_SPS_FRAME_NUM_BITS:   int64 := 10;
+pub con H264_SPS_POC_TYPE:         int64 := 11;
+pub con H264_SPS_POC_LSB_BITS:     int64 := 12;
+pub con H264_SPS_DELTA_ZERO:       int64 := 13;
+pub con H264_SPS_OFF_NON_REF:      int64 := 14;
+pub con H264_SPS_OFF_TOP_BOTTOM:   int64 := 15;
+pub con H264_SPS_POC_CYCLE:        int64 := 16;
+pub con H264_SPS_MAX_REF_FRAMES:   int64 := 17;
+pub con H264_SPS_GAPS:             int64 := 18;
+pub con H264_SPS_WIDTH_MBS:        int64 := 19;
+pub con H264_SPS_HEIGHT_UNITS:     int64 := 20;  // pic_height_in_map_units
+pub con H264_SPS_FRAME_MBS_ONLY:   int64 := 21;
+pub con H264_SPS_MBAFF:            int64 := 22;
+pub con H264_SPS_DIRECT_8X8:       int64 := 23;
+pub con H264_SPS_CROP_LEFT:        int64 := 24;  // in luma samples
+pub con H264_SPS_CROP_RIGHT:       int64 := 25;
+pub con H264_SPS_CROP_TOP:         int64 := 26;
+pub con H264_SPS_CROP_BOTTOM:      int64 := 27;
+pub con H264_SPS_WIDTH:            int64 := 28;  // cropped, luma samples
+pub con H264_SPS_HEIGHT:           int64 := 29;
+pub con H264_SPS_SAR_WIDTH:        int64 := 30;  // 0 = unspecified
+pub con H264_SPS_SAR_HEIGHT:       int64 := 31;
+pub con H264_SPS_SAR_IDC:          int64 := 32;
+pub con H264_SPS_FULL_RANGE:       int64 := 33;
+pub con H264_SPS_PRIMARIES:        int64 := 34;
+pub con H264_SPS_TRANSFER:         int64 := 35;
+pub con H264_SPS_MATRIX:           int64 := 36;
+pub con H264_SPS_UNITS_IN_TICK:    int64 := 37;  // 0 = no timing info
+pub con H264_SPS_TIME_SCALE:       int64 := 38;
+pub con H264_SPS_FIXED_RATE:       int64 := 39;
+pub con H264_SPS_REORDER:          int64 := 40;  // max_num_reorder_frames, -1 = not sent
+pub con H264_SPS_DEC_BUFFERING:    int64 := 41;  // max_dec_frame_buffering, -1 = not sent
+pub con H264_SPS_PIC_STRUCT:       int64 := 42;
+pub con H264_SPS_OFF_REF_FRAME:    int64 := 48;  // 256 words
+pub con H264_SPS_SCALE4:           int64 := 304; // 6 lists of 16 bytes, scan order
+pub con H264_SPS_SCALE8:           int64 := 316; // 6 lists of 64 bytes, scan order
+pub con H264_SPS_BYTES:            int64 := 2912;
+
+pub con H264_PPS_VALID:            int64 := 0;
+pub con H264_PPS_SPS_ID:           int64 := 1;
+pub con H264_PPS_CABAC:            int64 := 2;
+pub con H264_PPS_BOTTOM_POC:       int64 := 3;
+pub con H264_PPS_SLICE_GROUPS:     int64 := 4;   // count, 1..8
+pub con H264_PPS_GROUP_TYPE:       int64 := 5;
+pub con H264_PPS_GROUP_RATE:       int64 := 6;
+pub con H264_PPS_REF_L0:           int64 := 7;   // default active count
+pub con H264_PPS_REF_L1:           int64 := 8;
+pub con H264_PPS_WEIGHTED:         int64 := 9;
+pub con H264_PPS_BIPRED_IDC:       int64 := 10;
+pub con H264_PPS_INIT_QP:          int64 := 11;  // 26 + pic_init_qp_minus26
+pub con H264_PPS_INIT_QS:          int64 := 12;
+pub con H264_PPS_CHROMA_OFFSET:    int64 := 13;
+pub con H264_PPS_DEBLOCK_CTRL:     int64 := 14;
+pub con H264_PPS_CONSTRAINED_INTRA: int64 := 15;
+pub con H264_PPS_REDUNDANT:        int64 := 16;
+pub con H264_PPS_TRANSFORM_8X8:    int64 := 17;
+pub con H264_PPS_SCALING:          int64 := 18;
+pub con H264_PPS_CHROMA_OFFSET2:   int64 := 19;
+pub con H264_PPS_SCALE4:           int64 := 24;
+pub con H264_PPS_SCALE8:           int64 := 36;
+pub con H264_PPS_BYTES:            int64 := 672;
+
+// Slice header, written into the caller's H264_SH_BYTES buffer.
+pub con H264_SH_FIRST_MB:          int64 := 0;
+pub con H264_SH_TYPE:              int64 := 1;   // 0..9; modulo 5: P B I SP SI
+pub con H264_SH_PPS_ID:            int64 := 2;
+pub con H264_SH_PLANE_ID:          int64 := 3;
+pub con H264_SH_FRAME_NUM:         int64 := 4;
+pub con H264_SH_FIELD:             int64 := 5;
+pub con H264_SH_BOTTOM:            int64 := 6;
+pub con H264_SH_IDR_PIC_ID:        int64 := 7;
+pub con H264_SH_POC_LSB:           int64 := 8;
+pub con H264_SH_DELTA_BOTTOM:      int64 := 9;
+pub con H264_SH_DELTA_POC0:        int64 := 10;
+pub con H264_SH_DELTA_POC1:        int64 := 11;
+pub con H264_SH_REDUNDANT:         int64 := 12;
+pub con H264_SH_DIRECT_SPATIAL:    int64 := 13;
+pub con H264_SH_REF_L0:            int64 := 14;  // active count
+pub con H264_SH_REF_L1:            int64 := 15;
+pub con H264_SH_CABAC_INIT:        int64 := 16;
+pub con H264_SH_QP:                int64 := 17;  // SliceQPY
+pub con H264_SH_SP_SWITCH:         int64 := 18;
+pub con H264_SH_QS:                int64 := 19;
+pub con H264_SH_DEBLOCK_IDC:       int64 := 20;
+pub con H264_SH_ALPHA_DIV2:        int64 := 21;
+pub con H264_SH_BETA_DIV2:         int64 := 22;
+pub con H264_SH_GROUP_CYCLE:       int64 := 23;
+pub con H264_SH_NAL_TYPE:          int64 := 24;
+pub con H264_SH_NAL_REF_IDC:       int64 := 25;
+pub con H264_SH_NO_PRIOR_OUTPUT:   int64 := 26;
+pub con H264_SH_LONG_TERM_IDR:     int64 := 27;
+pub con H264_SH_ADAPTIVE_MARKING:  int64 := 28;
+pub con H264_SH_LUMA_DENOM:        int64 := 29;
+pub con H264_SH_CHROMA_DENOM:      int64 := 30;
+pub con H264_SH_MOD_COUNT_L0:      int64 := 31;
+pub con H264_SH_MOD_COUNT_L1:      int64 := 32;
+pub con H264_SH_MMCO_COUNT:        int64 := 33;
+pub con H264_SH_DATA_BYTE:         int64 := 34;  // start of slice_data: byte in NAL
+pub con H264_SH_DATA_BIT:          int64 := 35;  // and bit (0 = MSB)
+pub con H264_SH_MOD_L0:            int64 := 40;  // 33 x (idc, value)
+pub con H264_SH_MOD_L1:            int64 := 106;
+pub con H264_SH_WEIGHT_L0:         int64 := 172; // 32 x (lw, lo, cbw, cbo, crw, cro)
+pub con H264_SH_WEIGHT_L1:         int64 := 364;
+pub con H264_SH_MMCO:              int64 := 556; // 66 x (op, arg1, arg2)
+pub con H264_SH_BYTES:             int64 := 6032;
+
+// Context: reader state, one scratch set, 32 SPS, 256 PPS.
+con H264_R_BUF:    int64 := 0;
+con H264_R_LEN:    int64 := 8;
+con H264_R_POS:    int64 := 16;
+con H264_R_BIT:    int64 := 24;
+con H264_R_ZEROS:  int64 := 32;
+con H264_R_ERR:    int64 := 40;
+con H264_R_STOPB:  int64 := 48;
+con H264_R_STOPN:  int64 := 56;
+con H264_R_TRACE:  int64 := 64;
+con H264_R_TRCAP:  int64 := 72;
+con H264_R_TRCNT:  int64 := 80;
+con H264_O_TMP:    int64 := 128;
+con H264_O_SPS:    int64 := 3040;      // 128 + 2912
+con H264_O_PPS:    int64 := 96224;     // 3040 + 32 * 2912
+pub con H264_CTX_SIZE: int64 := 268256; // 96224 + 256 * 672
+
+// Limits of level 6.2 (table A-1): MaxFS, and sqrt(8 * MaxFS) per side.
+con H264_MAX_FS:   int64 := 139264;
+con H264_MAX_SIDE: int64 := 1055;
+
+// ============================================================================
+// NAL unit framing
+// ============================================================================
+
+// Offset of the first NAL byte behind the next start code at or after pos; -1.
+pub fn H264AnnexBNext(buf: int64, len: int64, pos: int64): int64 {
+  var i: int64 := pos;
+  if (i < 0) { return -1; }
+  while (i + 3 < len) {
+    if (peek8(buf + i) == 0 && peek8(buf + i + 1) == 0 && peek8(buf + i + 2) == 1) { return i + 3; }
+    i := i + 1;
+  }
+  return -1;
+}
+
+// End of the NAL unit starting at start, without trailing zero bytes.
+pub fn H264AnnexBEnd(buf: int64, len: int64, start: int64): int64 {
+  var i: int64 := start;
+  var stop: int64 := len;
+  while (i + 2 < len) {
+    if (peek8(buf + i) == 0 && peek8(buf + i + 1) == 0 && peek8(buf + i + 2) <= 1) {
+      stop := i;
+      break;
+    }
+    i := i + 1;
+  }
+  while (stop > start && peek8(buf + stop - 1) == 0) { stop := stop - 1; }
+  return stop;
+}
+
+// NAL length field size (1, 2 or 4) of an AVCDecoderConfigurationRecord.
+pub fn H264AvccLengthSize(avcc: int64, len: int64): int64 {
+  if (len < 7 || peek8(avcc) != 1) { return H264_E_DATA; }
+  var n: int64 := (peek8(avcc + 4) & 3) + 1;
+  if (n == 3) { return H264_E_DATA; }
+  return n;
+}
+
+// Parses every SPS and PPS of an avcC record into ctx. 0 or an error.
+pub fn H264ParseAvcc(ctx: int64, avcc: int64, len: int64): int64 {
+  var rc: int64 := H264AvccLengthSize(avcc, len);
+  if (rc < 0) { return rc; }
+  var pos: int64 := 5;
+  var pass: int64 := 0;
+  while (pass < 2) {
+    if (pos >= len) { return H264_E_DATA; }
+    var count: int64 := peek8(avcc + pos);
+    if (pass == 0) { count := count & 31; }
+    pos := pos + 1;
+    var i: int64 := 0;
+    while (i < count) {
+      if (pos + 2 > len) { return H264_E_DATA; }
+      var n: int64 := (peek8(avcc + pos) << 8) | peek8(avcc + pos + 1);
+      pos := pos + 2;
+      if (n < 1 || n > len - pos) { return H264_E_DATA; }
+      rc := H264ParseNal(ctx, avcc + pos, n, 0);
+      if (rc < 0) { return rc; }
+      if (rc != H264_NAL_SPS && rc != H264_NAL_PPS) { return H264_E_DATA; }
+      pos := pos + n;
+      i := i + 1;
+    }
+    pass := pass + 1;
+  }
+  return 0;
+}
+
+// Length-prefixed sample (MP4): offset of the NAL at pos, its length via
+// pLen. Returns -1 at the end, H264_E_DATA on a length that does not fit.
+pub fn H264LengthNext(buf: int64, len: int64, pos: int64, size: int64, pLen: int64): int64 {
+  if (pos < 0 || size < 1 || size > 4) { return H264_E_DATA; }
+  if (pos >= len) { return -1; }
+  if (pos + size > len) { return H264_E_DATA; }
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i < size) { n := (n << 8) | peek8(buf + pos + i); i := i + 1; }
+  if (n < 1 || n > len - pos - size) { return H264_E_DATA; }
+  poke64(pLen, n);
+  return pos + size;
+}
+
+// ============================================================================
+// Bit reader: drops emulation prevention bytes, never reads past len
+// ============================================================================
+
+fn h264Advance(c: int64): void {
+  var buf: int64 := peek64(c + H264_R_BUF);
+  var pos: int64 := peek64(c + H264_R_POS);
+  var zeros: int64 := peek64(c + H264_R_ZEROS);
+  if (peek8(buf + pos) == 0) { zeros := zeros + 1; } else { zeros := 0; }
+  pos := pos + 1;
+  if (zeros >= 2 && pos < peek64(c + H264_R_LEN) && peek8(buf + pos) == 3) {
+    pos := pos + 1;
+    zeros := 0;
+  }
+  poke64(c + H264_R_POS, pos);
+  poke64(c + H264_R_ZEROS, zeros);
+}
+
+fn h264Bit(c: int64): int64 {
+  var pos: int64 := peek64(c + H264_R_POS);
+  if (pos >= peek64(c + H264_R_LEN)) {
+    poke64(c + H264_R_ERR, H264_E_DATA);
+    return 0;
+  }
+  var bit: int64 := peek64(c + H264_R_BIT);
+  var v: int64 := (peek8(peek64(c + H264_R_BUF) + pos) >> (7 - bit)) & 1;
+  if (bit == 7) {
+    poke64(c + H264_R_BIT, 0);
+    h264Advance(c);
+  } else {
+    poke64(c + H264_R_BIT, bit + 1);
+  }
+  return v;
+}
+
+fn h264Raw(c: int64, n: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) { v := (v << 1) | h264Bit(c); i := i + 1; }
+  return v;
+}
+
+fn h264Note(c: int64, name: pchar, v: int64): void {
+  var t: int64 := peek64(c + H264_R_TRACE);
+  if (t == 0) { return; }
+  var n: int64 := peek64(c + H264_R_TRCNT);
+  if (n >= peek64(c + H264_R_TRCAP)) { return; }
+  poke64(t + n * 16, name as int64);
+  poke64(t + n * 16 + 8, v);
+  poke64(c + H264_R_TRCNT, n + 1);
+}
+
+// u(n)
+fn h264U(c: int64, n: int64, name: pchar): int64 {
+  var v: int64 := h264Raw(c, n);
+  h264Note(c, name, v);
+  return v;
+}
+
+fn h264UeRaw(c: int64): int64 {
+  var zeros: int64 := 0;
+  while (h264Bit(c) == 0) {
+    zeros := zeros + 1;
+    if (zeros > 31 || peek64(c + H264_R_ERR) != 0) {
+      poke64(c + H264_R_ERR, H264_E_DATA);
+      return 0;
+    }
+  }
+  return ((1 << zeros) - 1) + h264Raw(c, zeros);
+}
+
+// ue(v) with its upper limit: a value above max is an error and reads as 0.
+fn h264Ue(c: int64, max: int64, name: pchar): int64 {
+  var v: int64 := h264UeRaw(c);
+  h264Note(c, name, v);
+  if (v > max) { poke64(c + H264_R_ERR, H264_E_DATA); return 0; }
+  return v;
+}
+
+// se(v) with its range.
+fn h264Se(c: int64, lo: int64, hi: int64, name: pchar): int64 {
+  var k: int64 := h264UeRaw(c);
+  var v: int64 := (k + 1) >> 1;
+  if ((k & 1) == 0) { v := 0 - v; }
+  h264Note(c, name, v);
+  if (v < lo || v > hi) { poke64(c + H264_R_ERR, H264_E_DATA); return 0; }
+  return v;
+}
+
+fn h264Fail(c: int64): void { poke64(c + H264_R_ERR, H264_E_DATA); }
+fn h264Bad(c: int64): bool { return peek64(c + H264_R_ERR) != 0; }
+
+// Reader position before the stop bit: more_rbsp_data().
+fn h264More(c: int64): bool {
+  var pos: int64 := peek64(c + H264_R_POS);
+  var stop: int64 := peek64(c + H264_R_STOPB);
+  if (pos < stop) { return true; }
+  return pos == stop && peek64(c + H264_R_BIT) < peek64(c + H264_R_STOPN);
+}
+
+fn h264AtStop(c: int64): bool {
+  return peek64(c + H264_R_POS) == peek64(c + H264_R_STOPB)
+      && peek64(c + H264_R_BIT) == peek64(c + H264_R_STOPN);
+}
+
+fn h264Get(p: int64, i: int64): int64 { return peek64(p + i * 8); }
+fn h264Put(p: int64, i: int64, v: int64): void { poke64(p + i * 8, v); }
+
+fn h264Zero(p: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { poke64(p + i, 0); i := i + 8; }
+}
+
+fn h264Copy(dst: int64, src: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { poke64(dst + i, peek64(src + i)); i := i + 8; }
+}
+
+pub fn H264Init(ctx: int64): void { h264Zero(ctx, H264_CTX_SIZE); }
+
+// Optional: record every syntax element read as (name pointer, value) pairs
+// of 16 bytes. buf = 0 switches it off. H264TraceCount counts since the last NAL.
+pub fn H264Trace(ctx: int64, buf: int64, capacity: int64): void {
+  poke64(ctx + H264_R_TRACE, buf);
+  poke64(ctx + H264_R_TRCAP, capacity);
+}
+
+pub fn H264TraceCount(ctx: int64): int64 { return peek64(ctx + H264_R_TRCNT); }
+
+// Stored parameter set, or 0.
+pub fn H264Sps(ctx: int64, id: int64): int64 {
+  if (id < 0 || id > 31) { return 0; }
+  var p: int64 := ctx + H264_O_SPS + id * H264_SPS_BYTES;
+  if (peek64(p) == 0) { return 0; }
+  return p;
+}
+
+pub fn H264Pps(ctx: int64, id: int64): int64 {
+  if (id < 0 || id > 255) { return 0; }
+  var p: int64 := ctx + H264_O_PPS + id * H264_PPS_BYTES;
+  if (peek64(p) == 0) { return 0; }
+  return p;
+}
+
+// ============================================================================
+// Parameter sets
+// ============================================================================
+
+// scaling_list(): the values as sent, in scan order. The default and fall-back
+// matrices (tables 7-2 to 7-4) belong to the transform stage (#4172); a list
+// that asks for the default is stored as all zero, so is an absent one.
+fn h264ScalingList(c: int64, dst: int64, size: int64): void {
+  var last: int64 := 8;
+  var next: int64 := 8;
+  var j: int64 := 0;
+  while (j < size) {
+    if (next != 0) {
+      var d: int64 := h264Se(c, -128, 127, "delta_scale"c);
+      next := (last + d + 256) % 256;
+      if (j == 0 && next == 0) { return; }
+    }
+    if (next != 0) { last := next; }
+    poke8(dst + j, last);
+    j := j + 1;
+  }
+}
+
+fn h264Hrd(c: int64): void {
+  var cnt: int64 := h264Ue(c, 31, "cpb_cnt_minus1"c);
+  h264U(c, 4, "bit_rate_scale"c);
+  h264U(c, 4, "cpb_size_scale"c);
+  var i: int64 := 0;
+  while (i <= cnt) {
+    h264Ue(c, 4294967294, "bit_rate_value_minus1"c);
+    h264Ue(c, 4294967294, "cpb_size_value_minus1"c);
+    h264U(c, 1, "cbr_flag"c);
+    i := i + 1;
+  }
+  h264U(c, 5, "initial_cpb_removal_delay_length_minus1"c);
+  h264U(c, 5, "cpb_removal_delay_length_minus1"c);
+  h264U(c, 5, "dpb_output_delay_length_minus1"c);
+  h264U(c, 5, "time_offset_length"c);
+}
+
+fn h264Vui(c: int64, s: int64): void {
+  if (h264U(c, 1, "aspect_ratio_info_present_flag"c) != 0) {
+    var idc: int64 := h264U(c, 8, "aspect_ratio_idc"c);
+    h264Put(s, H264_SPS_SAR_IDC, idc);
+    if (idc == 255) {
+      h264Put(s, H264_SPS_SAR_WIDTH, h264U(c, 16, "sar_width"c));
+      h264Put(s, H264_SPS_SAR_HEIGHT, h264U(c, 16, "sar_height"c));
+    }
+  }
+  if (h264U(c, 1, "overscan_info_present_flag"c) != 0) { h264U(c, 1, "overscan_appropriate_flag"c); }
+  if (h264U(c, 1, "video_signal_type_present_flag"c) != 0) {
+    h264U(c, 3, "video_format"c);
+    h264Put(s, H264_SPS_FULL_RANGE, h264U(c, 1, "video_full_range_flag"c));
+    if (h264U(c, 1, "colour_description_present_flag"c) != 0) {
+      h264Put(s, H264_SPS_PRIMARIES, h264U(c, 8, "colour_primaries"c));
+      h264Put(s, H264_SPS_TRANSFER, h264U(c, 8, "transfer_characteristics"c));
+      h264Put(s, H264_SPS_MATRIX, h264U(c, 8, "matrix_coefficients"c));
+    }
+  }
+  if (h264U(c, 1, "chroma_loc_info_present_flag"c) != 0) {
+    h264Ue(c, 5, "chroma_sample_loc_type_top_field"c);
+    h264Ue(c, 5, "chroma_sample_loc_type_bottom_field"c);
+  }
+  if (h264U(c, 1, "timing_info_present_flag"c) != 0) {
+    h264Put(s, H264_SPS_UNITS_IN_TICK, h264U(c, 32, "num_units_in_tick"c));
+    h264Put(s, H264_SPS_TIME_SCALE, h264U(c, 32, "time_scale"c));
+    h264Put(s, H264_SPS_FIXED_RATE, h264U(c, 1, "fixed_frame_rate_flag"c));
+  }
+  var nal: int64 := h264U(c, 1, "nal_hrd_parameters_present_flag"c);
+  if (nal != 0) { h264Hrd(c); }
+  var vcl: int64 := h264U(c, 1, "vcl_hrd_parameters_present_flag"c);
+  if (vcl != 0) { h264Hrd(c); }
+  if (nal != 0 || vcl != 0) { h264U(c, 1, "low_delay_hrd_flag"c); }
+  h264Put(s, H264_SPS_PIC_STRUCT, h264U(c, 1, "pic_struct_present_flag"c));
+  if (h264U(c, 1, "bitstream_restriction_flag"c) != 0) {
+    h264U(c, 1, "motion_vectors_over_pic_boundaries_flag"c);
+    h264Ue(c, 16, "max_bytes_per_pic_denom"c);
+    h264Ue(c, 16, "max_bits_per_mb_denom"c);
+    h264Ue(c, 32, "log2_max_mv_length_horizontal"c);
+    h264Ue(c, 32, "log2_max_mv_length_vertical"c);
+    h264Put(s, H264_SPS_REORDER, h264Ue(c, 16, "max_num_reorder_frames"c));
+    h264Put(s, H264_SPS_DEC_BUFFERING, h264Ue(c, 16, "max_dec_frame_buffering"c));
+  }
+}
+
+fn h264HasChromaInfo(p: int64): bool {
+  return p == 100 || p == 110 || p == 122 || p == 244 || p == 44 || p == 83 || p == 86
+      || p == 118 || p == 128 || p == 138 || p == 139 || p == 134 || p == 135;
+}
+
+fn h264SpsData(c: int64, ctx: int64): int64 {
+  var s: int64 := ctx + H264_O_TMP;
+  h264Zero(s, H264_SPS_BYTES);
+  var profile: int64 := h264U(c, 8, "profile_idc"c);
+  h264Put(s, H264_SPS_PROFILE, profile);
+  var cons: int64 := h264U(c, 1, "constraint_set0_flag"c) << 5;
+  cons := cons | (h264U(c, 1, "constraint_set1_flag"c) << 4);
+  cons := cons | (h264U(c, 1, "constraint_set2_flag"c) << 3);
+  cons := cons | (h264U(c, 1, "constraint_set3_flag"c) << 2);
+  cons := cons | (h264U(c, 1, "constraint_set4_flag"c) << 1);
+  cons := cons | h264U(c, 1, "constraint_set5_flag"c);
+  h264Put(s, H264_SPS_CONSTRAINTS, cons);
+  h264U(c, 2, "reserved_zero_2bits"c);
+  h264Put(s, H264_SPS_LEVEL, h264U(c, 8, "level_idc"c));
+  var id: int64 := h264Ue(c, 31, "seq_parameter_set_id"c);
+
+  var chroma: int64 := 1;
+  var planes: int64 := 0;
+  var depthY: int64 := 8;
+  var depthC: int64 := 8;
+  if (h264HasChromaInfo(profile)) {
+    chroma := h264Ue(c, 3, "chroma_format_idc"c);
+    if (chroma == 3) { planes := h264U(c, 1, "separate_colour_plane_flag"c); }
+    depthY := 8 + h264Ue(c, 6, "bit_depth_luma_minus8"c);
+    depthC := 8 + h264Ue(c, 6, "bit_depth_chroma_minus8"c);
+    h264Put(s, H264_SPS_BYPASS, h264U(c, 1, "qpprime_y_zero_transform_bypass_flag"c));
+    if (h264U(c, 1, "seq_scaling_matrix_present_flag"c) != 0) {
+      h264Put(s, H264_SPS_SCALING, 1);
+      var lists: int64 := 8;
+      if (chroma == 3) { lists := 12; }
+      var i: int64 := 0;
+      while (i < lists) {
+        if (h264U(c, 1, "seq_scaling_list_present_flag"c) != 0) {
+          if (i < 6) { h264ScalingList(c, s + H264_SPS_SCALE4 * 8 + i * 16, 16); }
+          else { h264ScalingList(c, s + H264_SPS_SCALE8 * 8 + (i - 6) * 64, 64); }
+        }
+        i := i + 1;
+      }
+    }
+  }
+  h264Put(s, H264_SPS_CHROMA_FORMAT, chroma);
+  h264Put(s, H264_SPS_SEPARATE_PLANES, planes);
+  h264Put(s, H264_SPS_DEPTH_LUMA, depthY);
+  h264Put(s, H264_SPS_DEPTH_CHROMA, depthC);
+
+  h264Put(s, H264_SPS_FRAME_NUM_BITS, 4 + h264Ue(c, 12, "log2_max_frame_num_minus4"c));
+  var poc: int64 := h264Ue(c, 2, "pic_order_cnt_type"c);
+  h264Put(s, H264_SPS_POC_TYPE, poc);
+  if (poc == 0) {
+    h264Put(s, H264_SPS_POC_LSB_BITS, 4 + h264Ue(c, 12, "log2_max_pic_order_cnt_lsb_minus4"c));
+  } else if (poc == 1) {
+    var lo: int64 := -2147483647;
+    var hi: int64 := 2147483647;
+    h264Put(s, H264_SPS_DELTA_ZERO, h264U(c, 1, "delta_pic_order_always_zero_flag"c));
+    h264Put(s, H264_SPS_OFF_NON_REF, h264Se(c, lo, hi, "offset_for_non_ref_pic"c));
+    h264Put(s, H264_SPS_OFF_TOP_BOTTOM, h264Se(c, lo, hi, "offset_for_top_to_bottom_field"c));
+    var cycle: int64 := h264Ue(c, 255, "num_ref_frames_in_pic_order_cnt_cycle"c);
+    h264Put(s, H264_SPS_POC_CYCLE, cycle);
+    var k: int64 := 0;
+    while (k < cycle) {
+      h264Put(s, H264_SPS_OFF_REF_FRAME + k, h264Se(c, lo, hi, "offset_for_ref_frame"c));
+      k := k + 1;
+    }
+  }
+  h264Put(s, H264_SPS_MAX_REF_FRAMES, h264Ue(c, 16, "max_num_ref_frames"c));
+  h264Put(s, H264_SPS_GAPS, h264U(c, 1, "gaps_in_frame_num_value_allowed_flag"c));
+  var w: int64 := 1 + h264Ue(c, H264_MAX_SIDE - 1, "pic_width_in_mbs_minus1"c);
+  var hu: int64 := 1 + h264Ue(c, H264_MAX_SIDE - 1, "pic_height_in_map_units_minus1"c);
+  var frameOnly: int64 := h264U(c, 1, "frame_mbs_only_flag"c);
+  var hm: int64 := (2 - frameOnly) * hu;
+  if (hm > H264_MAX_SIDE || w * hm > H264_MAX_FS) { h264Fail(c); }
+  h264Put(s, H264_SPS_WIDTH_MBS, w);
+  h264Put(s, H264_SPS_HEIGHT_UNITS, hu);
+  h264Put(s, H264_SPS_FRAME_MBS_ONLY, frameOnly);
+  if (frameOnly == 0) { h264Put(s, H264_SPS_MBAFF, h264U(c, 1, "mb_adaptive_frame_field_flag"c)); }
+  h264Put(s, H264_SPS_DIRECT_8X8, h264U(c, 1, "direct_8x8_inference_flag"c));
+
+  var cl: int64 := 0;
+  var cr: int64 := 0;
+  var ct: int64 := 0;
+  var cb: int64 := 0;
+  if (h264U(c, 1, "frame_cropping_flag"c) != 0) {
+    cl := h264Ue(c, 16 * H264_MAX_SIDE, "frame_crop_left_offset"c);
+    cr := h264Ue(c, 16 * H264_MAX_SIDE, "frame_crop_right_offset"c);
+    ct := h264Ue(c, 16 * H264_MAX_SIDE, "frame_crop_top_offset"c);
+    cb := h264Ue(c, 16 * H264_MAX_SIDE, "frame_crop_bottom_offset"c);
+  }
+  // CropUnitX / CropUnitY (7.4.2.1.1)
+  var ux: int64 := 1;
+  var uy: int64 := 2 - frameOnly;
+  if (planes == 0 && (chroma == 1 || chroma == 2)) { ux := 2; }
+  if (planes == 0 && chroma == 1) { uy := 2 * (2 - frameOnly); }
+  var width: int64 := 16 * w - ux * (cl + cr);
+  var height: int64 := 16 * hm - uy * (ct + cb);
+  if (width <= 0 || height <= 0) { h264Fail(c); }
+  h264Put(s, H264_SPS_CROP_LEFT, ux * cl);
+  h264Put(s, H264_SPS_CROP_RIGHT, ux * cr);
+  h264Put(s, H264_SPS_CROP_TOP, uy * ct);
+  h264Put(s, H264_SPS_CROP_BOTTOM, uy * cb);
+  h264Put(s, H264_SPS_WIDTH, width);
+  h264Put(s, H264_SPS_HEIGHT, height);
+
+  h264Put(s, H264_SPS_PRIMARIES, 2);
+  h264Put(s, H264_SPS_TRANSFER, 2);
+  h264Put(s, H264_SPS_MATRIX, 2);
+  h264Put(s, H264_SPS_REORDER, -1);
+  h264Put(s, H264_SPS_DEC_BUFFERING, -1);
+  if (h264U(c, 1, "vui_parameters_present_flag"c) != 0) { h264Vui(c, s); }
+
+  if (h264Bad(c) || !h264AtStop(c)) { return H264_E_DATA; }
+  h264Put(s, H264_SPS_VALID, 1);
+  h264Copy(ctx + H264_O_SPS + id * H264_SPS_BYTES, s, H264_SPS_BYTES);
+  return H264_NAL_SPS;
+}
+
+// Ceil(Log2(n))
+fn h264CeilLog2(n: int64): int64 {
+  var b: int64 := 0;
+  while ((1 << b) < n) { b := b + 1; }
+  return b;
+}
+
+fn h264PpsData(c: int64, ctx: int64): int64 {
+  var p: int64 := ctx + H264_O_TMP;
+  h264Zero(p, H264_PPS_BYTES);
+  var id: int64 := h264Ue(c, 255, "pic_parameter_set_id"c);
+  var spsId: int64 := h264Ue(c, 31, "seq_parameter_set_id"c);
+  if (h264Bad(c)) { return H264_E_DATA; }
+  var s: int64 := H264Sps(ctx, spsId);
+  if (s == 0) { return H264_E_NO_PARAMS; }
+  var mapUnits: int64 := h264Get(s, H264_SPS_WIDTH_MBS) * h264Get(s, H264_SPS_HEIGHT_UNITS);
+  var chroma: int64 := h264Get(s, H264_SPS_CHROMA_FORMAT);
+  h264Put(p, H264_PPS_SPS_ID, spsId);
+  h264Put(p, H264_PPS_CABAC, h264U(c, 1, "entropy_coding_mode_flag"c));
+  h264Put(p, H264_PPS_BOTTOM_POC, h264U(c, 1, "bottom_field_pic_order_in_frame_present_flag"c));
+  var groups: int64 := h264Ue(c, 7, "num_slice_groups_minus1"c);
+  h264Put(p, H264_PPS_SLICE_GROUPS, groups + 1);
+  if (groups > 0) {
+    // shortcut: the slice group map is read but not kept, FMO decoding is #4175
+    var kind: int64 := h264Ue(c, 6, "slice_group_map_type"c);
+    h264Put(p, H264_PPS_GROUP_TYPE, kind);
+    var i: int64 := 0;
+    if (kind == 0) {
+      while (i <= groups) { h264Ue(c, mapUnits - 1, "run_length_minus1"c); i := i + 1; }
+    } else if (kind == 2) {
+      while (i < groups) {
+        h264Ue(c, mapUnits - 1, "top_left"c);
+        h264Ue(c, mapUnits - 1, "bottom_right"c);
+        i := i + 1;
+      }
+    } else if (kind >= 3 && kind <= 5) {
+      h264U(c, 1, "slice_group_change_direction_flag"c);
+      h264Put(p, H264_PPS_GROUP_RATE, 1 + h264Ue(c, mapUnits - 1, "slice_group_change_rate_minus1"c));
+    } else if (kind == 6) {
+      var n: int64 := h264Ue(c, mapUnits - 1, "pic_size_in_map_units_minus1"c);
+      var bits: int64 := h264CeilLog2(groups + 1);
+      while (i <= n && !h264Bad(c)) {
+        if (h264U(c, bits, "slice_group_id"c) > groups) { h264Fail(c); }
+        i := i + 1;
+      }
+    }
+  }
+  h264Put(p, H264_PPS_REF_L0, 1 + h264Ue(c, 31, "num_ref_idx_l0_default_active_minus1"c));
+  h264Put(p, H264_PPS_REF_L1, 1 + h264Ue(c, 31, "num_ref_idx_l1_default_active_minus1"c));
+  h264Put(p, H264_PPS_WEIGHTED, h264U(c, 1, "weighted_pred_flag"c));
+  var bipred: int64 := h264U(c, 2, "weighted_bipred_idc"c);
+  if (bipred > 2) { h264Fail(c); }
+  h264Put(p, H264_PPS_BIPRED_IDC, bipred);
+  var qpBd: int64 := 6 * (h264Get(s, H264_SPS_DEPTH_LUMA) - 8);
+  h264Put(p, H264_PPS_INIT_QP, 26 + h264Se(c, -26 - qpBd, 25, "pic_init_qp_minus26"c));
+  h264Put(p, H264_PPS_INIT_QS, 26 + h264Se(c, -26, 25, "pic_init_qs_minus26"c));
+  var cqo: int64 := h264Se(c, -12, 12, "chroma_qp_index_offset"c);
+  h264Put(p, H264_PPS_CHROMA_OFFSET, cqo);
+  h264Put(p, H264_PPS_CHROMA_OFFSET2, cqo);
+  h264Put(p, H264_PPS_DEBLOCK_CTRL, h264U(c, 1, "deblocking_filter_control_present_flag"c));
+  h264Put(p, H264_PPS_CONSTRAINED_INTRA, h264U(c, 1, "constrained_intra_pred_flag"c));
+  h264Put(p, H264_PPS_REDUNDANT, h264U(c, 1, "redundant_pic_cnt_present_flag"c));
+  if (h264More(c)) {
+    var t8: int64 := h264U(c, 1, "transform_8x8_mode_flag"c);
+    h264Put(p, H264_PPS_TRANSFORM_8X8, t8);
+    if (h264U(c, 1, "pic_scaling_matrix_present_flag"c) != 0) {
+      h264Put(p, H264_PPS_SCALING, 1);
+      var extra: int64 := 2;
+      if (chroma == 3) { extra := 6; }
+      var lists: int64 := 6 + extra * t8;
+      var j: int64 := 0;
+      while (j < lists) {
+        if (h264U(c, 1, "pic_scaling_list_present_flag"c) != 0) {
+          if (j < 6) { h264ScalingList(c, p + H264_PPS_SCALE4 * 8 + j * 16, 16); }
+          else { h264ScalingList(c, p + H264_PPS_SCALE8 * 8 + (j - 6) * 64, 64); }
+        }
+        j := j + 1;
+      }
+    }
+    h264Put(p, H264_PPS_CHROMA_OFFSET2, h264Se(c, -12, 12, "second_chroma_qp_index_offset"c));
+  }
+  if (h264Bad(c) || !h264AtStop(c)) { return H264_E_DATA; }
+  h264Put(p, H264_PPS_VALID, 1);
+  h264Copy(ctx + H264_O_PPS + id * H264_PPS_BYTES, p, H264_PPS_BYTES);
+  return H264_NAL_PPS;
+}
+
+// ============================================================================
+// Slice header
+// ============================================================================
+
+fn h264ModList(c: int64, h: int64, at: int64, countAt: int64, active: int64, maxPicNum: int64): void {
+  var n: int64 := 0;
+  while (!h264Bad(c)) {
+    var idc: int64 := h264Ue(c, 3, "modification_of_pic_nums_idc"c);
+    if (idc == 3) { break; }
+    if (n >= active) { h264Fail(c); break; }
+    var v: int64 := 0;
+    if (idc == 2) { v := h264Ue(c, 32, "long_term_pic_num"c); }
+    else { v := h264Ue(c, maxPicNum - 1, "abs_diff_pic_num_minus1"c); }
+    h264Put(h, at + 2 * n, idc);
+    h264Put(h, at + 2 * n + 1, v);
+    n := n + 1;
+  }
+  h264Put(h, countAt, n);
+}
+
+// Offsets are coded for 8 bit; prediction scales them with the bit depth (8-291).
+fn h264Weights(c: int64, h: int64, at: int64, active: int64, cat: int64, list1: int64): void {
+  var ly: int64 := 1 << h264Get(h, H264_SH_LUMA_DENOM);
+  var lc: int64 := 1 << h264Get(h, H264_SH_CHROMA_DENOM);
+  var nLf: pchar := "luma_weight_l0_flag"c;
+  var nLw: pchar := "luma_weight_l0"c;
+  var nLo: pchar := "luma_offset_l0"c;
+  var nCf: pchar := "chroma_weight_l0_flag"c;
+  var nCw: pchar := "chroma_weight_l0"c;
+  var nCo: pchar := "chroma_offset_l0"c;
+  if (list1 != 0) {
+    nLf := "luma_weight_l1_flag"c;
+    nLw := "luma_weight_l1"c;
+    nLo := "luma_offset_l1"c;
+    nCf := "chroma_weight_l1_flag"c;
+    nCw := "chroma_weight_l1"c;
+    nCo := "chroma_offset_l1"c;
+  }
+  var i: int64 := 0;
+  while (i < active) {
+    var e: int64 := at + 6 * i;
+    h264Put(h, e, ly);
+    h264Put(h, e + 2, lc);
+    h264Put(h, e + 4, lc);
+    if (h264U(c, 1, nLf) != 0) {
+      h264Put(h, e, h264Se(c, -128, 127, nLw));
+      h264Put(h, e + 1, h264Se(c, -128, 127, nLo));
+    }
+    if (cat != 0) {
+      if (h264U(c, 1, nCf) != 0) {
+        var j: int64 := 0;
+        while (j < 2) {
+          h264Put(h, e + 2 + 2 * j, h264Se(c, -128, 127, nCw));
+          h264Put(h, e + 3 + 2 * j, h264Se(c, -128, 127, nCo));
+          j := j + 1;
+        }
+      }
+    }
+    i := i + 1;
+  }
+}
+
+fn h264Marking(c: int64, h: int64, idr: bool, maxPicNum: int64): void {
+  if (idr) {
+    h264Put(h, H264_SH_NO_PRIOR_OUTPUT, h264U(c, 1, "no_output_of_prior_pics_flag"c));
+    h264Put(h, H264_SH_LONG_TERM_IDR, h264U(c, 1, "long_term_reference_flag"c));
+    return;
+  }
+  var adaptive: int64 := h264U(c, 1, "adaptive_ref_pic_marking_mode_flag"c);
+  h264Put(h, H264_SH_ADAPTIVE_MARKING, adaptive);
+  if (adaptive == 0) { return; }
+  var n: int64 := 0;
+  while (!h264Bad(c)) {
+    var op: int64 := h264Ue(c, 6, "memory_management_control_operation"c);
+    if (op == 0) { break; }
+    if (n >= 66) { h264Fail(c); break; }
+    var a: int64 := 0;
+    var b: int64 := 0;
+    if (op == 1 || op == 3) { a := h264Ue(c, maxPicNum - 1, "difference_of_pic_nums_minus1"c); }
+    if (op == 2) { a := h264Ue(c, 32, "long_term_pic_num"c); }
+    if (op == 3 || op == 6) { b := h264Ue(c, 15, "long_term_frame_idx"c); }
+    if (op == 4) { a := h264Ue(c, 16, "max_long_term_frame_idx_plus1"c); }
+    h264Put(h, H264_SH_MMCO + 3 * n, op);
+    h264Put(h, H264_SH_MMCO + 3 * n + 1, a);
+    h264Put(h, H264_SH_MMCO + 3 * n + 2, b);
+    n := n + 1;
+  }
+  h264Put(h, H264_SH_MMCO_COUNT, n);
+}
+
+fn h264SliceData(c: int64, ctx: int64, h: int64, nalType: int64, refIdc: int64): int64 {
+  h264Zero(h, H264_SH_BYTES);
+  h264Put(h, H264_SH_NAL_TYPE, nalType);
+  h264Put(h, H264_SH_NAL_REF_IDC, refIdc);
+  var idr: bool := nalType == H264_NAL_IDR;
+  var first: int64 := h264Ue(c, H264_MAX_FS - 1, "first_mb_in_slice"c);
+  var st: int64 := h264Ue(c, 9, "slice_type"c);
+  var ppsId: int64 := h264Ue(c, 255, "pic_parameter_set_id"c);
+  if (h264Bad(c)) { return H264_E_DATA; }
+  var p: int64 := H264Pps(ctx, ppsId);
+  if (p == 0) { return H264_E_NO_PARAMS; }
+  var s: int64 := H264Sps(ctx, h264Get(p, H264_PPS_SPS_ID));
+  if (s == 0) { return H264_E_NO_PARAMS; }
+  var t: int64 := st % 5;    // 0 P, 1 B, 2 I, 3 SP, 4 SI
+  h264Put(h, H264_SH_FIRST_MB, first);
+  h264Put(h, H264_SH_TYPE, st);
+  h264Put(h, H264_SH_PPS_ID, ppsId);
+  var planes: int64 := h264Get(s, H264_SPS_SEPARATE_PLANES);
+  if (planes != 0) {
+    var plane: int64 := h264U(c, 2, "colour_plane_id"c);
+    if (plane > 2) { h264Fail(c); }
+    h264Put(h, H264_SH_PLANE_ID, plane);
+  }
+  var fnBits: int64 := h264Get(s, H264_SPS_FRAME_NUM_BITS);
+  h264Put(h, H264_SH_FRAME_NUM, h264U(c, fnBits, "frame_num"c));
+  var frameOnly: int64 := h264Get(s, H264_SPS_FRAME_MBS_ONLY);
+  var field: int64 := 0;
+  if (frameOnly == 0) {
+    field := h264U(c, 1, "field_pic_flag"c);
+    if (field != 0) { h264Put(h, H264_SH_BOTTOM, h264U(c, 1, "bottom_field_flag"c)); }
+  }
+  h264Put(h, H264_SH_FIELD, field);
+  var frameMbs: int64 := h264Get(s, H264_SPS_WIDTH_MBS) * h264Get(s, H264_SPS_HEIGHT_UNITS) * (2 - frameOnly);
+  var picMbs: int64 := frameMbs / (1 + field);
+  var mbaff: int64 := 0;
+  if (field == 0) { mbaff := h264Get(s, H264_SPS_MBAFF); }
+  if (first * (1 + mbaff) >= picMbs) { h264Fail(c); }
+  if (idr) { h264Put(h, H264_SH_IDR_PIC_ID, h264Ue(c, 65535, "idr_pic_id"c)); }
+  var poc: int64 := h264Get(s, H264_SPS_POC_TYPE);
+  var bottom: int64 := h264Get(p, H264_PPS_BOTTOM_POC);
+  var lo: int64 := -2147483647;
+  var hi: int64 := 2147483647;
+  if (poc == 0) {
+    h264Put(h, H264_SH_POC_LSB, h264U(c, h264Get(s, H264_SPS_POC_LSB_BITS), "pic_order_cnt_lsb"c));
+    if (bottom != 0 && field == 0) {
+      h264Put(h, H264_SH_DELTA_BOTTOM, h264Se(c, lo, hi, "delta_pic_order_cnt_bottom"c));
+    }
+  }
+  if (poc == 1 && h264Get(s, H264_SPS_DELTA_ZERO) == 0) {
+    h264Put(h, H264_SH_DELTA_POC0, h264Se(c, lo, hi, "delta_pic_order_cnt"c));
+    if (bottom != 0 && field == 0) {
+      h264Put(h, H264_SH_DELTA_POC1, h264Se(c, lo, hi, "delta_pic_order_cnt"c));
+    }
+  }
+  if (h264Get(p, H264_PPS_REDUNDANT) != 0) {
+    h264Put(h, H264_SH_REDUNDANT, h264Ue(c, 127, "redundant_pic_cnt"c));
+  }
+  if (t == 1) { h264Put(h, H264_SH_DIRECT_SPATIAL, h264U(c, 1, "direct_spatial_mv_pred_flag"c)); }
+  var n0: int64 := 0;
+  var n1: int64 := 0;
+  if (t == 0 || t == 1 || t == 3) {
+    n0 := h264Get(p, H264_PPS_REF_L0);
+    if (t == 1) { n1 := h264Get(p, H264_PPS_REF_L1); }
+    if (h264U(c, 1, "num_ref_idx_active_override_flag"c) != 0) {
+      n0 := 1 + h264Ue(c, 31, "num_ref_idx_l0_active_minus1"c);
+      if (t == 1) { n1 := 1 + h264Ue(c, 31, "num_ref_idx_l1_active_minus1"c); }
+    }
+    var cap: int64 := 16 * (1 + field);
+    if (n0 > cap || n1 > cap) { h264Fail(c); return H264_E_DATA; }
+  }
+  h264Put(h, H264_SH_REF_L0, n0);
+  h264Put(h, H264_SH_REF_L1, n1);
+
+  var maxPicNum: int64 := (1 << fnBits) * (1 + field);
+  if (t != 2 && t != 4) {
+    if (h264U(c, 1, "ref_pic_list_modification_flag_l0"c) != 0) {
+      h264ModList(c, h, H264_SH_MOD_L0, H264_SH_MOD_COUNT_L0, n0, maxPicNum);
+    }
+  }
+  if (t == 1) {
+    if (h264U(c, 1, "ref_pic_list_modification_flag_l1"c) != 0) {
+      h264ModList(c, h, H264_SH_MOD_L1, H264_SH_MOD_COUNT_L1, n1, maxPicNum);
+    }
+  }
+
+  var depthY: int64 := h264Get(s, H264_SPS_DEPTH_LUMA);
+  if ((h264Get(p, H264_PPS_WEIGHTED) != 0 && (t == 0 || t == 3))
+      || (h264Get(p, H264_PPS_BIPRED_IDC) == 1 && t == 1)) {
+    var cat: int64 := h264Get(s, H264_SPS_CHROMA_FORMAT);   // ChromaArrayType
+    if (planes != 0) { cat := 0; }
+    h264Put(h, H264_SH_LUMA_DENOM, h264Ue(c, 7, "luma_log2_weight_denom"c));
+    if (cat != 0) { h264Put(h, H264_SH_CHROMA_DENOM, h264Ue(c, 7, "chroma_log2_weight_denom"c)); }
+    h264Weights(c, h, H264_SH_WEIGHT_L0, n0, cat, 0);
+    if (t == 1) { h264Weights(c, h, H264_SH_WEIGHT_L1, n1, cat, 1); }
+  }
+  if (refIdc != 0) { h264Marking(c, h, idr, maxPicNum); }
+  if (h264Get(p, H264_PPS_CABAC) != 0 && t != 2 && t != 4) {
+    h264Put(h, H264_SH_CABAC_INIT, h264Ue(c, 2, "cabac_init_idc"c));
+  }
+  var qp: int64 := h264Get(p, H264_PPS_INIT_QP);
+  qp := qp + h264Se(c, 0 - 6 * (depthY - 8) - qp, 51 - qp, "slice_qp_delta"c);
+  h264Put(h, H264_SH_QP, qp);
+  if (t == 3 || t == 4) {
+    if (t == 3) { h264Put(h, H264_SH_SP_SWITCH, h264U(c, 1, "sp_for_switch_flag"c)); }
+    var qs: int64 := h264Get(p, H264_PPS_INIT_QS);
+    h264Put(h, H264_SH_QS, qs + h264Se(c, 0 - qs, 51 - qs, "slice_qs_delta"c));
+  }
+  if (h264Get(p, H264_PPS_DEBLOCK_CTRL) != 0) {
+    var dis: int64 := h264Ue(c, 2, "disable_deblocking_filter_idc"c);
+    h264Put(h, H264_SH_DEBLOCK_IDC, dis);
+    if (dis != 1) {
+      h264Put(h, H264_SH_ALPHA_DIV2, h264Se(c, -6, 6, "slice_alpha_c0_offset_div2"c));
+      h264Put(h, H264_SH_BETA_DIV2, h264Se(c, -6, 6, "slice_beta_offset_div2"c));
+    }
+  }
+  var kind: int64 := h264Get(p, H264_PPS_GROUP_TYPE);
+  if (h264Get(p, H264_PPS_SLICE_GROUPS) > 1 && kind >= 3 && kind <= 5) {
+    var units: int64 := h264Get(s, H264_SPS_WIDTH_MBS) * h264Get(s, H264_SPS_HEIGHT_UNITS);
+    var rate: int64 := h264Get(p, H264_PPS_GROUP_RATE);
+    var bits: int64 := 0;
+    while ((1 << bits) * rate < units + rate) { bits := bits + 1; }
+    var cycle: int64 := h264U(c, bits, "slice_group_change_cycle"c);
+    if (cycle > (units + rate - 1) / rate) { h264Fail(c); }
+    h264Put(h, H264_SH_GROUP_CYCLE, cycle);
+  }
+  // slice_data() follows, so the reader must still be in front of the stop bit.
+  if (h264Bad(c) || !h264More(c)) { return H264_E_DATA; }
+  h264Put(h, H264_SH_DATA_BYTE, peek64(c + H264_R_POS));
+  h264Put(h, H264_SH_DATA_BIT, peek64(c + H264_R_BIT));
+  return nalType;
+}
+
+// ============================================================================
+// Entry point
+// ============================================================================
+
+// Reads one NAL unit (header byte first, no start code or length prefix).
+// sh is an H264_SH_BYTES buffer for slices; with sh = 0 a slice is an error.
+pub fn H264ParseNal(ctx: int64, nal: int64, len: int64, sh: int64): int64 {
+  poke64(ctx + H264_R_TRCNT, 0);
+  if (len < 1) { return H264_E_DATA; }
+  var head: int64 := peek8(nal);
+  if ((head & 128) != 0) { return H264_E_DATA; }
+  var refIdc: int64 := (head >> 5) & 3;
+  var kind: int64 := head & 31;
+  // Data partitioning (2..4) carries primary picture data and cannot be skipped.
+  if (kind >= 2 && kind <= 4) { return H264_E_UNSUPPORTED; }
+  // SEI, delimiters, filler, extensions and unspecified types: a base layer
+  // decoder may ignore them (7.4.1).
+  if (kind != H264_NAL_SLICE && kind != H264_NAL_IDR && kind != H264_NAL_SPS && kind != H264_NAL_PPS) {
+    return H264_SKIPPED;
+  }
+  if (kind == H264_NAL_IDR && refIdc == 0) { return H264_E_DATA; }
+
+  // Stop bit: lowest set bit of the last non-zero byte.
+  var last: int64 := len - 1;
+  while (last > 0 && peek8(nal + last) == 0) { last := last - 1; }
+  if (last == 0) { return H264_E_DATA; }
+  var v: int64 := peek8(nal + last);
+  var bit: int64 := 7;
+  while ((v & 1) == 0) { v := v >> 1; bit := bit - 1; }
+
+  poke64(ctx + H264_R_BUF, nal);
+  poke64(ctx + H264_R_LEN, len);
+  poke64(ctx + H264_R_POS, 1);
+  poke64(ctx + H264_R_BIT, 0);
+  poke64(ctx + H264_R_ZEROS, 0);
+  poke64(ctx + H264_R_ERR, 0);
+  poke64(ctx + H264_R_STOPB, last);
+  poke64(ctx + H264_R_STOPN, bit);
+
+  if (kind == H264_NAL_SPS) { return h264SpsData(ctx, ctx); }
+  if (kind == H264_NAL_PPS) { return h264PpsData(ctx, ctx); }
+  if (sh == 0) { return H264_E_DATA; }
+  return h264SliceData(ctx, ctx, sh, kind, refIdc);
+}
