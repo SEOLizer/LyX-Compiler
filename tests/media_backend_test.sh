@@ -47,7 +47,7 @@ LIST
 # followed (streaming comes later)
 while read -r name code; do
   out="$( ulimit -v 2000000; timeout 60 "$TMP/probe" "$C/$name" 2>&1 )"
-  printf '%s\n' "$out" | grep -qx "error=$code" || fail "$name: $out"
+  grep -qx "error=$code" <<<"$out" || fail "$name: $out"
 done <<'LIST'
 abgeschnitten.mp4 -100
 hls_ts/index.m3u8 -112
@@ -56,7 +56,7 @@ dash/index.mpd -112
 LIST
 
 # variable frame rate: the intervals survive decoding
-"$TMP/probe" "$C/vfr.mp4" | grep -q ' first_pts=0 last_pts=50176 gaps_ms=40,80 ' || fail "vfr time stamps"
+out="$("$TMP/probe" "$C/vfr.mp4")"; grep -q ' first_pts=0 last_pts=50176 gaps_ms=40,80 ' <<<"$out" || fail "vfr time stamps"
 
 # limits: more than 32 tracks, more than 8192x8192 pixels
 if command -v ffmpeg >/dev/null; then
@@ -65,7 +65,7 @@ if command -v ffmpeg >/dev/null; then
   ffmpeg -v error -f lavfi -i color=size=16384x4200:duration=0.04 -frames:v 1 -c:v mjpeg -f avi "$TMP/big.avi"
   for f in tracks.mkv big.avi; do
     out="$( ulimit -v 2000000; timeout 60 "$TMP/probe" "$TMP/$f" 2>&1 )"
-    printf '%s\n' "$out" | grep -qx 'error=-103' || fail "limit $f: $out"
+    grep -qx 'error=-103' <<<"$out" || fail "limit $f: $out"
   done
 else
   echo "SKIP limit files (no ffmpeg)"
@@ -74,7 +74,7 @@ fi
 # an adapter with another ABI number is refused
 if [ -e "$LYX_MEDIA_LIB/badabi/liblyxmedia.so.1" ]; then
   out="$(LD_LIBRARY_PATH="$LYX_MEDIA_LIB/badabi" "$TMP/probe" "$C/film.mp4")"
-  printf '%s\n' "$out" | grep -qx 'error=-102' || fail "abi mismatch: $out"
+  grep -qx 'error=-102' <<<"$out" || fail "abi mismatch: $out"
 else
   echo "SKIP abi mismatch (no badabi stub)"
 fi
@@ -89,7 +89,7 @@ fi
 
 if [ -e "$LYX_MEDIA_LIB/nobackend/liblyxmedia.so.1" ]; then
   out="$(LD_LIBRARY_PATH="$LYX_MEDIA_LIB/nobackend" "$TMP/probe" "$C/film.mp4")"
-  printf '%s\n' "$out" | grep -qx 'error=-112' || fail "nobackend: $out"
+  grep -qx 'error=-112' <<<"$out" || fail "nobackend: $out"
 fi
 
 # damaged input: the probe must end by itself with 0 or 1
