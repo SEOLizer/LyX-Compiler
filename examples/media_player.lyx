@@ -1,9 +1,15 @@
 // examples/media_player.lyx — play a media file with picture and sound on Linux.
 //
-//   media_player FILE [--shot=OUT]
+//   media_player FILE [--shot=OUT] [--exit=end]
 //
-// Esc, q or closing the window ends playback. No pause, no seek.
-// --shot=OUT writes the rendered pixels of the 10th shown picture as raw RGBA.
+// Control bar like a browser player: play/pause, stop, progress bar (click or
+// drag to seek). It shows while paused and for 2.5 s after the mouse moved.
+// Keys: space play/pause, left/right 10 s back/forward, Esc or q quit. A click
+// on the picture toggles play/pause. At the end the player stays open, paused.
+// --exit=end quits there instead. --shot=OUT writes the pixels of the 10th
+// shown picture (without the bar) as raw RGBA.
+// Files without a known duration (some WebM) cannot be navigated; files without
+// a picture have no window and end by themselves.
 // Needs liblyxmedia.so.1 (std.media) and libSDL2-2.0.so.0.
 //
 // Runs WITHOUT @capabilities, so there is no seccomp filter: SDL, the GPU driver
@@ -13,7 +19,7 @@
 // Output at the end:
 //   video frames=<n> shown=<n> dropped=<n> max_late_ms=<n>
 //   audio samples=<n> rate=<hz> channels=<n>
-//   wall_ms=<n>
+//   wall_ms=<n> pos_ms=<position when quitting>
 
 unit media_player;
 
@@ -60,6 +66,14 @@ extern fn SDL_RenderReadPixels(r: int64, rect: int64, format: int64, pixels: int
 @cap(network.unix)
 extern fn SDL_GetRendererOutputSize(r: int64, w: int64, h: int64): int32 link "libSDL2-2.0.so.0";
 @cap(network.unix)
+extern fn SDL_SetRenderDrawColor(r: int64, red: int64, green: int64, blue: int64, alpha: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_SetRenderDrawBlendMode(r: int64, mode: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_RenderFillRect(r: int64, rect: int64): int32 link "libSDL2-2.0.so.0";
+@cap(network.unix)
+extern fn SDL_ClearQueuedAudio(dev: int64) link "libSDL2-2.0.so.0";
+@cap(network.unix)
 extern fn SDL_RenderPresent(r: int64) link "libSDL2-2.0.so.0";
 @cap(network.unix)
 extern fn SDL_OpenAudioDevice(device: int64, iscapture: int64, desired: int64, obtained: int64, changes: int64): int32 link "libSDL2-2.0.so.0";
@@ -87,6 +101,14 @@ con EV_QUIT: int64 := 256;
 con EV_KEYDOWN: int64 := 768;
 con KEY_ESC: int64 := 27;
 con KEY_Q: int64 := 113;
+con KEY_SPACE: int64 := 32;
+con KEY_LEFT: int64 := 1073741904;
+con KEY_RIGHT: int64 := 1073741903;
+con EV_WINDOW: int64 := 512;
+con EV_MOUSEMOTION: int64 := 1024;
+con EV_MOUSEDOWN: int64 := 1025;
+con EV_MOUSEUP: int64 := 1026;
+con BLEND: int64 := 1;
 
 con PIX_YUV420P: int64 := 0;               // FFmpeg pixel format numbers
 
@@ -94,6 +116,10 @@ con QCAP: int64 := 1024;                   // packets per track
 con VIDEO_THREADS: int64 := 4;
 con AUDIO_AHEAD_US: int64 := 500000;
 con LATE_US: int64 := 50000;
+con BAR_MS: int64 := 2500;                 // bar stays after mouse movement
+con STEP_US: int64 := 10000000;            // left/right keys
+con SNAP_US: int64 := 120000;              // larger clock error: jump
+con NO_TARGET: int64 := -4000000000000000;
 
 // ---- one track: packet queue and decoder ----------------------------------
 con S_DEC: int64 := 0;
@@ -132,6 +158,29 @@ var _shown: int64 := 0;
 var _frames: int64 := 0;
 var _dropped: int64 := 0;
 var _maxLateUs: int64 := 0;
+
+var _pending: int64 := 0;                  // next video frame
+var _held: int64 := 0;                     // last frame before a seek target
+var _pendingUs: int64 := 0;
+var _lastUs: int64 := 0;
+var _started: bool := false;               // clock is anchored
+var _skipped: int64 := 0;
+
+var _paused: bool := false;
+var _ended: bool := false;
+var _catching: bool := false;              // decoding up to a seek target
+var _targetUs: int64 := NO_TARGET;         // nothing before this is played
+var _startUs: int64 := 0;                  // start of the file's time line
+var _durUs: int64 := 0;                    // 0 = unknown, no navigation
+var _posUs: int64 := 0;                    // time of the picture on screen
+var _dragging: bool := false;
+var _dragUs: int64 := 0;                   // knob position while dragging
+var _barUntil: int64 := 0;                 // tick
+var _barShown: bool := false;
+var _dirty: bool := false;
+var _logW: int64 := 0;                     // logical render size
+var _logH: int64 := 0;
+var _rect: int64 := 0;
 
 fn field(name: pchar, v: int64): void { PrintStr(name); PrintInt(v); }
 
@@ -250,6 +299,14 @@ fn queuedUs(): int64 {
   return bytes * 1000000 / (_rate * _channels * 2);
 }
 
+// Sound runs only while playing and after a seek has reached its target.
+fn applyPause(): void {
+  if (_dev == 0) { return; }
+  var hold: int64 := 0;
+  if (_paused || _catching) { hold := 1; }
+  SDL_PauseAudioDevice(_dev, hold);
+}
+
 fn openAudio(rate: int64, channels: int64): void {
   var spec: int64 := alloc(32);
   var i: int64 := 0;
@@ -265,7 +322,7 @@ fn openAudio(rate: int64, channels: int64): void {
   _dev := dev;
   _rate := rate;
   _channels := channels;
-  SDL_PauseAudioDevice(dev, 0);
+  applyPause();
 }
 
 fn feedAudio(): void {
@@ -280,7 +337,8 @@ fn feedAudio(): void {
     var start: int64 := ptsUs(f, _audioEndUs);
     var r: int64 := MediaRelease(f);
     if (_dev == 0) { poke64(_a + S_DONE, 1); _a := 0; return; }   // play silent
-    if (n > 0 && rate == _rate && channels == _channels) {
+    var before: bool := rate > 0 && start + count * 1000000 / rate <= _targetUs;
+    if (!before && n > 0 && rate == _rate && channels == _channels) {
       var q: int32 := SDL_QueueAudio(_dev, _buf, n);
       _samples := _samples + count;
       _audioEndUs := start + count * 1000000 / rate;
@@ -307,6 +365,9 @@ fn openWindow(f: int64): bool {
   _renderer := SDL_CreateRenderer(_window, -1, 0);
   if (_renderer == 0) { sdlError("no renderer"c); return false; }
   var rl: int32 := SDL_RenderSetLogicalSize(_renderer, w, h);
+  var bm: int32 := SDL_SetRenderDrawBlendMode(_renderer, BLEND);
+  _logW := w;
+  _logH := h;
   return true;
 }
 
@@ -343,12 +404,93 @@ fn show(f: int64, shot: pchar): bool {
   }
   var u: int32 := SDL_UpdateTexture(_texture, 0, pixels, pitch);
   if (img > 0) { var r: int64 := MediaRelease(img); }
+  _shown := _shown + 1;
+  if (_shown == 10) { draw(shot); } else { draw(""c); }
+  return true;
+}
+
+// ---- control bar ------------------------------------------------------------
+fn barHeight(): int64 {
+  var h: int64 := _logH / 12;
+  if (h < 20) { h := 20; }
+  return h;
+}
+
+fn barVisible(): bool {
+  return _paused || _dragging || SDL_GetTicks64() < _barUntil;
+}
+
+fn color(r: int64, g: int64, b: int64, a: int64): void {
+  var rc: int32 := SDL_SetRenderDrawColor(_renderer, r, g, b, a);
+}
+
+fn fill(x: int64, y: int64, w: int64, h: int64): void {
+  poke32(_rect, x);
+  poke32(_rect + 4, y);
+  poke32(_rect + 8, w);
+  poke32(_rect + 12, h);
+  var rc: int32 := SDL_RenderFillRect(_renderer, _rect);
+}
+
+// Left and right end of the progress track.
+fn trackFrom(): int64 { return 2 * barHeight() + barHeight() / 4; }
+fn trackTo(): int64 { return _logW - barHeight() / 2; }
+
+// Time on the file's line -> 0.._durUs
+fn relative(us: int64): int64 {
+  var r: int64 := us - _startUs;
+  if (r > _durUs) { r := _durUs; }
+  if (r < 0) { r := 0; }
+  return r;
+}
+
+fn drawBar(): void {
+  var bh: int64 := barHeight();
+  var top: int64 := _logH - bh;
+  var u: int64 := bh / 10;                  // icon unit
+  color(0, 0, 0, 160);
+  fill(0, top, _logW, bh);
+
+  color(255, 255, 255, 255);
+  if (_paused) {                            // triangle: play
+    var i: int64 := 0;
+    while (i < 6 * u) {
+      var half: int64 := (6 * u - i) * 3 * u / (6 * u);
+      fill(2 * u + i, top + 5 * u - half, 1, 2 * half + 1);
+      i := i + 1;
+    }
+  } else {                                  // two bars: pause
+    fill(2 * u, top + 2 * u, 2 * u, 6 * u);
+    fill(6 * u, top + 2 * u, 2 * u, 6 * u);
+  }
+  fill(bh + 2 * u, top + 2 * u, 6 * u, 6 * u);   // square: stop
+
+  var x0: int64 := trackFrom();
+  var len: int64 := trackTo() - x0;
+  var mid: int64 := top + bh / 2;
+  color(255, 255, 255, 80);
+  fill(x0, mid - u / 2, len, u + 1);
+  if (_durUs > 0 && len > 0) {
+    var at: int64 := relative(_posUs);
+    if (_dragging) { at := _dragUs; }
+    var px: int64 := len * (at / 1000) / (_durUs / 1000 + 1);
+    color(230, 33, 23, 255);
+    fill(x0, mid - u / 2, px, u + 1);
+    fill(x0 + px - u, mid - 2 * u, 2 * u + 1, 4 * u + 1);
+  }
+}
+
+// Picture plus bar. shot != "" saves the picture before the bar is drawn.
+fn draw(shot: pchar): void {
+  if (_renderer == 0 || _texture == 0) { return; }
+  color(0, 0, 0, 255);
   var c: int32 := SDL_RenderClear(_renderer);
   var cp: int32 := SDL_RenderCopy(_renderer, _texture, 0, 0);
-  _shown := _shown + 1;
-  if (shot != 0 && _shown == 10) { writeShot(shot); }
+  if (shot != 0 && peek8(shot as int64) != 0) { writeShot(shot); }
+  _barShown := barVisible();
+  if (_barShown) { drawBar(); }
   SDL_RenderPresent(_renderer);
-  return true;
+  _dirty := false;
 }
 
 fn writeShot(path: pchar): void {
@@ -371,38 +513,140 @@ fn writeShot(path: pchar): void {
   free(px, w * h * 4);
 }
 
+// ---- navigation -------------------------------------------------------------
+fn resetStream(s: int64): void {
+  if (s == 0) { return; }
+  while (peek64(s + S_COUNT) > 0) {
+    var head: int64 := peek64(s + S_HEAD);
+    var r: int64 := MediaRelease(peek64(s + S_Q + head * 8));
+    poke64(s + S_HEAD, (head + 1) % QCAP);
+    poke64(s + S_COUNT, peek64(s + S_COUNT) - 1);
+  }
+  poke64(s + S_HEAD, 0);
+  poke64(s + S_DRAINED, 0);
+  poke64(s + S_DONE, 0);
+  var f: int64 := MediaDecoderFlush(peek64(s + S_DEC));
+}
+
+// Jump to rel microseconds after the start. The demuxer lands on the key frame
+// before; play() and feedAudio() throw away everything up to the target.
+fn seek(rel: int64): void {
+  if (rel > 0 && _durUs <= 0) { return; }
+  // the very end has no frame of its own
+  if (_durUs > 0 && rel > _durUs - 100000) { rel := _durUs - 100000; }
+  if (rel < 0) { rel := 0; }
+  var target: int64 := _startUs + rel;
+  var idx: int64 := _vIdx;
+  if (idx < 0) { idx := _aIdx; }
+  var ts: int64 := MediaTimeRescale(target, 1, 1000000, MediaDemuxTrack(_dmx, idx, MEDIA_TI_TB_NUM), MediaDemuxTrack(_dmx, idx, MEDIA_TI_TB_DEN));
+  if (ts == MEDIA_TIME_UNKNOWN) { return; }
+  if (MediaDemuxSeek(_dmx, idx, ts) != MEDIA_OK) { return; }
+  resetStream(_v);
+  resetStream(_a);
+  _eof := 0;
+  if (_pending != 0) { var rp: int64 := MediaRelease(_pending); _pending := 0; }
+  if (_held != 0) { var rh: int64 := MediaRelease(_held); _held := 0; }
+  if (_dev != 0) { SDL_ClearQueuedAudio(_dev); }
+  _targetUs := target;
+  _audioEndUs := target;
+  _lastUs := target;
+  _posUs := target;
+  _skipped := 0;
+  _started := false;
+  _ended := false;
+  _catching := _v != 0;
+  _dirty := true;
+  applyPause();
+}
+
+fn togglePause(): void {
+  if (_ended) { seek(0); _paused := false; } else { _paused := !_paused; }
+  _started := false;                        // the clock starts again from here
+  _dirty := true;
+  applyPause();
+}
+
+fn stopPlayback(): void {
+  _paused := true;
+  seek(0);
+  applyPause();
+}
+
+fn dragTo(x: int64): void {
+  var x0: int64 := trackFrom();
+  var len: int64 := trackTo() - x0;
+  if (len <= 0) { return; }
+  var d: int64 := x - x0;
+  if (d < 0) { d := 0; }
+  if (d > len) { d := len; }
+  _dragUs := _durUs / len * d;
+  _dirty := true;
+}
+
+// Mouse coordinates arrive in logical (picture) pixels.
+fn click(x: int64, y: int64): void {
+  var bh: int64 := barHeight();
+  if (y < _logH - bh) { togglePause(); return; }
+  if (x < bh) { togglePause(); return; }
+  if (x < 2 * bh) { stopPlayback(); return; }
+  if (_durUs > 0 && x >= trackFrom() - bh / 4 && x <= trackTo() + bh / 4) {
+    _dragging := true;
+    dragTo(x);
+  }
+}
+
 fn quitRequested(): bool {
   var quit: bool := false;
   while (SDL_PollEvent(_event) != 0) {
     var t: int64 := peek32(_event);
     if (t == EV_QUIT) { quit := true; }
+    if (t == EV_WINDOW) { _dirty := true; }
     if (t == EV_KEYDOWN) {
       var key: int64 := peek32(_event + 20);
       if (key == KEY_ESC || key == KEY_Q) { quit := true; }
+      if (key == KEY_SPACE) { togglePause(); }
+      if (key == KEY_LEFT && _durUs > 0) { seek(relative(_posUs) - STEP_US); }
+      if (key == KEY_RIGHT && _durUs > 0) { seek(relative(_posUs) + STEP_US); }
+    }
+    if (t == EV_MOUSEMOTION || t == EV_MOUSEDOWN || t == EV_MOUSEUP) {
+      var x: int64 := peek32(_event + 20) as int32;
+      var y: int64 := peek32(_event + 24) as int32;
+      _barUntil := SDL_GetTicks64() + BAR_MS;
+      _dirty := true;
+      var left: bool := (peek8(_event + 16) & 255) == 1;
+      if (t == EV_MOUSEDOWN && left) { click(x, y); }
+      if (t == EV_MOUSEMOTION && _dragging) { dragTo(x); }
+      if (t == EV_MOUSEUP && left && _dragging) {
+        dragTo(x);
+        _dragging := false;
+        seek(_dragUs);
+      }
     }
   }
   return quit;
 }
 
 // ---- main loop: sound is the master clock ------------------------------------
-fn play(shot: pchar): void {
-  var pending: int64 := 0;          // next video frame
-  var pendingUs: int64 := 0;
-  var lastUs: int64 := 0;
+fn showPending(shot: pchar): bool {
+  _posUs := _pendingUs;
+  var ok: bool := show(_pending, shot);
+  if (!ok && _err == MEDIA_OK) { _err := MEDIA_E_UNSUPPORTED; }
+  return ok;
+}
+
+fn play(shot: pchar, exitAtEnd: bool): void {
   var anchorUs: int64 := 0;         // clock value at anchorTick
   var anchorTick: int64 := 0;
-  var started: bool := false;
-  var skipped: int64 := 0;
+  var lastHeard: int64 := 0;
 
   // Creating the window takes a few hundred ms. Do it before sound and clock
   // start, otherwise the first pictures are already late.
   if (_v != 0) {
-    pending := nextFrame(_v);
-    if (pending != 0) {
-      _frames := 1;
-      pendingUs := ptsUs(pending, 0);
-      lastUs := pendingUs;
-      if (!openWindow(pending)) { _err := MEDIA_E_UNSUPPORTED; var rf: int64 := MediaRelease(pending); return; }
+    _pending := nextFrame(_v);
+    if (_pending != 0) {
+      _pendingUs := ptsUs(_pending, 0);
+      _lastUs := _pendingUs;
+      if (!openWindow(_pending)) { _err := MEDIA_E_UNSUPPORTED; var rf: int64 := MediaRelease(_pending); _pending := 0; return; }
     }
   }
 
@@ -410,57 +654,106 @@ fn play(shot: pchar): void {
     if (quitRequested()) { break; }
     demux();
     feedAudio();
-    if (pending == 0 && _v != 0) {
-      pending := nextFrame(_v);
-      if (pending != 0) {
-        _frames := _frames + 1;
-        pendingUs := ptsUs(pending, lastUs + 40000);
-        lastUs := pendingUs;
+    if (_pending == 0 && _v != 0) {
+      _pending := nextFrame(_v);
+      if (_pending != 0) {
+        _pendingUs := ptsUs(_pending, _lastUs + 40000);
+        _lastUs := _pendingUs;
       }
     }
+
+    if (_catching) {
+      if (_pending != 0 && _pendingUs < _targetUs) {
+        // keep it: a target behind the last frame shows that one
+        if (_held != 0) { var rh: int64 := MediaRelease(_held); }
+        _held := _pending;
+        _pending := 0;
+        continue;
+      }
+      if (_pending == 0) {
+        if (peek64(_v + S_DONE) == 0) { SDL_Delay(2); continue; }
+        _pending := _held;
+        _held := 0;
+        _pendingUs := _targetUs;
+      }
+      if (_pending != 0) {
+        _frames := _frames + 1;
+        if (!showPending(shot)) { break; }
+        var rc: int64 := MediaRelease(_pending);
+        _pending := 0;
+      }
+      if (_held != 0) { var rk: int64 := MediaRelease(_held); _held := 0; }
+      _catching := false;
+      _started := false;
+      applyPause();
+      continue;
+    }
+
+    if (_dirty || barVisible() != _barShown) {
+      if (_paused || _pending == 0 || _v == 0) { draw(""c); }
+    }
+    if (_paused) { SDL_Delay(10); continue; }
 
     var now: int64 := SDL_GetTicks64();
     var queued: int64 := queuedUs();
     var clock: int64 := anchorUs + (now - anchorTick) * 1000;
     if (queued > 0) {
       // shortcut: the sound card's own buffer (about 40 ms) is not subtracted
-      clock := _audioEndUs - queued;
-      anchorUs := clock;
+      // SDL hands sound to the device in blocks, so this moves in steps of 40 ms
+      // and more. Run on with the tick in between and pull towards it gently,
+      // otherwise pictures come in pairs and gaps.
+      var heard: int64 := _audioEndUs - queued;
+      if (!_started || heard != lastHeard) {
+        var off: int64 := heard - clock;
+        if (!_started || off > SNAP_US || off < 0 - SNAP_US) { clock := heard; } else { clock := clock + off / 16; }
+        anchorUs := clock;
+        anchorTick := now;
+        lastHeard := heard;
+        _started := true;
+      }
+      if (clock > heard + SNAP_US) { clock := heard + SNAP_US; }
+    } else if (!_started && _pending != 0) {
+      anchorUs := _pendingUs;
       anchorTick := now;
-      started := true;
-    } else if (!started && pending != 0) {
-      anchorUs := pendingUs;
-      anchorTick := now;
-      clock := pendingUs;
-      started := true;
+      clock := _pendingUs;
+      _started := true;
     }
 
-    if (pending != 0 && pendingUs <= clock) {
-      var late: int64 := clock - pendingUs;
+    if (_pending != 0 && _pendingUs <= clock) {
+      var late: int64 := clock - _pendingUs;
+      _frames := _frames + 1;
       // never drop more than 10 in a row, so a slow machine still shows motion
-      if (late > LATE_US && skipped < 10) {
+      if (late > LATE_US && _skipped < 10) {
         _dropped := _dropped + 1;
-        skipped := skipped + 1;
+        _skipped := _skipped + 1;
       } else {
         if (late > _maxLateUs) { _maxLateUs := late; }
-        if (!show(pending, shot)) { if (_err == MEDIA_OK) { _err := MEDIA_E_UNSUPPORTED; } break; }
-        skipped := 0;
+        if (!showPending(shot)) { break; }
+        _skipped := 0;
       }
-      var r: int64 := MediaRelease(pending);
-      pending := 0;
+      var r: int64 := MediaRelease(_pending);
+      _pending := 0;
     } else {
-      var videoDone: bool := _v == 0 || (pending == 0 && peek64(_v + S_DONE) != 0);
+      var videoDone: bool := _v == 0 || (_pending == 0 && peek64(_v + S_DONE) != 0);
       var audioDone: bool := _a == 0 || (peek64(_a + S_DONE) != 0 && queued == 0);
-      if (videoDone && audioDone) { break; }
+      if (videoDone && audioDone) {
+        if (exitAtEnd || _window == 0) { break; }
+        _paused := true;
+        _ended := true;
+        _posUs := _startUs + _durUs;
+        _dirty := true;
+        applyPause();
+      }
       SDL_Delay(2);
     }
   }
-  if (pending != 0) { var rp: int64 := MediaRelease(pending); }
+  if (_pending != 0) { var rp: int64 := MediaRelease(_pending); }
+  if (_held != 0) { var rq: int64 := MediaRelease(_held); }
 }
 
 pub fn main(argc: int64, argv: pchar): int64 {
   if (argc < 2) {
-    PrintStr("usage: media_player FILE [--shot=OUT]\n");
+    PrintStr("usage: media_player FILE [--shot=OUT] [--exit=end]\n");
     return 2;
   }
   var shot: pchar := ArgvGetStr(argc, argv, "shot"c);
@@ -485,12 +778,22 @@ pub fn main(argc: int64, argv: pchar): int64 {
   if (_vIdx >= 0) { _v := streamNew(_vIdx); }
   if (_aIdx >= 0) { _a := streamNew(_aIdx); }
   if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
+  var main: int64 := _vIdx;
+  if (main < 0) { main := _aIdx; }
+  var num: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_TB_NUM);
+  var den: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_TB_DEN);
+  var start: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_START);
+  var dur: int64 := MediaDemuxTrack(_dmx, main, MEDIA_TI_DURATION);
+  if (start != MEDIA_TIME_UNKNOWN) { _startUs := MediaTimeRescale(start, num, den, 1, 1000000); }
+  if (dur != MEDIA_TIME_UNKNOWN && dur > 0) { _durUs := MediaTimeRescale(dur, num, den, 1, 1000000); }
+  _posUs := _startUs;
 
   if (SDL_Init(INIT_VIDEO | INIT_AUDIO) != 0) { sdlError("SDL_Init"c); return 1; }
   SDL_SetYUVConversionMode(YUV_AUTOMATIC);    // default is BT.601 for all sizes
   _event := alloc(56);
+  _rect := alloc(16);
   var t0: int64 := SDL_GetTicks64();
-  play(shot);
+  play(shot, ArgvGetStr(argc, argv, "exit"c) != 0);
   var wall: int64 := SDL_GetTicks64() - t0;
   SDL_Quit();
 
@@ -502,6 +805,7 @@ pub fn main(argc: int64, argv: pchar): int64 {
   field(" rate=", _rate);
   field(" channels=", _channels);
   field("\nwall_ms=", wall);
+  field(" pos_ms=", (_posUs - _startUs) / 1000);
   PrintStr("\n");
   if (_err != MEDIA_OK) { field("error=", _err); PrintStr("\n"); return 1; }
   return 0;

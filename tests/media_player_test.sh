@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# examples/media_player: picture, sound and timing, headless (SDL dummy drivers).
+# examples/media_player: picture, sound, timing and control bar, headless (SDL
+# dummy drivers). tests/media/sdl_script.c clicks and presses keys.
 #   LYX_MEDIA_LIB     directory holding liblyxmedia.so.1
 #   LYX_MEDIA_CORPUS  directory made by the media corpus script
 set -uo pipefail
@@ -25,7 +26,7 @@ num() { sed -n "s/.*$1=\([0-9]*\).*/\1/p" <<<"$out" | head -1; }
 # name, decoded pictures, audio samples per channel
 for c in "film.mp4 100 192512" "vfr.mp4 75 0"; do
   read -r name frames samples <<<"$c"
-  play "$C/$name"
+  play "$C/$name" --exit=end
   [ $rc -eq 0 ] || fail "$name rc=$rc: $out"
   [ "$(num frames)" = "$frames" ] || fail "$name frames: $out"
   [ "$(( $(num shown) + $(num dropped) ))" = "$frames" ] || fail "$name shown+dropped: $out"
@@ -35,7 +36,7 @@ for c in "film.mp4 100 192512" "vfr.mp4 75 0"; do
 done
 
 # the rendered picture: at x=10 y=200 the test pattern is red
-play "$C/film.mp4" --shot="$TMP/shot.raw"
+play "$C/film.mp4" --exit=end --shot="$TMP/shot.raw"
 [ "$(stat -c %s "$TMP/shot.raw" 2>/dev/null)" = 307200 ] || fail "shot size: $out"
 read -r r g b _ <<<"$(od -An -tu1 -j $(( (200 * 320 + 10) * 4 )) -N4 "$TMP/shot.raw" 2>/dev/null)"
 [ "${r:-0}" -gt 200 ] && [ "${g:-255}" -lt 60 ] && [ "${b:-255}" -lt 60 ] || fail "shot colour r=$r g=$g b=$b"
@@ -45,7 +46,7 @@ read -r r g b _ <<<"$(od -An -tu1 -j $(( (200 * 320 + 10) * 4 )) -N4 "$TMP/shot.
 if command -v ffmpeg >/dev/null; then
   ffmpeg -v error -f lavfi -i color=c=0x00ff00:size=1280x720:rate=25:duration=1 \
     -vf scale=out_color_matrix=bt709:out_range=tv,format=yuv420p -colorspace bt709 -c:v libx264 -qp 0 "$TMP/hd.mp4"
-  play "$TMP/hd.mp4" --shot="$TMP/hd.raw"
+  play "$TMP/hd.mp4" --exit=end --shot="$TMP/hd.raw"
   read -r r g b _ <<<"$(od -An -tu1 -j $(( (360 * 1280 + 640) * 4 )) -N4 "$TMP/hd.raw" 2>/dev/null)"
   [ "${r:-255}" -lt 8 ] && [ "${g:-0}" -gt 247 ] && [ "${b:-255}" -lt 8 ] || fail "BT.709 colour r=$r g=$g b=$b"
 else
@@ -57,5 +58,60 @@ for c in "$C/abgeschnitten.mp4 -100" "$TMP/missing -115"; do
   play "$file"
   [ $rc -eq 1 ] && grep -qx "error=$code" <<<"$out" || fail "$file rc=$rc: $out"
 done
+
+# ---- control bar -------------------------------------------------------------
+# film.mp4 is 320x240 and 4 s: the bar is 20 px high, play button x 0..20, stop
+# 20..40, progress track 45..310.
+if command -v cc >/dev/null \
+   && cc -shared -fPIC -O1 -o "$TMP/script.so" "$ROOT/tests/media/sdl_script.c" \
+        "$(ldconfig -p | sed -n 's/.*libSDL2-2\.0\.so\.0 .*=> //p' | head -1)" -ldl 2>"$TMP/cc.log"; then
+  # script FILE SCRIPT [ARGS]
+  script() { local f="$1" sc="$2"; shift 2
+    out="$( LD_PRELOAD="$TMP/script.so" SDL_SCRIPT="$sc" timeout 60 "$TMP/player" "$f" "$@" 2>&1 )"; rc=$?; }
+  within() { local v; v="$(num "$1")"; [ $rc -eq 0 ] && [ -n "$v" ] && [ "$v" -ge "$2" ] && [ "$v" -le "$3" ] \
+      || fail "$4: $1 not in $2..$3 (rc=$rc): $out"; }
+
+  for c in "film.mp4 100" "vfr.mp4 75"; do
+    read -r name frames <<<"$c"
+    script "$C/$name" "1000 key 32;3000 key 32" --exit=end
+    within wall_ms 5600 9000 "$name pause"
+    within frames "$frames" "$frames" "$name pause"
+  done
+
+  script "$C/film.mp4" "6000 quit"                       # the end does not close
+  within wall_ms 5900 9000 "stays open"; within pos_ms 3900 4000 "stays open"
+
+  script "$C/film.mp4" "500 down 244 230;550 up 244 230" --exit=end      # 75 %
+  within wall_ms 1200 3000 "forward"; within frames 30 50 "forward"; within pos_ms 3900 4000 "forward"
+
+  script "$C/film.mp4" "2500 key 1073741904" --exit=end                  # left
+  within wall_ms 6200 9000 "back"; within frames 150 175 "back"
+
+  script "$C/film.mp4" "500 key 32;800 down 177 230;850 up 177 230;2000 quit"   # 50 %
+  within pos_ms 1960 2040 "seek while paused"; within wall_ms 1900 3500 "seek while paused"
+
+  script "$C/film.mp4" "500 key 32;800 down 111 230;900 move 244 230;1000 up 244 230;2000 quit"
+  within pos_ms 2960 3040 "drag"
+
+  script "$C/film.mp4" "1500 down 30 230;1550 up 30 230;2500 quit"       # stop
+  within pos_ms 0 0 "stop"
+
+  script "$C/film.mp4" "5000 down 111 230;5050 up 111 230;5300 key 32;9000 quit"  # after the end
+  within frames 170 180 "seek after end"; within pos_ms 3900 4000 "seek after end"
+
+  script "$C/film.mp4" "500 key 32;800 down 100 100;3000 quit" --exit=end # click on the picture plays again
+  within frames 40 75 "click picture"
+
+  script "$C/vfr.mp4" "500 key 32;800 down 177 230;850 up 177 230;1500 quit"
+  within pos_ms 1700 2300 "vfr seek"
+
+  # progress bar: played part red, rest not
+  SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 177 230;950 up 177 230;1500 quit"
+  px() { od -An -tu1 -j $(( (230 * 320 + $1) * 4 )) -N3 "$TMP/bar.raw" 2>/dev/null; }
+  read -r r g b <<<"$(px 100)"; [ "${r:-0}" -gt 200 ] && [ "${g:-255}" -lt 60 ] || fail "bar played r=$r g=$g b=$b"
+  read -r r g b <<<"$(px 280)"; [ "${g:-0}" -gt 60 ] || [ "${r:-255}" -lt 180 ] || fail "bar rest r=$r g=$g b=$b"
+else
+  echo "SKIP control bar: no C compiler or SDL2 library -- the bar was NOT tested"
+fi
 
 if [ $FAIL -eq 0 ]; then echo "PASS media player"; else echo "FAIL media player ($FAIL)"; exit 1; fi
