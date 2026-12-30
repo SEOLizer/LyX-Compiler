@@ -1,6 +1,6 @@
 /* Test only, loaded with LD_PRELOAD into examples/media_player: feeds scripted
  * input and saves what is presented.
- *   SDL_SCRIPT="ms key CODE;ms down X Y;ms up X Y;ms move X Y;ms quit"
+ *   SDL_SCRIPT="ms key CODE;ms down X Y;ms dbl X Y;ms up X Y;ms move X Y;ms quit"
  *   SDL_DUMP=file   RGBA pixels of the last presented picture
  *   SDL_TIMES=file  tick in ms of every presented picture, one per line
  * Coordinates are picture pixels. Offsets follow SDL2's event structs. */
@@ -36,8 +36,8 @@ int SDL_PollEvent(void *ev) {
     memset(ev, 0, 56);
     if (!strcmp(what, "quit")) { put(ev, 0, 0x100); return 1; }
     if (!strcmp(what, "key")) { put(ev, 0, 0x300); put(ev, 20, a); return 1; }
-    put(ev, 0, !strcmp(what, "down") ? 0x401 : !strcmp(what, "up") ? 0x402 : 0x400);
-    if (strcmp(what, "move")) ((uint8_t *)ev)[16] = 1;
+    put(ev, 0, !strcmp(what, "down") || !strcmp(what, "dbl") ? 0x401 : !strcmp(what, "up") ? 0x402 : 0x400);
+    if (strcmp(what, "move")) { ((uint8_t *)ev)[16] = 1; ((uint8_t *)ev)[18] = !strcmp(what, "dbl") ? 2 : 1; }  /* button, clicks */
     put(ev, 20, a);
     put(ev, 24, b);
     return 1;

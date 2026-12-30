@@ -105,6 +105,20 @@ if command -v cc >/dev/null \
   script "$C/vfr.mp4" "500 key 32;800 down 177 230;850 up 177 230;1500 quit"
   within pos_ms 1700 2300 "vfr seek"
 
+  # double click: full screen (the dummy display is larger than the video) and
+  # back, playback goes on. Esc leaves full screen first and quits second.
+  size() { stat -c %s "$TMP/fs.raw" 2>/dev/null; }
+  dc="500 down 100 100;600 dbl 100 100"
+  SDL_DUMP="$TMP/fs.raw" script "$C/film.mp4" "$dc" --exit=end
+  [ "$(size)" -gt 307200 ] || fail "double click: not full screen, $(size) bytes"
+  within frames 100 100 "double click"; within wall_ms 3700 8000 "double click plays on"
+  SDL_DUMP="$TMP/fs.raw" script "$C/film.mp4" "$dc;1500 down 100 100;1600 dbl 100 100" --exit=end
+  [ "$(size)" = 307200 ] || fail "second double click: still full screen, $(size) bytes"
+  script "$C/film.mp4" "$dc;1500 key 27;2000 quit"
+  within wall_ms 1900 3500 "Esc leaves full screen"
+  script "$C/film.mp4" "1000 key 27;3000 quit"
+  within wall_ms 900 2000 "Esc quits in a window"
+
   # progress bar: played part red, rest not
   SDL_DUMP="$TMP/bar.raw" script "$C/film.mp4" "800 key 32;900 down 177 230;950 up 177 230;1500 quit"
   px() { od -An -tu1 -j $(( (230 * 320 + $1) * 4 )) -N3 "$TMP/bar.raw" 2>/dev/null; }
