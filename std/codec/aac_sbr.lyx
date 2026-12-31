@@ -1,0 +1,1587 @@
+// std/codec/aac_sbr.lyx — Spectral Band Replication (HE-AAC), #4177.
+//
+// ISO/IEC 14496-3, 4.6.18 (high quality SBR, dual rate). Used by
+// std.codec.aac; a caller does not need this unit. Like it, this unit works on
+// memory only. Tables and their origin: std.codec.aac_sbr_tables.
+//
+//     SbrInit(s);                    // s: SBR_STATE_SIZE bytes, zeroed here
+//     SbrReset(s, fsSbr);            // new stream or new output rate
+//     SbrParse(s, buf, pos, end, chans, crc);   // payload of one fill element
+//     SbrSkip(s);                    // ... or: no payload in this frame
+//     SbrApply(s, ch, core, out);    // 1024 core samples -> 2048 samples
+//
+// SbrApply without a preceding successful SbrParse in the same frame
+// upsamples the core signal without adding high bands.
+
+unit std.codec.aac_sbr;
+
+import std.mathx;
+import std.codec.aac_sbr_tables;
+
+con SLOTS: int64 := 32;          // QMF slots per frame
+con COLS:  int64 := 40;          // slots + t_HFGen
+con ADJ:   int64 := 2;           // t_HFAdj
+
+// ── State layout (bytes) ────────────────────────────────────────────────────
+con G_FS:       int64 := 0;
+con G_HDR:      int64 := 8;      // 1: header seen, band tables valid
+con G_AMPRES:   int64 := 16;
+con G_START:    int64 := 24;
+con G_STOP:     int64 := 32;
+con G_XOVER:    int64 := 40;
+con G_SCALE:    int64 := 48;
+con G_ALTER:    int64 := 56;
+con G_NOISEB:   int64 := 64;
+con G_LIMB:     int64 := 72;
+con G_LIMG:     int64 := 80;
+con G_INTERPOL: int64 := 88;
+con G_SMOOTH:   int64 := 96;
+con G_KX:       int64 := 104;
+con G_M:        int64 := 112;
+con G_K0:       int64 := 120;
+con G_NHIGH:    int64 := 128;
+con G_NLOW:     int64 := 136;
+con G_NQ:       int64 := 144;
+con G_NLIM:     int64 := 152;
+con G_NPATCH:   int64 := 160;
+con G_NMASTER:  int64 := 168;
+con G_COUPLING: int64 := 176;
+con G_RESET:    int64 := 184;    // band geometry changed in this frame
+con G_DATA:     int64 := 192;    // SbrParse succeeded for this frame
+con G_BUF:      int64 := 200;
+con G_POS:      int64 := 208;
+con G_END:      int64 := 216;
+con G_BAD:      int64 := 224;
+con G_PSPOS:    int64 := 232;    // bit position of the ps_data, 0 = none
+con G_PSEND:    int64 := 240;
+con G_NODES:    int64 := 248;
+con F_MASTER:   int64 := 256;    // 72 words each
+con F_HIGH:     int64 := 832;
+con F_LOW:      int64 := 1408;
+con F_NOISE:    int64 := 1984;
+con F_LIM:      int64 := 2560;
+con P_START:    int64 := 3136;   // 8 words
+con P_NUM:      int64 := 3200;   // 8 words
+con G_SORT:     int64 := 3264;   // 72 words
+con G_ROOT:     int64 := 3840;   // 16 words
+con G_TREE:     int64 := 3968;   // 1024 nodes x 2 words
+con T_QMF:      int64 := 20352;  // 640 f64
+con T_ACOS:     int64 := 25472;  // 64 x 32 f64
+con T_ASIN:     int64 := 41856;
+con T_SCOS:     int64 := 58240;  // 64 x 128 f64
+con T_SSIN:     int64 := 123776;
+con T_NOISE:    int64 := 189312; // 512 x 2 f64
+con T_SMOOTH:   int64 := 197504; // 5 f64
+con W_XHIGH:    int64 := 197632; // 40 x 64 x 2 f64
+con W_X:        int64 := 238592; // 32 x 64 x 2 f64, input of the synthesis
+con W_EMAP:     int64 := 271360; // nine arrays of 5 x 64 f64
+con W_QMAP:     int64 := 273920;
+con W_SIDX:     int64 := 276480;
+con W_SMAP:     int64 := 279040;
+con W_ECUR:     int64 := 281600;
+con W_GB:       int64 := 284160;
+con W_QB:       int64 := 286720;
+con W_SB:       int64 := 289280;
+con W_GTEMP:    int64 := 291840; // 48 x 64 f64
+con W_QTEMP:    int64 := 316416;
+con W_GMAX:     int64 := 340992; // 64 f64
+con W_U:        int64 := 341504; // 128 f64
+con G_CHAN:     int64 := 342528;
+
+// Channel record.
+con C_CLASS:    int64 := 0;
+con C_NENV:     int64 := 8;
+con C_NNOISE:   int64 := 16;
+con C_POINTER:  int64 := 24;
+con C_AMP:      int64 := 32;     // 1: 3.0 dB steps
+con C_FRES:     int64 := 40;     // 5 words
+con C_DFE:      int64 := 80;     // 5
+con C_DFQ:      int64 := 120;    // 2
+con C_INVF:     int64 := 136;    // 8
+con C_VAR0:     int64 := 200;
+con C_VAR1:     int64 := 208;
+con C_NREL0:    int64 := 216;
+con C_REL0:     int64 := 224;    // 4
+con C_NREL1:    int64 := 256;
+con C_REL1:     int64 := 264;    // 4
+con C_TE:       int64 := 296;    // 6
+con C_TQ:       int64 := 344;    // 3
+con C_LA:       int64 := 368;
+con C_HARM:     int64 := 376;    // 64
+con C_ENV:      int64 := 888;    // 5 x 64 quantised values
+con C_QN:       int64 := 3448;   // 2 x 8 quantised values
+con C_EORIG:    int64 := 3576;   // 5 x 64 f64
+con C_QORIG:    int64 := 6136;   // 2 x 8 f64
+// kept across frames
+con C_PREVENV:  int64 := 6264;   // 64
+con C_PREVN:    int64 := 6776;
+con C_PREVRES:  int64 := 6784;
+con C_PREVQ:    int64 := 6792;   // 8
+con C_PREVINVF: int64 := 6856;   // 8
+con C_BW:       int64 := 6920;   // 8 f64
+con C_TELAST:   int64 := 6984;
+con C_KXPREV:   int64 := 6992;
+con C_MPREV:    int64 := 7000;
+con C_SPREV:    int64 := 7008;   // 64
+con C_LAPREV:   int64 := 7520;
+con C_LEPREV:   int64 := 7528;
+con C_IDXN:     int64 := 7536;
+con C_IDXS:     int64 := 7544;
+con C_TAILM:    int64 := 7552;   // bands held in the two tails, 0 = none
+con C_GTAIL:    int64 := 7560;   // 4 x 64 f64
+con C_QTAIL:    int64 := 9608;   // 4 x 64 f64
+con C_YTAIL:    int64 := 11656;  // 8 x 64 x 2 f64
+con C_XLOW:     int64 := 19848;  // 40 x 32 x 2 f64
+con C_AX:       int64 := 40328;  // 320 f64
+con C_SV:       int64 := 42888;  // 1280 f64
+con C_SIZE:     int64 := 53128;
+
+pub con SBR_STATE_SIZE: int64 := 448784;   // G_CHAN + 2 * C_SIZE
+
+fn _get(s: int64, at: int64): int64 { return peek64(s + at); }
+fn _set(s: int64, at: int64, v: int64): void { poke64(s + at, v); }
+fn _chan(s: int64, ch: int64): int64 { return s + G_CHAN + ch * C_SIZE; }
+
+fn _clear(p: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { poke64(p + i, 0); i := i + 8; }
+}
+
+fn _pi(): f64 { return 3.141592653589793; }
+fn _fix(v: int64): f64 { return (v as f64) / 1125899906842624.0; }   // 2^50
+
+// Nearest integer of a non-negative value.
+fn _nint(v: f64): int64 {
+  if (v < 0.0) { return 0 - ((0.5 - v) as int64); }
+  return (v + 0.5) as int64;
+}
+
+// ── Init ────────────────────────────────────────────────────────────────────
+fn _buildTree(s: int64, book: int64): void {
+  var root: int64 := _get(s, G_NODES);
+  _set(s, G_NODES, root + 1);
+  _set(s, G_ROOT + book * 8, root);
+  var i: int64 := 0;
+  while (i < AacSbrHuffCount(book)) {
+    var e: int64 := AacSbrHuffEntry(book, i);
+    var node: int64 := root;
+    var b: int64 := (e >> 24) - 1;
+    while (b > 0) {
+      var slot: int64 := G_TREE + node * 16 + ((e >> b) & 1) * 8;
+      var next: int64 := _get(s, slot);
+      if (next == 0) {
+        next := _get(s, G_NODES);
+        _set(s, G_NODES, next + 1);
+        _set(s, slot, next);
+      }
+      node := next;
+      b := b - 1;
+    }
+    _set(s, G_TREE + node * 16 + (e & 1) * 8, 0 - (i + 1));
+    i := i + 1;
+  }
+}
+
+pub fn SbrInit(s: int64): void {
+  _clear(s, SBR_STATE_SIZE);
+  _set(s, G_NODES, 1);
+  var b: int64 := 0;
+  while (b < 16) { _buildTree(s, b); b := b + 1; }
+  var i: int64 := 0;
+  while (i < 640) { pokef64(s + T_QMF + i * 8, _fix(AacSbrQmfWindow(i))); i := i + 1; }
+  i := 0;
+  while (i < 1024) { pokef64(s + T_NOISE + i * 8, _fix(AacSbrNoise(i))); i := i + 1; }
+  i := 0;
+  while (i < 5) { pokef64(s + T_SMOOTH + i * 8, _fix(AacSbrSmooth(i))); i := i + 1; }
+  var n: int64 := 0;
+  while (n < 64) {                       // analysis: 2 exp(i pi/64 (k+.5)(2n-.5))
+    var k: int64 := 0;
+    while (k < 32) {
+      var a: f64 := _pi() / 64.0 * ((k as f64) + 0.5) * (2.0 * (n as f64) - 0.5);
+      pokef64(s + T_ACOS + (n * 32 + k) * 8, 2.0 * MxCos(a));
+      pokef64(s + T_ASIN + (n * 32 + k) * 8, 2.0 * MxSin(a));
+      k := k + 1;
+    }
+    n := n + 1;
+  }
+  var k2: int64 := 0;
+  while (k2 < 64) {                      // synthesis: exp(i pi/128 (k+.5)(2n-255)) / 64
+    var m: int64 := 0;
+    while (m < 128) {
+      var a2: f64 := _pi() / 128.0 * ((k2 as f64) + 0.5) * (2.0 * (m as f64) - 255.0);
+      pokef64(s + T_SCOS + (k2 * 128 + m) * 8, MxCos(a2) / 64.0);
+      pokef64(s + T_SSIN + (k2 * 128 + m) * 8, MxSin(a2) / 64.0);
+      m := m + 1;
+    }
+    k2 := k2 + 1;
+  }
+}
+
+pub fn SbrReset(s: int64, fsSbr: int64): void {
+  _set(s, G_FS, fsSbr);
+  _set(s, G_HDR, 0);
+  _set(s, G_DATA, 0);
+  _set(s, G_PSPOS, 0);
+  _clear(s + G_CHAN, 2 * C_SIZE);
+  var ch: int64 := 0;
+  while (ch < 2) {
+    _set(_chan(s, ch), C_TELAST, 16);
+    _set(_chan(s, ch), C_LAPREV, -1);
+    ch := ch + 1;
+  }
+}
+
+// ── Bit reader ──────────────────────────────────────────────────────────────
+fn _bit(s: int64): int64 {
+  var p: int64 := _get(s, G_POS);
+  if (p >= _get(s, G_END)) { _set(s, G_BAD, 1); return 0; }
+  _set(s, G_POS, p + 1);
+  return (peek8(_get(s, G_BUF) + (p >> 3)) >> (7 - (p & 7))) & 1;
+}
+
+fn _bits(s: int64, n: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) { v := (v << 1) | _bit(s); i := i + 1; }
+  return v;
+}
+
+// Symbol minus the largest absolute value of the book.
+fn _huff(s: int64, book: int64): int64 {
+  var node: int64 := _get(s, G_ROOT + book * 8);
+  var depth: int64 := 0;
+  while (depth < 24) {
+    var next: int64 := _get(s, G_TREE + node * 16 + _bit(s) * 8);
+    if (next < 0) { return 0 - next - 1 - (AacSbrHuffCount(book) - 1) / 2; }
+    if (next == 0) { break; }
+    node := next;
+    depth := depth + 1;
+  }
+  _set(s, G_BAD, 1);
+  return 0;
+}
+
+// ── Frequency band tables (4.6.18.3.2) ──────────────────────────────────────
+fn _sort(a: int64, n: int64): void {
+  var i: int64 := 1;
+  while (i < n) {
+    var v: int64 := peek64(a + i * 8);
+    var j: int64 := i;
+    while (j > 0 && peek64(a + (j - 1) * 8) > v) {
+      poke64(a + j * 8, peek64(a + (j - 1) * 8));
+      j := j - 1;
+    }
+    poke64(a + j * 8, v);
+    i := i + 1;
+  }
+}
+
+// n band widths of a logarithmic split of lo..hi into G_SORT.
+fn _warpSteps(s: int64, lo: int64, hi: int64, n: int64): void {
+  var ratio: f64 := (hi as f64) / (lo as f64);
+  var i: int64 := 0;
+  while (i < n) {
+    var a: int64 := _nint((lo as f64) * MxPow(ratio, ((i + 1) as f64) / (n as f64)));
+    var b: int64 := _nint((lo as f64) * MxPow(ratio, (i as f64) / (n as f64)));
+    _set(s, G_SORT + i * 8, a - b);
+    i := i + 1;
+  }
+}
+
+fn _bandCount(lo: int64, hi: int64, bands: int64, warp: f64): int64 {
+  return 2 * _nint((bands as f64) * MxLog((hi as f64) / (lo as f64)) / (2.0 * MxLog(2.0) * warp));
+}
+
+// Appends n widths from G_SORT to F_MASTER. 0 on success.
+fn _cumulate(s: int64, n: int64): int64 {
+  var at: int64 := _get(s, G_NMASTER);
+  var i: int64 := 0;
+  while (i < n) {
+    var d: int64 := _get(s, G_SORT + i * 8);
+    if (d <= 0 || at >= 64) { return -1; }
+    _set(s, F_MASTER + (at + 1) * 8, _get(s, F_MASTER + at * 8) + d);
+    at := at + 1;
+    i := i + 1;
+  }
+  _set(s, G_NMASTER, at);
+  return 0;
+}
+
+fn _master(s: int64, k0: int64, k2: int64): int64 {
+  var scale: int64 := _get(s, G_SCALE);
+  var alter: int64 := _get(s, G_ALTER);
+  _set(s, F_MASTER, k0);
+  _set(s, G_NMASTER, 0);
+  if (scale == 0) {
+    var dk: int64 := 1 + alter;
+    var n: int64 := 0;
+    if (alter == 0) { n := 2 * ((k2 - k0) / 2); }
+    else { n := 2 * _nint(((k2 - k0) as f64) / 4.0); }
+    if (n <= 0 || n > 64) { return -1; }
+    var i: int64 := 0;
+    while (i < n) { _set(s, G_SORT + i * 8, dk); i := i + 1; }
+    var diff: int64 := k2 - (k0 + n * dk);
+    var k: int64 := 0;
+    var incr: int64 := 1;
+    if (diff > 0) { incr := -1; k := n - 1; }
+    while (diff != 0) {
+      if (k < 0 || k >= n) { return -1; }
+      _set(s, G_SORT + k * 8, _get(s, G_SORT + k * 8) - incr);
+      k := k + incr;
+      diff := diff + incr;
+    }
+    return _cumulate(s, n);
+  }
+  var bands: int64 := 14 - 2 * scale;            // 12, 10, 8 per octave
+  var k1: int64 := k2;
+  if (k2 * 10000 > k0 * 22449) { k1 := 2 * k0; }
+  var n0: int64 := _bandCount(k0, k1, bands, 1.0);
+  if (n0 <= 0 || n0 > 64) { return -1; }
+  _warpSteps(s, k0, k1, n0);
+  _sort(s + G_SORT, n0);
+  var maxStep: int64 := _get(s, G_SORT + (n0 - 1) * 8);
+  if (_cumulate(s, n0) < 0) { return -1; }
+  if (k1 == k2) { return 0; }
+  var warp: f64 := 1.0;
+  if (alter == 1) { warp := 1.3; }
+  var n1: int64 := _bandCount(k1, k2, bands, warp);
+  if (n1 <= 0 || n1 > 64) { return -1; }
+  _warpSteps(s, k1, k2, n1);
+  _sort(s + G_SORT, n1);
+  if (_get(s, G_SORT) < maxStep) {
+    var change: int64 := maxStep - _get(s, G_SORT);
+    var half: int64 := (_get(s, G_SORT + (n1 - 1) * 8) - _get(s, G_SORT)) / 2;
+    if (change > half) { change := half; }
+    _set(s, G_SORT, _get(s, G_SORT) + change);
+    _set(s, G_SORT + (n1 - 1) * 8, _get(s, G_SORT + (n1 - 1) * 8) - change);
+    _sort(s + G_SORT, n1);
+  }
+  return _cumulate(s, n1);
+}
+
+fn _startStop(s: int64): int64 {
+  var fs: int64 := _get(s, G_FS);
+  var row: int64 := -1;
+  if (fs == 16000) { row := 0; }
+  else if (fs == 22050) { row := 1; }
+  else if (fs == 24000) { row := 2; }
+  else if (fs == 32000) { row := 3; }
+  else if (fs == 44100 || fs == 48000 || fs == 64000) { row := 4; }
+  else if (fs == 88200 || fs == 96000) { row := 5; }
+  if (row < 0) { return -1; }
+  var c: int64 := 3000;
+  if (fs >= 64000) { c := 5000; }
+  else if (fs >= 32000) { c := 4000; }
+  var k0: int64 := _nint((c * 128) as f64 / (fs as f64)) + AacSbrStartOffset(row * 16 + _get(s, G_START));
+  var stop: int64 := _get(s, G_STOP);
+  var k2: int64 := 0;
+  if (stop == 14) { k2 := 2 * k0; }
+  else if (stop == 15) { k2 := 3 * k0; }
+  else {
+    var sm: int64 := _nint((c * 256) as f64 / (fs as f64));
+    _warpSteps(s, sm, 64, 13);
+    _sort(s + G_SORT, 13);
+    k2 := sm;
+    var i: int64 := 0;
+    while (i < stop) { k2 := k2 + _get(s, G_SORT + i * 8); i := i + 1; }
+  }
+  if (k2 > 64) { k2 := 64; }
+  if (k0 < 1 || k2 <= k0 || k2 - k0 > 48) { return -1; }
+  _set(s, G_K0, k0);
+  return k2;
+}
+
+// Patches of the HF generator (4.6.18.6.3).
+fn _patches(s: int64, k0: int64, kx: int64, m: int64): int64 {
+  var fs: int64 := _get(s, G_FS);
+  var nm: int64 := _get(s, G_NMASTER);
+  var msb: int64 := k0;
+  var usb: int64 := kx;
+  var goal: int64 := ((2.0 * 2048000.0 / (fs as f64) + 1.0) / 2.0) as int64;
+  var k: int64 := nm;
+  if (goal < kx + m) {
+    k := 0;
+    var i: int64 := 0;
+    while (i <= nm && _get(s, F_MASTER + i * 8) < goal) { k := i + 1; i := i + 1; }
+  }
+  var num: int64 := 0;
+  var guard: int64 := 0;
+  var sb: int64 := 0;
+  while (sb != kx + m || guard == 0) {
+    guard := guard + 1;
+    if (guard > 64) { return -1; }
+    var j: int64 := k;
+    var odd: int64 := 0;
+    if (j > nm) { return -1; }
+    while (true) {
+      sb := _get(s, F_MASTER + j * 8);
+      odd := (sb - 2 + k0) & 1;
+      if (sb <= k0 - 1 + msb - odd) { break; }
+      if (j == 0) { return -1; }
+      j := j - 1;
+    }
+    var n: int64 := sb - usb;
+    if (n < 0) { n := 0; }
+    var st: int64 := k0 - odd - n;
+    if (n > 0) {
+      if (st < 0 || st + n > 32 || num >= 5) { return -1; }
+      _set(s, P_START + num * 8, st);
+      _set(s, P_NUM + num * 8, n);
+      num := num + 1;
+      usb := sb;
+      msb := sb;
+    } else {
+      msb := kx;
+    }
+    if (k > nm) { return -1; }
+    if (_get(s, F_MASTER + k * 8) - sb < 3) { k := nm; }
+  }
+  if (num > 1 && _get(s, P_NUM + (num - 1) * 8) < 3) { num := num - 1; }
+  _set(s, G_NPATCH, num);
+  return 0;
+}
+
+fn _isBorder(s: int64, v: int64): bool {
+  var b: int64 := _get(s, G_KX);
+  var i: int64 := 0;
+  while (i < _get(s, G_NPATCH)) {
+    if (b == v) { return true; }
+    b := b + _get(s, P_NUM + i * 8);
+    i := i + 1;
+  }
+  return b == v;
+}
+
+fn _remove(s: int64, at: int64, n: int64): void {
+  var i: int64 := at;
+  while (i + 1 < n) { _set(s, F_LIM + i * 8, _get(s, F_LIM + (i + 1) * 8)); i := i + 1; }
+}
+
+fn _limiter(s: int64): void {
+  var nlow: int64 := _get(s, G_NLOW);
+  var lb: int64 := _get(s, G_LIMB);
+  if (lb == 0) {
+    _set(s, F_LIM, _get(s, F_LOW));
+    _set(s, F_LIM + 8, _get(s, F_LOW + nlow * 8));
+    _set(s, G_NLIM, 1);
+    return;
+  }
+  var perOct: f64 := 1.2;
+  if (lb == 2) { perOct := 2.0; }
+  else if (lb == 3) { perOct := 3.0; }
+  var n: int64 := 0;
+  var i: int64 := 0;
+  while (i <= nlow) { _set(s, F_LIM + n * 8, _get(s, F_LOW + i * 8)); n := n + 1; i := i + 1; }
+  var b: int64 := _get(s, G_KX);
+  i := 0;
+  while (i + 1 < _get(s, G_NPATCH)) {            // inner patch borders
+    b := b + _get(s, P_NUM + i * 8);
+    _set(s, F_LIM + n * 8, b);
+    n := n + 1;
+    i := i + 1;
+  }
+  _sort(s + F_LIM, n);
+  var k: int64 := 1;
+  while (k < n) {
+    var lo: int64 := _get(s, F_LIM + (k - 1) * 8);
+    var hi: int64 := _get(s, F_LIM + k * 8);
+    if (MxLog((hi as f64) / (lo as f64)) / MxLog(2.0) * perOct >= 0.49) { k := k + 1; }
+    else if (hi == lo || !_isBorder(s, hi)) { _remove(s, k, n); n := n - 1; }
+    else if (!_isBorder(s, lo)) { _remove(s, k - 1, n); n := n - 1; }
+    else { k := k + 1; }
+  }
+  _set(s, G_NLIM, n - 1);
+}
+
+fn _bandTables(s: int64): int64 {
+  var k2: int64 := _startStop(s);
+  if (k2 < 0) { return -1; }
+  var k0: int64 := _get(s, G_K0);
+  if (_master(s, k0, k2) < 0) { return -1; }
+  var nm: int64 := _get(s, G_NMASTER);
+  var xo: int64 := _get(s, G_XOVER);
+  if (xo >= nm) { return -1; }
+  var nh: int64 := nm - xo;
+  var i: int64 := 0;
+  while (i <= nh) { _set(s, F_HIGH + i * 8, _get(s, F_MASTER + (xo + i) * 8)); i := i + 1; }
+  var kx: int64 := _get(s, F_HIGH);
+  var m: int64 := _get(s, F_HIGH + nh * 8) - kx;
+  if (kx > 32 || m < 1 || kx + m > 64) { return -1; }
+  var nl: int64 := nh / 2 + (nh & 1);
+  _set(s, F_LOW, kx);
+  i := 1;
+  while (i <= nl) { _set(s, F_LOW + i * 8, _get(s, F_HIGH + (2 * i - (nh & 1)) * 8)); i := i + 1; }
+  var nq: int64 := 1;
+  if (_get(s, G_NOISEB) > 0) {
+    nq := _nint((_get(s, G_NOISEB) as f64) * MxLog((_get(s, F_LOW + nl * 8) as f64) / (kx as f64)) / MxLog(2.0));
+    if (nq < 1) { nq := 1; }
+  }
+  if (nq > 5 || nq > nl) { return -1; }
+  _set(s, F_NOISE, kx);
+  var prev: int64 := 0;
+  i := 1;
+  while (i <= nq) {
+    prev := prev + (nl - prev) / (nq + 1 - i);
+    _set(s, F_NOISE + i * 8, _get(s, F_LOW + prev * 8));
+    i := i + 1;
+  }
+  _set(s, G_KX, kx);
+  _set(s, G_M, m);
+  _set(s, G_NHIGH, nh);
+  _set(s, G_NLOW, nl);
+  _set(s, G_NQ, nq);
+  if (_patches(s, k0, kx, m) < 0) { return -1; }
+  _limiter(s);
+  return 0;
+}
+
+// ── Syntax (4.4.2.8) ────────────────────────────────────────────────────────
+fn _header(s: int64): int64 {
+  _set(s, G_AMPRES, _bit(s));
+  var start: int64 := _bits(s, 4);
+  var stop: int64 := _bits(s, 4);
+  var xover: int64 := _bits(s, 3);
+  _bits(s, 2);
+  var extra1: int64 := _bit(s);
+  var extra2: int64 := _bit(s);
+  var scale: int64 := 2;
+  var alter: int64 := 1;
+  var noiseb: int64 := 2;
+  if (extra1 == 1) {
+    scale := _bits(s, 2);
+    alter := _bit(s);
+    noiseb := _bits(s, 2);
+  }
+  var limb: int64 := 2;
+  var limg: int64 := 2;
+  var interpol: int64 := 1;
+  var smooth: int64 := 1;
+  if (extra2 == 1) {
+    limb := _bits(s, 2);
+    limg := _bits(s, 2);
+    interpol := _bit(s);
+    smooth := _bit(s);
+  }
+  if (_get(s, G_BAD) != 0) { return -1; }
+  var same: bool := _get(s, G_HDR) == 1 && start == _get(s, G_START) && stop == _get(s, G_STOP)
+    && xover == _get(s, G_XOVER) && scale == _get(s, G_SCALE) && alter == _get(s, G_ALTER)
+    && noiseb == _get(s, G_NOISEB);
+  _set(s, G_START, start);
+  _set(s, G_STOP, stop);
+  _set(s, G_XOVER, xover);
+  _set(s, G_SCALE, scale);
+  _set(s, G_ALTER, alter);
+  _set(s, G_NOISEB, noiseb);
+  var limChanged: bool := limb != _get(s, G_LIMB);
+  _set(s, G_LIMB, limb);
+  _set(s, G_LIMG, limg);
+  _set(s, G_INTERPOL, interpol);
+  _set(s, G_SMOOTH, smooth);
+  if (!same) {
+    _set(s, G_HDR, 0);
+    if (_bandTables(s) < 0) { return -1; }
+    _set(s, G_HDR, 1);
+    _set(s, G_RESET, 1);
+  } else if (limChanged) {
+    _limiter(s);
+  }
+  return 0;
+}
+
+fn _grid(s: int64, c: int64): int64 {
+  var cls: int64 := _bits(s, 2);
+  var ne: int64 := 0;
+  var ptr: int64 := 0;
+  var nr0: int64 := 0;
+  var nr1: int64 := 0;
+  _set(c, C_VAR0, 0);
+  _set(c, C_VAR1, 0);
+  _set(c, C_AMP, _get(s, G_AMPRES));
+  if (cls == 0) {
+    ne := 1 << _bits(s, 2);
+    if (ne > 4) { return -1; }
+    if (ne == 1) { _set(c, C_AMP, 0); }
+    var fr: int64 := _bit(s);
+    var i: int64 := 0;
+    while (i < ne) { _set(c, C_FRES + i * 8, fr); i := i + 1; }
+  } else {
+    if (cls == 2 || cls == 3) { _set(c, C_VAR0, _bits(s, 2)); }
+    if (cls == 1 || cls == 3) { _set(c, C_VAR1, _bits(s, 2)); }
+    if (cls == 2 || cls == 3) { nr0 := _bits(s, 2); }
+    if (cls == 1 || cls == 3) { nr1 := _bits(s, 2); }
+    ne := nr0 + nr1 + 1;
+    if (ne > 5) { return -1; }
+    var j: int64 := 0;
+    while (j < nr0) { _set(c, C_REL0 + j * 8, 2 * _bits(s, 2) + 2); j := j + 1; }
+    j := 0;
+    while (j < nr1) { _set(c, C_REL1 + j * 8, 2 * _bits(s, 2) + 2); j := j + 1; }
+    var pb: int64 := 1;                          // ceil(log2(ne + 1))
+    while ((1 << pb) < ne + 1) { pb := pb + 1; }
+    ptr := _bits(s, pb);
+    j := 0;
+    while (j < ne) {
+      var at: int64 := j;
+      if (cls == 1) { at := ne - 1 - j; }
+      _set(c, C_FRES + at * 8, _bit(s));
+      j := j + 1;
+    }
+  }
+  _set(c, C_CLASS, cls);
+  _set(c, C_NENV, ne);
+  _set(c, C_NNOISE, 1);
+  if (ne > 1) { _set(c, C_NNOISE, 2); }
+  _set(c, C_POINTER, ptr);
+  _set(c, C_NREL0, nr0);
+  _set(c, C_NREL1, nr1);
+  return _timeGrid(c, cls, ne, ptr);
+}
+
+// Envelope and noise floor borders (4.6.18.3.3).
+fn _timeGrid(c: int64, cls: int64, ne: int64, ptr: int64): int64 {
+  var lead: int64 := _get(c, C_VAR0);
+  var trail: int64 := 16 + _get(c, C_VAR1);
+  var nrl: int64 := _get(c, C_NREL0);
+  var rel: int64 := 0;
+  if (cls == 0) { nrl := ne - 1; rel := (32 + ne) / (2 * ne); }
+  _set(c, C_TE, lead);
+  _set(c, C_TE + ne * 8, trail);
+  var l: int64 := 1;
+  while (l < ne) {
+    var b: int64 := 0;
+    var i: int64 := 0;
+    if (l <= nrl) {
+      b := lead;
+      while (i < l) {
+        if (cls == 0) { b := b + rel; } else { b := b + _get(c, C_REL0 + i * 8); }
+        i := i + 1;
+      }
+    } else {
+      b := trail;
+      while (i < ne - l) { b := b - _get(c, C_REL1 + i * 8); i := i + 1; }
+    }
+    _set(c, C_TE + l * 8, b);
+    l := l + 1;
+  }
+  l := 0;
+  while (l < ne) {
+    if (_get(c, C_TE + (l + 1) * 8) <= _get(c, C_TE + l * 8)) { return -1; }
+    l := l + 1;
+  }
+  if (lead < 0 || trail > 19) { return -1; }
+  _set(c, C_TQ, lead);
+  _set(c, C_TQ + 8, trail);
+  if (ne > 1) {
+    var mid: int64 := ne / 2;
+    if (cls == 2) {
+      mid := ptr - 1;
+      if (ptr == 0) { mid := 1; }
+      if (ptr == 1) { mid := ne - 1; }
+    } else if (cls != 0) {
+      mid := ne + 1 - ptr;
+      if (ptr <= 1) { mid := ne - 1; }
+    }
+    if (mid <= 0 || mid >= ne) { return -1; }
+    _set(c, C_TQ + 8, _get(c, C_TE + mid * 8));
+    _set(c, C_TQ + 16, trail);
+  }
+  var la: int64 := -1;
+  if ((cls == 1 || cls == 3) && ptr > 0) { la := ne + 1 - ptr; }
+  if (cls == 2 && ptr > 1) { la := ptr - 1; }
+  _set(c, C_LA, la);
+  return 0;
+}
+
+fn _dtdf(s: int64, c: int64): void {
+  var i: int64 := 0;
+  while (i < _get(c, C_NENV)) { _set(c, C_DFE + i * 8, _bit(s)); i := i + 1; }
+  i := 0;
+  while (i < _get(c, C_NNOISE)) { _set(c, C_DFQ + i * 8, _bit(s)); i := i + 1; }
+}
+
+fn _invf(s: int64, c: int64): void {
+  var i: int64 := 0;
+  while (i < _get(s, G_NQ)) { _set(c, C_INVF + i * 8, _bits(s, 2)); i := i + 1; }
+}
+
+fn _envBands(s: int64, high: int64): int64 {
+  if (high == 1) { return _get(s, G_NHIGH); }
+  return _get(s, G_NLOW);
+}
+
+// Deltas of the envelopes as coded; _reconstruct turns them into values.
+fn _envelope(s: int64, c: int64, balance: bool): void {
+  var amp: int64 := _get(c, C_AMP);
+  var book: int64 := 0;
+  if (balance) { book := 2; }
+  if (amp == 1) { book := book + 4; }
+  var startBits: int64 := 7 - amp;
+  if (balance) { startBits := 6 - amp; }
+  var l: int64 := 0;
+  while (l < _get(c, C_NENV)) {
+    var n: int64 := _envBands(s, _get(c, C_FRES + l * 8));
+    var k: int64 := 0;
+    while (k < n) {
+      var v: int64 := 0;
+      if (_get(c, C_DFE + l * 8) == 1) { v := _huff(s, book); }
+      else if (k == 0) { v := _bits(s, startBits); }
+      else { v := _huff(s, book + 1); }
+      _set(c, C_ENV + (l * 64 + k) * 8, v);
+      k := k + 1;
+    }
+    l := l + 1;
+  }
+}
+
+fn _noiseData(s: int64, c: int64, balance: bool): void {
+  var tBook: int64 := 8;
+  var fBook: int64 := 5;                         // f_huffman_env_3_0dB
+  if (balance) { tBook := 9; fBook := 7; }
+  var l: int64 := 0;
+  while (l < _get(c, C_NNOISE)) {
+    var k: int64 := 0;
+    while (k < _get(s, G_NQ)) {
+      var v: int64 := 0;
+      if (_get(c, C_DFQ + l * 8) == 1) { v := _huff(s, tBook); }
+      else if (k == 0) { v := _bits(s, 5); }
+      else { v := _huff(s, fBook); }
+      _set(c, C_QN + (l * 8 + k) * 8, v);
+      k := k + 1;
+    }
+    l := l + 1;
+  }
+}
+
+fn _sinusoids(s: int64, c: int64): void {
+  var on: int64 := _bit(s);
+  var i: int64 := 0;
+  while (i < 64) {
+    var v: int64 := 0;
+    if (on == 1 && i < _get(s, G_NHIGH)) { v := _bit(s); }
+    _set(c, C_HARM + i * 8, v);
+    i := i + 1;
+  }
+}
+
+fn _extendedData(s: int64, chans: int64): void {
+  if (_bit(s) == 0) { return; }
+  var cnt: int64 := _bits(s, 4);
+  if (cnt == 15) { cnt := cnt + _bits(s, 8); }
+  var end: int64 := _get(s, G_POS) + cnt * 8;
+  if (end > _get(s, G_END)) { _set(s, G_BAD, 1); return; }
+  if (cnt > 0 && _bits(s, 2) == 2 && chans == 1) {   // EXTENSION_ID_PS
+    _set(s, G_PSPOS, _get(s, G_POS));
+    _set(s, G_PSEND, end);
+  }
+  _set(s, G_POS, end);
+}
+
+// ── Reconstruction and dequantisation (4.6.18.3.4, .5) ──────────────────────
+// Index in the low resolution table of the band that holds high band k.
+fn _highToLow(s: int64, k: int64): int64 {
+  var t: int64 := _get(s, F_HIGH + k * 8);
+  var i: int64 := 0;
+  while (i < _get(s, G_NLOW) && _get(s, F_LOW + (i + 1) * 8) <= t) { i := i + 1; }
+  return i;
+}
+
+fn _lowToHigh(s: int64, k: int64): int64 {
+  var t: int64 := _get(s, F_LOW + k * 8);
+  var i: int64 := 0;
+  while (i <= _get(s, G_NHIGH)) {
+    if (_get(s, F_HIGH + i * 8) == t) { return i; }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// Turns the deltas into scale factors. They are clamped: a damaged stream (or
+// time deltas right after a header, without history) must not overflow gains.
+fn _clamp(v: int64, hi: int64): int64 {
+  if (v < 0) { return 0; }
+  if (v > hi) { return hi; }
+  return v;
+}
+
+fn _reconstruct(s: int64, c: int64, step: int64): void {
+  var l: int64 := 0;
+  while (l < _get(c, C_NENV)) {
+    var high: int64 := _get(c, C_FRES + l * 8);
+    var n: int64 := _envBands(s, high);
+    var row: int64 := C_ENV + l * 512;
+    var prevRow: int64 := row - 512;
+    var prevHigh: int64 := high;
+    var prevN: int64 := 0;
+    if (l > 0) {
+      prevHigh := _get(c, C_FRES + (l - 1) * 8);
+      prevN := _envBands(s, prevHigh);
+    } else {
+      prevRow := C_PREVENV;
+      prevN := _get(c, C_PREVN);
+      if (prevN > 0) { prevHigh := _get(c, C_PREVRES); }
+    }
+    var acc: int64 := 0;
+    var k: int64 := 0;
+    while (k < n) {
+      var v: int64 := _get(c, row + k * 8) * step;
+      if (_get(c, C_DFE + l * 8) == 0) {
+        acc := acc + v;
+      } else {
+        var at: int64 := k;
+        if (high != prevHigh) {
+          if (high == 1) { at := _highToLow(s, k); } else { at := _lowToHigh(s, k); }
+        }
+        acc := v;
+        if (at < prevN) { acc := v + _get(c, prevRow + at * 8); }
+      }
+      acc := _clamp(acc, 127);
+      _set(c, row + k * 8, acc);
+      k := k + 1;
+    }
+    l := l + 1;
+  }
+  var last: int64 := _get(c, C_NENV) - 1;
+  var i: int64 := 0;
+  while (i < 64) { _set(c, C_PREVENV + i * 8, _get(c, C_ENV + (last * 64 + i) * 8)); i := i + 1; }
+  _set(c, C_PREVRES, _get(c, C_FRES + last * 8));
+  _set(c, C_PREVN, _envBands(s, _get(c, C_FRES + last * 8)));
+
+  var nq: int64 := _get(s, G_NQ);
+  l := 0;
+  while (l < _get(c, C_NNOISE)) {
+    var acc2: int64 := 0;
+    var j: int64 := 0;
+    while (j < nq) {
+      var v2: int64 := _get(c, C_QN + (l * 8 + j) * 8) * step;
+      if (_get(c, C_DFQ + l * 8) == 0) { acc2 := acc2 + v2; }
+      else if (l > 0) { acc2 := v2 + _get(c, C_QN + j * 8); }
+      else { acc2 := v2 + _get(c, C_PREVQ + j * 8); }
+      acc2 := _clamp(acc2, 64);
+      _set(c, C_QN + (l * 8 + j) * 8, acc2);
+      j := j + 1;
+    }
+    l := l + 1;
+  }
+  last := _get(c, C_NNOISE) - 1;
+  i := 0;
+  while (i < 8) { _set(c, C_PREVQ + i * 8, _get(c, C_QN + (last * 8 + i) * 8)); i := i + 1; }
+}
+
+fn _pow2(v: f64): f64 { return MxPow(2.0, v); }
+
+fn _dequant(s: int64, chans: int64): void {
+  var l: int64 := 0;
+  var k: int64 := 0;
+  if (_get(s, G_COUPLING) == 1) {
+    var a: int64 := _chan(s, 0);
+    var b: int64 := _chan(s, 1);
+    var div: f64 := 2.0;
+    var pan: f64 := 24.0;
+    if (_get(a, C_AMP) == 1) { div := 1.0; pan := 12.0; }
+    l := 0;
+    while (l < _get(a, C_NENV)) {
+      k := 0;
+      while (k < 64) {
+        var at: int64 := (l * 64 + k) * 8;
+        var avg: f64 := 64.0 * _pow2((_get(a, C_ENV + at) as f64) / div + 1.0);
+        var ratio: f64 := _pow2((pan - (_get(b, C_ENV + at) as f64)) / div);
+        pokef64(a + C_EORIG + at, avg / (1.0 + ratio));
+        pokef64(b + C_EORIG + at, avg / (1.0 + 1.0 / ratio));
+        k := k + 1;
+      }
+      l := l + 1;
+    }
+    k := 0;
+    while (k < 16) {
+      var avg2: f64 := _pow2(7.0 - (_get(a, C_QN + k * 8) as f64));
+      var ratio2: f64 := _pow2(12.0 - (_get(b, C_QN + k * 8) as f64));
+      pokef64(a + C_QORIG + k * 8, avg2 / (1.0 + ratio2));
+      pokef64(b + C_QORIG + k * 8, avg2 / (1.0 + 1.0 / ratio2));
+      k := k + 1;
+    }
+    return;
+  }
+  var ch: int64 := 0;
+  while (ch < chans) {
+    var c: int64 := _chan(s, ch);
+    var d: f64 := 2.0;
+    if (_get(c, C_AMP) == 1) { d := 1.0; }
+    l := 0;
+    while (l < _get(c, C_NENV)) {
+      k := 0;
+      while (k < 64) {
+        var at2: int64 := (l * 64 + k) * 8;
+        pokef64(c + C_EORIG + at2, 64.0 * _pow2((_get(c, C_ENV + at2) as f64) / d));
+        k := k + 1;
+      }
+      l := l + 1;
+    }
+    k := 0;
+    while (k < 16) {
+      pokef64(c + C_QORIG + k * 8, _pow2(6.0 - (_get(c, C_QN + k * 8) as f64)));
+      k := k + 1;
+    }
+    ch := ch + 1;
+  }
+}
+
+fn _element(s: int64, chans: int64): int64 {
+  var a: int64 := _chan(s, 0);
+  var b: int64 := _chan(s, 1);
+  _set(s, G_COUPLING, 0);
+  if (_bit(s) == 1) { _bits(s, 4 * chans); }     // bs_data_extra
+  if (chans == 1) {
+    if (_grid(s, a) < 0) { return -1; }
+    _dtdf(s, a);
+    _invf(s, a);
+    _envelope(s, a, false);
+    _noiseData(s, a, false);
+    _sinusoids(s, a);
+  } else {
+    var coupling: int64 := _bit(s);
+    _set(s, G_COUPLING, coupling);
+    if (_grid(s, a) < 0) { return -1; }
+    if (coupling == 1) {
+      var i: int64 := 0;                         // one grid for both channels
+      while (i < C_HARM) { _set(b, i, _get(a, i)); i := i + 8; }
+    } else {
+      if (_grid(s, b) < 0) { return -1; }
+    }
+    _dtdf(s, a);
+    _dtdf(s, b);
+    _invf(s, a);
+    if (coupling == 1) {
+      var j: int64 := 0;
+      while (j < 8) { _set(b, C_INVF + j * 8, _get(a, C_INVF + j * 8)); j := j + 1; }
+      _envelope(s, a, false);
+      _noiseData(s, a, false);
+      _envelope(s, b, true);
+      _noiseData(s, b, true);
+    } else {
+      _invf(s, b);
+      _envelope(s, a, false);
+      _envelope(s, b, false);
+      _noiseData(s, a, false);
+      _noiseData(s, b, false);
+    }
+    _sinusoids(s, a);
+    _sinusoids(s, b);
+  }
+  _extendedData(s, chans);
+  if (_get(s, G_BAD) != 0) { return -1; }
+  var ch: int64 := 0;
+  while (ch < chans) {
+    var step: int64 := 1;
+    if (_get(s, G_COUPLING) == 1 && ch == 1) { step := 2; }
+    _reconstruct(s, _chan(s, ch), step);
+    ch := ch + 1;
+  }
+  _dequant(s, chans);
+  return 0;
+}
+
+// A frame without SBR data: SbrApply only upsamples.
+pub fn SbrSkip(s: int64): void {
+  _set(s, G_DATA, 0);
+  _set(s, G_PSPOS, 0);
+}
+
+// sbr_extension_data() in the bits pos..end of buf (behind extension_type).
+// chans is 1 for a single_channel_element, 2 for a pair. Returns 0 or -1.
+// Before the first header nothing can be decoded; that is not an error.
+pub fn SbrParse(s: int64, buf: int64, pos: int64, end: int64, chans: int64, crc: bool): int64 {
+  _set(s, G_DATA, 0);
+  _set(s, G_RESET, 0);
+  _set(s, G_PSPOS, 0);
+  _set(s, G_BUF, buf);
+  _set(s, G_POS, pos);
+  _set(s, G_END, end);
+  _set(s, G_BAD, 0);
+  if (crc) { _bits(s, 10); }
+  if (_bit(s) == 1) {
+    if (_header(s) < 0) { _set(s, G_HDR, 0); return -1; }
+  }
+  if (_get(s, G_HDR) == 0) { return 0; }
+  if (_get(s, G_RESET) == 1) {
+    var ch: int64 := 0;
+    while (ch < 2) {
+      var c: int64 := _chan(s, ch);
+      _set(c, C_PREVN, 0);
+      _clear(c + C_PREVQ, 64);
+      _clear(c + C_SPREV, 512);
+      _set(c, C_TAILM, 0);
+      _set(c, C_LAPREV, -1);
+      _set(c, C_LEPREV, 0);
+      _set(c, C_IDXN, 0);
+      ch := ch + 1;
+    }
+  }
+  if (_element(s, chans) < 0) { _set(s, G_HDR, 0); return -1; }
+  _set(s, G_DATA, 1);
+  return 0;
+}
+
+// ── QMF filterbanks (4.6.18.4) ──────────────────────────────────────────────
+// Appends 32 slots of 32 subbands behind the 8 slots kept from the last frame.
+fn _analysis(s: int64, c: int64, core: int64): void {
+  var x: int64 := c + C_AX;
+  var xl: int64 := c + C_XLOW;
+  var i: int64 := 0;
+  while (i < 8 * 64) { pokef64(xl + i * 8, peekf64(xl + (SLOTS * 64 + i) * 8)); i := i + 1; }
+  var u: int64 := s + W_U;
+  var slot: int64 := 0;
+  while (slot < SLOTS) {
+    i := 319;
+    while (i >= 32) { poke64(x + i * 8, peek64(x + (i - 32) * 8)); i := i - 1; }
+    i := 0;
+    while (i < 32) { pokef64(x + (31 - i) * 8, peekf64(core + (slot * 32 + i) * 8)); i := i + 1; }
+    var n: int64 := 0;
+    while (n < 64) {
+      var acc: f64 := 0.0;
+      var j: int64 := n;
+      while (j < 320) {
+        acc := acc + peekf64(x + j * 8) * peekf64(s + T_QMF + j * 16);
+        j := j + 64;
+      }
+      pokef64(u + n * 8, acc);
+      n := n + 1;
+    }
+    var out: int64 := xl + (8 + slot) * 512;
+    var k: int64 := 0;
+    while (k < 64) { poke64(out + k * 8, 0); k := k + 1; }
+    n := 0;
+    while (n < 64) {
+      var un: f64 := peekf64(u + n * 8);
+      var cp: int64 := s + T_ACOS + n * 256;
+      var sp: int64 := s + T_ASIN + n * 256;
+      k := 0;
+      while (k < 32) {
+        pokef64(out + k * 16, peekf64(out + k * 16) + peekf64(cp + k * 8) * un);
+        pokef64(out + k * 16 + 8, peekf64(out + k * 16 + 8) + peekf64(sp + k * 8) * un);
+        k := k + 1;
+      }
+      n := n + 1;
+    }
+    slot := slot + 1;
+  }
+}
+
+// One slot of 64 complex subbands -> 64 samples.
+fn _synthSlot(s: int64, v: int64, x: int64, out: int64): void {
+  var i: int64 := 1279;
+  while (i >= 128) { poke64(v + i * 8, peek64(v + (i - 128) * 8)); i := i - 1; }
+  while (i >= 0) { poke64(v + i * 8, 0); i := i - 1; }
+  var k: int64 := 0;
+  while (k < 64) {
+    var xr: f64 := peekf64(x + k * 16);
+    var xi: f64 := peekf64(x + k * 16 + 8);
+    if (xr != 0.0 || xi != 0.0) {
+      var cp: int64 := s + T_SCOS + k * 1024;
+      var sp: int64 := s + T_SSIN + k * 1024;
+      var n: int64 := 0;
+      while (n < 128) {
+        pokef64(v + n * 8, peekf64(v + n * 8) + xr * peekf64(cp + n * 8) - xi * peekf64(sp + n * 8));
+        n := n + 1;
+      }
+    }
+    k := k + 1;
+  }
+  k := 0;
+  while (k < 64) {
+    var acc: f64 := 0.0;
+    var n2: int64 := 0;
+    while (n2 < 5) {
+      acc := acc + peekf64(v + (256 * n2 + k) * 8) * peekf64(s + T_QMF + (128 * n2 + k) * 8);
+      acc := acc + peekf64(v + (256 * n2 + 192 + k) * 8) * peekf64(s + T_QMF + (128 * n2 + 64 + k) * 8);
+      n2 := n2 + 1;
+    }
+    pokef64(out + k * 8, acc);
+    k := k + 1;
+  }
+}
+
+// ── HF generation (4.6.18.6) ────────────────────────────────────────────────
+// Covariance of subband p between delays i and j, into out (re, im).
+fn _phi(xl: int64, p: int64, i: int64, j: int64, out: int64): void {
+  var re: f64 := 0.0;
+  var im: f64 := 0.0;
+  var a: int64 := xl + (ADJ - i) * 512 + p * 16;
+  var b: int64 := xl + (ADJ - j) * 512 + p * 16;
+  var n: int64 := 0;
+  while (n < SLOTS + 6) {
+    var ar: f64 := peekf64(a + n * 512);
+    var ai: f64 := peekf64(a + n * 512 + 8);
+    var br: f64 := peekf64(b + n * 512);
+    var bi: f64 := peekf64(b + n * 512 + 8);
+    re := re + ar * br + ai * bi;
+    im := im + ai * br - ar * bi;
+    n := n + 1;
+  }
+  pokef64(out, re);
+  pokef64(out + 8, im);
+}
+
+// Linear prediction coefficients of subband p: alpha0 (re, im), alpha1.
+fn _lpc(s: int64, xl: int64, p: int64, out: int64): void {
+  var t: int64 := s + W_U;
+  _phi(xl, p, 0, 1, t);
+  _phi(xl, p, 0, 2, t + 16);
+  _phi(xl, p, 1, 1, t + 32);
+  _phi(xl, p, 1, 2, t + 48);
+  _phi(xl, p, 2, 2, t + 64);
+  var r01: f64 := peekf64(t);
+  var i01: f64 := peekf64(t + 8);
+  var r02: f64 := peekf64(t + 16);
+  var i02: f64 := peekf64(t + 24);
+  var r11: f64 := peekf64(t + 32);
+  var r12: f64 := peekf64(t + 48);
+  var i12: f64 := peekf64(t + 56);
+  var d: f64 := peekf64(t + 64) * r11 - (r12 * r12 + i12 * i12) / 1.000001;
+  var a1r: f64 := 0.0;
+  var a1i: f64 := 0.0;
+  if (d != 0.0) {
+    a1r := (r01 * r12 - i01 * i12 - r02 * r11) / d;
+    a1i := (r01 * i12 + i01 * r12 - i02 * r11) / d;
+  }
+  var a0r: f64 := 0.0;
+  var a0i: f64 := 0.0;
+  if (r11 != 0.0) {
+    a0r := 0.0 - (r01 + a1r * r12 + a1i * i12) / r11;
+    a0i := 0.0 - (i01 + a1i * r12 - a1r * i12) / r11;
+  }
+  if (a0r * a0r + a0i * a0i >= 16.0 || a1r * a1r + a1i * a1i >= 16.0) {
+    a0r := 0.0; a0i := 0.0; a1r := 0.0; a1i := 0.0;
+  }
+  pokef64(out, a0r);
+  pokef64(out + 8, a0i);
+  pokef64(out + 16, a1r);
+  pokef64(out + 24, a1i);
+}
+
+// Chirp factors from the inverse filtering modes.
+fn _chirp(s: int64, c: int64): void {
+  var i: int64 := 0;
+  while (i < _get(s, G_NQ)) {
+    var prev: int64 := _get(c, C_PREVINVF + i * 8);
+    var cur: int64 := _get(c, C_INVF + i * 8);
+    var nb: f64 := 0.0;
+    if (cur == 1) { nb := 0.75; if (prev == 0) { nb := 0.6; } }
+    else if (cur == 2) { nb := 0.9; }
+    else if (cur == 3) { nb := 0.98; }
+    else if (prev == 1) { nb := 0.6; }
+    var old: f64 := peekf64(c + C_BW + i * 8);
+    var bw: f64 := 0.90625 * nb + 0.09375 * old;
+    if (nb < old) { bw := 0.75 * nb + 0.25 * old; }
+    if (bw < 0.015625) { bw := 0.0; }
+    pokef64(c + C_BW + i * 8, bw);
+    _set(c, C_PREVINVF + i * 8, cur);
+    i := i + 1;
+  }
+}
+
+fn _bandOf(s: int64, table: int64, n: int64, k: int64): int64 {
+  var i: int64 := 0;
+  while (i + 1 < n && _get(s, table + (i + 1) * 8) <= k) { i := i + 1; }
+  return i;
+}
+
+fn _generate(s: int64, c: int64): void {
+  var xl: int64 := c + C_XLOW;
+  var xh: int64 := s + W_XHIGH;
+  _clear(xh, COLS * 1024);
+  var first: int64 := 2 * _get(c, C_TE);
+  var last: int64 := 2 * _get(c, C_TE + _get(c, C_NENV) * 8);
+  var alpha: int64 := s + W_U + 128;
+  var k: int64 := _get(s, G_KX);
+  var i: int64 := 0;
+  while (i < _get(s, G_NPATCH)) {
+    var x: int64 := 0;
+    while (x < _get(s, P_NUM + i * 8)) {
+      var p: int64 := _get(s, P_START + i * 8) + x;
+      _lpc(s, xl, p, alpha);
+      var bw: f64 := peekf64(c + C_BW + _bandOf(s, F_NOISE, _get(s, G_NQ), k) * 8);
+      var a0r: f64 := peekf64(alpha) * bw;
+      var a0i: f64 := peekf64(alpha + 8) * bw;
+      var a1r: f64 := peekf64(alpha + 16) * (bw * bw);
+      var a1i: f64 := peekf64(alpha + 24) * (bw * bw);
+      var l: int64 := first;
+      while (l < last) {
+        var at: int64 := xl + (l + ADJ) * 512 + p * 16;
+        var r0: f64 := peekf64(at);
+        var i0: f64 := peekf64(at + 8);
+        var r1: f64 := peekf64(at - 512);
+        var i1: f64 := peekf64(at - 504);
+        var r2: f64 := peekf64(at - 1024);
+        var i2: f64 := peekf64(at - 1016);
+        var out: int64 := xh + (l + ADJ) * 1024 + k * 16;
+        pokef64(out, r0 + a0r * r1 - a0i * i1 + a1r * r2 - a1i * i2);
+        pokef64(out + 8, i0 + a0r * i1 + a0i * r1 + a1r * i2 + a1i * r2);
+        l := l + 1;
+      }
+      k := k + 1;
+      x := x + 1;
+    }
+    i := i + 1;
+  }
+}
+
+// ── HF adjustment (4.6.18.7) ────────────────────────────────────────────────
+fn _envOf(c: int64, i: int64): int64 {
+  var ne: int64 := _get(c, C_NENV);
+  var l: int64 := 0;
+  while (l + 1 < ne && i >= 2 * _get(c, C_TE + (l + 1) * 8)) { l := l + 1; }
+  return l;
+}
+
+fn _energy(s: int64, colA: int64, colB: int64, k: int64): f64 {
+  var sum: f64 := 0.0;
+  var col: int64 := colA;
+  while (col < colB) {
+    var at: int64 := s + W_XHIGH + col * 1024 + k * 16;
+    sum := sum + peekf64(at) * peekf64(at) + peekf64(at + 8) * peekf64(at + 8);
+    col := col + 1;
+  }
+  return sum;
+}
+
+// Mapped envelope, noise floor and sinusoids, and the current energies.
+fn _mapping(s: int64, c: int64): void {
+  var kx: int64 := _get(s, G_KX);
+  var m: int64 := _get(s, G_M);
+  var la: int64 := _get(c, C_LA);
+  var l: int64 := 0;
+  while (l < _get(c, C_NENV)) {
+    var high: int64 := _get(c, C_FRES + l * 8);
+    var n: int64 := _envBands(s, high);
+    var f: int64 := F_LOW;
+    if (high == 1) { f := F_HIGH; }
+    var kq: int64 := 0;
+    if (_get(c, C_NNOISE) == 2 && _get(c, C_TE + l * 8) >= _get(c, C_TQ + 8)) { kq := 1; }
+    var j: int64 := 0;
+    while (j < m) {
+      var at: int64 := (l * 64 + j) * 8;
+      pokef64(s + W_EMAP + at, peekf64(c + C_EORIG + (l * 64 + _bandOf(s, f, n, kx + j)) * 8));
+      pokef64(s + W_QMAP + at, peekf64(c + C_QORIG + (kq * 8 + _bandOf(s, F_NOISE, _get(s, G_NQ), kx + j)) * 8));
+      _set(s, W_SIDX + at, 0);
+      _set(s, W_SMAP + at, 0);
+      j := j + 1;
+    }
+    var h: int64 := 0;
+    while (h < _get(s, G_NHIGH)) {                 // sinusoid in the band middle
+      if (_get(c, C_HARM + h * 8) == 1) {
+        var mid: int64 := (_get(s, F_HIGH + h * 8) + _get(s, F_HIGH + (h + 1) * 8)) / 2;
+        var rel: int64 := mid - kx;
+        var was: int64 := mid - _get(c, C_KXPREV);
+        var prevOn: bool := was >= 0 && was < 64 && _get(c, C_SPREV + was * 8) == 1;
+        if (rel >= 0 && rel < m && (l >= la || prevOn)) { _set(s, W_SIDX + (l * 64 + rel) * 8, 1); }
+      }
+      h := h + 1;
+    }
+    var b: int64 := 0;
+    while (b < n) {
+      var lo: int64 := _get(s, f + b * 8) - kx;
+      var hi: int64 := _get(s, f + (b + 1) * 8) - kx;
+      var any: int64 := 0;
+      j := lo;
+      while (j < hi) { any := any | _get(s, W_SIDX + (l * 64 + j) * 8); j := j + 1; }
+      j := lo;
+      while (j < hi) { _set(s, W_SMAP + (l * 64 + j) * 8, any); j := j + 1; }
+      b := b + 1;
+    }
+    var colA: int64 := 2 * _get(c, C_TE + l * 8) + ADJ;
+    var colB: int64 := 2 * _get(c, C_TE + (l + 1) * 8) + ADJ;
+    if (_get(s, G_INTERPOL) == 1) {
+      j := 0;
+      while (j < m) {
+        pokef64(s + W_ECUR + (l * 64 + j) * 8, _energy(s, colA, colB, kx + j) / ((colB - colA) as f64));
+        j := j + 1;
+      }
+    } else {
+      b := 0;
+      while (b < n) {
+        var kl: int64 := _get(s, f + b * 8);
+        var kh: int64 := _get(s, f + (b + 1) * 8);
+        var sum: f64 := 0.0;
+        j := kl;
+        while (j < kh) { sum := sum + _energy(s, colA, colB, j); j := j + 1; }
+        sum := sum / (((colB - colA) * (kh - kl)) as f64);
+        j := kl;
+        while (j < kh) { pokef64(s + W_ECUR + (l * 64 + j - kx) * 8, sum); j := j + 1; }
+        b := b + 1;
+      }
+    }
+    l := l + 1;
+  }
+}
+
+// Gains, noise levels and sinusoid levels with limiter and boost.
+fn _gains(s: int64, c: int64, laPrev: int64): void {
+  var kx: int64 := _get(s, G_KX);
+  var m: int64 := _get(s, G_M);
+  var la: int64 := _get(c, C_LA);
+  var limGain: f64 := 10000000000.0;
+  if (_get(s, G_LIMG) == 0) { limGain := 0.70795; }
+  else if (_get(s, G_LIMG) == 1) { limGain := 1.0; }
+  else if (_get(s, G_LIMG) == 2) { limGain := 1.41254; }
+  var l: int64 := 0;
+  while (l < _get(c, C_NENV)) {
+    var quiet: bool := l == la || l == laPrev;
+    var delta: f64 := 1.0;
+    if (quiet) { delta := 0.0; }
+    var row: int64 := l * 512;
+    var i: int64 := 0;
+    while (i < m) {
+      var eo: f64 := peekf64(s + W_EMAP + row + i * 8);
+      var q: f64 := peekf64(s + W_QMAP + row + i * 8);
+      var ec: f64 := peekf64(s + W_ECUR + row + i * 8);
+      var sine: f64 := 0.0;
+      if (_get(s, W_SIDX + row + i * 8) == 1) { sine := sqrt(eo / (1.0 + q)); }
+      var g: f64 := 0.0;
+      if (_get(s, W_SMAP + row + i * 8) == 1) { g := sqrt((eo / (1.0 + ec)) * (q / (1.0 + q))); }
+      else { g := sqrt(eo / ((1.0 + ec) * (1.0 + delta * q))); }
+      pokef64(s + W_SB + row + i * 8, sine);
+      pokef64(s + W_QB + row + i * 8, sqrt(eo * q / (1.0 + q)));
+      pokef64(s + W_GB + row + i * 8, g);
+      i := i + 1;
+    }
+    var k: int64 := 0;
+    while (k < _get(s, G_NLIM)) {
+      var lo: int64 := _get(s, F_LIM + k * 8) - kx;
+      var hi: int64 := _get(s, F_LIM + (k + 1) * 8) - kx;
+      if (hi > m) { hi := m; }
+      var num: f64 := 0.000000000001;
+      var den: f64 := 0.000000000001;
+      i := lo;
+      while (i < hi) {
+        num := num + peekf64(s + W_EMAP + row + i * 8);
+        den := den + peekf64(s + W_ECUR + row + i * 8);
+        i := i + 1;
+      }
+      var gmax: f64 := sqrt(num / den) * limGain;
+      if (gmax > 100000.0) { gmax := 100000.0; }
+      var out: f64 := 0.000000000001;
+      i := lo;
+      while (i < hi) {
+        var g2: f64 := peekf64(s + W_GB + row + i * 8);
+        var qm: f64 := peekf64(s + W_QB + row + i * 8);
+        if (g2 > gmax) {
+          qm := qm * gmax / g2;
+          g2 := gmax;
+          pokef64(s + W_GB + row + i * 8, g2);
+          pokef64(s + W_QB + row + i * 8, qm);
+        }
+        var sm: f64 := peekf64(s + W_SB + row + i * 8);
+        out := out + peekf64(s + W_ECUR + row + i * 8) * g2 * g2 + sm * sm;
+        if (sm == 0.0 && !quiet) { out := out + qm * qm; }
+        i := i + 1;
+      }
+      var boost: f64 := sqrt(num / out);
+      if (boost > 1.584893192) { boost := 1.584893192; }
+      i := lo;
+      while (i < hi) {
+        pokef64(s + W_GB + row + i * 8, peekf64(s + W_GB + row + i * 8) * boost);
+        pokef64(s + W_QB + row + i * 8, peekf64(s + W_QB + row + i * 8) * boost);
+        pokef64(s + W_SB + row + i * 8, peekf64(s + W_SB + row + i * 8) * boost);
+        i := i + 1;
+      }
+      k := k + 1;
+    }
+    l := l + 1;
+  }
+}
+
+// Applies gain, noise and sinusoids to XHigh in place (the result is Y).
+fn _assemble(s: int64, c: int64, laPrev: int64): void {
+  var kx: int64 := _get(s, G_KX);
+  var m: int64 := _get(s, G_M);
+  var la: int64 := _get(c, C_LA);
+  var first: int64 := 2 * _get(c, C_TE);
+  var cols: int64 := 2 * _get(c, C_TE + _get(c, C_NENV) * 8) - first;
+  var hsl: int64 := 0;
+  if (_get(s, G_SMOOTH) == 0) { hsl := 4; }
+  var gt: int64 := s + W_GTEMP;
+  var qt: int64 := s + W_QTEMP;
+  var j: int64 := 0;
+  var i: int64 := 0;
+  while (j < hsl) {                              // history of the smoothing filter
+    i := 0;
+    while (i < m) {
+      var at: int64 := (j * 64 + i) * 8;
+      if (_get(c, C_TAILM) == m) {
+        poke64(gt + at, peek64(c + C_GTAIL + at));
+        poke64(qt + at, peek64(c + C_QTAIL + at));
+      } else {
+        poke64(gt + at, peek64(s + W_GB + i * 8));
+        poke64(qt + at, peek64(s + W_QB + i * 8));
+      }
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  j := 0;
+  while (j < cols) {
+    var l: int64 := _envOf(c, first + j);
+    i := 0;
+    while (i < m) {
+      poke64(gt + ((j + hsl) * 64 + i) * 8, peek64(s + W_GB + (l * 64 + i) * 8));
+      poke64(qt + ((j + hsl) * 64 + i) * 8, peek64(s + W_QB + (l * 64 + i) * 8));
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  var idxN: int64 := _get(c, C_IDXN);
+  var idxS: int64 := _get(c, C_IDXS);
+  var noise: int64 := idxN;
+  var sine: int64 := idxS;
+  j := 0;
+  while (j < cols) {
+    var l2: int64 := _envOf(c, first + j);
+    var col: int64 := first + j + ADJ;
+    var quiet: bool := l2 == la || l2 == laPrev;
+    sine := (idxS + j) & 3;
+    i := 0;
+    while (i < m) {
+      var gf: f64 := peekf64(gt + ((j + hsl) * 64 + i) * 8);
+      var qf: f64 := peekf64(qt + ((j + hsl) * 64 + i) * 8);
+      var sm: f64 := peekf64(s + W_SB + (l2 * 64 + i) * 8);
+      if (hsl != 0 && !quiet) {
+        gf := 0.0;
+        qf := 0.0;
+        var h: int64 := 0;
+        while (h <= hsl) {
+          var w: f64 := peekf64(s + T_SMOOTH + h * 8);
+          gf := gf + peekf64(gt + ((j + hsl - h) * 64 + i) * 8) * w;
+          qf := qf + peekf64(qt + ((j + hsl - h) * 64 + i) * 8) * w;
+          h := h + 1;
+        }
+      }
+      if (quiet || sm != 0.0) { qf := 0.0; }
+      noise := (idxN + j * m + i + 1) & 511;
+      var out: int64 := s + W_XHIGH + col * 1024 + (kx + i) * 16;
+      var re: f64 := peekf64(out) * gf + qf * peekf64(s + T_NOISE + noise * 16);
+      var im: f64 := peekf64(out + 8) * gf + qf * peekf64(s + T_NOISE + noise * 16 + 8);
+      if (_get(s, W_SIDX + (l2 * 64 + i) * 8) == 1) {
+        if (sine == 0) { re := re + sm; }
+        else if (sine == 2) { re := re - sm; }
+        else {
+          var v: f64 := sm;                      // imaginary, alternating by band
+          if (sine == 3) { v := 0.0 - v; }
+          if (((kx + i) & 1) == 1) { v := 0.0 - v; }
+          im := im + v;
+        }
+      }
+      pokef64(out, re);
+      pokef64(out + 8, im);
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  if (cols > 0) {
+    _set(c, C_IDXN, noise);
+    _set(c, C_IDXS, (sine + 1) & 3);
+  }
+  j := 0;
+  while (j < hsl) {
+    i := 0;
+    while (i < m) {
+      poke64(c + C_GTAIL + (j * 64 + i) * 8, peek64(gt + ((cols + j) * 64 + i) * 8));
+      poke64(c + C_QTAIL + (j * 64 + i) * 8, peek64(qt + ((cols + j) * 64 + i) * 8));
+      i := i + 1;
+    }
+    j := j + 1;
+  }
+  _set(c, C_TAILM, 0);
+  if (hsl > 0) { _set(c, C_TAILM, m); }
+  var last: int64 := _get(c, C_NENV) - 1;
+  i := 0;
+  while (i < 64) {
+    var on: int64 := 0;
+    if (i < m) { on := _get(s, W_SIDX + (last * 64 + i) * 8); }
+    _set(c, C_SPREV + i * 8, on);
+    i := i + 1;
+  }
+}
+
+// Writes the synthesis input of one frame: low bands from XLow, high bands
+// from the adjusted signal (the first slots still from the previous frame).
+fn _fillX(s: int64, c: int64, data: bool): void {
+  var xl: int64 := c + C_XLOW;
+  var x: int64 := s + W_X;
+  _clear(x, SLOTS * 1024);
+  var lTemp: int64 := 2 * _get(c, C_TELAST) - SLOTS;
+  if (lTemp < 0) { lTemp := 0; }
+  var l: int64 := 0;
+  while (l < SLOTS) {
+    var kx: int64 := 32;
+    var m: int64 := 0;
+    var y: int64 := 0;
+    if (data) {
+      kx := _get(s, G_KX);
+      m := _get(s, G_M);
+      y := s + W_XHIGH + (l + ADJ) * 1024;
+      if (l < lTemp) {
+        kx := _get(c, C_KXPREV);
+        m := _get(c, C_MPREV);
+        y := c + C_YTAIL + (l + ADJ) * 1024;
+      }
+    }
+    var k: int64 := 0;
+    while (k < kx && k < 32) {
+      pokef64(x + (l * 64 + k) * 16, peekf64(xl + (l + ADJ) * 512 + k * 16));
+      pokef64(x + (l * 64 + k) * 16 + 8, peekf64(xl + (l + ADJ) * 512 + k * 16 + 8));
+      k := k + 1;
+    }
+    k := kx;
+    while (k < kx + m && k < 64) {
+      poke64(x + (l * 64 + k) * 16, peek64(y + k * 16));
+      poke64(x + (l * 64 + k) * 16 + 8, peek64(y + k * 16 + 8));
+      k := k + 1;
+    }
+    l := l + 1;
+  }
+}
+
+fn _synthesis(s: int64, v: int64, out: int64): void {
+  var l: int64 := 0;
+  while (l < SLOTS) {
+    _synthSlot(s, v, s + W_X + l * 1024, out + l * 512);
+    l := l + 1;
+  }
+}
+
+// core: 1024 f64 in 16 bit sample scale, out: 2048 f64.
+pub fn SbrApply(s: int64, ch: int64, core: int64, out: int64): void {
+  var c: int64 := _chan(s, ch);
+  var data: bool := _get(s, G_DATA) == 1;
+  _analysis(s, c, core);
+  if (data) {
+    var h: int64 := 0;                           // history above the previous kx is zero
+    while (h < 8) {
+      var k: int64 := _get(c, C_KXPREV);
+      if (k < 32) { _clear(c + C_XLOW + h * 512 + k * 16, (32 - k) * 16); }
+      h := h + 1;
+    }
+    _chirp(s, c);
+    _generate(s, c);
+    var laPrev: int64 := -1;
+    if (_get(c, C_LAPREV) == _get(c, C_LEPREV)) { laPrev := 0; }
+    _mapping(s, c);
+    _gains(s, c, laPrev);
+    _assemble(s, c, laPrev);
+  }
+  _fillX(s, c, data);
+  _synthesis(s, c + C_SV, out);
+  if (data) {
+    var i: int64 := 0;                           // columns 32..39 reach into the next frame
+    while (i < 8 * 128) { poke64(c + C_YTAIL + i * 8, peek64(s + W_XHIGH + SLOTS * 1024 + i * 8)); i := i + 1; }
+    _set(c, C_TELAST, _get(c, C_TE + _get(c, C_NENV) * 8));
+    _set(c, C_KXPREV, _get(s, G_KX));
+    _set(c, C_MPREV, _get(s, G_M));
+    _set(c, C_LAPREV, _get(c, C_LA));
+    _set(c, C_LEPREV, _get(c, C_NENV));
+  } else {
+    _clear(c + C_YTAIL, 8192);
+    _set(c, C_TELAST, 16);
+    _set(c, C_KXPREV, 32);
+    _set(c, C_MPREV, 0);
+  }
+}
