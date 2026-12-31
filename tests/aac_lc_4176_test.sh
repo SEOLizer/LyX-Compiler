@@ -5,7 +5,8 @@
 #    tests/data/aac/*.pcm.gz, hoechstens 1 LSB Abstand (FFmpeg rechnet f32,
 #    wir f64). syntax_*.aac baut tools/aac_syntax_strom.py: Zweige, die der
 #    FFmpeg-Encoder nicht erzeugt. Derselbe Strom ueber ADTS und roh.
-# 2. Was nicht dekodiert wird, wird abgewiesen (SBR, fremde Objekttypen, 5.1).
+# 2. Was nicht dekodiert wird, wird abgewiesen (fremde Objekttypen, 5.1).
+#    SBR (HE-AAC) prueft tests/aac_sbr_4177_test.sh.
 # 3. Mit ffmpeg: frische Stroeme je Werkzeug und Abtastrate; PNS ist Zufall
 #    und wird an der Energie je Block gemessen.
 # 4. Gekippte Bits und Kuerzungen, Eingabe vor einer Sperrseite.
@@ -59,15 +60,13 @@ asc() { # erwartet bytes...
 }
 asc "1 44100 2" 18 16
 asc "1 22050 2" 19 144
-asc "-2 0 0" 43 146 8 0                # Objekttyp 5 (SBR)
-asc "-2 0 0" 18 8 86 229 165 72 0      # LC mit nachgestelltem SBR-Vermerk
 asc "-2 0 0" 18 48                     # 6 Kanaele
 asc "-2 0 0" 18 20                     # 960er Rahmen
 asc "-2 0 0" 2 16                      # Objekttyp 0
-# Fuellelement mit SBR-Daten (implizites HE-AAC)
-printf '\xff\xf1\x50\x80\x01\x7f\xfc\xc5\xa0\x00\x0e' > "$TMP/sbr.aac"
-ist="$(lauf "$D" d "$TMP/sbr.aac" "$TMP/x")"
-case "$ist" in "frames -2 "*) ok "SBR-Daten im Fuellelement abgewiesen" ;; *) nok "SBR: $ist" ;; esac
+# Rahmen nur aus einem Fuellelement, ohne Kanalelement
+printf '\xff\xf1\x50\x80\x01\x7f\xfc\xc5\xa0\x00\x0e' > "$TMP/fil.aac"
+ist="$(lauf "$D" d "$TMP/fil.aac" "$TMP/x")"
+case "$ist" in "frames -2 "*) ok "Rahmen ohne Kanalelement abgewiesen" ;; *) nok "nur Fuellelement: $ist" ;; esac
 
 if command -v ffmpeg >/dev/null 2>&1; then
   neu() { # name quelle abtastrate kanaele optionen...
