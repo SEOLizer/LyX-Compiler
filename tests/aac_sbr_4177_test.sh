@@ -4,7 +4,8 @@
 # 1. Eingecheckte Stroeme (LC-Kern von FFmpeg + SBR-Nutzlast aus
 #    tools/aac_sbr_strom.py: alle Gitterklassen, Kopplung, Sinus,
 #    Kopfwechsel): PCM gegen FFmpeg, hoechstens 1 LSB. Die Mono-Referenz ist
-#    der linke Kanal der FFmpeg-Ausgabe.
+#    der linke Kanal der FFmpeg-Ausgabe. sbr_wechsel (Saat 2) hat einen
+#    Transienten am Rahmenende vor einem Kopfwechsel.
 # 2. AudioSpecificConfig: SBR ausdruecklich angekuendigt; heruntergetaktetes
 #    SBR wird abgewiesen.
 # 3. Mit ffmpeg: frisch erzeugte Stroeme.
@@ -36,7 +37,7 @@ print('%d Werte, groesster Abstand %d' % (len(a), m)); sys.exit(0 if m <= 1 else
 PY
 cmp_() { python3 -I "$TMP/cmp.py" "$@" 2>&1; }
 
-for f in sbr_mono:1 sbr_stereo:2; do
+for f in sbr_mono:1 sbr_stereo:2 sbr_wechsel:1; do
   k="${f#*:}"; f="${f%:*}"
   gzip -dc "$DATA/$f.pcm.gz" > "$TMP/$f.ref"
   for art in d r; do

@@ -4,7 +4,7 @@ SBR-Nutzlast (#4177), so dass alle Zweige vorkommen: vier Gitterklassen,
 Zeit- und Frequenzdeltas, Kopplung an/aus, beide Aufloesungen, Sinusoide,
 Inversfilter-Modi, Kopfwechsel mitten im Strom, Glaettung, Limiter.
 
-Aufruf: python3 -I tools/aac_sbr_strom.py <std/codec/aac_sbr_tables.lyx> <kern.aac> <ziel> <kanaele> [ps]
+Aufruf: python3 -I tools/aac_sbr_strom.py <std/codec/aac_sbr_tables.lyx> <kern.aac> <ziel> <kanaele> [ps | zufallssaat]
 
 Mit "ps" (nur Mono) traegt jeder Rahmen ps_data (#4178): IID grob/fein und
 ICC in 10, 20 und 34 Baendern, Mischung Ra und Rb, Aufloesungswechsel, feste
@@ -24,7 +24,7 @@ huff, hstart, versatz = feld('_sbrHuff'), feld('_sbrHuffStart'), feld('_sbrOffse
 KAN = int(sys.argv[4])
 PS = sys.argv[5:] == ['ps']
 assert not PS or KAN == 1
-r = random.Random(4178 if PS else 4177 + KAN)
+r = random.Random(4178 if PS else int(sys.argv[5]) if sys.argv[5:] else 4177 + KAN)
 FS = 44100
 
 class Bits:
