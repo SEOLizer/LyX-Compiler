@@ -9,7 +9,12 @@ beantwortet: woher das Binary kommt, mit dem der Bau beginnt.
 ## Was im Checkout beginnt — und was nicht
 
 `make build` ist `$(SEED) $(SRC) -o lyxc` mit `SEED := src/lyxc_bootstrap`,
-einem eingecheckten, statisch gelinkten Binary von rund 8,7 MB. **Stage 1 ist
+einem statisch gelinkten Binary. Es liegt seit #3618 nicht mehr im Baum,
+sondern als Asset `lyxc_bootstrap-<sha256>` im GitHub-Release `seed`;
+`tools/seed_holen.sh` holt es, prueft die Summe und bricht bei Abweichung ab.
+Assets werden nie ueberschrieben oder geloescht, sonst wird der zugehoerige
+Stand unbaubar. Aeltere Staende tragen das Binary noch in der Git-Historie.
+**Stage 1 ist
 nicht Teil dieses Repos**: die Pascal-Dateien hier sind Testfixtures, der
 FreePascal-Compiler fuer Lyx liegt im getrennten Bestand `lyx-pascal`
 (`grep -niE "fpc|pascal" Makefile` → kein Treffer). Die Kette beginnt im
@@ -60,6 +65,9 @@ Versionsbump) gehoert die Pruefsumme mit in denselben Commit:
 cp <fixpunkt> src/lyxc_bootstrap
 sha256sum src/lyxc_bootstrap > src/lyxc_bootstrap.sha256
 make singularity        # muss SINGULAR melden
+# VOR dem Push hochladen (#3618), sonst kann niemand den Stand bauen:
+n=lyxc_bootstrap-$(cut -c1-64 src/lyxc_bootstrap.sha256)
+cp src/lyxc_bootstrap ../$n && gh release upload seed ../$n --repo SEOLizer/LyX-Compiler && rm ../$n
 ```
 
 `tests/seed_pruefsumme_test.sh` prueft zusaetzlich, dass die Datei genau eine
