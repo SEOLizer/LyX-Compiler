@@ -30,6 +30,7 @@ out() { # name, quelltext, erwartete ausgabe
   fi
   got="$(timeout 30 "$TMP/c" 2>&1)"; rc=$?
   if [ "$rc" -ge 128 ]; then no "$1" "ABSTURZ (rc=$rc)"; return; fi
+  if [ "$rc" -ne 0 ]; then no "$1" "Exitstatus $rc"; return; fi   # #4180 (124 = Timeout)
   if [ "$got" = "$3" ]; then ok "$1"; else no "$1" "'$got' erwartet '$3'"; fi
 }
 
@@ -39,6 +40,14 @@ rejects() { # name, quelltext, erwartetes Textstueck der Meldung
   if [ -f "$TMP/r" ]; then no "$1" "uebersetzt, statt zu melden"; return; fi
   case "$msg" in *"$3"*) ok "$1" ;; *) no "$1" "Meldung nennt '$3' nicht: $msg" ;; esac
 }
+
+# ── #4180: Sollausgabe mit Exitstatus 7 muss FAIL sein (Subshell: zaehlt nicht mit)
+selbst="$(out probe 'import std.io;
+fn main(): int64 { PrintLn("1"); return 7; }' "1")"
+case "$selbst" in
+  "FAIL probe: Exitstatus 7") ok "#4180: Exitstatus zaehlt" ;;
+  *) no "#4180: Exitstatus zaehlt" "$selbst" ;;
+esac
 
 # ── #1256.1: Schreiben in ein globales Array (war SIGSEGV)
 out "globales Array: schreiben und lesen" 'import std.io;
