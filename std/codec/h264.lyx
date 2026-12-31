@@ -71,6 +71,7 @@ pub con H264_SPS_FIXED_RATE:       int64 := 39;
 pub con H264_SPS_REORDER:          int64 := 40;  // max_num_reorder_frames, -1 = not sent
 pub con H264_SPS_DEC_BUFFERING:    int64 := 41;  // max_dec_frame_buffering, -1 = not sent
 pub con H264_SPS_PIC_STRUCT:       int64 := 42;
+pub con H264_SPS_SCALE_MASK:       int64 := 43;  // seq_scaling_list_present_flag bits
 pub con H264_SPS_OFF_REF_FRAME:    int64 := 48;  // 256 words
 pub con H264_SPS_SCALE4:           int64 := 304; // 6 lists of 16 bytes, scan order
 pub con H264_SPS_SCALE8:           int64 := 316; // 6 lists of 64 bytes, scan order
@@ -96,9 +97,13 @@ pub con H264_PPS_REDUNDANT:        int64 := 16;
 pub con H264_PPS_TRANSFORM_8X8:    int64 := 17;
 pub con H264_PPS_SCALING:          int64 := 18;
 pub con H264_PPS_CHROMA_OFFSET2:   int64 := 19;
+pub con H264_PPS_SCALE_MASK:       int64 := 20;  // pic_scaling_list_present_flag bits
 pub con H264_PPS_SCALE4:           int64 := 24;
 pub con H264_PPS_SCALE8:           int64 := 36;
-pub con H264_PPS_BYTES:            int64 := 672;
+// slice group map parameters, 16 words: type 0 run_length_minus1 + 1 per group;
+// type 2 top_left[8] then bottom_right[8]; types 3..5 the change direction flag
+pub con H264_PPS_GROUP_PARAM:      int64 := 84;
+pub con H264_PPS_BYTES:            int64 := 800;
 
 // Slice header, written into the caller's H264_SH_BYTES buffer.
 pub con H264_SH_FIRST_MB:          int64 := 0;
@@ -156,10 +161,12 @@ con H264_R_STOPN:  int64 := 56;
 con H264_R_TRACE:  int64 := 64;
 con H264_R_TRCAP:  int64 := 72;
 con H264_R_TRCNT:  int64 := 80;
+con H264_R_GSINK:  int64 := 88;
+con H264_R_GCAP:   int64 := 96;
 con H264_O_TMP:    int64 := 128;
 con H264_O_SPS:    int64 := 3040;      // 128 + 2912
 con H264_O_PPS:    int64 := 96224;     // 3040 + 32 * 2912
-pub con H264_CTX_SIZE: int64 := 268256; // 96224 + 256 * 672
+pub con H264_CTX_SIZE: int64 := 301024; // 96224 + 256 * 800
 
 // Limits of level 6.2 (table A-1): MaxFS, and sqrt(8 * MaxFS) per side.
 con H264_MAX_FS:   int64 := 139264;
@@ -382,6 +389,15 @@ pub fn H264Sps(ctx: int64, id: int64): int64 {
   return p;
 }
 
+// Optional: receive the explicit slice group map (slice_group_map_type 6) of
+// each PPS parsed: 8 bytes pic_parameter_set_id, then one byte per map unit,
+// up to capacity. buf = 0 switches it off. Valid when H264Nal returned
+// H264_NAL_PPS.
+pub fn H264GroupMapSink(ctx: int64, buf: int64, capacity: int64): void {
+  poke64(ctx + H264_R_GSINK, buf);
+  poke64(ctx + H264_R_GCAP, capacity);
+}
+
 pub fn H264Pps(ctx: int64, id: int64): int64 {
   if (id < 0 || id > 255) { return 0; }
   var p: int64 := ctx + H264_O_PPS + id * H264_PPS_BYTES;
@@ -393,9 +409,9 @@ pub fn H264Pps(ctx: int64, id: int64): int64 {
 // Parameter sets
 // ============================================================================
 
-// scaling_list(): the values as sent, in scan order. The default and fall-back
-// matrices (tables 7-2 to 7-4) belong to the transform stage (#4172); a list
-// that asks for the default is stored as all zero, so is an absent one.
+// scaling_list(): the values as sent, in scan order. A list that asks for the
+// default stays all zero, as does an absent one; the SCALE_MASK word tells them
+// apart. Default and fall-back matrices are applied by the picture decoder.
 fn h264ScalingList(c: int64, dst: int64, size: int64): void {
   var last: int64 := 8;
   var next: int64 := 8;
@@ -512,6 +528,7 @@ fn h264SpsData(c: int64, ctx: int64): int64 {
       var i: int64 := 0;
       while (i < lists) {
         if (h264U(c, 1, "seq_scaling_list_present_flag"c) != 0) {
+          h264Put(s, H264_SPS_SCALE_MASK, h264Get(s, H264_SPS_SCALE_MASK) | (1 << i));
           if (i < 6) { h264ScalingList(c, s + H264_SPS_SCALE4 * 8 + i * 16, 16); }
           else { h264ScalingList(c, s + H264_SPS_SCALE8 * 8 + (i - 6) * 64, 64); }
         }
@@ -617,26 +634,34 @@ fn h264PpsData(c: int64, ctx: int64): int64 {
   var groups: int64 := h264Ue(c, 7, "num_slice_groups_minus1"c);
   h264Put(p, H264_PPS_SLICE_GROUPS, groups + 1);
   if (groups > 0) {
-    // shortcut: the slice group map is read but not kept, FMO decoding is #4175
     var kind: int64 := h264Ue(c, 6, "slice_group_map_type"c);
     h264Put(p, H264_PPS_GROUP_TYPE, kind);
     var i: int64 := 0;
     if (kind == 0) {
-      while (i <= groups) { h264Ue(c, mapUnits - 1, "run_length_minus1"c); i := i + 1; }
+      while (i <= groups) {
+        h264Put(p, H264_PPS_GROUP_PARAM + i, 1 + h264Ue(c, mapUnits - 1, "run_length_minus1"c));
+        i := i + 1;
+      }
     } else if (kind == 2) {
       while (i < groups) {
-        h264Ue(c, mapUnits - 1, "top_left"c);
-        h264Ue(c, mapUnits - 1, "bottom_right"c);
+        h264Put(p, H264_PPS_GROUP_PARAM + i, h264Ue(c, mapUnits - 1, "top_left"c));
+        h264Put(p, H264_PPS_GROUP_PARAM + 8 + i, h264Ue(c, mapUnits - 1, "bottom_right"c));
         i := i + 1;
       }
     } else if (kind >= 3 && kind <= 5) {
-      h264U(c, 1, "slice_group_change_direction_flag"c);
+      h264Put(p, H264_PPS_GROUP_PARAM, h264U(c, 1, "slice_group_change_direction_flag"c));
       h264Put(p, H264_PPS_GROUP_RATE, 1 + h264Ue(c, mapUnits - 1, "slice_group_change_rate_minus1"c));
     } else if (kind == 6) {
       var n: int64 := h264Ue(c, mapUnits - 1, "pic_size_in_map_units_minus1"c);
+      if (n != mapUnits - 1) { h264Fail(c); }
       var bits: int64 := h264CeilLog2(groups + 1);
+      var sink: int64 := peek64(ctx + H264_R_GSINK);
+      var cap: int64 := peek64(ctx + H264_R_GCAP) - 8;
+      if (sink != 0) { poke64(sink, id); }
       while (i <= n && !h264Bad(c)) {
-        if (h264U(c, bits, "slice_group_id"c) > groups) { h264Fail(c); }
+        var id_: int64 := h264U(c, bits, "slice_group_id"c);
+        if (id_ > groups) { h264Fail(c); }
+        if (sink != 0 && i < cap) { poke8(sink + 8 + i, id_); }
         i := i + 1;
       }
     }
@@ -667,6 +692,7 @@ fn h264PpsData(c: int64, ctx: int64): int64 {
       var j: int64 := 0;
       while (j < lists) {
         if (h264U(c, 1, "pic_scaling_list_present_flag"c) != 0) {
+          h264Put(p, H264_PPS_SCALE_MASK, h264Get(p, H264_PPS_SCALE_MASK) | (1 << j));
           if (j < 6) { h264ScalingList(c, p + H264_PPS_SCALE4 * 8 + j * 16, 16); }
           else { h264ScalingList(c, p + H264_PPS_SCALE8 * 8 + (j - 6) * 64, 64); }
         }

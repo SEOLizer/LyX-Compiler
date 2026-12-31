@@ -195,7 +195,8 @@ EINZELN übersetzen und das Bit am Erzeugnis lesen, statt der Tabelle zu glauben
   Fixpunkt nach `src/lyxc_bootstrap` kopieren,
   `sha256sum src/lyxc_bootstrap > src/lyxc_bootstrap.sha256` (#2955),
   `make sbom`. Danach muss `make singularity` SINGULAR melden
-  (`docs/BOOTSTRAP.md`). Der Seed stand bis 1.0.12A auf 1.0.7B und belegte
+  (`docs/BOOTSTRAP.md`). Der Seed liegt nicht im Git (#3618): **vor dem Push**
+  als Release-Asset hochladen (Befehl in `docs/BOOTSTRAP.md`). Der Seed stand bis 1.0.12A auf 1.0.7B und belegte
   nichts mehr (#1167).
 
 ## Versionsschema

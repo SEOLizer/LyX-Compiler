@@ -83,5 +83,44 @@ fn main(): int64 {
   return 0;
 }" && { o="$(lauf rw1 | tr '\n' ' ')"; [ "$o" = "-13 " ] && ok "socket(AF_PACKET) mit Proxy: -EACCES vom Proxy" || no "socket(AF_PACKET) mit Proxy" "erhalten '$o'"; }
 
+# --- #3482: Entscheidung 2026-12-30, Stand festgeschrieben (docs/capabilities.md) ---
+# Wer eine dieser Grenzen aendert, aendert Doku und diese Faelle mit.
+bau env "@capabilities([process.exec, process.exit, fs.read])
+unit main;
+import std.os;
+fn main(): int64 {
+  exec(\"/bin/sh\", \"-c\", \"echo M=\$MARKE_3482.\", \"\", \"\");
+  return 0;
+}" && { o="$(MARKE_3482=1 lauf env | tr '\n' ' ')"; [ "$o" = "M=. " ] && ok "Kind des Proxys bekommt eine leere Umgebung" || no "leere Umgebung" "erhalten '$o'"; }
+
+bau kl "@capabilities([process.exec, process.exit])
+unit main;
+fn main(): int64 {
+  PrintLn(IntToStr(sys_kill(999999, 0)));
+  return 0;
+}" && { ( lauf kl >/dev/null 2>&1 ); rc=$?; [ $rc -eq 159 ] && ok "kill ohne process.signal: SIGSYS, kein Proxy-kill" || no "kill ohne process.signal" "rc=$rc statt 159"; }
+
+# UDP an 127.0.0.2:9 senden, 4 Byte
+udp() { # name, capability
+  bau "$1" "import std.alloc;
+@capabilities([$2, system.exit])
+fn main(): int64 {
+  var sa: int64 := alloc(16);
+  poke64(sa, 0); poke64(sa + 8, 0); poke8(sa, 2); poke8(sa + 3, 9); poke8(sa + 4, 127); poke8(sa + 7, 2);
+  var s: int64 := sys_socket(2, 2, 0);
+  if (s < 0) { PrintLn(IntToStr(s)); return 0; }
+  PrintLn(IntToStr(sys_sendto(s, sa, 4, 0, sa, 16)));
+  return 0;
+}"
+}
+udp ub 'network.udp.bind(host: "127.0.0.1", port: 80)' && { o="$(lauf ub | tail -1)"; [ "$o" = "4" ] && ok "udp.bind(host:,port:): sendto an andere Adresse geht (dokumentierte Grenze)" || no "udp.bind sendto" "erhalten '$o'"; }
+# Gegenseite: unter tcp.connect gibt es gar keinen UDP-Socket
+udp tc 'network.tcp.connect(host: "127.0.0.1", port: 80)' && { o="$(lauf tc | tail -1)"; [ "$o" = "-13" ] && ok "tcp.connect(host:,port:): UDP-Socket abgewiesen (-EACCES)" || no "tcp.connect UDP-Socket" "erhalten '$o'"; }
+
+# Ohne Proxy (arm64, riscv64) meldet der Compiler die Angabe
+for t in arm64 riscv64; do
+  "$LYXC" --target=$t --std-path="$ROOT" "$TMP/ub.lyx" -o "$TMP/ub_$t" >"$TMP/ub_$t.log" 2>&1 && grep -q "NICHT durchgesetzt" "$TMP/ub_$t.log" && ok "$t: host:/port: wird als nicht durchgesetzt gemeldet" || no "$t: Meldung fehlt"
+done
+
 echo; echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = "0" ]

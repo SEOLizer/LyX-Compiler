@@ -5,7 +5,8 @@
 # Ziel war die gebaute Binary im Wurzelverzeichnis, und die ist git-ignoriert.
 # Wer den Baum klonte und `make bootstrap` rief, bekam
 #   make: *** Keine Regel vorhanden, um das Ziel „lyxc" ... zu erstellen.
-# obwohl der Seed unter src/lyxc_bootstrap versioniert danebenliegt.
+# obwohl der Seed danebenlag. Seit #3618 ist er nicht mehr versioniert
+# (tools/seed_holen.sh); der Test legt den oertlichen hinein, ohne Netz.
 #
 # Im Arbeitsbaum faellt das NIE auf, weil dort immer eine Binary herumliegt —
 # genau deshalb legt dieser Test einen eigenen Worktree an, in dem keine ist.
@@ -40,6 +41,8 @@ trap aufraeumen EXIT
 # sonst misst der Test den Stand von HEAD und meldet gruen, waehrend die
 # Aenderung im Arbeitsbaum noch kaputt ist (oder umgekehrt).
 cp "$ROOT/Makefile" "$WT/Makefile"
+cp "$ROOT/tools/seed_holen.sh" "$WT/tools/"
+cp -p "$ROOT/src/lyxc_bootstrap" "$WT/src/" 2>/dev/null
 
 # 1: im frischen Baum liegt keine Binary, aber der Seed
 if [ -f "$WT/lyxc" ]; then

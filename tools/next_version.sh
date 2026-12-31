@@ -162,3 +162,4 @@ bash "$ROOT/tests/version_consistency_test.sh"
 echo
 echo "Jetzt: make bootstrap, dann den Fixpunkt als src/lyxc_bootstrap verankern"
 echo "und mit 'make singularity' bestaetigen (S3 == S4)."
+echo "Vor dem Push den Seed als Release-Asset hochladen (docs/BOOTSTRAP.md, #3618)."

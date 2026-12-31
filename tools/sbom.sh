@@ -34,12 +34,12 @@ def getrackt(muster):
 
 komponenten = []
 
-def komp(typ, name, version, quelle, lizenz=None, datei=None, anmerkung=None):
+def komp(typ, name, version, quelle, lizenz=None, datei=None, anmerkung=None, summe=None):
     k = {'type': typ, 'name': name, 'version': version, 'purl_or_source': quelle}
     if lizenz:   k['licenses'] = lizenz
     if datei:
         k['file'] = datei
-        k['hashes'] = [{'alg': 'SHA-256', 'content': sha256(datei)}]
+        k['hashes'] = [{'alg': 'SHA-256', 'content': summe or sha256(datei)}]
     if anmerkung: k['note'] = anmerkung
     komponenten.append(k)
 
@@ -134,11 +134,14 @@ if os.path.exists(req):
              anmerkung=zweck + ' Hashes fehlen noch, siehe requirements-ci.txt.')
 
 # ── Vertrauensanker ───────────────────────────────────────────────────────
-if os.path.exists('src/lyxc_bootstrap'):
+# #3618: das Binary liegt nicht im Baum -- die Summe kommt aus der .sha256.
+if os.path.exists('src/lyxc_bootstrap.sha256'):
     komp('application', 'lyxc_bootstrap', 'Fixpunkt des aktuellen Quellstands',
          'docs/BOOTSTRAP.md', ['LPCL'], 'src/lyxc_bootstrap',
          'Eigenbestand, aber im Checkout nicht nachfahrbar erzeugt: Stage 1 liegt '
-         'im getrennten Bestand lyx-pascal (#2955). Deshalb hier gefuehrt.')
+         'im getrennten Bestand lyx-pascal (#2955). Deshalb hier gefuehrt. Bezug als '
+         'GitHub-Release-Asset (tools/seed_holen.sh, #3618).',
+         summe=open('src/lyxc_bootstrap.sha256').read().split()[0])
 
 sbom = {
     'bomFormat': 'CycloneDX',

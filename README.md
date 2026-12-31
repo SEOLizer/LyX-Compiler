@@ -2,7 +2,7 @@
 
 > A self-hosting systems programming language focused on native code generation, predictable performance, minimal runtime dependencies, and built-in capability-based security.
 
-![Version](https://img.shields.io/badge/version-v1.3.20C-blue)
+![Version](https://img.shields.io/badge/version-v1.3.20D-blue)
 ![Status](https://img.shields.io/badge/status-self--hosting-success)
 ![Platform](https://img.shields.io/badge/linux-x86__64-success)
 ![Platform](https://img.shields.io/badge/linux-arm64-success)
@@ -75,7 +75,9 @@ SHA-256(Stage 3) == SHA-256(Stage 4)  →  fixed point reached
 ```
 
 Im Checkout beginnt die Kette bei **Stage 2**: der Seed `src/lyxc_bootstrap`
-ist eingecheckt, Stage 1 liegt im getrennten Bestand `lyx-pascal`.
+liegt als GitHub-Release-Asset (Release `seed`); eingecheckt ist nur seine
+Prüfsumme. `make` holt ihn mit `tools/seed_holen.sh` (braucht einmal Netz und
+`curl`). Stage 1 liegt im getrennten Bestand `lyx-pascal`.
 `make singularity` belegt damit **Selbstkonsistenz**, nicht Herkunft.
 `make seed-pruefen` haelt den Seed gegen `src/lyxc_bootstrap.sha256`.
 Was nachpruefbar ist und was zur vollstaendigen Kette fehlt, steht in

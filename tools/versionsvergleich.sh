@@ -63,8 +63,15 @@ esac
 C="${VORSTAND:-$(git -C "$ROOT" merge-base HEAD origin/develop 2>/dev/null || echo HEAD)}"
 VV_TMP="$(mktemp -d)"; trap 'rm -rf "$VV_TMP"' EXIT
 mkdir "$VV_TMP/vorstand"
-if ! git -C "$ROOT" archive "$C" std src | tar -x -C "$VV_TMP/vorstand" ||
-   [ ! -x "$VV_TMP/vorstand/src/lyxc_bootstrap" ]; then
+git -C "$ROOT" archive "$C" std src | tar -x -C "$VV_TMP/vorstand" ||
+  { echo "FAIL Vorstand $C: git archive"; exit 1; }
+# #3618: neuere Staende tragen nur die .sha256. Passt der eigene Seed, ohne Netz.
+if [ ! -e "$VV_TMP/vorstand/src/lyxc_bootstrap" ]; then
+  (cd "$VV_TMP/vorstand" && cp -p "$ROOT/src/lyxc_bootstrap" src/ 2>/dev/null &&
+     sha256sum -c src/lyxc_bootstrap.sha256 >/dev/null 2>&1) ||
+    { rm -f "$VV_TMP/vorstand/src/lyxc_bootstrap"; bash "$ROOT/tools/seed_holen.sh" "$VV_TMP/vorstand"; }
+fi
+if [ ! -x "$VV_TMP/vorstand/src/lyxc_bootstrap" ]; then
   echo "FAIL Vorstand $C: kein src/lyxc_bootstrap"; exit 1
 fi
 echo "Vorstand: $(git -C "$ROOT" rev-parse --short "$C") ($("$VV_TMP/vorstand/src/lyxc_bootstrap" --version | head -1))"

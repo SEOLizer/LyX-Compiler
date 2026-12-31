@@ -8,7 +8,8 @@
  * bionic gebaut (laeuft unter qemu-user) und uebernimmt die Rolle des
  * dynamischen Binders — genau die, die das Erzeugnis von ihm verlangt:
  *
- *   - PT_LOAD an seine feste Adresse legen (ET_EXEC, 0x400000),
+ *   - PT_LOAD an seine feste Adresse legen (ET_EXEC, 0x400000); ein PIE
+ *     (ET_DYN, android-arm64 seit #3481) um dieselbe Basis verschoben,
  *   - jede R_AARCH64_GLOB_DAT / JUMP_SLOT / ABS64 ueber den Symbolnamen auf
  *     eine Funktion DIESES Programms setzen,
  *   - e_entry anspringen, mit einem Stapel wie vom Kern (argc, argv, envp).
@@ -44,6 +45,10 @@ double t_fd(float a, double b) { return (double)a * 10.0 + b; }
 int t_minus_eins(void) { return -1; }
 unsigned int t_u32_max(void) { return 0xFFFFFFFFu; }
 signed char t_s8(void) { return -2; }
+/* #3481: schmale Rueckgabe mit Muell in den oberen Bits (AAPCS64 laesst sie
+ * undefiniert) -- der Rufer muss selbst kuerzen. */
+long t_u8_dreck(void) { return 0xABCDEF01L; }
+long t_bool_falsch(void) { return 0xABCDEF00L; }
 /* Zehn Parameter, ein double vorn: neun Ganzzahlen, davon zwei auf dem Stapel
  * (x0..x7 voll), der double in d0. Gewichte 1..9 machen jede Lage sichtbar. */
 double t_viele(double f, long a, long b, long c, long d, long e, long g, long h,
@@ -80,6 +85,7 @@ static struct sym g_syms[] = {
   {"t_u32_max", (void *)t_u32_max}, {"t_s8", (void *)t_s8},
   {"t_viele", (void *)t_viele}, {"t_acht", (void *)t_acht},
   {"t_neun_i", (void *)t_neun_i},
+  {"t_u8_dreck", (void *)t_u8_dreck}, {"t_bool_falsch", (void *)t_bool_falsch},
   {0, 0}};
 
 static void *finde(const char *n) {
@@ -102,29 +108,30 @@ int main(int argc, char **argv) {
   }
   Elf64_Phdr *ph = (Elf64_Phdr *)(f + eh->e_phoff);
   Elf64_Dyn *dyn = 0;
+  uint64_t bias = eh->e_type == ET_DYN ? 0x400000 : 0;
   for (int i = 0; i < eh->e_phnum; i++) {
     if (ph[i].p_type == PT_LOAD) {
-      uint64_t lo = ph[i].p_vaddr & ~0xFFFFULL;
-      uint64_t hi = (ph[i].p_vaddr + ph[i].p_memsz + 0xFFFF) & ~0xFFFFULL;
+      uint64_t lo = (bias + ph[i].p_vaddr) & ~0xFFFFULL;
+      uint64_t hi = (bias + ph[i].p_vaddr + ph[i].p_memsz + 0xFFFF) & ~0xFFFFULL;
       void *m = mmap((void *)lo, hi - lo, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
       if (m != (void *)lo) { perror("mmap"); return 96; }
-      memcpy((void *)ph[i].p_vaddr, f + ph[i].p_offset, ph[i].p_filesz);
+      memcpy((void *)(bias + ph[i].p_vaddr), f + ph[i].p_offset, ph[i].p_filesz);
     }
   }
   for (int i = 0; i < eh->e_phnum; i++)
-    if (ph[i].p_type == PT_DYNAMIC) dyn = (Elf64_Dyn *)ph[i].p_vaddr;
+    if (ph[i].p_type == PT_DYNAMIC) dyn = (Elf64_Dyn *)(bias + ph[i].p_vaddr);
   if (dyn) {
     Elf64_Rela *rela = 0; uint64_t relasz = 0;
     Elf64_Rela *jmp = 0;  uint64_t jmpsz = 0;
     Elf64_Sym *symtab = 0; const char *strtab = 0;
     for (Elf64_Dyn *d = dyn; d->d_tag != DT_NULL; d++) {
-      if (d->d_tag == DT_RELA) rela = (Elf64_Rela *)d->d_un.d_ptr;
+      if (d->d_tag == DT_RELA) rela = (Elf64_Rela *)(bias + d->d_un.d_ptr);
       if (d->d_tag == DT_RELASZ) relasz = d->d_un.d_val;
-      if (d->d_tag == DT_JMPREL) jmp = (Elf64_Rela *)d->d_un.d_ptr;
+      if (d->d_tag == DT_JMPREL) jmp = (Elf64_Rela *)(bias + d->d_un.d_ptr);
       if (d->d_tag == DT_PLTRELSZ) jmpsz = d->d_un.d_val;
-      if (d->d_tag == DT_SYMTAB) symtab = (Elf64_Sym *)d->d_un.d_ptr;
-      if (d->d_tag == DT_STRTAB) strtab = (const char *)d->d_un.d_ptr;
+      if (d->d_tag == DT_SYMTAB) symtab = (Elf64_Sym *)(bias + d->d_un.d_ptr);
+      if (d->d_tag == DT_STRTAB) strtab = (const char *)(bias + d->d_un.d_ptr);
     }
     for (int pass = 0; pass < 2; pass++) {
       Elf64_Rela *r = pass ? jmp : rela;
@@ -140,7 +147,7 @@ int main(int argc, char **argv) {
         const char *nm = strtab + symtab[si].st_name;
         void *a = finde(nm);
         if (!a) { fprintf(stderr, "unbekanntes Symbol: %s\n", nm); return 97; }
-        *(uint64_t *)r[k].r_offset = (uint64_t)a + r[k].r_addend;
+        *(uint64_t *)(bias + r[k].r_offset) = (uint64_t)a + r[k].r_addend;
       }
     }
   }
@@ -151,7 +158,7 @@ int main(int argc, char **argv) {
   uint64_t *sp = (uint64_t *)((char *)st + ss - 4096);
   sp = (uint64_t *)((uint64_t)sp & ~15ULL);
   sp[0] = 1; sp[1] = (uint64_t)argv[1]; sp[2] = 0; sp[3] = 0; sp[4] = 0; sp[5] = 0;
-  uint64_t entry = eh->e_entry;
+  uint64_t entry = bias + eh->e_entry;
   __asm__ volatile("mov sp, %0\n br %1\n" ::"r"(sp), "r"(entry) : "memory");
   return 95;
 }

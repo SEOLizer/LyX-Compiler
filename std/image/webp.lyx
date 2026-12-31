@@ -4,11 +4,12 @@
 // (Praediktor, Farbe, Gruen-Subtraktion, Farbindizierung), Meta-Huffman,
 // Farbcache und LZ77-Rueckverweise. Ausgabe ist RGBA8 (#3042).
 //
-// VP8 (lossy, #3418) wird fuer EIN Schluesselbild ohne Alpha dekodiert, bitgleich zu
-// libwebp (Chroma-Hochrechnung und Farbumrechnung eingeschlossen). Interframes,
-// Animation und ALPH-Abschnitte werden abgelehnt (0, Pixelzeiger 0), nicht vorgetaeuscht.
+// VP8 (lossy, #3418) wird als Schluesselbild dekodiert, bitgleich zu libwebp
+// (Chroma-Hochrechnung und Farbumrechnung eingeschlossen). VP8X mit ALPH und
+// Animation (ANIM/ANMF) setzt die Unit wie libwebp zusammen (#3489). VP8-
+// Interframes werden abgelehnt (0, Pixelzeiger 0).
 
-@description("WebP: VP8L (lossless) und VP8 (lossy, Schluesselbild ohne Alpha) Dekoder, Ausgabe RGBA8")
+@description("WebP: VP8L, VP8 (Schluesselbild), ALPH und Animation, Ausgabe RGBA8")
 @author("Andreas Röne")
 @copyright("2025-2026 Andreas Röne")
 @capabilities([fs.create, fs.delete, fs.meta, fs.perm, fs.read, fs.write, system.time])
@@ -861,6 +862,21 @@ pub fn WebpMeta(buf: int64, len: int64, img: int64): int64 {
         return 0;
     }
 
+    // #3489: VP8X nennt Leinwand, Animation und Alpha
+    if (len >= 30 && webpGet32LE(buf, 12) == WEBP_VP8X) {
+        if (webpGet32LE(buf, 16) < 10) { return 0; }
+        var kanaele: int64 := 3;
+        if ((peek8(buf + 20) & 0x12) != 0) { kanaele := 4; }
+        poke64(img + GRF_OFF_WIDTH,    webp24(buf + 24) + 1);
+        poke64(img + GRF_OFF_HEIGHT,   webp24(buf + 27) + 1);
+        poke64(img + GRF_OFF_CHANNELS, kanaele);
+        poke64(img + GRF_OFF_DEPTH,    8);
+        poke64(img + GRF_OFF_FORMAT,   GRF_FMT_WEBP);
+        poke64(img + GRF_OFF_PIXELS,   0);
+        poke64(img + GRF_OFF_PIXLEN,   0);
+        return 1;
+    }
+
     // Scan chunks
     var pos: int64 := 12;
     while (pos + 8 <= len) {
@@ -995,78 +1011,25 @@ fn vp8lInvColorIndex(src: int64, dst: int64, xsize: int64, ysize: int64,
 }
 
 // ============================================================================
-// WebpDecode — Pixel aus einem WebP-Puffer (VP8L lossless)
+// VP8L-Bildstrom (ab den Transformationen)
 // ============================================================================
 //
-// #3042: Hier entstanden bis 1.3.2F keine Pixel. Der Kopf der Unit sagte VP8L
-// zu, der Rumpf gab 0 zurueck. Jetzt ist der VP8L-Pfad vollstaendig: alle vier
-// Transformationen, Meta-Huffman, Farbcache und Rueckverweise.
-//
-// VP8 (lossy) wird in vp8_decode dekodiert (#3418).
+// #3042: Alle vier Transformationen, Meta-Huffman, Farbcache und Rueckverweise.
+// Derselbe Strom traegt auch die komprimierte Alpha-Ebene (ALPH, #3489).
 con VP8L_TF_PREDICTOR: int64 := 0;
 con VP8L_TF_COLOR:     int64 := 1;
 con VP8L_TF_SUBGREEN:  int64 := 2;
 con VP8L_TF_COLORIDX:  int64 := 3;
 
-pub fn WebpDecode(buf: int64, len: int64, img: int64): int64 {
-    // Auch bei Fehler keine Altwerte als Pixel stehen lassen (#3352).
-    poke64(img + GRF_OFF_PIXELS, 0);
-    poke64(img + GRF_OFF_PIXLEN, 0);
-    if (WebpMeta(buf, len, img) == 0) { return 0; }
-    poke64(img + GRF_OFF_PIXELS, 0);
-    poke64(img + GRF_OFF_PIXLEN, 0);
-
-    // VP8 (lossy) oder VP8L (lossless) als oberster Abschnitt. ALPH, ANIM, ANMF: laut ablehnen.
-    var kind: int64 := vp8_find(buf, len);
-    if (kind < 0) { return 0; }
-    if (kind == 1) { return vp8_decode(buf + vp8_co, vp8_cl, img); }
-
-    // VP8L-Chunk suchen.
-    var pos: int64 := 12;
-    var vp8lOff: int64 := 0;
-    var vp8lLen: int64 := 0;
-    while (pos + 8 <= len && vp8lOff == 0) {
-        var cLen: int64 := webpGet32LE(buf, pos + 4);
-        if (peek8(buf + pos) == 0x56 && peek8(buf + pos + 1) == 0x50
-            && peek8(buf + pos + 2) == 0x38 && peek8(buf + pos + 3) == 0x4C) {
-            vp8lOff := pos + 8;
-            vp8lLen := cLen;
-        } else {
-            var skip: int64 := cLen;
-            if ((skip & 1) != 0) { skip := skip + 1; }
-            pos := pos + 8 + skip;
-        }
-    }
-    // Kein VP8L-Chunk: etwas Unbekanntes liefert keine Pixel, und genau das meldet der Rueckgabewert.
-    if (vp8lOff == 0 || vp8lLen < 5) { return 0; }
-    if (peek8(buf + vp8lOff) != 0x2F) { return 0; }
-
-    var br: int64 := alloc(VP8L_BR_SIZE);
-    if (br == 0) { return 0; }
-    poke64(br + VP8L_BR_BUF, buf + vp8lOff + 1);
-    poke64(br + VP8L_BR_LEN, vp8lLen - 1);
-    poke64(br + VP8L_BR_POS, 0);
-
-    var width:  int64 := vp8lRead(br, 14) + 1;
-    var height: int64 := vp8lRead(br, 14) + 1;
-    var alphaHint: int64 := vp8lRead(br, 1);
-    var version:   int64 := vp8lRead(br, 3);
-    if (version != 0) { free(br, VP8L_BR_SIZE); return 0; }
-    if (width != peek64(img + GRF_OFF_WIDTH) || height != peek64(img + GRF_OFF_HEIGHT)) {
-        // Die Masse aus dem Bitstrom muessen zu denen aus WebpMeta passen;
-        // tun sie das nicht, ist eine der beiden Lesestellen falsch, und
-        // weiterzurechnen hiesse, auf gut Glueck Speicher zu beschreiben.
-        free(br, VP8L_BR_SIZE);
-        return 0;
-    }
-
+// Liefert width*height ARGB-Werte (je int64), oder 0.
+fn vp8lStrom(br: int64, width: int64, height: int64): int64 {
     // --- Transformationen lesen (hoechstens vier, jede hoechstens einmal) ---
     var tfTypes:  int64 := alloc(4 * 8);
     var tfBits:   int64 := alloc(4 * 8);
     var tfData:   int64 := alloc(4 * 8);
     var tfDataN:  int64 := alloc(4 * 8);
     if (tfTypes == 0 || tfBits == 0 || tfData == 0 || tfDataN == 0) {
-        free(br, VP8L_BR_SIZE); return 0;
+        return 0;
     }
     var ti: int64 := 0;
     while (ti < 4) {
@@ -1194,70 +1157,336 @@ pub fn WebpDecode(buf: int64, len: int64, img: int64): int64 {
     }
     free(tfTypes, 4 * 8); free(tfBits, 4 * 8);
     free(tfData, 4 * 8); free(tfDataN, 4 * 8);
-    free(br, VP8L_BR_SIZE);
 
     if (bad != 0) {
         if (outPix != 0) { free(outPix, outN * 8); }
         return 0;
     }
 
-    // --- Ausgabe als RGBA8, vier Bytes je Pixel ---
-    var npix: int64 := width * height;
-    var outLen: int64 := npix * 4;
-    var rgba: int64 := alloc(outLen);
-    if (rgba == 0) { free(outPix, outN * 8); return 0; }
-    var i: int64 := 0;
-    while (i < npix) {
-        var p: int64 := peek64(outPix + i * 8);
-        poke8(rgba + i * 4,     vp8lR(p));
-        poke8(rgba + i * 4 + 1, vp8lG(p));
-        poke8(rgba + i * 4 + 2, vp8lB(p));
-        poke8(rgba + i * 4 + 3, vp8lA(p));
-        i += 1;
-    }
-    free(outPix, outN * 8);
+    return outPix;
+}
 
-    poke64(img + GRF_OFF_CHANNELS, 4);
-    poke64(img + GRF_OFF_DEPTH,    8);
-    poke64(img + GRF_OFF_PIXELS,   rgba);
-    poke64(img + GRF_OFF_PIXLEN,   outLen);
+// VP8L-Abschnitt (mit Signatur und Massen) nach RGBA8, oder 0.
+fn webpVp8l(off: int64, n: int64, width: int64, height: int64): int64 {
+    if (n < 5 || peek8(off) != 0x2F) { return 0; }
+    var br: int64 := alloc(VP8L_BR_SIZE);
+    if (br == 0) { return 0; }
+    poke64(br + VP8L_BR_BUF, off + 1);
+    poke64(br + VP8L_BR_LEN, n - 1);
+    poke64(br + VP8L_BR_POS, 0);
+    var w: int64 := vp8lRead(br, 14) + 1;
+    var h: int64 := vp8lRead(br, 14) + 1;
+    webp_hatAlpha := vp8lRead(br, 1);
+    var version: int64 := vp8lRead(br, 3);
+    // Die Masse aus dem Bitstrom muessen zu denen aus dem Behaelter passen.
+    var pix: int64 := 0;
+    if (version == 0 && w == width && h == height) { pix := vp8lStrom(br, width, height); }
+    free(br, VP8L_BR_SIZE);
+    if (pix == 0) { return 0; }
+    var npix: int64 := width * height;
+    var rgba: int64 := alloc(npix * 4);
+    if (rgba != 0) {
+        var i: int64 := 0;
+        while (i < npix) {
+            var p: int64 := peek64(pix + i * 8);
+            poke8(rgba + i * 4,     vp8lR(p));
+            poke8(rgba + i * 4 + 1, vp8lG(p));
+            poke8(rgba + i * 4 + 2, vp8lB(p));
+            poke8(rgba + i * 4 + 3, vp8lA(p));
+            i += 1;
+        }
+    }
+    free(pix, npix * 8);
+    return rgba;
+}
+
+// VP8-Abschnitt nach RGBA8 (Alpha 255), oder 0.
+fn webpVp8(off: int64, n: int64, width: int64, height: int64): int64 {
+    var img: int64 := GrfImageLeer();
+    if (img == 0) { return 0; }
+    poke64(img + GRF_OFF_WIDTH, width);
+    poke64(img + GRF_OFF_HEIGHT, height);
+    var rgba: int64 := 0;
+    if (vp8_decode(off, n, img) == 1) { rgba := peek64(img + GRF_OFF_PIXELS); }
+    free(img, GRF_SIZE);
+    return rgba;
+}
+
+// ============================================================================
+// ALPH (#3489): Alpha-Ebene zu einem VP8-Bild, wie libwebp dsp/filters.c
+// ============================================================================
+
+fn webpAlpha(off: int64, n: int64, width: int64, height: int64, rgba: int64): int64 {
+    if (n < 1) { return 0; }
+    var kopf: int64 := peek8(off) & 0xFF;
+    var komp: int64 := kopf & 3;
+    var filter: int64 := (kopf >> 2) & 3;
+    // Vorverarbeitung > 1 und reservierte Bits weist libwebp ab.
+    if (komp > 1 || ((kopf >> 4) & 3) > 1 || (kopf >> 6) != 0) { return 0; }
+    var npix: int64 := width * height;
+    var ebene: int64 := alloc(npix);
+    if (ebene == 0) { return 0; }
+    var i: int64 := 0;
+    if (komp == 0) {
+        if (n - 1 < npix) { free(ebene, npix); return 0; }
+        while (i < npix) { poke8(ebene + i, peek8(off + 1 + i)); i += 1; }
+    } else {
+        var br: int64 := alloc(VP8L_BR_SIZE);
+        if (br == 0) { free(ebene, npix); return 0; }
+        poke64(br + VP8L_BR_BUF, off + 1);
+        poke64(br + VP8L_BR_LEN, n - 1);
+        poke64(br + VP8L_BR_POS, 0);
+        var pix: int64 := vp8lStrom(br, width, height);
+        free(br, VP8L_BR_SIZE);
+        if (pix == 0) { free(ebene, npix); return 0; }
+        while (i < npix) { poke8(ebene + i, vp8lG(peek64(pix + i * 8))); i += 1; }
+        free(pix, npix * 8);
+    }
+    // Filter rueckwaerts: 1 horizontal, 2 vertikal, 3 Gradient. Die erste
+    // Zeile ist immer horizontal, die erste Spalte sonst vertikal.
+    var y: int64 := 0;
+    while (y < height && filter != 0) {
+        var x: int64 := 0;
+        while (x < width) {
+            var at: int64 := y * width + x;
+            var v: int64 := 0;
+            if (y == 0) {
+                if (x > 0) { v := peek8(ebene + at - 1) & 0xFF; }
+            } else if (filter == 2 || x == 0) {
+                v := peek8(ebene + at - width) & 0xFF;
+            } else if (filter == 1) {
+                v := peek8(ebene + at - 1) & 0xFF;
+            } else {
+                v := vp8lClamp255((peek8(ebene + at - 1) & 0xFF) + (peek8(ebene + at - width) & 0xFF)
+                                  - (peek8(ebene + at - width - 1) & 0xFF));
+            }
+            poke8(ebene + at, (peek8(ebene + at) + v) & 0xFF);
+            x += 1;
+        }
+        y += 1;
+    }
+    i := 0;
+    while (i < npix) { poke8(rgba + i * 4 + 3, peek8(ebene + i)); i += 1; }
+    free(ebene, npix);
     return 1;
 }
 
-
 // ============================================================================
-// Abschnitte suchen: 1 = VP8 gefunden (vp8_co/vp8_cl), 0 = VP8L oder nichts,
-// -1 = Abschnitt, den dieser Dekoder nicht kann (ALPH, ANIM, ANMF).
+// Abschnitte und Animation (#3489)
 // ============================================================================
 
-var vp8_co: int64 := 0;
-var vp8_cl: int64 := 0;
+con WEBP_VP8:  int64 := 0x20385056;
+con WEBP_VP8L: int64 := 0x4C385056;
+con WEBP_ALPH: int64 := 0x48504C41;
+con WEBP_VP8X: int64 := 0x58385056;
+con WEBP_ANMF: int64 := 0x464D4E41;
 
-fn vp8_find(buf: int64, len: int64): int64 {
-    // Wie libwebp (ParseRIFF): ein Puffer kuerzer als RIFF-Groesse oder Chunk ist unvollstaendig -> ablehnen.
-    if (webpGet32LE(buf, 4) + 8 > len) { return -1; }
-    var pos: int64 := 12;
-    while (pos + 8 <= len) {
-        var c0: int64 := peek8(buf + pos);
-        var c1: int64 := peek8(buf + pos + 1);
-        var c2: int64 := peek8(buf + pos + 2);
-        var c3: int64 := peek8(buf + pos + 3);
-        var cLen: int64 := webpGet32LE(buf, pos + 4);
-        if (c0 == 0x56 && c1 == 0x50 && c2 == 0x38 && c3 == 0x20) {
-            vp8_co := pos + 8;
-            vp8_cl := cLen;
-            if (vp8_co + cLen > len) { return -1; }
-            return 1;
+var webp_hatAlpha: int64 := 0;   // hat das zuletzt dekodierte Bild Alpha?
+
+fn webp24(p: int64): int64 {
+    return (peek8(p) & 0xFF) | ((peek8(p + 1) & 0xFF) << 8) | ((peek8(p + 2) & 0xFF) << 16);
+}
+
+// Ein Bild aus den Abschnitten in [pos, ende): optional ALPH, dann VP8 oder VP8L.
+fn webpBild(buf: int64, pos: int64, ende: int64, width: int64, height: int64): int64 {
+    var alph: int64 := 0;
+    var alphN: int64 := 0;
+    while (pos + 8 <= ende) {
+        var tag: int64 := webpGet32LE(buf, pos);
+        var n: int64 := webpGet32LE(buf, pos + 4);
+        if (pos + 8 + n > ende) { return 0; }
+        if (tag == WEBP_ALPH) { alph := buf + pos + 8; alphN := n; }
+        if (tag == WEBP_VP8L) { return webpVp8l(buf + pos + 8, n, width, height); }
+        if (tag == WEBP_VP8) {
+            var rgba: int64 := webpVp8(buf + pos + 8, n, width, height);
+            webp_hatAlpha := 0;
+            if (rgba != 0 && alph != 0) {
+                webp_hatAlpha := 1;
+                if (webpAlpha(alph, alphN, width, height, rgba) == 0) { free(rgba, width * height * 4); return 0; }
+            }
+            return rgba;
         }
-        if (c0 == 0x56 && c1 == 0x50 && c2 == 0x38 && c3 == 0x4C) { return 0; }
-        if (c0 == 0x41 && c1 == 0x4C && c2 == 0x50 && c3 == 0x48) { return -1; }   // ALPH
-        if (c0 == 0x41 && c1 == 0x4E && c2 == 0x49 && c3 == 0x4D) { return -1; }   // ANIM
-        if (c0 == 0x41 && c1 == 0x4E && c2 == 0x4D && c3 == 0x46) { return -1; }   // ANMF
-        var skip: int64 := cLen;
-        if ((skip & 1) != 0) { skip := skip + 1; }
-        pos := pos + 8 + skip;
+        pos := pos + 8 + n + (n & 1);
     }
     return 0;
+}
+
+// Position des idx-ten ANMF-Abschnitts, oder -1.
+fn webpAnmf(buf: int64, len: int64, idx: int64): int64 {
+    var pos: int64 := 12;
+    var k: int64 := 0;
+    while (pos + 8 <= len) {
+        var n: int64 := webpGet32LE(buf, pos + 4);
+        if (pos + 8 + n > len) { return 0 - 1; }
+        if (webpGet32LE(buf, pos) == WEBP_ANMF) {
+            if (n < 16) { return 0 - 1; }
+            if (k == idx) { return pos; }
+            k += 1;
+        }
+        pos := pos + 8 + n + (n & 1);
+    }
+    return 0 - 1;
+}
+
+fn webpAnimiert(buf: int64, len: int64): bool {
+    return len >= 30 && webpGet32LE(buf, 12) == WEBP_VP8X && (peek8(buf + 20) & 2) != 0;
+}
+
+// Anzahl der Einzelbilder: 1 fuer ein Standbild, 0 bei Fehler.
+pub fn WebpGetFrameCount(buf: int64, len: int64): int64 {
+    var img: int64 := GrfImageLeer();
+    if (img == 0) { return 0; }
+    var ok: int64 := WebpMeta(buf, len, img);
+    free(img, GRF_SIZE);
+    if (ok == 0) { return 0; }
+    if (!webpAnimiert(buf, len)) { return 1; }
+    var k: int64 := 0;
+    while (webpAnmf(buf, len, k) >= 0) { k += 1; }
+    return k;
+}
+
+// Anzeigedauer des Einzelbilds in Millisekunden, -1 ohne Animation oder ausserhalb.
+pub fn WebpGetFrameDuration(buf: int64, len: int64, idx: int64): int64 {
+    if (idx < 0 || !webpAnimiert(buf, len)) { return 0 - 1; }
+    var pos: int64 := webpAnmf(buf, len, idx);
+    if (pos < 0) { return 0 - 1; }
+    return webp24(buf + pos + 8 + 12);
+}
+
+fn webpKopiere(von: int64, nach: int64, n: int64): void {
+    var i: int64 := 0;
+    while (i < n) { poke8(nach + i, peek8(von + i)); i += 1; }
+}
+
+fn webpLoesche(canvas: int64, cw: int64, x: int64, y: int64, w: int64, h: int64): void {
+    var r: int64 := y;
+    while (r < y + h) {
+        var i: int64 := (r * cw + x) * 4;
+        var e: int64 := i + w * 4;
+        while (i < e) { poke8(canvas + i, 0); i += 1; }
+        r += 1;
+    }
+}
+
+// Ueberblendet src (in place) ueber dst, nicht vormultipliziert, wie libwebp
+// anim_decode.c BlendPixelNonPremult.
+fn webpMische(src: int64, dst: int64): void {
+    var sa: int64 := peek8(src + 3) & 0xFF;
+    if (sa == 255) { return; }
+    if (sa == 0) {
+        var k: int64 := 0;
+        while (k < 4) { poke8(src + k, peek8(dst + k)); k += 1; }
+        return;
+    }
+    var da: int64 := ((peek8(dst + 3) & 0xFF) * (256 - sa)) >> 8;
+    var a: int64 := sa + da;
+    var scale: int64 := (1 << 24) / a;
+    var c: int64 := 0;
+    while (c < 3) {
+        var v: int64 := (peek8(src + c) & 0xFF) * sa + (peek8(dst + c) & 0xFF) * da;
+        poke8(src + c, (v * scale) >> 24);
+        c += 1;
+    }
+    poke8(src + 3, a);
+}
+
+// Einzelbild idx auf der Leinwand zusammengesetzt, Regeln wie libwebp
+// anim_decode.c (die Hintergrundfarbe aus ANIM wird dort nicht benutzt).
+// shortcut: jeder Aufruf dekodiert ab Bild 0 -- ein Zustandsobjekt, wenn
+// lange Animationen am Stueck abgespielt werden sollen.
+fn webpKomposition(buf: int64, len: int64, idx: int64, cw: int64, ch: int64): int64 {
+    var bytes: int64 := cw * ch * 4;
+    var canvas: int64 := alloc(bytes);
+    var vorher: int64 := alloc(bytes);   // Leinwand nach dem Entsorgen des Vorbilds
+    if (canvas == 0 || vorher == 0) {
+        if (canvas != 0) { free(canvas, bytes); }
+        if (vorher != 0) { free(vorher, bytes); }
+        return 0;
+    }
+    webpLoesche(vorher, cw, 0, 0, cw, ch);
+    var px: int64 := 0; var py: int64 := 0; var pw: int64 := 0; var ph: int64 := 0;
+    var pWeg: int64 := 0;
+    var pKey: int64 := 0;
+    var k: int64 := 0;
+    var gut: bool := true;
+    while (k <= idx && gut) {
+        var pos: int64 := webpAnmf(buf, len, k);
+        if (pos < 0) { gut := false; break; }
+        var d: int64 := pos + 8;
+        var x: int64 := webp24(buf + d) * 2;
+        var y: int64 := webp24(buf + d + 3) * 2;
+        var w: int64 := webp24(buf + d + 6) + 1;
+        var h: int64 := webp24(buf + d + 9) + 1;
+        var flags: int64 := peek8(buf + d + 15) & 0xFF;
+        if (x + w > cw || y + h > ch) { gut := false; break; }
+        var bild: int64 := webpBild(buf, d + 16, d + webpGet32LE(buf, pos + 4), w, h);
+        if (bild == 0) { gut := false; break; }
+        var mischen: bool := (flags & 2) == 0;
+        var voll: bool := w == cw && h == ch;
+        var key: int64 := 0;
+        if (k == 0) { key := 1; }
+        else if ((webp_hatAlpha == 0 || !mischen) && voll) { key := 1; }
+        else if (pWeg == 1 && ((pw == cw && ph == ch) || pKey == 1)) { key := 1; }
+        if (key == 1) { webpLoesche(canvas, cw, 0, 0, cw, ch); }
+        else { webpKopiere(vorher, canvas, bytes); }
+        var r: int64 := 0;
+        while (r < h) {
+            var c: int64 := 0;
+            while (c < w) {
+                var ziel: int64 := canvas + ((y + r) * cw + x + c) * 4;
+                webpKopiere(bild + (r * w + c) * 4, ziel, 4);
+                // Im entsorgten Rechteck des Vorbilds ist nichts zu ueberblenden.
+                if (key == 0 && mischen && !(pWeg == 1 && x + c >= px && x + c < px + pw
+                                             && y + r >= py && y + r < py + ph)) {
+                    webpMische(ziel, vorher + ((y + r) * cw + x + c) * 4);
+                }
+                c += 1;
+            }
+            r += 1;
+        }
+        free(bild, w * h * 4);
+        webpKopiere(canvas, vorher, bytes);
+        pWeg := flags & 1;
+        if (pWeg == 1) { webpLoesche(vorher, cw, x, y, w, h); }
+        px := x; py := y; pw := w; ph := h; pKey := key;
+        k += 1;
+    }
+    free(vorher, bytes);
+    if (!gut) { free(canvas, bytes); return 0; }
+    return canvas;
+}
+
+// ============================================================================
+// WebpDecode — Pixel aus einem WebP-Puffer
+// ============================================================================
+
+// Einzelbild idx (ab 0) als RGBA8 in Leinwandgroesse. Ein Standbild hat nur Bild 0.
+pub fn WebpDecodeFrame(buf: int64, len: int64, idx: int64, img: int64): int64 {
+    // Auch bei Fehler keine Altwerte als Pixel stehen lassen (#3352).
+    poke64(img + GRF_OFF_PIXELS, 0);
+    poke64(img + GRF_OFF_PIXLEN, 0);
+    if (idx < 0 || WebpMeta(buf, len, img) == 0) { return 0; }
+    // Wie libwebp (ParseRIFF): ein Puffer kuerzer als die RIFF-Groesse ist unvollstaendig.
+    if (webpGet32LE(buf, 4) + 8 > len) { return 0; }
+    var w: int64 := peek64(img + GRF_OFF_WIDTH);
+    var h: int64 := peek64(img + GRF_OFF_HEIGHT);
+    if (w * h > (1 << 28)) { return 0; }
+    var rgba: int64 := 0;
+    // Animationen rechnen je Bild ueber die ganze Leinwand: hoechstens 64 MP.
+    if (webpAnimiert(buf, len)) {
+        if (w * h <= (1 << 26)) { rgba := webpKomposition(buf, len, idx, w, h); }
+    }
+    else if (idx == 0) { rgba := webpBild(buf, 12, len, w, h); }
+    if (rgba == 0) { return 0; }
+    poke64(img + GRF_OFF_CHANNELS, 4);
+    poke64(img + GRF_OFF_DEPTH,    8);
+    poke64(img + GRF_OFF_PIXELS,   rgba);
+    poke64(img + GRF_OFF_PIXLEN,   w * h * 4);
+    return 1;
+}
+
+pub fn WebpDecode(buf: int64, len: int64, img: int64): int64 {
+    return WebpDecodeFrame(buf, len, 0, img);
 }
 
 // ============================================================================
@@ -1268,8 +1497,8 @@ fn vp8_find(buf: int64, len: int64): int64 {
 // VP8 (lossy): Schluesselbild-Dekoder, bitgleich zu libwebp (#3418)
 // ============================================================================
 //
-// Umfang: genau EIN Schluesselbild ohne Alpha. Interframes, Animation und
-// Dateien mit ALPH-Abschnitt werden abgelehnt (0), nicht vorgetaeuscht.
+// Umfang: genau EIN Schluesselbild. Interframes werden abgelehnt (0); Alpha und
+// Animation liegen im Behaelter (oben).
 // Ausgabe: RGBA8 mit der Chroma-Hochrechnung und der Farbumrechnung von
 // libwebp (Standard "fancy upsampling", Festkomma nach dsp/yuv.h).
 //
@@ -1317,6 +1546,7 @@ var vp8_tbmode: int64 := 0; // Kontext oben: 4 Teilmodi je Spalte
 var vp8_lnz: int64 := 0;    // Kontext links: 9 Flags
 var vp8_lbmode: int64 := 0; // Kontext links: 4 Teilmodi
 var vp8_imode: int64 := 0;  // 16 Teilmodi des laufenden Makroblocks
+var vp8_bnz: int64 := 0;    // je Block: gelesene Koeffizienten (waehlt die Transformation)
 var vp8_coef: int64 := 0;   // 25 Bloecke x 16 Koeffizienten (Bloecke 0-15 Y, 16-19 U, 20-23 V, 24 Y2)
 var vp8_idt: int64 := 0;    // 16 Zwischenwerte der Ruecktransformation
 var vp8_yp: int64 := 0;     // Rekonstruktion Luma (mbw*16 x mbh*16)
@@ -1325,8 +1555,6 @@ var vp8_vp: int64 := 0;     // Rekonstruktion V
 var vp8_wy: int64 := 0;     // Arbeitspuffer Luma, Schrittweite 32
 var vp8_wu: int64 := 0;     // Arbeitspuffer U
 var vp8_wv: int64 := 0;     // Arbeitspuffer V
-var vp8_co: int64 := 0;     // Beginn der VP8-Daten im Puffer (fuer WebpDecode)
-var vp8_cl: int64 := 0;     // Laenge der VP8-Daten
 
 // ── Tafeln ──────────────────────────────────────────────────────────────────
 
@@ -1343,6 +1571,7 @@ fn vp8_tabs_init(): int64 {
     vp8_cp := allocZeroed(1056 * 8);
     vp8_al := allocZeroed(64 * 16);
     vp8_bd0 := allocZeroed(56);
+    vp8_bnz := allocZeroed(25 * 8);
     vp8_bdt := allocZeroed(8 * 56);
     vp8_seg := allocZeroed(16 * 8);
     vp8_lfh := allocZeroed(16 * 8);
@@ -2348,6 +2577,7 @@ fn vp8_residuals(tbd: int64, mbx: int64, i4: int64, seg: int64): int64 {
             var blk: int64 := vp8_coef + (y * 4 + x) * 128;
             var ctx: int64 := peek64(lp + y * 8) + peek64(tp + x * 8);
             var nz: int64 := vp8_coeffs(tbd, typ, ctx, peek64(dq), peek64(dq + 8), first, blk);
+            poke64(vp8_bnz + (y * 4 + x) * 8, nz);
             var f: int64 := 0;
             if (nz > first) { f := 1; }
             poke64(lp + y * 8, f);
@@ -2368,6 +2598,7 @@ fn vp8_residuals(tbd: int64, mbx: int64, i4: int64, seg: int64): int64 {
                 var blk: int64 := vp8_coef + (16 + ch * 4 + y * 2 + x) * 128;
                 var ctx: int64 := peek64(lp + (kb + y) * 8) + peek64(tp + (kb + x) * 8);
                 var nz: int64 := vp8_coeffs(tbd, 2, ctx, peek64(dq + 16), peek64(dq + 24), 0, blk);
+                poke64(vp8_bnz + (16 + ch * 4 + y * 2 + x) * 8, nz);
                 var f: int64 := 0;
                 if (nz > 0) { f := 1; }
                 poke64(lp + (kb + y) * 8, f);
@@ -2382,16 +2613,19 @@ fn vp8_residuals(tbd: int64, mbx: int64, i4: int64, seg: int64): int64 {
     return any;
 }
 
-// ── Rücktransformation (libwebp dsp/dec.c TransformOne_C) ───────────────────
+// ── Rücktransformation (libwebp dsp/dec.c und dec_sse2.c) ──────────────────
 //
-// Die Zwischenwerte rechnen in 32-Bit-Ganzzahlen wie in C; Ergebnisse
-// werden in den Pixel gerundet (>> 3) und auf 0..255 begrenzt.
+// libwebp rechnet die volle Transformation auf x86 mit SSE2 in 16 Bit, die
+// umbrechen; Luma-Bloecke mit hoechstens 3 gelesenen Koeffizienten (bei
+// Chroma: Ebene ohne jeden Block mit mehr als einem) laufen in 32 Bit. Bei gueltigen Koeffizienten
+// ist das Ergebnis gleich, bei extremen nur mit derselben Breite (#3489).
 
 fn vp8_mul1(a: int64): int64 { return ((a * 20091) >> 16) + a; }
 fn vp8_mul2(a: int64): int64 { return (a * 35468) >> 16; }
+fn vp8_eng(v: int64, voll: bool): int64 { if (voll) { return vp8_s16(v); } return v; }
 
 // Addiert die Ruecktransformation des 4x4-Blocks inp zum Pixelbereich d.
-fn vp8_idct_add(inp: int64, d: int64): void {
+fn vp8_idct_add(inp: int64, d: int64, voll: bool): void {
     var tmp: int64 := vp8_idt;
     var i: int64 := 0;
     while (i < 4) {
@@ -2399,31 +2633,31 @@ fn vp8_idct_add(inp: int64, d: int64): void {
         var i4: int64 := peek64(inp + (4 + i) * 8);
         var j8: int64 := peek64(inp + (8 + i) * 8);
         var i12: int64 := peek64(inp + (12 + i) * 8);
-        var a: int64 := i0 + j8;
-        var b: int64 := i0 - j8;
-        var c: int64 := vp8_mul2(i4) - vp8_mul1(i12);
-        var e: int64 := vp8_mul1(i4) + vp8_mul2(i12);
-        poke64(tmp + (4 * i) * 8,     a + e);
-        poke64(tmp + (4 * i + 1) * 8, b + c);
-        poke64(tmp + (4 * i + 2) * 8, b - c);
-        poke64(tmp + (4 * i + 3) * 8, a - e);
+        var a: int64 := vp8_eng(i0 + j8, voll);
+        var b: int64 := vp8_eng(i0 - j8, voll);
+        var c: int64 := vp8_eng(vp8_mul2(i4) - vp8_eng(vp8_mul1(i12), voll), voll);
+        var e: int64 := vp8_eng(vp8_eng(vp8_mul1(i4), voll) + vp8_mul2(i12), voll);
+        poke64(tmp + (4 * i) * 8,     vp8_eng(a + e, voll));
+        poke64(tmp + (4 * i + 1) * 8, vp8_eng(b + c, voll));
+        poke64(tmp + (4 * i + 2) * 8, vp8_eng(b - c, voll));
+        poke64(tmp + (4 * i + 3) * 8, vp8_eng(a - e, voll));
         i += 1;
     }
     i := 0;
     while (i < 4) {
-        var dc: int64 := peek64(tmp + i * 8) + 4;
+        var dc: int64 := vp8_eng(peek64(tmp + i * 8) + 4, voll);
         var t8: int64 := peek64(tmp + (i + 8) * 8);
         var t4: int64 := peek64(tmp + (i + 4) * 8);
         var t12: int64 := peek64(tmp + (i + 12) * 8);
-        var a: int64 := dc + t8;
-        var b: int64 := dc - t8;
-        var c: int64 := vp8_mul2(t4) - vp8_mul1(t12);
-        var e: int64 := vp8_mul1(t4) + vp8_mul2(t12);
+        var a: int64 := vp8_eng(dc + t8, voll);
+        var b: int64 := vp8_eng(dc - t8, voll);
+        var c: int64 := vp8_eng(vp8_mul2(t4) - vp8_eng(vp8_mul1(t12), voll), voll);
+        var e: int64 := vp8_eng(vp8_eng(vp8_mul1(t4), voll) + vp8_mul2(t12), voll);
         var row: int64 := d + i * 32;
-        poke8(row,     vp8_clip8((peek8(row) & 0xFF) + ((a + e) >> 3)));
-        poke8(row + 1, vp8_clip8((peek8(row + 1) & 0xFF) + ((b + c) >> 3)));
-        poke8(row + 2, vp8_clip8((peek8(row + 2) & 0xFF) + ((b - c) >> 3)));
-        poke8(row + 3, vp8_clip8((peek8(row + 3) & 0xFF) + ((a - e) >> 3)));
+        poke8(row,     vp8_clip8((peek8(row) & 0xFF) + (vp8_eng(a + e, voll) >> 3)));
+        poke8(row + 1, vp8_clip8((peek8(row + 1) & 0xFF) + (vp8_eng(b + c, voll) >> 3)));
+        poke8(row + 2, vp8_clip8((peek8(row + 2) & 0xFF) + (vp8_eng(b - c, voll) >> 3)));
+        poke8(row + 3, vp8_clip8((peek8(row + 3) & 0xFF) + (vp8_eng(a - e, voll) >> 3)));
         i += 1;
     }
 }
@@ -2710,7 +2944,7 @@ fn vp8_recon(mbx: int64, mby: int64, i4: int64, ym: int64, uvm: int64): void {
         }
         var b: int64 := 0;
         while (b < 16) {
-            vp8_idct_add(vp8_coef + b * 128, yb + (b >> 2) * 128 + (b & 3) * 4);
+            vp8_idct_add(vp8_coef + b * 128, yb + (b >> 2) * 128 + (b & 3) * 4, peek64(vp8_bnz + b * 8) > 3);
             b += 1;
         }
     } else {
@@ -2718,7 +2952,7 @@ fn vp8_recon(mbx: int64, mby: int64, i4: int64, ym: int64, uvm: int64): void {
         while (b < 16) {
             var dst: int64 := yb + (b >> 2) * 128 + (b & 3) * 4;
             vp8_pred4(peek64(vp8_imode + b * 8), dst);
-            vp8_idct_add(vp8_coef + b * 128, dst);
+            vp8_idct_add(vp8_coef + b * 128, dst, peek64(vp8_bnz + b * 8) > 3);
             b += 1;
         }
     }
@@ -2738,9 +2972,12 @@ fn vp8_recon(mbx: int64, mby: int64, i4: int64, ym: int64, uvm: int64): void {
         } else {
             vp8_pred_h(cb, 8);
         }
+        var voll: bool := false;
+        var q: int64 := 16 + cs * 4;
+        while (q < 20 + cs * 4) { if (peek64(vp8_bnz + q * 8) > 1) { voll := true; } q += 1; }
         var k: int64 := 0;
         while (k < 4) {
-            vp8_idct_add(vp8_coef + (16 + cs * 4 + k) * 128, cb + (k >> 1) * 128 + (k & 1) * 4);
+            vp8_idct_add(vp8_coef + (16 + cs * 4 + k) * 128, cb + (k >> 1) * 128 + (k & 1) * 4, voll);
             k += 1;
         }
         cs += 1;

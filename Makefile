@@ -2,7 +2,8 @@
 #
 # Der Lyx-Compiler ist vollständig selbstkompilierend (100% self-hosted).
 # Quelle:  src/lyxc.lyx
-# Seed:    src/lyxc_bootstrap  (singularitätsverifiziertes Binary)
+# Seed:    src/lyxc_bootstrap  (singularitätsverifiziertes Binary; nicht im Baum,
+#          tools/seed_holen.sh holt ihn als Release-Asset, #3618)
 #
 # Der Seed muss neu verankert werden, sobald sich die AUSGABE des Codegens
 # ändert — nicht erst beim Versionsbump. `make singularity` ist der Detektor:
@@ -21,7 +22,7 @@ LYXC_LICENSE_REQUIRED ?= 0
 UNITS_SRC := $(shell find std  -name "*.lyx" | sort)
 DATA_SRC  := $(shell find data -name "*.lyx" | sort)
 
-VERSION   := 1.3.20C
+VERSION   := 1.3.20D
 VERSION_DATE := 2026-12-31
 # Laeufer der Testskripte. Vorgabe `bash`, also der Normalbetrieb. Ein Vorsatz
 # laesst sich darueber einhaengen, ohne eine der 674 Aufrufzeilen anzufassen:
@@ -155,21 +156,21 @@ lic_secret:
 ULIMIT_VM := ulimit -v $$(( 8 * 1024 * 1024 )) &&
 
 # Aus Seed-Binary kompilieren (erster Bootstrap-Schritt)
-build: lic_build_flags lic_secret
+build: seed-holen lic_build_flags lic_secret
 	$(ULIMIT_VM) $(SEED) $(SRC) -o lyxc
 
 # #1726: `bootstrap` haengt von `lyxc` ab, aber es gab keine Regel dieses
 # Namens — das Ziel war schlicht die gebaute Binary im Wurzelverzeichnis, und
 # die ist git-ignoriert. In einem frischen Checkout oder Worktree endete
 # `make bootstrap` deshalb mit "Keine Regel vorhanden, um das Ziel 'lyxc' zu
-# erstellen", obwohl der Seed versioniert danebenliegt und genau dafuer da ist.
+# erstellen", obwohl der Seed genau dafuer da ist.
 #
 # Die Regel hat BEWUSST keine Voraussetzungen: so laeuft sie nur, wenn die
 # Datei fehlt. Mit `lyxc: $(SEED)` wuerde make sie jedes Mal ueberschreiben,
 # sobald der Seed neuer ist — also direkt nach jedem Verankern, und der
 # gerade gebaute Compiler waere weg.
 lyxc:
-	@test -f $@ || { echo "  [kein ./lyxc — Seed $(SEED) wird uebernommen]"; cp $(SEED) $@; chmod +x $@; }
+	@test -f $@ || { bash tools/seed_holen.sh && echo "  [kein ./lyxc — Seed $(SEED) wird uebernommen]" && cp $(SEED) $@ && chmod +x $@; }
 
 # Selbstkompilierung: lyxc kompiliert sich selbst (nimmt den Seed, wenn keins da ist)
 bootstrap: lyxc lic_build_flags lic_secret
@@ -185,7 +186,10 @@ bootstrap: lyxc lic_build_flags lic_secret
 # Austausch des Seeds waere nicht aufgefallen, und `singularity` waere mit dem
 # ausgetauschten Seed weiter gruen gewesen (es belegt Selbstkonsistenz, nicht
 # Herkunft). Die Herkunft der Kette steht in BOOTSTRAP.md.
-seed-pruefen:
+seed-holen:
+	@bash tools/seed_holen.sh
+
+seed-pruefen: seed-holen
 	@sha256sum -c src/lyxc_bootstrap.sha256 \
 		|| (echo "Seed weicht von src/lyxc_bootstrap.sha256 ab." && \
 		    echo "Nach einem gewollten Neuverankern: sha256sum src/lyxc_bootstrap > src/lyxc_bootstrap.sha256" && \
@@ -427,7 +431,7 @@ capcheck: lyxc
 
 # Baut lyxc-keygen mit dem Seed-Binary (kein lyxc nötig).
 # NICHT ins Paket aufnehmen — nur lokal für die Schlüssel-Ausstellung nutzen.
-keygen:
+keygen: seed-holen
 	$(ULIMIT_VM) $(SEED) src/lyxc_keygen.lyx -I src -o lyxc-keygen
 
 # ── Aufräumen ─────────────────────────────────────────────────────────────────
