@@ -2,6 +2,12 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.20C — H.264 Constrained Baseline dekodieren (#4171)
+
+- Neue Unit `std.codec.h264_dec`: dekodiert Constrained-Baseline-Ströme zu YUV 4:2:0 mit 8 Bit.
+- CABAC, B-Slices, 8x8, gewichtete Prädiktion, Interlacing, 4:2:2 und 10 Bit werden abgewiesen (#4172, #4173, #4174).
+- Der Dekoder ist nicht echtzeitfähig: 720p erreichte in einer Messung etwa 11 Bilder je Sekunde.
+
 ### 1.3.20B — MP4-Demux und AAC-LC ohne FFmpeg (#4179, #4176)
 
 - `std.video.mp4` liefert je Spur die Samples mit Position, Größe, DTS, PTS und Keyframe-Kennung, dazu `avcC` und AudioSpecificConfig. Edit-Listen und fragmentiertes MP4 werden nicht unterstützt.

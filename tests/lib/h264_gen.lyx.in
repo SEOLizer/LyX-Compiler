@@ -1,0 +1,323 @@
+// Baut Stroeme fuer tests/h264_baseline_4171_test.sh (#4171), die libx264 nicht
+// erzeugt: I_PCM, MMCO 1..6, Langzeit-Referenzen, Listenumordnung, POC-Typ 1
+// und 2, frame_num- und POC-Umlauf, mehrere Slices mit eigenen Filterwerten.
+// Ein falsches Referenzbild oder eine falsche Reihenfolge aendert die Ausgabe.
+// Aufruf: h264_gen <a|b|c> <ausgabedatei>
+unit main;
+import std.io;
+import std.alloc;
+import std.fs;
+
+var gRaw: int64 := 0;
+var gBits: int64 := 0;
+var gOut: int64 := 0;
+var gLen: int64 := 0;
+var gSeed: int64 := 1;
+var gPcm: int64 := 0;      // je Makroblock: 1 = PCM (nC der Nachbarn)
+var gPoc: int64 := 0;      // pic_order_cnt_type
+fn bit(v: int64): void {
+  if (v != 0) {
+    var a: int64 := gRaw + gBits / 8;
+    poke8(a, peek8(a) | (128 >> (gBits % 8)));
+  }
+  gBits := gBits + 1;
+}
+fn u(n: int64, v: int64): void {
+  var i: int64 := n - 1;
+  while (i >= 0) { bit((v >> i) & 1); i := i - 1; }
+}
+fn f(v: int64): void { u(1, v); }
+fn ue(v: int64): void {
+  var k: int64 := v + 1;
+  var n: int64 := 0;
+  while ((k >> n) > 1) { n := n + 1; }
+  u(n, 0);
+  u(n + 1, k);
+}
+fn se(v: int64): void {
+  if (v > 0) { ue(2 * v - 1); } else { ue(0 - 2 * v); }
+}
+fn start(): void {
+  var i: int64 := 0;
+  while (i < 8192) { poke8(gRaw + i, 0); i := i + 1; }
+  gBits := 0;
+}
+fn put(v: int64): void { poke8(gOut + gLen, v); gLen := gLen + 1; }
+// Startcode, Kopfbyte, RBSP mit Stoppbit und Emulationsschutz
+fn finish(head: int64): void {
+  f(1);
+  var n: int64 := (gBits + 7) / 8;
+  put(0); put(0); put(0); put(1); put(head);
+  var zeros: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) {
+    var b: int64 := peek8(gRaw + i);
+    if (zeros >= 2 && b <= 3) { put(3); zeros := 0; }
+    put(b);
+    if (b == 0) { zeros := zeros + 1; } else { zeros := 0; }
+    i := i + 1;
+  }
+}
+
+fn rnd(n: int64): int64 {
+  gSeed := (gSeed * 1103515245 + 12345) % 2147483648;
+  return (gSeed >> 16) % n;
+}
+
+// 64x48, frame_num 4 Bit, POC-LSB 4 Bit, VUI mit Ausgabegrenzen
+fn sps(refs: int64, reorder: int64, dpb: int64): void {
+  start();
+  u(8, 66); u(8, 192); u(8, 30); ue(0);
+  ue(0); ue(gPoc);
+  if (gPoc == 0) { ue(0); }
+  if (gPoc == 1) { f(0); se(-2); se(0); ue(2); se(3); se(3); }
+  ue(refs); f(0); ue(3); ue(2); f(1); f(1); f(0);
+  f(1);
+  f(0); f(0); f(0); f(0); f(0); f(0); f(0); f(0);
+  f(1); f(1); ue(0); ue(0); ue(16); ue(16); ue(reorder); ue(dpb);
+  finish(103);
+}
+
+fn pps(): void {
+  start();
+  ue(0); ue(0); f(0); f(0); ue(0); ue(0); ue(0); f(0); u(2, 0);
+  se(0); se(0); se(2); f(1); f(0); f(0);
+  finish(104);
+}
+
+// Beschreibung eines Bildes
+var gIdr: int64 := 0;
+var gRef: int64 := 1;      // nal_ref_idc != 0
+var gFn: int64 := 0;
+var gLsb: int64 := 0;
+var gActive: int64 := 1;
+var gIdrId: int64 := 0;
+var gNoPrior: int64 := 0;
+var gLong: int64 := 0;
+var gMod: int64 := 0;      // 3 x (idc, wert)
+var gModN: int64 := 0;
+var gMmco: int64 := 0;     // 6 x (op, a, b)
+var gMmcoN: int64 := 0;
+var gPred: int64 := 0;
+
+fn mmco(op: int64, a: int64, b: int64): void {
+  poke64(gMmco + gMmcoN * 24, op);
+  poke64(gMmco + gMmcoN * 24 + 8, a);
+  poke64(gMmco + gMmcoN * 24 + 16, b);
+  gMmcoN := gMmcoN + 1;
+}
+// Kurzzeitbild mit frame_num n an die naechste Stelle der Liste
+fn short_(n: int64): void {
+  var diff: int64 := (gPred - n + 16) % 16;
+  if (diff == 0) { diff := 16; }
+  poke64(gMod + gModN * 16, 0);
+  poke64(gMod + gModN * 16 + 8, diff - 1);
+  gModN := gModN + 1;
+  gPred := n;
+}
+fn long_(idx: int64): void {
+  poke64(gMod + gModN * 16, 2);
+  poke64(gMod + gModN * 16 + 8, idx);
+  gModN := gModN + 1;
+}
+
+fn pic(fn_: int64, ref: int64, lsb: int64, active: int64): void {
+  gIdr := 0; gRef := ref; gFn := fn_ % 16; gLsb := lsb % 16; gActive := active;
+  gModN := 0; gMmcoN := 0; gPred := gFn;
+}
+fn idr(id: int64, noPrior: int64, longTerm: int64): void {
+  pic(0, 1, 0, 1);
+  gIdr := 1; gIdrId := id; gNoPrior := noPrior; gLong := longTerm;
+}
+
+fn pcmMb(): void {
+  while (gBits % 8 != 0) { f(0); }
+  var base: int64 := rnd(200);
+  var i: int64 := 0;
+  while (i < 384) { u(8, base + rnd(56)); i := i + 1; }
+}
+
+fn slice(first: int64, last: int64, dbIdc: int64, alpha: int64): void {
+  start();
+  var t: int64 := 0;
+  if (gIdr != 0) { t := 2; }
+  ue(first); ue(t); ue(0); u(4, gFn);
+  if (gIdr != 0) { ue(gIdrId); }
+  if (gPoc == 0) { u(4, gLsb); }
+  if (gPoc == 1) { se(0); }
+  if (t == 0) {
+    f(1); ue(gActive - 1);
+    if (gModN > 0) {
+      f(1);
+      var i: int64 := 0;
+      while (i < gModN) { ue(peek64(gMod + i * 16)); ue(peek64(gMod + i * 16 + 8)); i := i + 1; }
+      ue(3);
+    } else { f(0); }
+  }
+  if (gRef != 0) {
+    if (gIdr != 0) { f(gNoPrior); f(gLong); }
+    else if (gMmcoN > 0) {
+      f(1);
+      var i: int64 := 0;
+      while (i < gMmcoN) {
+        var op: int64 := peek64(gMmco + i * 24);
+        ue(op);
+        if (op == 1 || op == 2 || op == 3 || op == 4) { ue(peek64(gMmco + i * 24 + 8)); }
+        if (op == 3 || op == 6) { ue(peek64(gMmco + i * 24 + 16)); }
+        i := i + 1;
+      }
+      ue(0);
+    } else { f(0); }
+  }
+  se(0);                                   // slice_qp_delta
+  ue(dbIdc);
+  if (dbIdc != 1) { se(alpha); se(alpha); }
+
+  var run: int64 := 0;
+  var a: int64 := first;
+  while (a < last) {
+    var kind: int64 := rnd(8);
+    if (gIdr != 0) { kind := 0; }
+    poke8(gPcm + a, 0);
+    if (kind == 2 && gIdr == 0) {          // P_Skip
+      run := run + 1;
+      a := a + 1;
+      continue;
+    }
+    if (gIdr == 0) { ue(run); run := 0; }
+    if (kind == 0) {                       // I_PCM
+      if (gIdr != 0) { ue(25); } else { ue(30); }
+      pcmMb();
+      poke8(gPcm + a, 1);
+    } else if (kind == 1) {                // I_16x16 DC ohne Residuum
+      ue(8); ue(0); se(0);
+      var left: int64 := -1;
+      var up: int64 := -1;
+      if (a % 4 != 0 && a - 1 >= first) { left := peek8(gPcm + a - 1) * 16; }
+      if (a - 4 >= first) { up := peek8(gPcm + a - 4) * 16; }
+      var nc: int64 := 0;
+      if (left >= 0 && up >= 0) { nc := (left + up + 1) >> 1; }
+      else if (left >= 0) { nc := left; }
+      else if (up >= 0) { nc := up; }
+      if (nc >= 8) { u(6, 3); } else { f(1); }
+    } else {                               // Inter ohne Residuum
+      var mbt: int64 := rnd(4);            // 16x16, 16x8, 8x16, 8x8
+      ue(mbt);
+      var parts: int64 := 1;
+      if (mbt == 1 || mbt == 2) { parts := 2; }
+      if (mbt == 3) { parts := 4; }
+      var subs: int64 := 0;
+      var i: int64 := 0;
+      if (mbt == 3) {
+        while (i < 4) { var st: int64 := rnd(4); ue(st); subs := subs | (st << (2 * i)); i := i + 1; }
+      }
+      i := 0;
+      while (i < parts) {
+        var r: int64 := rnd(gActive);
+        if (gActive == 2) { f(1 - r); }
+        if (gActive > 2) { ue(r); }
+        i := i + 1;
+      }
+      var mvds: int64 := parts;
+      if (mbt == 3) {
+        mvds := 0;
+        i := 0;
+        while (i < 4) {
+          var st: int64 := (subs >> (2 * i)) & 3;
+          if (st == 0) { mvds := mvds + 1; } else if (st == 3) { mvds := mvds + 4; } else { mvds := mvds + 2; }
+          i := i + 1;
+        }
+      }
+      i := 0;
+      while (i < mvds) { se(rnd(33) - 16); se(rnd(33) - 16); i := i + 1; }
+      ue(0);                               // coded_block_pattern 0
+    }
+    a := a + 1;
+  }
+  if (run > 0) { ue(run); }
+  var head: int64 := 1;
+  if (gIdr != 0) { head := 5; }
+  if (gRef != 0) { head := head | 96; }
+  finish(head);
+}
+
+fn one(): void { slice(0, 12, 0, 0); }
+fn two(): void { slice(0, 5, 0, 3); slice(5, 12, 2, -2); }
+
+// POC-Typ 0: Nicht-Referenzbilder werden vor dem vorigen Bild ausgegeben
+fn streamA(): void {
+  gPoc := 0;
+  sps(2, 2, 4); pps();
+  idr(0, 0, 0); one();
+  var k: int64 := 1;
+  while (k <= 12) {
+    var act: int64 := 2;
+    if (k == 1) { act := 1; }
+    pic(k, 1, 4 * k, act); if (k % 3 == 0) { two(); } else { one(); }
+    pic(k + 1, 0, 4 * k - 2, 2); one();
+    k := k + 1;
+  }
+  idr(1, 0, 0); one();
+  pic(1, 1, 4, 1); one();
+  pic(2, 0, 2, 2); one();
+}
+
+// POC-Typ 1
+fn streamB(): void {
+  gPoc := 1;
+  sps(3, 2, 4); pps();
+  idr(0, 0, 0); one();
+  var k: int64 := 1;
+  while (k <= 20) {
+    var act: int64 := k;
+    if (act > 3) { act := 3; }
+    pic(k, 1, 0, act); one();
+    if (k % 2 == 0) { pic(k + 1, 0, 0, act); two(); }
+    k := k + 1;
+  }
+}
+
+// POC-Typ 2: Markierung und Listenumordnung
+fn streamC(): void {
+  gPoc := 2;
+  sps(3, 0, 3); pps();
+  idr(0, 0, 0); one();
+  pic(1, 1, 0, 1); one();
+  pic(2, 1, 0, 2); mmco(4, 2, 0); mmco(3, 1, 0); one();          // f0 lang 0
+  pic(3, 1, 0, 3); mmco(1, 1, 0); mmco(6, 0, 1); one();          // f1 weg, f3 lang 1
+  pic(4, 1, 0, 3); long_(1); short_(2); long_(0); two();
+  pic(5, 1, 0, 3); mmco(2, 0, 0); one();                         // lang 0 weg
+  pic(6, 1, 0, 3); long_(1); mmco(4, 0, 0); one();               // alle langen weg
+  pic(7, 1, 0, 3); short_(4); short_(6); short_(5); two();
+  pic(8, 0, 0, 3); one();                                        // Nicht-Referenz
+  pic(8, 1, 0, 3); mmco(5, 0, 0); one();
+  pic(1, 1, 0, 1); one();
+  var k: int64 := 2;
+  while (k <= 22) {                                              // Umlauf bei 16
+    var act: int64 := k;
+    if (act > 3) { act := 3; }
+    pic(k, 1, 0, act);
+    if (k >= 4) { short_((k - 3) % 16); short_((k - 1) % 16); short_((k - 2) % 16); }
+    if (k % 5 == 0) { two(); } else { one(); }
+    k := k + 1;
+  }
+  idr(1, 0, 1); one();                                           // IDR als Langzeitbild
+  pic(1, 1, 0, 1); one();
+  pic(2, 1, 0, 2); long_(0); short_(1); one();
+  pic(3, 1, 0, 3); one();
+  idr(2, 1, 0); one();                                           // no_output_of_prior_pics
+  pic(1, 1, 0, 1); one();
+}
+
+fn main(): int64 {
+  var mode: int64 := peek8(GetArg(1) as int64);
+  gRaw := alloc(16384);
+  gOut := alloc(1048576);
+  gPcm := alloc(64);
+  gMod := alloc(256);
+  gMmco := alloc(256);
+  if (mode == 97) { streamA(); }
+  else if (mode == 98) { streamB(); }
+  else { streamC(); }
+  return WriteFile(GetArg(2) as pchar, gOut as pchar, gLen) != gLen;
+}
