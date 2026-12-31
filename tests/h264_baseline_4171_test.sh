@@ -115,14 +115,7 @@ if [[ "$ENC" == *" libx264 "* ]]; then
   gleich ohne     "$T" 8 -x264-params no-deblock=1
   gleich groesse  "$M" 12 -x264-params slice-max-size=200:ref=4
   gleich hd       "testsrc2=size=1280x720:rate=25" 25
-  abweisen() { # name pixfmt quelle optionen...
-    local n=$1 p=$2 q=$3; shift 3
-    kodiere "$n" "$q" 8 "$p" "$@" || { nok "Erzeugung $n"; return; }
-    lauf "$DEC" y "$TMP/$n.264" > /dev/null; local rc=$?
-    [ $rc = 2 ] && ok "$n: nicht unterstuetzt" || nok "$n: rc=$rc"
-  }
-  K="testsrc2=size=64x48:rate=25"
-  abweisen mbaff  yuv420p "$K" -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
+  gleich mbaff    "testsrc2=size=64x48:rate=25" 8 -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
 else
   echo "SKIP ffmpeg mit libx264 fehlt -- Vergleich gegen den FFmpeg-Dekoder NICHT gemessen"
 fi

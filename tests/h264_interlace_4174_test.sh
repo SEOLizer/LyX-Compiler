@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # tests/h264_interlace_4174_test.sh -- #4174: std.codec.h264_dec dekodiert
-# Halbbilder (PAFF) bitgleich zu FFmpeg.
+# Halbbilder (PAFF) und MBAFF bitgleich zu FFmpeg.
 #
-# Der Strom kommt aus tests/lib/h264_gen.lyx.in (Modus p): x264 erzeugt keine
-# Halbbilder. Die Pruefsumme in tests/data/h264/il.sha256 ist die der
+# Der PAFF-Strom kommt aus tests/lib/h264_gen.lyx.in (Modus p): x264 erzeugt
+# keine Halbbilder. Die MBAFF-Stroeme (mbaff_*.264) sind x264 interlaced=1
+# ueber testsrc2, Voll- und Halbbild-Makrobloecke gemischt. Die Pruefsumme in tests/data/h264/il.sha256 ist die der
 # FFmpeg-Ausgabe; mit ffmpeg wird zusaetzlich frisch verglichen.
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -42,14 +43,17 @@ while read -r name modus soll; do
     echo "SKIP $name: ffmpeg fehlt"
   fi
 done < "$DATA/il.sha256"
-# Gekuerzte und verfaelschte Halbbildstroeme: Fehler oder Bilder, kein Absturz
-f="$TMP/paff_syn.264"; n=$(stat -c %s "$f"); ab=0
+# Gekuerzte und verfaelschte Stroeme: Fehler oder Bilder, kein Absturz
+ab=0
+for f in "$TMP/paff_syn.264" "$DATA"/mbaff_*.264; do
+n=$(stat -c %s "$f")
 for off in 40 1500 3100 3170 9000 20011 33333 60000; do
   head -c "$off" "$f" > "$TMP/m.264"
   lauf "$TMP/h264_dec" y "$TMP/m.264" > /dev/null 2>&1; [ $? -ge 124 ] && ab=1
   cp "$f" "$TMP/m.264"
   printf '\377\0\125' | dd of="$TMP/m.264" bs=1 seek=$((off % n)) conv=notrunc status=none
   lauf "$TMP/h264_dec" y "$TMP/m.264" > /dev/null 2>&1; [ $? -ge 124 ] && ab=1
+done
 done
 [ $ab = 0 ] && ok "gekuerzte und verfaelschte Eingaben" || nok "Absturz bei beschaedigter Eingabe"
 exit $FEHL
