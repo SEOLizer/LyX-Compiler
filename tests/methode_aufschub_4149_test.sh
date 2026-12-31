@@ -17,12 +17,15 @@ fall erbe 553
 quelle wurf m.lyx <<'LYX'
 import std.io;
 fn tief() { throw 1; }
-type H = class { x: int64; fn g() { defer PrintInt(7); tief(); } };
+type H = class { x: int64;
+  fn g() { defer PrintInt(self.x); tief(); }
+  fn r(): int64 { defer PrintInt(self.x); return 8; } };
 fn main(): int64 {
-  var h: H := new H();
+  var h: H := new H(); h.x := 7;
   try { h.g(); } catch (e: int64) { PrintInt(e); }
+  try { PrintInt(h.r()); tief(); } catch (e: int64) { PrintInt(e); }
   return 0;
 }
 LYX
-fall wurf 71 x86_64
+fall wurf 71781
 ende
