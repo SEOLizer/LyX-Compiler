@@ -8,7 +8,8 @@
 # 2. AudioSpecificConfig: Objekttyp 29 und der Vermerk 0x548.
 # 3. Mit ffmpeg: frisch erzeugter Strom.
 # 4. Gekippte Bits und Kuerzungen der ersten 16 Rahmen.
-# Nicht geprueft: IPD/OPD (nicht umgesetzt), Rahmen ohne ps_data.
+# Nicht geprueft: IPD/OPD (nicht umgesetzt). Rahmen ohne ps_data halten die
+# letzten Werte; FFmpeg rechnet dort anders (gemessen, hier nicht enthalten).
 set -uo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
