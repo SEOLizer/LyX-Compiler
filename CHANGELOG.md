@@ -2,6 +2,14 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.20A — `std.media`: Medien lesen und dekodieren (#4166)
+
+- Neue Units: `std.media`, `std.media.source`, `std.media.file`, `std.media.demux`, `std.media.decode`, `std.media.convert`.
+- Demux und Dekodierung laufen über die C-Bibliothek `liblyxmedia` (FFmpeg). Sie gehört nicht zu diesem Repository.
+- `examples/media_probe.lyx` liest eine Datei und dekodiert sie vollständig.
+- `media_probe` deklariert `process.sched`. `libgomp` fragt beim Laden die CPU-Zuordnung ab.
+- `tests/media_backend_test.sh` überspringt ohne `LYX_MEDIA_LIB` und `LYX_MEDIA_CORPUS`. Die CI dieses Repositorys führt ihn nicht aus.
+
 ### 1.3.19A — std.codec.h264: Parametersätze und Slice-Köpfe (#4170)
 
 - Neue Unit `std.codec.h264`: liest NAL-Einheiten (Annex B und avcC), SPS, PPS und Slice-Kopf.
