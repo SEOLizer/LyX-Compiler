@@ -19,6 +19,9 @@ pub type TBase = class {
   Klein: int8;
   G: f32;
   S: pchar;
+  U: uint16;
+  fn Setz() { self.Klein := -3; self.G := 2.5; self.U := 65535; }
+  fn Zeig() { PrintLn(self.Klein); PrintLn(self.G + 0.0); PrintLn(self.U); }
 };
 LYX
 cat > "$T/umid.lyx" <<'LYX'
@@ -56,10 +59,17 @@ fn main(): int64 {
   l.Tag := 20; l.F := 3.5;
   PrintLn(l.Tag - n);
   PrintLn(l.F + 1.0);
+  // schmale Felder: Basis schreibt, Ableitung liest und umgekehrt
+  d.Setz();
+  PrintLn(d.Klein); PrintLn(d.G + 0.0); PrintLn(d.U);
+  d.Klein := -5; d.G := 1.25; d.U := 40000; d.Zeig();
+  l.Setz();
+  PrintLn(l.Klein); PrintLn(l.G + 0.0); PrintLn(l.U);
+  l.Klein := -7; l.G := 4.5; l.U := 7; l.Zeig();
   return 0;
 }
 LYX
-SOLL=$(printf '6\n8\n2.500000\n2.250000\n-3\n3.500000\nhallo\n19\n4.500000')
+SOLL=$(printf '6\n8\n2.500000\n2.250000\n-3\n3.500000\nhallo\n19\n4.500000\n-3\n2.500000\n65535\n-5\n1.250000\n40000\n-3\n2.500000\n65535\n-7\n4.500000\n7')
 
 lauf() {   # $1 Ziel, $2 Emulator
   if ! (cd "$T" && "$LYXC" q.lyx -I . --std-path="$REPO" --target="$1" -o "q_$1" > "$1.log" 2>&1); then
