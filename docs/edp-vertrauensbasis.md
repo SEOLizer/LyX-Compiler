@@ -37,7 +37,27 @@ Für Verträge am fertigen Code ist keine nötig: Die Prüfung läuft nach dem l
 `--check-binary` und der Abbildvergleich (#3736) prüfen danach das geschriebene Erzeugnis.
 
 Die Belege auf der Quelle prüft `lyxc` nach der Optimierung **nicht** erneut.
-Ob eine Optimierung die Schranke erhält, gehört hier zur Vertrauensbasis.
+Es gibt auch keinen Prüfer, der diese drei Zusagen am fertigen Code nachweist (#4136).
+Ob eine Optimierung sie erhält, gehört zur Vertrauensbasis. Der Stand der Prüfung:
+
+| Durchlauf | Stelle | Geprüft |
+|---|---|---|
+| Konstantenfaltung von `f64` in GVN | `src/ir_gvn.lyx` | gelesen: `+ - * /` mit derselben IEEE-Rundung, `NaN` bleibt stehen |
+| LICM | `src/ir_licm.lyx`, `_stelligkeit` | gelesen: hebt nur eine Positivliste, keine Aufrufe |
+| SCCP | `src/ir_sccp.lyx` | gelesen für `f64`: faltet nur Ganzzahlbefehle, das Ergebnis jedes anderen Befehls gilt als unbekannt |
+| Konstantenfaltung, Kopienfortpflanzung, Stärkereduktion, CSE, tote und unerreichbare Befehle | `src/ir_optimize.lyx` | nur nach Befehlsnamen durchsucht: `f64`-Befehle stehen allein in der Liste der wiederverwendbaren Befehle |
+| Autovektorisierung (x86-64) | `src/codegen_x86.lyx` | nur FMA geprüft: verschmilzt ausschließlich mit `@fp_contract(true)` |
+| Suchschleifen, Schleifenabwicklung, Division durch Konstanten (x86-64) | `src/codegen_x86.lyx` | nicht geprüft |
+| Verschmelzung zu FMA | Backends arm64 und riscv64 | nur nach Befehlsnamen durchsucht: FMA entsteht beim Builtin `fma()` |
+
+Gemessen: Ruft eine Funktion mit `@fp_contract(true)` eine `@accuracy`-Funktion in einer Schleife auf,
+entsteht mit `--target-cpu=fma,avx2` kein FMA-Befehl, weder mit `--no-opt` noch mit `-O3`.
+
+`tests/num_optimierung_4136_test.sh` ist ein Wächter. Er prüft an einem Beispiel auf x86-64, arm64 und riscv64,
+dass Multiplikation und Subtraktion eines `num`-Rumpfs getrennt gerundet werden.
+Er war nie rot, weil kein Fehler vorlag. LyxOS deckt er nicht ab.
+Für `@wcet` und den Informationsfluss gibt es keinen solchen Lauftest.
+Keine Zusage betrifft Laufzeit in Takten oder das Löschen von Speicher.
 
 ## Externe Bibliotheken
 

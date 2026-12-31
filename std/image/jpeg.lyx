@@ -148,7 +148,7 @@ fn jpgBuildHuff(dhtData: int64, dhtLen: int64, ctx: int64): int64 {
     var tc:     int64 := tcth >> 4;   // table class (0=DC, 1=AC)
     var th:     int64 := tcth & 0x0F; // table destination (0 or 1)
     var tabIdx: int64 := tc * 2 + th; // 0=DC0, 1=DC1, 2=AC0, 3=AC1
-    if (tabIdx > 3) { return 0 - 1; }
+    if (tc > 1 || th > 1) { return 0 - 1; }
 
     var htab: int64 := ctx + JCX_HTAB + tabIdx * 2176;
 
@@ -161,6 +161,9 @@ fn jpgBuildHuff(dhtData: int64, dhtLen: int64, ctx: int64): int64 {
         totalCodes += cnt;
         li += 1;
     }
+
+    // #4143: nicht mehr Werte als die Tabelle fasst und das Segment traegt
+    if (totalCodes > 256 || 17 + totalCodes > dhtLen) { return 0 - 1; }
 
     // Read symbol values
     var vi: int64 := 0;
@@ -321,12 +324,13 @@ fn jpgDecodeBlock(ctx: int64, buf: int64, bufLen: int64, pBitPos: int64, compIdx
     // DC coefficient
     poke64(tmpLen, 0);
     var dcLen: int64 := jpgHuffDecode(buf, bufLen, dcHtab, bitPos, tmpLen);
-    if (dcLen < 0) { free(tmpLen, 8); return 0 - 1; }
+    if (dcLen < 0 || dcLen > 15) { free(tmpLen, 8); return 0 - 1; }
     bitPos := bitPos + peek64(tmpLen);
 
     var dcVal: int64 := 0;
     if (dcLen > 0) {
         dcVal := jpgReadBits(buf, bufLen, bitPos, dcLen);
+        if (dcVal < 0) { free(tmpLen, 8); return 0 - 1; }
         bitPos += dcLen;
         // Extend sign
         if (dcLen > 0 && dcVal < (1 << (dcLen - 1))) {
@@ -363,6 +367,7 @@ fn jpgDecodeBlock(ctx: int64, buf: int64, bufLen: int64, pBitPos: int64, compIdx
                 k += runLen;
                 if (k < 64) {
                     var acVal: int64 := jpgReadBits(buf, bufLen, bitPos, acLen);
+                    if (acVal < 0) { free(tmpLen, 8); return 0 - 1; }
                     bitPos += acLen;
                     if (acLen > 0 && acVal < (1 << (acLen - 1))) {
                         acVal := acVal - (1 << acLen) + 1;
@@ -442,9 +447,12 @@ pub fn JpegMeta(buf: int64, len: int64, img: int64): int64 {
             // No length field
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
+            // #4143: jedes Segment liegt ganz in der Datei
+            if (segLen < 2 || pos + segLen > len) { return 0; }
             if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, jbX, jbY, jbE); }   // #2787
             if (mtype == 0xC0 || mtype == 0xC2) {
                 // SOF0: Baseline DCT, SOF2: progressive (#3371: dieselbe Kopfzeile)
+                if (segLen < 8) { return 0; }
                 var h: int64 := jpgGet16BE(buf, pos + 3);
                 var w: int64 := jpgGet16BE(buf, pos + 5);
                 var ncomp: int64 := peek8(buf + pos + 7);
@@ -555,6 +563,12 @@ fn jpgFancyFull(ctx: int64, ci: int64, plane: int64, planeW: int64, w: int64, h:
     return out;
 }
 
+// Versatz des Abtastwerts von Komponente ci zum Bildpunkt (px,py).
+fn jpgSample(ctx: int64, ci: int64, px: int64, py: int64, hmax: int64, vmax: int64, planeW: int64): int64 {
+    var comp: int64 := ctx + JCX_COMP + ci * 40;
+    return (py * peek64(comp + JCC_V) / vmax) * planeW + px * peek64(comp + JCC_H) / hmax;
+}
+
 fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
                     plane0: int64, plane1: int64, plane2: int64, plane3: int64, planeSz: int64,
                     img: int64, dbX: int64, dbY: int64, dbE: int64): int64 {
@@ -609,16 +623,13 @@ fn jpgPlanesToImage(ctx: int64, ncomp: int64, w: int64, h: int64, planeW: int64,
             }
             if (ncomp == 3) {
                 // Chroma upsampling: find chroma coordinates
-                var comp1: int64 := ctx + JCX_COMP + 40;
-                var h1: int64 := peek64(comp1 + JCC_H);
-                var v1: int64 := peek64(comp1 + JCC_V);
-                var h0: int64 := peek64(ctx + JCX_COMP + JCC_H);
-                var v0: int64 := peek64(ctx + JCX_COMP + JCC_V);
-                var cx: int64 := px * h1 / h0;
-                var cy: int64 := py * v1 / v0;
-                luma  := peek8(plane0 + py * planeW + px);
-                cblue := peek8(plane1 + cy * planeW + cx);
-                cred  := peek8(plane2 + cy * planeW + cx);
+                // #4143: je Komponente hi/hmax. Mit dem Verhaeltnis zur ersten
+                // Komponente lag der Zugriff bei h1 > h0 hinter der Ebene.
+                var hmax: int64 := peek64(ctx + JCX_HMAX);
+                var vmax: int64 := peek64(ctx + JCX_VMAX);
+                luma  := peek8(plane0 + jpgSample(ctx, 0, px, py, hmax, vmax, planeW));
+                cblue := peek8(plane1 + jpgSample(ctx, 1, px, py, hmax, vmax, planeW));
+                cred  := peek8(plane2 + jpgSample(ctx, 2, px, py, hmax, vmax, planeW));
                 // BT.601 YCbCr → RGB
                 var cb: int64 := cblue - 128;
                 var cr: int64 := cred  - 128;
@@ -899,10 +910,10 @@ fn jpgProgBlock(ctx: int64, raw: int64, rawLen: int64, st: int64, ci: int64, blo
 // 0 Fehler; *endBox = Position des naechsten Markers.
 fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64, endBox: int64): int64 {
     var ns: int64 := peek8(buf + sosPos + 2);
-    if (ns < 1 || ns > 4 || sosPos + segLen > len) { return 0; }
+    if (ns < 1 || ns > 4 || segLen < 6 + 2 * ns || sosPos + segLen > len) { return 0; }
     var ncomp: int64 := peek64(ctx + JCX_NCOMP);
     // je Komponente im Durchgang: Index, DC-Tabelle, AC-Tabelle
-    var sel: int64 := alloc(8 * 9);
+    var sel: int64 := alloc(8 * 12);   // ns <= 4 Eintraege zu 24 Byte
     if (sel == 0) { return 0; }
     var i: int64 := 0;
     while (i < ns) {
@@ -911,7 +922,7 @@ fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64,
         var found: int64 := 0 - 1;
         var c: int64 := 0;
         while (c < ncomp) { if (peek64(ctx + JCX_COMP + c * 40 + JCC_ID) == cs) { found := c; } c += 1; }
-        if (found < 0 || (tt >> 4) > 1 || (tt & 15) > 1) { free(sel, 72); return 0; }
+        if (found < 0 || (tt >> 4) > 1 || (tt & 15) > 1) { free(sel, 96); return 0; }
         poke64(sel + i * 24, found);
         poke64(sel + i * 24 + 8, tt >> 4);
         poke64(sel + i * 24 + 16, tt & 15);
@@ -922,11 +933,11 @@ fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64,
     var se: int64 := peek8(buf + off + 1);
     var ah: int64 := peek8(buf + off + 2) >> 4;
     var al: int64 := peek8(buf + off + 2) & 15;
-    if (ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) || (ss > 0 && ns != 1)) { free(sel, 72); return 0; }
+    if (ss > se || se > 63 || al > 13 || (ss == 0 && se != 0) || (ss > 0 && ns != 1)) { free(sel, 96); return 0; }
 
     var rawCap: int64 := len - (sosPos + segLen) + 16;
     var raw: int64 := alloc(rawCap);
-    if (raw == 0) { free(sel, 72); return 0; }
+    if (raw == 0) { free(sel, 96); return 0; }
     var rawLen: int64 := jpgUnstuff(buf, sosPos + segLen, len, raw, endBox);
 
     var st: int64 := alloc(32);
@@ -999,7 +1010,7 @@ fn jpgProgScan(ctx: int64, buf: int64, len: int64, sosPos: int64, segLen: int64,
     }
     free(st, 32);
     free(raw, rawCap);
-    free(sel, 72);
+    free(sel, 96);
     return ok;
 }
 
@@ -1079,19 +1090,16 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     // Allocate context
     var ctx: int64 := alloc(JCX_SIZE);
     if (ctx == 0) { return 0; }
-    // #3371: die Felder fuer progressive JPEGs ausdruecklich nullen
-    poke64(ctx + JCX_PROG, 0); poke64(ctx + JCX_RI, 0); poke64(ctx + JCX_ADOBE, 0);
+    // #4143: ganz nullen -- eine nie definierte Huffman- oder Quanttabelle
+    // enthielte sonst, was der Allokator gerade hergab.
+    var zc: int64 := 0;
+    while (zc < JCX_SIZE) { poke64(ctx + zc, 0); zc += 8; }
     // #3424: Standardwahl (Komponente 0 -> Tabelle 0, die anderen -> 1); der SOS ueberschreibt sie
     var tzi: int64 := 0;
     while (tzi < 4) {
         var tzv: int64 := 1; if (tzi == 0) { tzv := 0; }
         poke64(ctx + JCX_TSEL + tzi * 16, tzv); poke64(ctx + JCX_TSEL + tzi * 16 + 8, tzv);
         tzi += 1;
-    }
-    var zc: int64 := 0;
-    while (zc < 4) {
-        poke64(ctx + JCX_COEF + zc * 8, 0); poke64(ctx + JCX_BW + zc * 8, 0); poke64(ctx + JCX_BH + zc * 8, 0);
-        zc += 1;
     }
     var progScans: int64 := 0;
 
@@ -1125,6 +1133,8 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
             // No segment length
         } else {
             var segLen: int64 := jpgGet16BE(buf, pos);
+            // #4143: jedes Segment liegt ganz in der Datei
+            if (segLen < 2 || pos + segLen > len) { jpgFreeCtx(ctx); return 0; }
             if (mtype == 0xE0) { jpgJfifDichte(buf, pos, segLen, len, dbX, dbY, dbE); }   // #2787
             // #3424: APP14 "Adobe": Transform-Byte (0 = CMYK, 2 = YCCK) fuer 4-Komponenten-Bilder
             if (mtype == 0xEE && segLen >= 14 && peek8(buf + pos + 2) == 65 && peek8(buf + pos + 3) == 100
@@ -1133,9 +1143,15 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
             }
             if (mtype == 0xC0 || mtype == 0xC2) {
                 // SOF0 (Baseline) / SOF2 (progressive, #3371)
+                // #4143: genau ein SOF, 8 Bit, 1/3/4 Komponenten
+                if (hasSof != 0 || segLen < 8 || peek8(buf + pos + 2) != 8) { jpgFreeCtx(ctx); return 0; }
                 h := jpgGet16BE(buf, pos + 3);
                 w := jpgGet16BE(buf, pos + 5);
                 ncomp := peek8(buf + pos + 7);
+                if ((ncomp != 1 && ncomp != 3 && ncomp != 4) || segLen < 8 + 3 * ncomp) { jpgFreeCtx(ctx); return 0; }
+                // Jeder Block braucht mindestens ein Bit: groessere Masse kann
+                // die Datei nicht tragen (begrenzt Speicher und Laufzeit).
+                if (w < 1 || h < 1 || ((w + 7) / 8) * ((h + 7) / 8) > len * 8) { jpgFreeCtx(ctx); return 0; }
                 poke64(ctx + JCX_W, w);
                 poke64(ctx + JCX_H, h);
                 poke64(ctx + JCX_NCOMP, ncomp);
@@ -1155,23 +1171,22 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                     ci += 1;
                 }
                 hasSof := 1;
+                var hmx: int64 := 1; var vmx: int64 := 1;
+                var pc: int64 := 0;
+                while (pc < ncomp) {
+                    var pcc: int64 := ctx + JCX_COMP + pc * 40;
+                    // Eine einzelne Komponente wird nicht verschachtelt: 1x1.
+                    var phh: int64 := peek64(pcc + JCC_H);
+                    var pvv: int64 := peek64(pcc + JCC_V);
+                    if (phh < 1 || phh > 4 || pvv < 1 || pvv > 4 || peek64(pcc + JCC_QID) > 3) { jpgFreeCtx(ctx); return 0; }
+                    if (ncomp == 1) { phh := 1; pvv := 1; poke64(pcc + JCC_H, 1); poke64(pcc + JCC_V, 1); }
+                    if (phh > hmx) { hmx := phh; }
+                    if (pvv > vmx) { vmx := pvv; }
+                    pc += 1;
+                }
+                poke64(ctx + JCX_HMAX, hmx); poke64(ctx + JCX_VMAX, vmx);
                 if (mtype == 0xC2) {
-                    // Koeffizientenspeicher je Komponente anlegen; mehr als drei Komponenten
-                    // (CMYK) und Abtastfaktoren ausserhalb 1..4 werden laut abgewiesen.
-                    if (ncomp < 1 || ncomp > 4 || w < 1 || h < 1) { jpgFreeCtx(ctx); return 0; }
                     poke64(ctx + JCX_PROG, 1);
-                    var hmx: int64 := 1; var vmx: int64 := 1;
-                    var pc: int64 := 0;
-                    while (pc < ncomp) {
-                        var pcc: int64 := ctx + JCX_COMP + pc * 40;
-                        var phh: int64 := peek64(pcc + JCC_H);
-                        var pvv: int64 := peek64(pcc + JCC_V);
-                        if (phh < 1 || phh > 4 || pvv < 1 || pvv > 4) { jpgFreeCtx(ctx); return 0; }
-                        if (phh > hmx) { hmx := phh; }
-                        if (pvv > vmx) { vmx := pvv; }
-                        pc += 1;
-                    }
-                    poke64(ctx + JCX_HMAX, hmx); poke64(ctx + JCX_VMAX, vmx);
                     var pcols: int64 := (w + 8 * hmx - 1) / (8 * hmx);
                     var prows: int64 := (h + 8 * vmx - 1) / (8 * vmx);
                     pc := 0;
@@ -1192,6 +1207,7 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 }
             } else if (mtype == 0xDD) {
                 // DRI: Restart-Intervall (progressiv und, seit #3381, auch Baseline)
+                if (segLen < 4) { jpgFreeCtx(ctx); return 0; }
                 poke64(ctx + JCX_RI, jpgGet16BE(buf, pos + 2));
             } else if (mtype == 0xDB) {
                 // DQT: quantization table(s)
@@ -1201,31 +1217,31 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                     var pq:   int64 := pqtq >> 4;   // precision (0=8bit, 1=16bit)
                     var tq:   int64 := pqtq & 0x0F; // table id (0-3)
                     dqtPos += 1;
-                    if (tq < 4) {
-                        var qtable: int64 := ctx + JCX_DQT + tq * 512;
-                        var qi: int64 := 0;
-                        while (qi < 64) {
-                            var qval: int64 := 0;
-                            if (pq == 0) {
-                                qval := peek8(buf + dqtPos + qi);
-                            } else {
-                                qval := jpgGet16BE(buf, dqtPos + qi * 2);
-                            }
-                            // #3041: Die DQT-Werte stehen im Datenstrom in
-                            // ZICKZACK-Reihenfolge, jpgIDCT8x8 multipliziert
-                            // sie aber in natuerlicher Ordnung gegen die
-                            // bereits entzickzackten Koeffizienten. Ohne die
-                            // Umordnung bekommt jeder AC-Koeffizient den
-                            // Quantisierungsfaktor einer anderen Frequenz.
-                            // Messbar war genau das: einfarbige Bilder
-                            // stimmten aufs Byte (nur DC, und Index 0 ist in
-                            // beiden Ordnungen 0), ein Verlauf wich im Mittel
-                            // um 10,7 und im Maximum um 35 ab.
-                            poke64(qtable + jpgZigzag(qi) * 8, qval);
-                            qi += 1;
+                    // #4143: die ganze Tabelle liegt im Segment
+                    if (pq > 1 || tq > 3 || dqtPos + 64 * (pq + 1) > pos + segLen) { jpgFreeCtx(ctx); return 0; }
+                    var qtable: int64 := ctx + JCX_DQT + tq * 512;
+                    var qi: int64 := 0;
+                    while (qi < 64) {
+                        var qval: int64 := 0;
+                        if (pq == 0) {
+                            qval := peek8(buf + dqtPos + qi);
+                        } else {
+                            qval := jpgGet16BE(buf, dqtPos + qi * 2);
                         }
-                        if (pq == 0) { dqtPos := dqtPos + 64; } else { dqtPos := dqtPos + 128; }
+                        // #3041: Die DQT-Werte stehen im Datenstrom in
+                        // ZICKZACK-Reihenfolge, jpgIDCT8x8 multipliziert
+                        // sie aber in natuerlicher Ordnung gegen die
+                        // bereits entzickzackten Koeffizienten. Ohne die
+                        // Umordnung bekommt jeder AC-Koeffizient den
+                        // Quantisierungsfaktor einer anderen Frequenz.
+                        // Messbar war genau das: einfarbige Bilder
+                        // stimmten aufs Byte (nur DC, und Index 0 ist in
+                        // beiden Ordnungen 0), ein Verlauf wich im Mittel
+                        // um 10,7 und im Maximum um 35 ab.
+                        poke64(qtable + jpgZigzag(qi) * 8, qval);
+                        qi += 1;
                     }
+                    if (pq == 0) { dqtPos := dqtPos + 64; } else { dqtPos := dqtPos + 128; }
                 }
             } else if (mtype == 0xC4) {
                 // DHT: Huffman table(s)
@@ -1266,6 +1282,8 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
                 } else {
                 // #3424: Tabellenwahl je Komponente aus dem SOS (Td/Ta). Vorher wurde sie aus der
                 // Reihenfolge abgeleitet; ein CMYK-Bild mit K auf Tabelle 0 fiel dann laut aus.
+                // #4143: ein Durchgang mit allen Komponenten
+                if (hasSof == 0 || ncs != ncomp || segLen < 6 + 2 * ncs) { jpgFreeCtx(ctx); return 0; }
                 var sk: int64 := 0;
                 while (sk < ncs) {
                     var scid: int64 := peek8(buf + pos + 3 + sk * 2);
@@ -1329,24 +1347,8 @@ pub fn JpegDecode(buf: int64, len: int64, img: int64): int64 {
     }
 
     // Allocate component planes (each can be up to w*h samples)
-    var mcuW: int64 := 1;
-    var mcuH: int64 := 1;
-    if (ncomp >= 3) {
-        var h0: int64 := peek64(ctx + JCX_COMP + JCC_H);
-        var v0: int64 := peek64(ctx + JCX_COMP + JCC_V);
-        if (h0 > mcuW) { mcuW := h0; }
-        if (v0 > mcuH) { mcuH := v0; }
-        var h1: int64 := peek64(ctx + JCX_COMP + 40 + JCC_H);
-        var v1: int64 := peek64(ctx + JCX_COMP + 40 + JCC_V);
-        if (h1 > mcuW) { mcuW := h1; }
-        if (v1 > mcuH) { mcuH := v1; }
-        if (ncomp == 4) {   // #3424: K-Komponente im selben MCU-Raster
-            var h3: int64 := peek64(ctx + JCX_COMP + 120 + JCC_H);
-            var v3: int64 := peek64(ctx + JCX_COMP + 120 + JCC_V);
-            if (h3 > mcuW) { mcuW := h3; }
-            if (v3 > mcuH) { mcuH := v3; }
-        }
-    }
+    var mcuW: int64 := peek64(ctx + JCX_HMAX);
+    var mcuH: int64 := peek64(ctx + JCX_VMAX);
     var mcuBlockW: int64 := mcuW * 8;
     var mcuBlockH: int64 := mcuH * 8;
     var mcuCols: int64 := (w + mcuBlockW - 1) / mcuBlockW;

@@ -234,6 +234,125 @@ fn _ivAbsolut(pfad: pchar): pchar {
   return StrConcat(ivDir, pfad);
 }
 
+// #4132: Dateistelle zur Adresse `v` mit mindestens `len` Bytes; 0 = keine.
+fn _ivStelle(b: int64, n: int64, v: int64, len: int64): int64 {
+  var ph: int64 := peek64(b + 32);
+  var i: int64 := 0;
+  while (i < (peek16(b + 56) & 65535)) {
+    var p: int64 := b + ph + i * 56;
+    var d: int64 := v - peek64(p + 16);
+    if ((peek32(p) & 0xFFFFFFFF) == 1 && d >= 0 && len >= 0 && d + len <= peek64(p + 32)) {
+      var off: int64 := peek64(p + 8) + d;
+      if (off >= 0 && off + len <= n) { return b + off; }
+    }
+    i := i + 1;
+  }
+  return 0;
+}
+
+fn _ivRelaIfunc(b: int64, n: int64, v: int64, len: int64): bool {
+  if (len == 0) { return false; }
+  var r: int64 := _ivStelle(b, n, v, len);
+  if (r == 0) { return true; }   // nicht lesbar: nicht durchwinken
+  var i: int64 := 0;
+  while (i + 24 <= len) {
+    if ((peek64(r + i + 8) & 0xFFFFFFFF) == 37) { return true; }   // R_X86_64_IRELATIVE
+    i := i + 24;
+  }
+  return false;
+}
+
+// Zahl der dynamischen Symbole aus DT_HASH oder DT_GNU_HASH; -1 = unbekannt.
+fn _ivSymbolZahl(b: int64, n: int64, hash: int64, gnu: int64): int64 {
+  if (hash != 0) {
+    var h: int64 := _ivStelle(b, n, hash, 8);
+    if (h == 0) { return 0 - 1; }
+    return peek32(h + 4) & 0xFFFFFFFF;
+  }
+  var g: int64 := _ivStelle(b, n, gnu, 16);
+  if (gnu == 0 || g == 0) { return 0 - 1; }
+  var nb: int64 := peek32(g) & 0xFFFFFFFF;
+  var ab: int64 := peek32(g + 4) & 0xFFFFFFFF;
+  var bloom: int64 := peek32(g + 8) & 0xFFFFFFFF;
+  var eimer: int64 := gnu + 16 + bloom * 8;
+  var e: int64 := _ivStelle(b, n, eimer, nb * 4);
+  if (e == 0) { return 0 - 1; }
+  var letzt: int64 := 0;
+  var i: int64 := 0;
+  while (i < nb) {
+    var v: int64 := peek32(e + i * 4) & 0xFFFFFFFF;
+    if (v > letzt) { letzt := v; }
+    i := i + 1;
+  }
+  if (letzt < ab) { return ab; }
+  while (true) {
+    var k: int64 := _ivStelle(b, n, eimer + nb * 4 + (letzt - ab) * 4, 4);
+    if (k == 0) { return 0 - 1; }
+    letzt := letzt + 1;
+    if ((peek32(k) & 1) != 0) { break; }
+  }
+  return letzt;
+}
+
+// #4132: Code der Vertragsbibliothek, der beim Binden VOR dem seccomp-Filter des
+// Programms liefe (IFUNC-Resolver, DF_1_INITFIRST). "" = keiner.
+pub fn IvVorFilter(i: int64): pchar {
+  var b: int64 := _ivLesen(_ivAbsolut(IvKv(i, "lib"c)));
+  var n: int64 := ivLen;
+  var unklar: pchar := "ist kein pruefbares x86-64-ELF"c;
+  if (b == 0 || n < 64 || (peek32(b) & 0xFFFFFFFF) != 0x464C457F || (peek8(b + 4) & 255) != 2) { return unklar; }
+  var ph: int64 := peek64(b + 32);
+  var pn: int64 := peek16(b + 56) & 65535;
+  if (ph < 0 || ph + pn * 56 > n) { return unklar; }
+  var d: int64 := 0;
+  var dl: int64 := 0;
+  var k: int64 := 0;
+  while (k < pn) {
+    var p: int64 := b + ph + k * 56;
+    if ((peek32(p) & 0xFFFFFFFF) == 2) {
+      var off: int64 := peek64(p + 8);
+      dl := peek64(p + 32);
+      if (off < 0 || dl < 0 || off + dl > n) { return unklar; }
+      d := b + off;
+    }
+    k := k + 1;
+  }
+  if (d == 0) { return unklar; }
+  var symtab: int64 := 0;
+  var hash: int64 := 0;
+  var gnu: int64 := 0;
+  var rela: int64 := 0;
+  var relaL: int64 := 0;
+  var plt: int64 := 0;
+  var pltL: int64 := 0;
+  k := 0;
+  while (k + 16 <= dl && peek64(d + k) != 0) {
+    var tag: int64 := peek64(d + k);
+    var v: int64 := peek64(d + k + 8);
+    if (tag == 4) { hash := v; }
+    if (tag == 6) { symtab := v; }
+    if (tag == 0x6FFFFEF5) { gnu := v; }
+    if (tag == 7) { rela := v; }
+    if (tag == 8) { relaL := v; }
+    if (tag == 23) { plt := v; }
+    if (tag == 2) { pltL := v; }
+    if (tag == 0x6FFFFFFB && (v & 0x20) != 0) { return "setzt DF_1_INITFIRST"c; }
+    k := k + 16;
+  }
+  if (_ivRelaIfunc(b, n, rela, relaL) || _ivRelaIfunc(b, n, plt, pltL)) { return "hat eine IRELATIVE-Relokation (IFUNC)"c; }
+  var sn: int64 := _ivSymbolZahl(b, n, hash, gnu);
+  var s: int64 := 0;
+  if (sn > 0 && sn <= n / 24) { s := _ivStelle(b, n, symtab, sn * 24); }
+  if (s == 0) { return unklar; }
+  k := 0;
+  while (k < sn) {
+    var q: int64 := s + k * 24;
+    if ((peek8(q + 4) & 15) == 10 && (peek16(q + 6) & 65535) != 0) { return "definiert ein IFUNC-Symbol"c; }
+    k := k + 1;
+  }
+  return ""c;
+}
+
 // Rechte aus effects= als Bitmaske; "none" = 0, -1 = nicht angegeben oder
 // unbekannter Name (beim Laden abgewiesen).
 pub fn IvEffekte(i: int64): int64 {

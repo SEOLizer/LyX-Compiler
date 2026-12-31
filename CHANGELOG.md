@@ -2,13 +2,30 @@
 
 ## Unveröffentlicht (develop)
 
-### `std.media`: Medien lesen und dekodieren
+### 1.3.20A — `std.media`: Medien lesen und dekodieren (#4166)
 
 - Neue Units: `std.media`, `std.media.source`, `std.media.file`, `std.media.demux`, `std.media.decode`, `std.media.convert`.
 - Demux und Dekodierung laufen über die C-Bibliothek `liblyxmedia` (FFmpeg). Sie gehört nicht zu diesem Repository.
 - `examples/media_probe.lyx` liest eine Datei und dekodiert sie vollständig.
 - `media_probe` deklariert `process.sched`. `libgomp` fragt beim Laden die CPU-Zuordnung ab.
 - `tests/media_backend_test.sh` überspringt ohne `LYX_MEDIA_LIB` und `LYX_MEDIA_CORPUS`. Die CI dieses Repositorys führt ihn nicht aus.
+
+### 1.3.19A — std.codec.h264: Parametersätze und Slice-Köpfe (#4170)
+
+- Neue Unit `std.codec.h264`: liest NAL-Einheiten (Annex B und avcC), SPS, PPS und Slice-Kopf.
+- Bilder werden noch nicht dekodiert (#4171 und folgende, Epic #4169).
+
+### 1.3.18A — Übersetzungszeit, Speicher, Klassen, Bilddecoder (#4140, #4151, #4148, #4149)
+
+- Die Übersetzungszeit wächst linear mit der Zahl der Properties (#4140).
+- Selbstbau: Hashindex für Signaturen, `K * x` als `imul` mit Immediate, neu `tools/devbau.sh` (#4151).
+- `[N]Struct` und Aggregatfelder geben ihren Speicher am Blockende zurück (#4148).
+- Abstürze und Abweichungen bei Klassen, `.lyu` und Zielen behoben (#4149). Offen: private Namen aus generischer `.lyu`.
+- GIF-, JPEG- und PNG-Decoder weisen beschädigte Dateien ab; PNG liest Palette, 1/2/4 Bit und Adam7 (#4142, #4143, #4144, #4145).
+- `FileModTime` liest die Änderungszeit (#4146).
+- Private Funktionen gleichen Namens typen nicht mehr den fremden Aufruf (#4152).
+- Eine Klasse als `pchar`-Argument wird aus jeder Herkunft gemeldet (#4141).
+- Verträge, CDC und IFC: Nacharbeit zu #4131, #4132, #4136.
 
 ### 1.3.17A — Zehn neue Vektor-Builtins (#2669)
 

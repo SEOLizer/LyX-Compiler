@@ -145,6 +145,16 @@ else
   ok "keine_toten_verweise"
 fi
 
+echo "--- 6. #4132: Bit ohne Systemaufruf wird als nicht durchgesetzt gemeldet ---"
+for n in ki.embed audio.mic; do
+  build "ohnekern_${n//./_}" "@capabilities([$n])"
+  if grep -q "warning: $n wird auf LyxOS nicht durchgesetzt" "$LOG"; then ok "meldet_ohne_syscall_$n"
+  else nok "meldet_ohne_syscall_$n" "keine Warnung"; fi
+done
+build mitkern '@capabilities([ki.graph, audio.play])'
+if grep -q "nicht durchgesetzt" "$LOG"; then nok "schweigt_mit_syscall" "Warnung fuer ki.graph/audio.play"
+else ok "schweigt_mit_syscall"; fi
+
 echo
 echo "lyxos_caps_warnung_test: PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ] || exit 1

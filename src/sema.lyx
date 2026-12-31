@@ -380,6 +380,7 @@ pub type Sema = class {
   symNutz: int64;     // Symbol -> enumId+1 (ENUM, VAR) bzw. Mitglied+1 (CON)
   symNutzCap: int64;
   prTab: int64; prN: int64; prCap: int64; prProps: int64;   // #4056
+  prIdx: int64; prIdxCap: int64; prIdxN: int64;   // #4140: Hashindex ueber prTab
   prKlasse: pchar; prKlasseLen: int64;
   nutzUmbau: int64;   // zaehlt Umschreibungen; eine Unit mit solchen nimmt das Backend aus dem Cache
   kompiliereUnit: int64;   // 1 = --compile-unit (eine .lyu traegt keine Nutzlast)
@@ -532,6 +533,7 @@ pub type Sema = class {
   fnPtrTab:   int64;   // #2813: Ziel-Kennung der ^T-Parameter/-Rueckgabe je Signatur (Unit-Grenze)
   fnPtrCnt:   int64;
   fnPtrCap:   int64;
+  fnIdx: int64; fnIdxCap: int64; fnIdxN: int64;   // #4151: Hashindex ueber fnPtrTab
   symCount: int64;
   // #1701: Besuchsliste fuer die transitive @flight_crit-Pruefung. Ohne sie
   // laeuft eine gegenseitige Rekursion (A ruft B, B ruft A) endlos.
@@ -6163,14 +6165,47 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   }
 
   // Kennzahl des Ziels oder 0 (kein Eintrag).
-  fn _fnZiel(sgi: int64, pidx: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx) { return peek64(e + 16); }
-      i += 1;
+  // #4151: Fach des Schluessels (sgi, schluessel); ein Fach haelt Zeile+1.
+  fn _fnPtrFach(sgi: int64, schluessel: int64): int64 {
+    var h: int64 := sgi * 1099511628211 + schluessel * 2654435761;
+    var i: int64 := (h ^ (h >> 29)) & (self.fnIdxCap - 1);
+    while (true) {
+      var f: int64 := self.fnIdx + i * 8;
+      var z: int64 := peek64(f);
+      if (z == 0) { return f; }
+      var e: int64 := self.fnPtrTab + (z - 1) * 32;
+      if (peek64(e) == sgi && peek64(e + 8) == schluessel) { return f; }
+      i := (i + 1) & (self.fnIdxCap - 1);
     }
     return 0;
+  }
+
+  // ERSTE Zeile von fnPtrTab zum Schluessel, 0 = keine. Traegt vorher neue Zeilen nach.
+  fn _fnPtrZeile(sgi: int64, schluessel: int64): int64 {
+    if (self.fnPtrCnt == 0) { return 0; }
+    if (self.fnPtrCnt * 2 > self.fnIdxCap) {
+      var cap: int64 := 256;
+      while (cap < self.fnPtrCnt * 4) { cap := cap * 2; }
+      self.fnIdx := alloc(cap * 8);
+      memset(self.fnIdx, 0, cap * 8);
+      self.fnIdxCap := cap;
+      self.fnIdxN := 0;
+    }
+    while (self.fnIdxN < self.fnPtrCnt) {
+      var e: int64 := self.fnPtrTab + self.fnIdxN * 32;
+      var f: int64 := self._fnPtrFach(peek64(e), peek64(e + 8));
+      if (peek64(f) == 0) { poke64(f, self.fnIdxN + 1); }
+      self.fnIdxN += 1;
+    }
+    var t: int64 := peek64(self._fnPtrFach(sgi, schluessel));
+    if (t == 0) { return 0; }
+    return self.fnPtrTab + (t - 1) * 32;
+  }
+
+  fn _fnZiel(sgi: int64, pidx: int64): int64 {
+    var e: int64 := self._fnPtrZeile(sgi, pidx);
+    if (e == 0) { return 0; }
+    return peek64(e + 16);
   }
 
   // #3811: Elementbreite von Array-Parameter pidx (99 = Rueckgabe), in fnPtrTab unter pidx + 2000.
@@ -6211,13 +6246,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return self._fnPtrWert(sgi, pidx + 2000);
   }
   fn _fnPtrWert(sgi: int64, schluessel: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == schluessel) { return peek64(e + 16); }
-      i += 1;
-    }
-    return 0;
+    var e: int64 := self._fnPtrZeile(sgi, schluessel);
+    if (e == 0) { return 0; }
+    return peek64(e + 16);
   }
 
   // #3819: Name des benannten Typs von Parameter pidx (oder der Rueckgabe, 99) einer Funktion, die
@@ -6244,15 +6275,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
 
   // Symbol des benannten Typs von Parameter pidx (99 = Rueckgabe) der importierten Funktion sgi, sonst -1.
   fn _fnTypSym(sgi: int64, pidx: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx + 1000) {
-        return self._userSymVonName(peek64(e + 16) as pchar, peek64(e + 24));
-      }
-      i += 1;
-    }
-    return 0 - 1;
+    var e: int64 := self._fnPtrZeile(sgi, pidx + 1000);
+    if (e == 0) { return 0 - 1; }
+    return self._userSymVonName(peek64(e + 16) as pchar, peek64(e + 24));
   }
 
   // Vergleich eines Arguments (oder Rueckgabewerts) mit der Kennzahl des importierten Ziels.
@@ -9766,6 +9791,21 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return ok;
   }
 
+  // #4141: Klassen-/Struct-Wert an `pchar`, gleich welcher Herkunft (Feld, Aufruf,
+  // Index, Cast, new). _inferExprType kennt davon nur wenige, _typName alle.
+  // Alles nicht sicher als Klasse Belegte schweigt. 1 = gemeldet.
+  fn _klasseAnPchar(istPchar: bool, a: int64, stelle: pchar): int64 {
+    if (!istPchar) { return 0; }
+    var v: int64 := a;
+    if (self.sn_kind(v) == 108) { v := self.sn_c0(v); }   // benanntes Argument
+    if (self._typName(v, 0) == 0) { return 0; }
+    var d: int64 := self._nlDeklVonName(self.tnP, self.tnL);
+    if (d >= 0) { if ((self.sn_iVal(d) & (2 | 32)) != 0) { return 0; } }   // Alias, Interface
+    else if (self._nlImpHatTyp(self.tnP, self.tnL) == 0) { return 0; }
+    self._errType(stelle, v, TY_PCHAR, TY_USER);
+    return 1;
+  }
+
   // #1343: Argumente gegen die Typklassen der Signatur `sgi` (freie importierte
   // Funktion und, seit #4018, importierte Methode). Eine KONSTANTE Ganzzahl
   // darf an f64 (#4019, #4042). ganzOk = 1: die Lockerungen fuer Methoden unten.
@@ -9787,7 +9827,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         tcV := self.sn_c0(tcV);
       }
       var tcWant: int64 := (sgTcls >> (tcP * 4)) & 15;
-      self._checkKlasse(tcWant, tcV, ni, nm, nl, ganzOk);
+      if (self._klasseAnPchar(tcWant == 3, tcV, "Argument"c) == 0) { self._checkKlasse(tcWant, tcV, ni, nm, nl, ganzOk); }
       self._checkSigEinheit(sgi, tcP, tcV);   // #4095
       tcI := tcI + 1;
       tcA := self.sn_next(tcA);
@@ -9797,16 +9837,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // #4095: Parameter mit Einheit ueber die Unit-Grenze -- dieselbe Dimensionspruefung wie
   // bei einer Zuweisung. Der Typname steht seit #3819 in fnPtrTab.
   fn _checkSigEinheit(sgi: int64, pidx: int64, wert: int64) {
-    var i: int64 := 0;
-    while (i < self.fnPtrCnt) {
-      var e: int64 := self.fnPtrTab + i * 32;
-      if (peek64(e) == sgi && peek64(e + 8) == pidx + 1000) {
-        var tu: int64 := self._utypeDeclOfName(peek64(e + 16) as pchar, peek64(e + 24));
-        if (self._utypeHandleKnown(tu) != 0) { self._checkUtypeZiel(tu, wert, wert); }
-        return;
-      }
-      i += 1;
-    }
+    var e: int64 := self._fnPtrZeile(sgi, pidx + 1000);
+    if (e == 0) { return; }
+    var tu: int64 := self._utypeDeclOfName(peek64(e + 16) as pchar, peek64(e + 24));
+    if (self._utypeHandleKnown(tu) != 0) { self._checkUtypeZiel(tu, wert, wert); }
   }
 
   // Eine Typklasse (tcWant = Klasse+1, 0 = kein Urteil) gegen ein Argument.
@@ -10287,7 +10321,11 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         poke64(self.symRetTy + rtSi * 8, rtTyp);
         poke8(self.symRetOk + rtSi, 1);
       }
-      self._fnRecordSig(name, nlen, ni);   // #1264
+      // #4152: eine private Funktion eines Imports ist von aussen nicht rufbar;
+      // in der namensgeschluesselten Tabelle urteilte sie ueber fremde Aufrufe.
+      if (self.istImportPass1 == 0 || peek64(self.sn_off(ni) + NODE_OFF_ISPUB) != 0 || self.sn_c3(ni) != -1) {
+        self._fnRecordSig(name, nlen, ni);   // #1264
+      }
       // #4086: bei `extern fn` tragen diese Bits die Signatur, nicht Annotationen.
       if ((self.sn_iVal(ni) & 2048) != 0 && (self.sn_iVal(ni) & 1) == 0) { self._fcBelegMerke(rtSi, 0 as pchar, 0); }
     } else if (k == SNK_STRUCT_DECL) {
@@ -11991,23 +12029,79 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     }
   }
 
+  // #4140: offene Adressierung ueber prTab, sonst sucht jeder Zugriff alle
+  // Eintraege aller Klassen. Ein Fach haelt Zeile+1. Drei Schluesselarten:
+  //   0 Klassenkopf (cls)      -- der LETZTE gewinnt (liefert die Basis)
+  //   1 Mitglied    (cls, nm)  -- der ERSTE gewinnt
+  //   3 Property    (nm)
+  fn _propFach(art: int64, cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
+    var h: int64 := art;
+    if (art != 3) { h := h + self._symHashVoll(cls, cl) * 1099511628211; }
+    if (art != 0) { h := h ^ self._symHashVoll(nm, nl); }
+    var i: int64 := h & (self.prIdxCap - 1);
+    while (true) {
+      var f: int64 := self.prIdx + i * 8;
+      var z: int64 := peek64(f);
+      if (z == 0) { return f; }
+      var b: int64 := self.prTab + (z - 1) * 96;
+      var a: int64 := peek64(b + 32) & 255;
+      var passt: int64 := 0;
+      if (art == 0) { passt := a == 0; }
+      else if (art == 1) { passt := a != 0; }
+      else { passt := a == 3; }
+      if (passt != 0 && art != 3) { passt := self._strNEq(peek64(b) as pchar, peek64(b + 8), cls, cl); }
+      if (passt != 0 && art != 0) { passt := self._strNEq(peek64(b + 16) as pchar, peek64(b + 24), nm, nl); }
+      if (passt != 0) { return f; }
+      i := (i + 1) & (self.prIdxCap - 1);
+    }
+    return 0;
+  }
+
+  // Eintrag zum Schluessel, 0 = keiner. Traegt vorher neue Zeilen nach.
+  fn _propSuche(art: int64, cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
+    if (self.prN == 0) { return 0; }
+    // Je Zeile hoechstens zwei Faecher (Mitglied und Property-Name): halb voll.
+    if (self.prN * 4 > self.prIdxCap) {
+      var cap: int64 := 256;
+      while (cap < self.prN * 8) { cap := cap * 2; }
+      self.prIdx := alloc(cap * 8);
+      memset(self.prIdx, 0, cap * 8);
+      self.prIdxCap := cap;
+      self.prIdxN := 0;
+    }
+    while (self.prIdxN < self.prN) {
+      var b: int64 := self.prTab + self.prIdxN * 96;
+      var z: int64 := self.prIdxN + 1;
+      var c: pchar := peek64(b) as pchar;
+      var n: pchar := peek64(b + 16) as pchar;
+      var a: int64 := peek64(b + 32) & 255;
+      if (a == 0) {
+        poke64(self._propFach(0, c, peek64(b + 8), n, 0), z);
+      } else {
+        var f: int64 := self._propFach(1, c, peek64(b + 8), n, peek64(b + 24));
+        if (peek64(f) == 0) { poke64(f, z); }
+        if (a == 3) {
+          f := self._propFach(3, c, 0, n, peek64(b + 24));
+          if (peek64(f) == 0) { poke64(f, z); }
+        }
+      }
+      self.prIdxN += 1;
+    }
+    var t: int64 := peek64(self._propFach(art, cls, cl, nm, nl));
+    if (t == 0) { return 0; }
+    return self.prTab + (t - 1) * 96;
+  }
+
   // Mitglied `nm` der Klasse `cls` oder einer Basis; 0 = keines.
   fn _propMitglied(cls: pchar, cl: int64, nm: pchar, nl: int64): int64 {
     var tiefe: int64 := 0;
     while (cl > 0 && tiefe < 32) {
-      var par: int64 := 0;
-      var parL: int64 := 0;
-      var i: int64 := 0;
-      while (i < self.prN) {
-        var b: int64 := self.prTab + i * 96;
-        if (peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
-          if ((peek64(b + 32) & 255) == 0) { par := peek64(b + 48); parL := peek64(b + 56); }
-          else if (peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return b; }
-        }
-        i += 1;
-      }
-      cls := par as pchar;
-      cl := parL;
+      var e: int64 := self._propSuche(1, cls, cl, nm, nl);
+      if (e != 0) { return e; }
+      var k: int64 := self._propSuche(0, cls, cl, ""c, 0);
+      if (k == 0) { return 0; }
+      cls := peek64(k + 48) as pchar;
+      cl := peek64(k + 56);
       tiefe += 1;
     }
     return 0;
@@ -12018,31 +12112,18 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     var tiefe: int64 := 0;
     while (cl > 0 && tiefe < 32) {
       if (cl == bl && self._strNEq(cls, cl, basis, bl) != 0) { return 1; }
-      var par: int64 := 0;
-      var parL: int64 := 0;
-      var i: int64 := 0;
-      while (i < self.prN) {
-        var b: int64 := self.prTab + i * 96;
-        if ((peek64(b + 32) & 255) == 0 && peek64(b + 8) == cl && self._strNEq(peek64(b) as pchar, cl, cls, cl) != 0) {
-          par := peek64(b + 48); parL := peek64(b + 56);
-        }
-        i += 1;
-      }
-      cls := par as pchar;
-      cl := parL;
+      var k: int64 := self._propSuche(0, cls, cl, ""c, 0);
+      if (k == 0) { return 0; }
+      cls := peek64(k + 48) as pchar;
+      cl := peek64(k + 56);
       tiefe += 1;
     }
     return 0;
   }
 
   fn _propIstName(nm: pchar, nl: int64): int64 {
-    var i: int64 := 0;
-    while (i < self.prN) {
-      var b: int64 := self.prTab + i * 96;
-      if ((peek64(b + 32) & 255) == 3 && peek64(b + 24) == nl && self._strNEq(peek64(b + 16) as pchar, nl, nm, nl) != 0) { return 1; }
-      i += 1;
-    }
-    return 0;
+    if (self.prProps == 0) { return 0; }
+    return self._propSuche(3, ""c, 0, nm, nl) != 0;
   }
 
   // Deklarationspruefung einer Klasse (Wurzel und Import).
@@ -14053,7 +14134,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       }
       var typeNi: int64 := self.sn_c0(ni);
       var initNi: int64 := self.sn_c1(ni);
-      if (typeNi < 0) { typeNi := self._klassenFeldTyp(ni, initNi); }   // #4122
+      if (typeNi < 0) { typeNi := self._klassenFeldTyp(ni, initNi, 0); }   // #4122, #4149
       self._nutzZiel(initNi, typeNi);   // #4015
       self._nutzTypPruefen(ni, initNi);   // #3840
       var tid: int64 := self.ResolveType(typeNi);
@@ -14106,6 +14187,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if (self._istVoidAufrufUeberUnit(initNi) != 0) {
           self._errorNode("Initialisierung: der Ausdruck liefert keinen Wert (void) (#2151)", initNi);
         }
+        else if (self._klasseAnPchar(tid == TY_PCHAR, initNi, "Initialisierung"c) != 0) { }
         else if (self._typeMismatch(tid, initT, initNi) != 0) {
           self._errType("Initialisierung"c, ni, tid, initT);
         }
@@ -14260,6 +14342,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
             if (self._istVoidAufrufUeberUnit(self.sn_c1(ni)) != 0) {
               self._errorNode("Zuweisung: der Ausdruck liefert keinen Wert (void) (#2151)", self.sn_c1(ni));   // #2151
             }
+            else if (self._klasseAnPchar(wantT == TY_PCHAR, self.sn_c1(ni), "Zuweisung"c) != 0) { }
             else if (self._typeMismatch(wantT, gotT, self.sn_c1(ni)) != 0) {
               self._errType("Zuweisung"c, ni, wantT, gotT);
             }
@@ -14292,6 +14375,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
           if (self._istVoidAufrufUeberUnit(self.sn_c1(ni)) != 0) {
             self._errorNode("Zuweisung: der Ausdruck liefert keinen Wert (void) (#2151)", self.sn_c1(ni));
           }
+          else if (self._klasseAnPchar(fWant == TY_PCHAR, self.sn_c1(ni), "Zuweisung"c) != 0) { }
           else if (self._typeMismatch(fWant, self._inferExprType(self.sn_c1(ni)), self.sn_c1(ni)) != 0) {
             self._errType("Zuweisung"c, ni, fWant, self._inferExprType(self.sn_c1(ni)));
           }
@@ -14373,6 +14457,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
         if (self.curFnRetType != TY_VOID && self._istVoidAufrufUeberUnit(self.sn_c0(ni)) != 0) {
           self._errorNode("Rueckgabe: der Ausdruck liefert keinen Wert (void) (#2151)", self.sn_c0(ni));
         }
+        else if (self._klasseAnPchar(self.curFnRetType == TY_PCHAR, self.sn_c0(ni), "Rueckgabe"c) != 0) { }
         else if (self._typeMismatch(self.curFnRetType, retT, self.sn_c0(ni)) != 0) {
           self._errType("Rueckgabe"c, ni, self.curFnRetType, retT);
         }
@@ -16702,7 +16787,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     if (et < 0 || self.sn_kind(et) != SNK_TYPE_NAME) { return; }
     var want: int64 := self.ResolveType(et);
     var got: int64 := self._inferExprType(self.sn_c1(ni));
-    if (self._typeMismatch(want, got, self.sn_c1(ni)) != 0) {
+    if (self._klasseAnPchar(want == TY_PCHAR, self.sn_c1(ni), "Zuweisung"c) != 0) { }
+    else if (self._typeMismatch(want, got, self.sn_c1(ni)) != 0) {
       self._errType("Zuweisung"c, ni, want, got);
     } else if (self._userIdentMismatch(et, self.sn_c1(ni)) != 0) {
       self._errorNode("Zuweisung: anderer benannter Typ", ni);
@@ -16722,13 +16808,18 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     return 0 - 1;
   }
 
-  // #4122: `var q := o.p` mit Klassenfeld: ohne Typknoten kannte kein Codegen die Klasse
+  // #4122/#4149: `var q := o.p` bzw. `var q := a[i]` (und als Modulvariable auch
+  // `var k := new K()`, `:= mk()`, `:= g`) mit Klassenfeld: ohne Typknoten kannte kein Codegen die Klasse
   // von `q`, und `q.x` scheiterte (#2134). Das Local bekommt den Typ des Felds als Namen --
   // wie `var q: P := o.p`, auch wenn die Klasse aus einer importierten Unit kommt.
-  fn _klassenFeldTyp(ni: int64, initNi: int64): int64 {
+  fn _klassenFeldTyp(ni: int64, initNi: int64, modul: int64): int64 {
     var f: int64 := initNi;
     if (f >= 0 && self.sn_kind(f) == SNK_NOT_NULL) { f := self.sn_c0(f); }
-    if (f < 0 || self.sn_kind(f) != SNK_FIELD || self._typName(f, 0) == 0) { return 0 - 1; }
+    if (f < 0) { return 0 - 1; }
+    var fk: int64 := self.sn_kind(f);
+    if (fk != SNK_FIELD && fk != SNK_INDEX
+        && !(modul != 0 && (fk == SNK_NEW || fk == SNK_IDENT || (fk == SNK_CALL && self.sn_iVal(f) == 0)))) { return 0 - 1; }
+    if (self._typName(f, 0) == 0) { return 0 - 1; }
     var nm: pchar := self.tnP;
     var nl: int64 := self.tnL;
     var d: int64 := self._nlDeklVonName(nm, nl);
@@ -16785,6 +16876,10 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       else { fi := self._nlImpFind(self.tnP, self.tnL, self.sn_sVal(e), self.sn_sLen(e), 0); }
     } else if (k == SNK_CALL && self.sn_iVal(e) == 0 && self._nlFnDekl(e) < 0) {
       fi := self._nlImpFind("#rt"c, 3, self.sn_sVal(e), self.sn_sLen(e), 0);
+    } else if (k == SNK_CALL && self.sn_iVal(e) == 1 && self._nlKlasse(self.sn_c0(e)) < 0
+               && self._typName(self.sn_c0(e), tiefe + 1) != 0 && self._nlDeklVonName(self.tnP, self.tnL) < 0) {
+      // #4141: Methode einer importierten Klasse an einem Local ohne Typangabe.
+      fi := self._nlImpFind(self.tnP, self.tnL, self.sn_sVal(e), self.sn_sLen(e), 1);
     } else {
       t := self._nlTypVon(e);
     }
@@ -19029,7 +19124,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     if (self._typeClass(wantP) == 3 && self._istVarMitGanzStart(apV) != 0) { gotA := TY_INT64; }   // #4042
     self._ptrCheck(self.sn_c0(apP), apV);   // #2813
     self._mengeZahl(self.sn_c0(apP), apV);   // #3839
-    if (self._typeMismatch(wantP, gotA, apV) != 0) {
+    if (self._klasseAnPchar(wantP == TY_PCHAR, apV, "Argument"c) != 0) {
+    }
+    else if (self._typeMismatch(wantP, gotA, apV) != 0) {
       self._errType("Argument"c, apV, wantP, gotA);
     }
     // #1886: zwei verschiedene benannte Typen sind beide TY_USER.
@@ -19333,6 +19430,9 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       // einen Wert zur Uebersetzungszeit.
       if (k == SNK_CON_DECL) { self._errorNode("Enum mit Nutzlast: nicht als `con` erzeugbar, `var` verwenden (#3840)"c, ni); }
       return;
+    } else if (k == SNK_VAR_DECL && self.sn_c0(ni) < 0 && self.sn_c1(ni) >= 0
+               && self._klassenFeldTyp(ni, self.sn_c1(ni), 1) >= 0) {
+      return;   // #4149: Typ ergaenzt, Modulstartwerte werden nicht weiter geprueft
     } else if (k == SNK_VAR_DECL && self.sn_c1(ni) >= 0 && self._istZeigerKnoten(self.sn_c0(ni))) {
       // #2813: Startwert einer Modulvariable `^T` -- Modulstartwerte werden sonst nicht typgeprueft,
       // `var p: ^int64 := 5;` lief still durch. Hier erst in Pass 2: `@g` darf eine Variable
@@ -20636,6 +20736,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.nutzE := 0; self.nutzEN := 0; self.nutzECap := 0; self.nutzGen := 0;   // #3840
     self.symNutz := 0; self.symNutzCap := 0; self.nutzUmbau := 0; self.kompiliereUnit := 0; self.fmTab := 0; self.fmN := 0; self.fmCap := 0; self.feldLyu := 0;
     self.prTab := 0; self.prN := 0; self.prCap := 0; self.prProps := 0;
+    self.prIdx := 0; self.prIdxCap := 0; self.prIdxN := 0;
     self.pMuTab     := 0;
     self.pMuCount   := 0;
     self.lyuDeklTiefe := 0;
@@ -20698,6 +20799,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
     self.fnPtrCap := 16;
     self.fnPtrTab := alloc(self.fnPtrCap * 32);
     self.fnPtrCnt := 0;
+    self.fnIdx := 0; self.fnIdxCap := 0; self.fnIdxN := 0;
     self.schmalOffen := 0;   // #3811
     self.schmalOk := 0;
 
@@ -22419,6 +22521,7 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
   // #4038: eine int-Variable an f64 wie beim direkten Aufruf abweisen.
   fn _pruefeF64Arg(p: int64, a: int64) {
     var want: int64 := self.ResolveType(p);
+    if (self._klasseAnPchar(want == TY_PCHAR, a, "Argument"c) != 0) { return; }   // #4141
     if (self._typeClass(want) != 3) { return; }
     var got: int64 := self._inferExprType(a);
     if (self._istVarMitGanzStart(a) != 0) { got := TY_INT64; }
@@ -22516,7 +22619,8 @@ decFnNi: int64;        // #3691: umgebende Funktion einer @decision-Stelle (-1 =
       var want: int64 := self.ResolveType(pt);
       var got: int64 := self._inferExprType(a);
       if (self._typeClass(want) == 3 && self._istVarMitGanzStart(a) != 0) { got := TY_INT64; }   // #4114, wie _pruefeF64Arg
-      if (self._typeMismatch(want, got, a) != 0) { self._errType("Argument"c, a, want, got); }
+      if (self._klasseAnPchar(want == TY_PCHAR, a, "Argument"c) != 0) { }
+      else if (self._typeMismatch(want, got, a) != 0) { self._errType("Argument"c, a, want, got); }
       else if (self._userIdentMismatch(pt, a) != 0) { self._errorNode("Argument: anderer benannter Typ", a); }
       self._checkElemBreite(pt, a);   // #3811
       self._checkUtypeAssign(pt, a, a);   // #4042
