@@ -1,0 +1,1115 @@
+// std/codec/aac.lyx — AAC-LC (ISO/IEC 14496-3, ISO/IEC 13818-7), #4176.
+//
+// Works on memory only: no file, no allocation, no capability. The caller owns
+// the context and every buffer. Mono and stereo, 1024 samples per frame.
+// SBR (HE-AAC), PS, 960-sample frames, other object types and more than two
+// channels return AAC_E_UNSUPPORTED instead of audio.
+//
+//     AacInit(ctx);                                  // ctx: AAC_CTX_SIZE bytes
+//     AacConfigure(ctx, asc, n);                     // raw frames from MP4 only
+//     var r: int64 := AacSendAdts(ctx, buf, len, pts);   // bytes consumed
+//     var s: int64 := AacReceive(ctx, pcm, pPts);        // samples per channel
+//
+// pcm takes AAC_PCM_SIZE bytes of interleaved signed 16-bit little-endian.
+// One frame in gives one frame out; the first frame is the encoder priming.
+
+@description("AAC-LC decoder")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.codec.aac;
+
+import std.mathx;
+import std.codec.aac_tables;
+
+pub con AAC_AGAIN:         int64 := 0;    // Receive: nothing pending. Send: receive first
+pub con AAC_EOF:           int64 := -4;   // drained
+pub con AAC_E_DATA:        int64 := -1;   // damaged or dst of range
+pub con AAC_E_UNSUPPORTED: int64 := -2;   // valid stream this unit cannot decode
+pub con AAC_E_NO_CONFIG:   int64 := -3;   // raw frame before AacConfigure
+
+pub con AAC_FRAME_SAMPLES: int64 := 1024;
+pub con AAC_PCM_SIZE:      int64 := 4096;
+
+// ── Context layout (bytes) ──────────────────────────────────────────────────
+con A_RATE:     int64 := 0;     // samplingFrequencyIndex, -1 = not configured
+con A_CHANNELS: int64 := 8;
+con A_PENDING:  int64 := 16;
+con A_PTS:      int64 := 24;
+con A_DRAIN:    int64 := 32;
+con A_SEED:     int64 := 40;
+con A_PREV:     int64 := 48;    // previous window_shape, 2 words
+con A_BUF:      int64 := 64;    // bit reader
+con A_BITS:     int64 := 72;
+con A_POS:      int64 := 80;
+con A_BAD:      int64 := 88;
+con A_MSMASK:   int64 := 96;
+con A_NODES:    int64 := 104;
+con A_PCM:      int64 := 112;                    // 4096 bytes
+con A_ROOT:     int64 := 4208;                   // 12 words
+con A_TREE:     int64 := 4304;                   // 2048 nodes x 2 words
+con A_POW43:    int64 := 37072;                  // 8192 f64
+con A_QPOW:     int64 := 102608;                 // 4 f64: 2^(k/4)
+con A_WIN:      int64 := 102640;                 // sine long/short, KBD long/short (left halves)
+con A_TW:       int64 := 121072;                 // IMDCT twiddles long/short, FFT roots
+con A_OVER:     int64 := 141552;                 // 2 x 1024 f64
+con A_SPEC:     int64 := 157936;                 // 2 x 1024 f64
+con A_TMP:      int64 := 174320;                 // 2048 f64 filterbank output
+con A_FFT:      int64 := 190704;                 // 1024 f64: 512 complex
+con A_DCT:      int64 := 198896;                 // 1024 f64
+con A_CHAN:     int64 := 207088;                 // 2 x channel record
+con A_MSUSED:   int64 := 232000;                 // 8 x 64 words
+pub con AAC_CTX_SIZE: int64 := 236096;
+
+// Channel record.
+con C_SEQ:    int64 := 0;
+con C_SHAPE:  int64 := 8;
+con C_MAXSFB: int64 := 16;
+con C_GROUPS: int64 := 24;
+con C_GLEN:   int64 := 32;      // 8 words
+con C_GAIN:   int64 := 96;
+con C_PULSES: int64 := 104;
+con C_PSTART: int64 := 112;
+con C_POFF:   int64 := 120;     // 4 words
+con C_PAMP:   int64 := 152;     // 4 words
+con C_TNS:    int64 := 184;
+con C_NFILT:  int64 := 192;     // 8 words
+con C_CB:     int64 := 256;     // 8 x 64 words
+con C_SF:     int64 := 4352;    // 8 x 64 words
+con C_FILT:   int64 := 8448;    // 8 windows x 3 filters x 16 words: length, order, dir, coef res, lpc[12]
+con C_SIZE:   int64 := 12456;
+
+con SEQ_START: int64 := 1;
+con SEQ_SHORT: int64 := 2;
+con SEQ_STOP:  int64 := 3;
+
+con BOOK_NOISE: int64 := 13;
+con BOOK_INTENSITY_OUT: int64 := 14;
+con BOOK_INTENSITY: int64 := 15;
+
+fn _pi(): f64 { return 3.141592653589793; }
+
+// ── Bit reader ──────────────────────────────────────────────────────────────
+fn _bit(ctx: int64): int64 {
+  var p: int64 := peek64(ctx + A_POS);
+  if (p >= peek64(ctx + A_BITS)) { poke64(ctx + A_BAD, 1); return 0; }
+  poke64(ctx + A_POS, p + 1);
+  return (peek8(peek64(ctx + A_BUF) + (p >> 3)) >> (7 - (p & 7))) & 1;
+}
+
+fn _bits(ctx: int64, n: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) { v := (v << 1) | _bit(ctx); i := i + 1; }
+  return v;
+}
+
+fn _skip(ctx: int64, n: int64): void {
+  var p: int64 := peek64(ctx + A_POS) + n;
+  if (p > peek64(ctx + A_BITS)) { poke64(ctx + A_BAD, 1); p := peek64(ctx + A_BITS); }
+  poke64(ctx + A_POS, p);
+}
+
+fn _left(ctx: int64): int64 { return peek64(ctx + A_BITS) - peek64(ctx + A_POS); }
+
+fn _open(ctx: int64, buf: int64, len: int64): void {
+  poke64(ctx + A_BUF, buf);
+  poke64(ctx + A_BITS, len * 8);
+  poke64(ctx + A_POS, 0);
+  poke64(ctx + A_BAD, 0);
+}
+
+// ── Init ────────────────────────────────────────────────────────────────────
+// A node is two words: > 0 child node, < 0 symbol as -(sym + 1).
+fn _buildTree(ctx: int64, book: int64): void {
+  var root: int64 := peek64(ctx + A_NODES);
+  poke64(ctx + A_NODES, root + 1);
+  poke64(ctx + A_ROOT + book * 8, root);
+  var i: int64 := 0;
+  while (i < AacHuffCount(book)) {
+    var e: int64 := AacHuffEntry(book, i);
+    var len: int64 := e >> 24;
+    var node: int64 := root;
+    var b: int64 := len - 1;
+    while (b > 0) {
+      var slot: int64 := ctx + A_TREE + node * 16 + ((e >> b) & 1) * 8;
+      var next: int64 := peek64(slot);
+      if (next == 0) {
+        next := peek64(ctx + A_NODES);
+        poke64(ctx + A_NODES, next + 1);
+        poke64(slot, next);
+      }
+      node := next;
+      b := b - 1;
+    }
+    poke64(ctx + A_TREE + node * 16 + (e & 1) * 8, 0 - (i + 1));
+    i := i + 1;
+  }
+}
+
+fn _huff(ctx: int64, book: int64): int64 {
+  var node: int64 := peek64(ctx + A_ROOT + book * 8);
+  while (true) {
+    var next: int64 := peek64(ctx + A_TREE + node * 16 + _bit(ctx) * 8);
+    if (next < 0) { return 0 - next - 1; }
+    if (next == 0) { poke64(ctx + A_BAD, 1); return 0; }
+    node := next;
+  }
+  return 0;
+}
+
+fn _cbrt(v: f64): f64 {
+  var x: f64 := sqrt(sqrt(v)) + 1.0;
+  var i: int64 := 0;
+  while (i < 20) { x := (2.0 * x + v / (x * x)) / 3.0; i := i + 1; }
+  return x;
+}
+
+fn _i0(x: f64): f64 {
+  var sum: f64 := 1.0;
+  var t: f64 := 1.0;
+  var k: int64 := 1;
+  while (k < 50) {
+    var q: f64 := x / (2.0 * (k as f64));
+    t := t * q * q;
+    sum := sum + t;
+    k := k + 1;
+  }
+  return sum;
+}
+
+// Left half of the sine and the KBD window for block length n.
+fn _windows(sine: int64, kbd: int64, n: int64, alpha: f64): void {
+  var half: int64 := n / 2;
+  var quarter: f64 := (n as f64) / 4.0;
+  var total: f64 := 0.0;
+  var i: int64 := 0;
+  while (i <= half) {
+    var r: f64 := ((i as f64) - quarter) / quarter;
+    var s: f64 := 1.0 - r * r;
+    if (s < 0.0) { s := 0.0; }
+    total := total + _i0(_pi() * alpha * sqrt(s));
+    if (i < half) {
+      pokef64(kbd + i * 8, total);
+      pokef64(sine + i * 8, MxSin(_pi() / (n as f64) * ((i as f64) + 0.5)));
+    }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < half) {
+    pokef64(kbd + i * 8, sqrt(peekf64(kbd + i * 8) / total));
+    i := i + 1;
+  }
+}
+
+// DCT-IV of length m: pre-twiddle and post-twiddle factors (cos, sin).
+fn _twiddles(at: int64, m: int64): void {
+  var h: int64 := m / 2;
+  var k: int64 := 0;
+  while (k < h) {
+    var a: f64 := _pi() * ((4 * k + 1) as f64) / ((4 * m) as f64);
+    var b: f64 := _pi() * (k as f64) / (m as f64);
+    pokef64(at + k * 32, MxCos(a));
+    pokef64(at + k * 32 + 8, MxSin(a));
+    pokef64(at + k * 32 + 16, MxCos(b));
+    pokef64(at + k * 32 + 24, MxSin(b));
+    k := k + 1;
+  }
+}
+
+pub fn AacInit(ctx: int64): void {
+  var i: int64 := 0;
+  while (i < AAC_CTX_SIZE) { poke64(ctx + i, 0); i := i + 8; }
+  poke64(ctx + A_RATE, -1);
+  poke64(ctx + A_SEED, 1);
+  poke64(ctx + A_NODES, 1);
+  var b: int64 := 0;
+  while (b < 12) { _buildTree(ctx, b); b := b + 1; }
+  i := 0;
+  while (i < 8192) {
+    var v: f64 := i as f64;
+    pokef64(ctx + A_POW43 + i * 8, v * _cbrt(v));
+    i := i + 1;
+  }
+  var q: f64 := sqrt(sqrt(2.0));
+  pokef64(ctx + A_QPOW, 1.0);
+  pokef64(ctx + A_QPOW + 8, q);
+  pokef64(ctx + A_QPOW + 16, sqrt(2.0));
+  pokef64(ctx + A_QPOW + 24, sqrt(2.0) * q);
+  _windows(ctx + A_WIN, ctx + A_WIN + 9216, 2048, 4.0);
+  _windows(ctx + A_WIN + 8192, ctx + A_WIN + 17408, 256, 6.0);
+  _twiddles(ctx + A_TW, 1024);                  // 512 x 32 bytes
+  _twiddles(ctx + A_TW + 16384, 128);           //  64 x 32 bytes
+  i := 0;
+  while (i < 128) {                             // roots of unity for the 512-point FFT
+    var a: f64 := 2.0 * _pi() * (i as f64) / 512.0;
+    pokef64(ctx + A_TW + 18432 + i * 16, MxCos(a));
+    pokef64(ctx + A_TW + 18432 + i * 16 + 8, MxSin(a));
+    i := i + 1;
+  }
+}
+
+// ── Configuration ───────────────────────────────────────────────────────────
+fn _setFormat(ctx: int64, rate: int64, channels: int64): void {
+  if (rate == peek64(ctx + A_RATE) && channels == peek64(ctx + A_CHANNELS)) { return; }
+  poke64(ctx + A_RATE, rate);
+  poke64(ctx + A_CHANNELS, channels);
+  poke64(ctx + A_PREV, 0);
+  poke64(ctx + A_PREV + 8, 0);
+  var i: int64 := 0;
+  while (i < 16384) { poke64(ctx + A_OVER + i, 0); i := i + 8; }
+}
+
+pub fn AacSampleRateOf(ctx: int64): int64 {
+  var r: int64 := peek64(ctx + A_RATE);
+  if (r < 0) { return 0; }
+  return AacSampleRate(r);
+}
+
+pub fn AacChannels(ctx: int64): int64 { return peek64(ctx + A_CHANNELS); }
+
+fn _objectType(ctx: int64): int64 {
+  var t: int64 := _bits(ctx, 5);
+  if (t == 31) { t := 32 + _bits(ctx, 6); }
+  return t;
+}
+
+// AudioSpecificConfig, as stored in the MP4 esds box.
+pub fn AacConfigure(ctx: int64, asc: int64, len: int64): int64 {
+  if (len < 2 || len > 4096) { return AAC_E_DATA; }
+  _open(ctx, asc, len);
+  var aot: int64 := _objectType(ctx);
+  var rate: int64 := _bits(ctx, 4);
+  if (rate == 15) { return AAC_E_UNSUPPORTED; }  // explicit frequency
+  var channels: int64 := _bits(ctx, 4);
+  if (aot != 2) { return AAC_E_UNSUPPORTED; }
+  if (rate > 11) {
+    if (rate == 12) { return AAC_E_UNSUPPORTED; }
+    return AAC_E_DATA;
+  }
+  if (channels < 1 || channels > 2) { return AAC_E_UNSUPPORTED; }
+  if (_bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }  // 960-sample frames
+  if (_bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }  // dependsOnCoreCoder
+  if (_bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }  // extensionFlag
+  if (peek64(ctx + A_BAD) != 0) { return AAC_E_DATA; }
+  // backward compatible SBR signalling behind the GASpecificConfig
+  if (_left(ctx) >= 16 && _bits(ctx, 11) == 0x2b7) {
+    if (_objectType(ctx) == 5 && _bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }
+  }
+  poke64(ctx + A_PENDING, 0);
+  poke64(ctx + A_DRAIN, 0);
+  _setFormat(ctx, rate, channels);
+  return 1;
+}
+
+// ── Syntax ──────────────────────────────────────────────────────────────────
+fn _icsInfo(ctx: int64, c: int64): int64 {
+  _skip(ctx, 1);                                 // ics_reserved_bit
+  var seq: int64 := _bits(ctx, 2);
+  poke64(c + C_SEQ, seq);
+  poke64(c + C_SHAPE, _bit(ctx));
+  var rate: int64 := peek64(ctx + A_RATE);
+  var max: int64 := 0;
+  var groups: int64 := 1;
+  poke64(c + C_GLEN, 1);
+  if (seq == SEQ_SHORT) {
+    max := _bits(ctx, 4);
+    var grouping: int64 := _bits(ctx, 7);
+    var i: int64 := 6;
+    while (i >= 0) {
+      if (((grouping >> i) & 1) != 0) {
+        poke64(c + C_GLEN + (groups - 1) * 8, peek64(c + C_GLEN + (groups - 1) * 8) + 1);
+      } else {
+        poke64(c + C_GLEN + groups * 8, 1);
+        groups := groups + 1;
+      }
+      i := i - 1;
+    }
+  } else {
+    max := _bits(ctx, 6);
+    if (_bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }  // prediction: Main/LTP only
+  }
+  if (max > AacSwbCount(rate, seq == SEQ_SHORT)) { return AAC_E_DATA; }
+  poke64(c + C_MAXSFB, max);
+  poke64(c + C_GROUPS, groups);
+  return 1;
+}
+
+fn _sections(ctx: int64, c: int64): int64 {
+  var bits: int64 := 5;
+  if (peek64(c + C_SEQ) == SEQ_SHORT) { bits := 3; }
+  var esc: int64 := (1 << bits) - 1;
+  var max: int64 := peek64(c + C_MAXSFB);
+  var g: int64 := 0;
+  while (g < peek64(c + C_GROUPS)) {
+    var k: int64 := 0;
+    while (k < max) {
+      var cb: int64 := _bits(ctx, 4);
+      if (cb == 12) { return AAC_E_DATA; }
+      var len: int64 := 0;
+      var incr: int64 := esc;
+      while (incr == esc) {
+        incr := _bits(ctx, bits);
+        len := len + incr;
+        if (len > max) { return AAC_E_DATA; }
+      }
+      if (len == 0 || k + len > max || peek64(ctx + A_BAD) != 0) { return AAC_E_DATA; }
+      var e: int64 := k + len;
+      while (k < e) { poke64(c + C_CB + (g * 64 + k) * 8, cb); k := k + 1; }
+    }
+    g := g + 1;
+  }
+  return 1;
+}
+
+fn _scaleFactors(ctx: int64, c: int64): int64 {
+  var sf: int64 := peek64(c + C_GAIN);
+  var position: int64 := 0;
+  var noise: int64 := sf - 90;
+  var first: bool := true;
+  var g: int64 := 0;
+  while (g < peek64(c + C_GROUPS)) {
+    var k: int64 := 0;
+    while (k < peek64(c + C_MAXSFB)) {
+      var cb: int64 := peek64(c + C_CB + (g * 64 + k) * 8);
+      var v: int64 := 0;
+      if (cb == BOOK_INTENSITY || cb == BOOK_INTENSITY_OUT) {
+        position := position + _huff(ctx, 0) - 60;
+        if (position < -255 || position > 255) { return AAC_E_DATA; }
+        v := position;
+      } else if (cb == BOOK_NOISE) {
+        if (first) { noise := noise + _bits(ctx, 9) - 256; first := false; }
+        else { noise := noise + _huff(ctx, 0) - 60; }
+        if (noise < -255 || noise > 255) { return AAC_E_DATA; }
+        v := noise;
+      } else if (cb != 0) {
+        sf := sf + _huff(ctx, 0) - 60;
+        if (sf < 0 || sf > 255) { return AAC_E_DATA; }
+        v := sf;
+      }
+      poke64(c + C_SF + (g * 64 + k) * 8, v);
+      k := k + 1;
+    }
+    g := g + 1;
+  }
+  return 1;
+}
+
+// Reads tns_data and turns the coefficients into LPC form (4.6.9).
+fn _tnsData(ctx: int64, c: int64): int64 {
+  var short: bool := peek64(c + C_SEQ) == SEQ_SHORT;
+  var windows: int64 := 1;
+  var nBits: int64 := 2;
+  var lenBits: int64 := 6;
+  var ordBits: int64 := 5;
+  var maxOrder: int64 := 12;
+  if (short) { windows := 8; nBits := 1; lenBits := 4; ordBits := 3; maxOrder := 7; }
+  var w: int64 := 0;
+  while (w < windows) {
+    var n: int64 := _bits(ctx, nBits);
+    poke64(c + C_NFILT + w * 8, n);
+    var res: int64 := 0;
+    if (n != 0) { res := 3 + _bit(ctx); }
+    var f: int64 := 0;
+    while (f < n) {
+      var at: int64 := c + C_FILT + (w * 3 + f) * 128;
+      poke64(at, _bits(ctx, lenBits));
+      var order: int64 := _bits(ctx, ordBits);
+      if (order > maxOrder) { return AAC_E_DATA; }
+      poke64(at + 8, order);
+      if (order != 0) {
+        poke64(at + 16, _bit(ctx));
+        var bits: int64 := res - _bit(ctx);
+        var half: f64 := (1 << (res - 1)) as f64;
+        var m: int64 := 1;
+        while (m <= order) {
+          var v: int64 := _bits(ctx, bits);
+          if (v >= (1 << (bits - 1))) { v := v - (1 << bits); }
+          var div: f64 := half - 0.5;
+          if (v < 0) { div := half + 0.5; }
+          var r: f64 := MxSin((v as f64) / (div / (_pi() / 2.0)));
+          var lo: int64 := 1;
+          var hi: int64 := m - 1;
+          while (lo <= hi) {                     // step-up recursion, src place
+            var a: f64 := peekf64(at + 24 + lo * 8);
+            var b: f64 := peekf64(at + 24 + hi * 8);
+            pokef64(at + 24 + lo * 8, a + r * b);
+            pokef64(at + 24 + hi * 8, b + r * a);
+            lo := lo + 1;
+            hi := hi - 1;
+          }
+          pokef64(at + 24 + m * 8, r);
+          m := m + 1;
+        }
+      }
+      f := f + 1;
+    }
+    w := w + 1;
+  }
+  return 1;
+}
+
+fn _escape(ctx: int64): int64 {
+  var n: int64 := 4;
+  while (_bit(ctx) == 1) {
+    n := n + 1;
+    if (n > 12) { poke64(ctx + A_BAD, 1); return 0; }
+  }
+  return (1 << n) + _bits(ctx, n);
+}
+
+// One codeword: stores 2 or 4 quantized values at out.
+fn _tuple(ctx: int64, book: int64, dst: int64): void {
+  var idx: int64 := _huff(ctx, book);
+  var arity: int64 := 2;
+  var radix: int64 := 17;
+  var off: int64 := 0;
+  if (book <= 4) { arity := 4; radix := 3; if (book <= 2) { off := 1; } }
+  else if (book <= 6) { radix := 9; off := 4; }
+  else if (book <= 8) { radix := 8; }
+  else if (book <= 10) { radix := 13; }
+  var i: int64 := arity - 1;
+  while (i >= 0) {
+    poke64(dst + i * 8, idx % radix - off);
+    idx := idx / radix;
+    i := i - 1;
+  }
+  if (off != 0) { return; }                      // signed books
+  var neg: int64 := 0;
+  i := 0;
+  while (i < arity) {
+    if (peek64(dst + i * 8) != 0 && _bit(ctx) == 1) { neg := neg | (1 << i); }
+    i := i + 1;
+  }
+  i := 0;
+  while (i < arity) {
+    var v: int64 := peek64(dst + i * 8);
+    if (book == 11 && v == 16) { v := _escape(ctx); }
+    if (((neg >> i) & 1) != 0) { v := 0 - v; }
+    poke64(dst + i * 8, v);
+    i := i + 1;
+  }
+}
+
+// Quantized values as integers into spec (window interleaved removed).
+fn _spectral(ctx: int64, c: int64, spec: int64): int64 {
+  var short: bool := peek64(c + C_SEQ) == SEQ_SHORT;
+  var rate: int64 := peek64(ctx + A_RATE);
+  var i: int64 := 0;
+  while (i < 1024) { poke64(spec + i * 8, 0); i := i + 1; }
+  var base: int64 := 0;
+  var g: int64 := 0;
+  while (g < peek64(c + C_GROUPS)) {
+    var len: int64 := peek64(c + C_GLEN + g * 8);
+    var k: int64 := 0;
+    while (k < peek64(c + C_MAXSFB)) {
+      var cb: int64 := peek64(c + C_CB + (g * 64 + k) * 8);
+      if (cb >= 1 && cb <= 11) {
+        var first: int64 := AacSwbOffset(rate, short, k);
+        var last: int64 := AacSwbOffset(rate, short, k + 1);
+        var step: int64 := 2;
+        if (cb <= 4) { step := 4; }
+        var w: int64 := 0;
+        while (w < len) {
+          var x: int64 := first;
+          while (x < last) {
+            _tuple(ctx, cb, spec + ((base + w) * 128 + x) * 8);
+            x := x + step;
+          }
+          w := w + 1;
+        }
+        if (peek64(ctx + A_BAD) != 0) { return AAC_E_DATA; }
+      }
+      k := k + 1;
+    }
+    base := base + len;
+    g := g + 1;
+  }
+  return 1;
+}
+
+fn _ics(ctx: int64, c: int64, spec: int64, common: bool): int64 {
+  poke64(c + C_GAIN, _bits(ctx, 8));
+  var r: int64 := 1;
+  if (!common) { r := _icsInfo(ctx, c); if (r < 0) { return r; } }
+  r := _sections(ctx, c);
+  if (r < 0) { return r; }
+  r := _scaleFactors(ctx, c);
+  if (r < 0) { return r; }
+  var short: bool := peek64(c + C_SEQ) == SEQ_SHORT;
+  poke64(c + C_PULSES, 0);
+  if (_bit(ctx) == 1) {                          // pulse_data
+    if (short) { return AAC_E_DATA; }
+    var n: int64 := _bits(ctx, 2) + 1;
+    poke64(c + C_PULSES, n);
+    var start: int64 := _bits(ctx, 6);
+    if (start >= AacSwbCount(peek64(ctx + A_RATE), false)) { return AAC_E_DATA; }
+    poke64(c + C_PSTART, start);
+    var i: int64 := 0;
+    while (i < n) {
+      poke64(c + C_POFF + i * 8, _bits(ctx, 5));
+      poke64(c + C_PAMP + i * 8, _bits(ctx, 4));
+      i := i + 1;
+    }
+  }
+  poke64(c + C_TNS, _bit(ctx));
+  if (peek64(c + C_TNS) == 1) { r := _tnsData(ctx, c); if (r < 0) { return r; } }
+  if (_bit(ctx) == 1) { return AAC_E_UNSUPPORTED; }  // gain control: SSR only
+  return _spectral(ctx, c, spec);
+}
+
+// ── Reconstruction ──────────────────────────────────────────────────────────
+// 2^(q/4)
+fn _quarterPow(ctx: int64, q: int64): f64 {
+  var r: f64 := peekf64(ctx + A_QPOW + (q & 3) * 8);
+  var e: int64 := q >> 2;
+  while (e > 0) { r := r * 2.0; e := e - 1; }
+  while (e < 0) { r := r * 0.5; e := e + 1; }
+  return r;
+}
+
+// Integers in spec become scaled f64 values, pulses and noise included.
+fn _dequant(ctx: int64, c: int64, spec: int64): int64 {
+  var short: bool := peek64(c + C_SEQ) == SEQ_SHORT;
+  var rate: int64 := peek64(ctx + A_RATE);
+  var i: int64 := 0;
+  if (peek64(c + C_PULSES) != 0) {
+    var band: int64 := peek64(c + C_PSTART);
+    var k: int64 := AacSwbOffset(rate, false, band);
+    while (i < peek64(c + C_PULSES)) {
+      k := k + peek64(c + C_POFF + i * 8);
+      if (k >= 1024) { return AAC_E_DATA; }
+      while (AacSwbOffset(rate, false, band + 1) <= k && band + 1 < AacSwbCount(rate, false)) { band := band + 1; }
+      // an uncoded band has no scalefactor, so a pulse there stays silent
+      var cb: int64 := 0;
+      if (band < peek64(c + C_MAXSFB)) { cb := peek64(c + C_CB + band * 8); }
+      if (cb >= 1 && cb <= 11) {
+        var v: int64 := peek64(spec + k * 8);
+        var amp: int64 := peek64(c + C_PAMP + i * 8);
+        if (v > 0) { v := v + amp; } else { v := v - amp; }
+        poke64(spec + k * 8, v);
+      }
+      i := i + 1;
+    }
+  }
+  i := 0;
+  while (i < 1024) {
+    var v: int64 := peek64(spec + i * 8);
+    var a: int64 := v;
+    if (a < 0) { a := 0 - a; }
+    if (a > 8191) { return AAC_E_DATA; }
+    var x: f64 := peekf64(ctx + A_POW43 + a * 8);
+    if (v < 0) { x := 0.0 - x; }
+    pokef64(spec + i * 8, x);
+    i := i + 1;
+  }
+  var base: int64 := 0;
+  var g: int64 := 0;
+  while (g < peek64(c + C_GROUPS)) {
+    var len: int64 := peek64(c + C_GLEN + g * 8);
+    var k: int64 := 0;
+    while (k < peek64(c + C_MAXSFB)) {
+      var cb: int64 := peek64(c + C_CB + (g * 64 + k) * 8);
+      if (cb >= 1 && cb <= 11) {
+        var gain: f64 := _quarterPow(ctx, peek64(c + C_SF + (g * 64 + k) * 8) - 100);
+        var w: int64 := 0;
+        while (w < len) {
+          var x: int64 := AacSwbOffset(rate, short, k);
+          while (x < AacSwbOffset(rate, short, k + 1)) {
+            var at: int64 := spec + ((base + w) * 128 + x) * 8;
+            pokef64(at, peekf64(at) * gain);
+            x := x + 1;
+          }
+          w := w + 1;
+        }
+      }
+      k := k + 1;
+    }
+    base := base + len;
+    g := g + 1;
+  }
+  return 1;
+}
+
+// Perceptual noise substitution (4.6.13). With correlated noise the right
+// channel reuses the left channel's seed.
+fn _noise(ctx: int64, pair: bool): void {
+  var rate: int64 := peek64(ctx + A_RATE);
+  var left: int64 := ctx + A_CHAN;
+  var right: int64 := left + C_SIZE;
+  var channels: int64 := 1;
+  if (pair) { channels := 2; }
+  var g: int64 := 0;
+  while (g < 8) {                                // the two grids may differ
+    var k: int64 := 0;
+    while (k < 64) {
+      var seedLeft: int64 := 0;
+      var ch: int64 := 0;
+      while (ch < channels) {
+        var r: int64 := left + ch * C_SIZE;
+        var short: bool := peek64(r + C_SEQ) == SEQ_SHORT;
+        if (g < peek64(r + C_GROUPS) && k < peek64(r + C_MAXSFB)
+            && peek64(r + C_CB + (g * 64 + k) * 8) == BOOK_NOISE) {
+          var amp: f64 := _quarterPow(ctx, peek64(r + C_SF + (g * 64 + k) * 8));
+          var start: int64 := 0;
+          var j: int64 := 0;
+          while (j < g) { start := start + peek64(r + C_GLEN + j * 8); j := j + 1; }
+          var seed: int64 := peek64(ctx + A_SEED);
+          var same: bool := ch == 1 && seedLeft != 0 && peek64(ctx + A_MSUSED + (g * 64 + k) * 8) != 0;
+          if (same) { seed := seedLeft; }
+          if (ch == 0) { seedLeft := seed; }
+          var w: int64 := 0;
+          while (w < peek64(r + C_GLEN + g * 8)) {
+            var first: int64 := AacSwbOffset(rate, short, k);
+            var last: int64 := AacSwbOffset(rate, short, k + 1);
+            var at: int64 := ctx + A_SPEC + ch * 8192 + ((start + w) * 128) * 8;
+            var energy: f64 := 0.0;
+            var x: int64 := first;
+            while (x < last) {
+              seed := (seed * 1664525 + 1013904223) & 0xffffffff;
+              var v: f64 := (seed as f64) - 2147483648.0;
+              pokef64(at + x * 8, v);
+              energy := energy + v * v;
+              x := x + 1;
+            }
+            if (energy > 0.0) {
+              var scale: f64 := amp / sqrt(energy);
+              x := first;
+              while (x < last) { pokef64(at + x * 8, peekf64(at + x * 8) * scale); x := x + 1; }
+            }
+            w := w + 1;
+          }
+          if (!same) { poke64(ctx + A_SEED, seed); }
+        }
+        ch := ch + 1;
+      }
+      k := k + 1;
+    }
+    g := g + 1;
+  }
+}
+
+// M/S and intensity stereo (4.6.8). Only with a common window.
+fn _stereo(ctx: int64): void {
+  var rate: int64 := peek64(ctx + A_RATE);
+  var left: int64 := ctx + A_CHAN;
+  var right: int64 := left + C_SIZE;
+  var short: bool := peek64(right + C_SEQ) == SEQ_SHORT;
+  var mask: int64 := peek64(ctx + A_MSMASK);
+  var base: int64 := 0;
+  var g: int64 := 0;
+  while (g < peek64(right + C_GROUPS)) {
+    var len: int64 := peek64(right + C_GLEN + g * 8);
+    var k: int64 := 0;
+    while (k < peek64(right + C_MAXSFB)) {
+      var cbr: int64 := peek64(right + C_CB + (g * 64 + k) * 8);
+      var cbl: int64 := peek64(left + C_CB + (g * 64 + k) * 8);
+      var used: bool := mask != 0 && peek64(ctx + A_MSUSED + (g * 64 + k) * 8) != 0;
+      var intensity: bool := cbr == BOOK_INTENSITY || cbr == BOOK_INTENSITY_OUT;
+      var scale: f64 := 0.0;
+      if (intensity) {
+        scale := _quarterPow(ctx, 0 - peek64(right + C_SF + (g * 64 + k) * 8));
+        if (cbr == BOOK_INTENSITY_OUT) { scale := 0.0 - scale; }
+        if (used) { scale := 0.0 - scale; }      // mask 2 sets every ms_used, as FFmpeg and libxaac do
+      }
+      if (intensity || (used && cbr != BOOK_NOISE && cbl != BOOK_NOISE)) {
+        var w: int64 := 0;
+        while (w < len) {
+          var x: int64 := AacSwbOffset(rate, short, k);
+          while (x < AacSwbOffset(rate, short, k + 1)) {
+            var l: int64 := ctx + A_SPEC + ((base + w) * 128 + x) * 8;
+            var r: int64 := l + 8192;
+            var a: f64 := peekf64(l);
+            if (intensity) {
+              pokef64(r, a * scale);
+            } else {
+              var b: f64 := peekf64(r);
+              pokef64(l, a + b);
+              pokef64(r, a - b);
+            }
+            x := x + 1;
+          }
+          w := w + 1;
+        }
+      }
+      k := k + 1;
+    }
+    base := base + len;
+    g := g + 1;
+  }
+}
+
+// All-pole filtering of the spectrum (4.6.9.3).
+fn _tns(ctx: int64, c: int64, spec: int64): void {
+  if (peek64(c + C_TNS) == 0) { return; }
+  var short: bool := peek64(c + C_SEQ) == SEQ_SHORT;
+  var rate: int64 := peek64(ctx + A_RATE);
+  var windows: int64 := 1;
+  if (short) { windows := 8; }
+  var limit: int64 := AacTnsMaxBands(rate, short);
+  if (peek64(c + C_MAXSFB) < limit) { limit := peek64(c + C_MAXSFB); }
+  var w: int64 := 0;
+  while (w < windows) {
+    var bottom: int64 := AacSwbCount(rate, short);
+    var f: int64 := 0;
+    while (f < peek64(c + C_NFILT + w * 8)) {
+      var at: int64 := c + C_FILT + (w * 3 + f) * 128;
+      var top: int64 := bottom;
+      bottom := top - peek64(at);
+      if (bottom < 0) { bottom := 0; }
+      var order: int64 := peek64(at + 8);
+      var lo: int64 := bottom;
+      if (lo > limit) { lo := limit; }
+      var hi: int64 := top;
+      if (hi > limit) { hi := limit; }
+      var start: int64 := AacSwbOffset(rate, short, lo);
+      var size: int64 := AacSwbOffset(rate, short, hi) - start;
+      if (order > 0 && size > 0) {
+        var inc: int64 := 1;
+        if (peek64(at + 16) != 0) { inc := -1; start := start + size - 1; }
+        var p: int64 := spec + (w * 128 + start) * 8;
+        var n: int64 := 0;
+        while (n < size) {
+          var y: f64 := peekf64(p + n * inc * 8);
+          var i: int64 := 1;
+          while (i <= order && i <= n) {
+            y := y - peekf64(at + 24 + i * 8) * peekf64(p + (n - i) * inc * 8);
+            i := i + 1;
+          }
+          pokef64(p + n * inc * 8, y);
+          n := n + 1;
+        }
+      }
+      f := f + 1;
+    }
+    w := w + 1;
+  }
+}
+
+// ── Filterbank ──────────────────────────────────────────────────────────────
+// In-place radix-2 FFT of h complex values (h = 64 or 512).
+fn _fft(ctx: int64, z: int64, h: int64): void {
+  var i: int64 := 1;
+  var j: int64 := 0;
+  while (i < h) {
+    var bit: int64 := h >> 1;
+    while ((j & bit) != 0) { j := j ^ bit; bit := bit >> 1; }
+    j := j | bit;
+    if (i < j) {
+      var a: int64 := peek64(z + i * 16);
+      var b: int64 := peek64(z + i * 16 + 8);
+      poke64(z + i * 16, peek64(z + j * 16));
+      poke64(z + i * 16 + 8, peek64(z + j * 16 + 8));
+      poke64(z + j * 16, a);
+      poke64(z + j * 16 + 8, b);
+    }
+    i := i + 1;
+  }
+  var len: int64 := 2;
+  while (len <= h) {
+    var half: int64 := len / 2;
+    var stride: int64 := 512 / len;
+    var k: int64 := 0;
+    while (k < half) {
+      var t: int64 := k * stride;                // e^(-2 pi i t / 512), t < 256
+      if (t >= 128) { t := t - 128; }
+      var wr: f64 := peekf64(ctx + A_TW + 18432 + t * 16);
+      var wi: f64 := 0.0 - peekf64(ctx + A_TW + 18432 + t * 16 + 8);
+      if (k * stride >= 128) {                   // times -i
+        var tmp: f64 := wr;
+        wr := wi;
+        wi := 0.0 - tmp;
+      }
+      var s: int64 := k;
+      while (s < h) {
+        var a: int64 := z + s * 16;
+        var b: int64 := a + half * 16;
+        var br: f64 := peekf64(b) * wr - peekf64(b + 8) * wi;
+        var bi: f64 := peekf64(b) * wi + peekf64(b + 8) * wr;
+        var ar: f64 := peekf64(a);
+        var ai: f64 := peekf64(a + 8);
+        pokef64(a, ar + br);
+        pokef64(a + 8, ai + bi);
+        pokef64(b, ar - br);
+        pokef64(b + 8, ai - bi);
+        s := s + len;
+      }
+      k := k + 1;
+    }
+    len := len * 2;
+  }
+}
+
+// IMDCT with m inputs and 2m outputs, via a DCT-IV and an m/2-point FFT.
+fn _imdct(ctx: int64, src: int64, dst: int64, m: int64): void {
+  var h: int64 := m / 2;
+  var tw: int64 := ctx + A_TW;
+  if (m == 128) { tw := tw + 16384; }
+  var z: int64 := ctx + A_FFT;
+  var y: int64 := ctx + A_DCT;
+  var k: int64 := 0;
+  while (k < h) {
+    var a: f64 := peekf64(src + 2 * k * 8);
+    var b: f64 := peekf64(src + (m - 1 - 2 * k) * 8);
+    var c: f64 := peekf64(tw + k * 32);
+    var s: f64 := peekf64(tw + k * 32 + 8);
+    pokef64(z + k * 16, a * c + b * s);
+    pokef64(z + k * 16 + 8, b * c - a * s);
+    k := k + 1;
+  }
+  _fft(ctx, z, h);
+  k := 0;
+  while (k < h) {
+    var vr: f64 := peekf64(z + k * 16);
+    var vi: f64 := peekf64(z + k * 16 + 8);
+    var c: f64 := peekf64(tw + k * 32 + 16);
+    var s: f64 := peekf64(tw + k * 32 + 24);
+    pokef64(y + 2 * k * 8, vr * c + vi * s);
+    pokef64(y + (m - 1 - 2 * k) * 8, vr * s - vi * c);
+    k := k + 1;
+  }
+  var scale: f64 := 2.0 / ((2 * m) as f64);
+  var n: int64 := 0;
+  while (n < 2 * m) {
+    var p: int64 := n + h;
+    var v: f64 := 0.0;
+    if (p < m) { v := peekf64(y + p * 8); }
+    else if (p < 2 * m) { v := 0.0 - peekf64(y + (2 * m - 1 - p) * 8); }
+    else { v := 0.0 - peekf64(y + (p - 2 * m) * 8); }
+    pokef64(dst + n * 8, v * scale);
+    n := n + 1;
+  }
+}
+
+// Multiplies n values by a window half, rising or falling.
+fn _window(data: int64, win: int64, n: int64, falling: bool): void {
+  var i: int64 := 0;
+  while (i < n) {
+    var k: int64 := i;
+    if (falling) { k := n - 1 - i; }
+    pokef64(data + i * 8, peekf64(data + i * 8) * peekf64(win + k * 8));
+    i := i + 1;
+  }
+}
+
+fn _longWin(ctx: int64, shape: int64): int64 { return ctx + A_WIN + shape * 9216; }
+fn _shortWin(ctx: int64, shape: int64): int64 { return ctx + A_WIN + 8192 + shape * 9216; }
+
+// Spectrum -> 2048 windowed samples -> overlap-add -> PCM of one channel.
+fn _filterbank(ctx: int64, ch: int64): void {
+  var c: int64 := ctx + A_CHAN + ch * C_SIZE;
+  var seq: int64 := peek64(c + C_SEQ);
+  var shape: int64 := peek64(c + C_SHAPE);
+  var prev: int64 := peek64(ctx + A_PREV + ch * 8);
+  var spec: int64 := ctx + A_SPEC + ch * 8192;
+  var dst: int64 := ctx + A_TMP;
+  if (seq == SEQ_SHORT) {
+    // Eight 256-sample blocks, hop 128, the first at 448. The block output
+    // goes behind the FFT scratch area of out.
+    var sum: int64 := ctx + A_DCT + 4096;
+    var i: int64 := 0;
+    while (i < 2048) { poke64(dst + i * 8, 0); i := i + 1; }
+    var w: int64 := 0;
+    while (w < 8) {
+      _imdct(ctx, spec + w * 1024, sum, 128);
+      var lw: int64 := shape;
+      if (w == 0) { lw := prev; }
+      _window(sum, _shortWin(ctx, lw), 128, false);
+      _window(sum + 1024, _shortWin(ctx, shape), 128, true);
+      i := 0;
+      while (i < 256) {
+        var at: int64 := dst + (448 + w * 128 + i) * 8;
+        pokef64(at, peekf64(at) + peekf64(sum + i * 8));
+        i := i + 1;
+      }
+      w := w + 1;
+    }
+  } else {
+    _imdct(ctx, spec, dst, 1024);
+    var i: int64 := 0;
+    if (seq == SEQ_STOP) {
+      while (i < 448) { pokef64(dst + i * 8, 0.0); i := i + 1; }
+      _window(dst + 448 * 8, _shortWin(ctx, prev), 128, false);
+    } else {
+      _window(dst, _longWin(ctx, prev), 1024, false);
+    }
+    if (seq == SEQ_START) {
+      _window(dst + 1472 * 8, _shortWin(ctx, shape), 128, true);
+      i := 1600;
+      while (i < 2048) { pokef64(dst + i * 8, 0.0); i := i + 1; }
+    } else {
+      _window(dst + 1024 * 8, _longWin(ctx, shape), 1024, true);
+    }
+  }
+  poke64(ctx + A_PREV + ch * 8, shape);
+  var over: int64 := ctx + A_OVER + ch * 8192;
+  var channels: int64 := peek64(ctx + A_CHANNELS);
+  var n: int64 := 0;
+  while (n < 1024) {
+    var v: f64 := peekf64(dst + n * 8) + peekf64(over + n * 8);
+    pokef64(over + n * 8, peekf64(dst + (1024 + n) * 8));
+    var s: int64 := 0;
+    if (v >= 32767.0) { s := 32767; }
+    else if (v <= -32768.0) { s := -32768; }
+    else if (v >= 0.0) { s := (v + 0.5) as int64; }
+    else { s := 0 - ((0.5 - v) as int64); }
+    var at: int64 := ctx + A_PCM + (n * channels + ch) * 2;
+    poke8(at, s & 255);
+    poke8(at + 1, (s >> 8) & 255);
+    n := n + 1;
+  }
+}
+
+// ── Raw data block ──────────────────────────────────────────────────────────
+fn _pair(ctx: int64): int64 {
+  var left: int64 := ctx + A_CHAN;
+  var right: int64 := left + C_SIZE;
+  var i: int64 := 0;
+  while (i < 512) { poke64(ctx + A_MSUSED + i * 8, 0); i := i + 1; }
+  poke64(ctx + A_MSMASK, 0);
+  var common: bool := _bit(ctx) == 1;
+  if (common) {
+    var r: int64 := _icsInfo(ctx, left);
+    if (r < 0) { return r; }
+    var mask: int64 := _bits(ctx, 2);
+    if (mask == 3) { return AAC_E_DATA; }
+    poke64(ctx + A_MSMASK, mask);
+    var g: int64 := 0;
+    while (g < peek64(left + C_GROUPS)) {
+      var k: int64 := 0;
+      while (k < peek64(left + C_MAXSFB)) {
+        var u: int64 := 0;
+        if (mask == 1) { u := _bit(ctx); }
+        if (mask == 2) { u := 1; }
+        poke64(ctx + A_MSUSED + (g * 64 + k) * 8, u);
+        k := k + 1;
+      }
+      g := g + 1;
+    }
+    i := 0;
+    while (i < C_GAIN) { poke64(right + i, peek64(left + i)); i := i + 8; }
+  }
+  var r: int64 := _ics(ctx, left, ctx + A_SPEC, common);
+  if (r < 0) { return r; }
+  return _ics(ctx, right, ctx + A_SPEC + 8192, common);
+}
+
+// Decodes one raw_data_block of the already configured stream into A_PCM.
+fn _frame(ctx: int64): int64 {
+  var channels: int64 := peek64(ctx + A_CHANNELS);
+  var seen: bool := false;
+  while (true) {
+    var id: int64 := _bits(ctx, 3);
+    if (peek64(ctx + A_BAD) != 0) { return AAC_E_DATA; }
+    if (id == 7) { break; }
+    if (id == 0 || id == 1) {                    // SCE, CPE
+      if (seen || channels != id + 1) { return AAC_E_UNSUPPORTED; }
+      seen := true;
+      _skip(ctx, 4);
+      var r: int64 := 0;
+      if (id == 0) { r := _ics(ctx, ctx + A_CHAN, ctx + A_SPEC, false); }
+      else { r := _pair(ctx); }
+      if (r < 0) { return r; }
+    } else if (id == 4) {                        // data stream element
+      _skip(ctx, 4);
+      var align: int64 := _bit(ctx);
+      var count: int64 := _bits(ctx, 8);
+      if (count == 255) { count := count + _bits(ctx, 8); }
+      if (align == 1) { poke64(ctx + A_POS, (peek64(ctx + A_POS) + 7) & -8); }
+      _skip(ctx, count * 8);
+    } else if (id == 6) {                        // fill element
+      var count: int64 := _bits(ctx, 4);
+      if (count == 15) { count := count + _bits(ctx, 8) - 1; }
+      if (count > 0) {
+        var ext: int64 := _bits(ctx, 4);
+        if (ext == 13 || ext == 14) { return AAC_E_UNSUPPORTED; }  // SBR data
+        _skip(ctx, count * 8 - 4);
+      }
+    } else {
+      return AAC_E_UNSUPPORTED;                  // coupling, LFE, PCE
+    }
+  }
+  if (!seen || peek64(ctx + A_BAD) != 0) { return AAC_E_DATA; }
+
+  var ch: int64 := 0;
+  while (ch < channels) {
+    var r: int64 := _dequant(ctx, ctx + A_CHAN + ch * C_SIZE, ctx + A_SPEC + ch * 8192);
+    if (r < 0) { return r; }
+    ch := ch + 1;
+  }
+  _noise(ctx, channels == 2);
+  if (channels == 2) { _stereo(ctx); }           // band grid of the right channel
+  ch := 0;
+  while (ch < channels) {
+    _tns(ctx, ctx + A_CHAN + ch * C_SIZE, ctx + A_SPEC + ch * 8192);
+    _filterbank(ctx, ch);
+    ch := ch + 1;
+  }
+  return 1;
+}
+
+// ── Send / receive / drain ──────────────────────────────────────────────────
+fn _decode(ctx: int64, buf: int64, len: int64, pts: int64): int64 {
+  _open(ctx, buf, len);
+  poke64(ctx + A_MSMASK, 0);
+  var r: int64 := _frame(ctx);
+  if (r < 0) { return r; }
+  poke64(ctx + A_PENDING, 1);
+  poke64(ctx + A_PTS, pts);
+  return len;
+}
+
+// One raw access unit (MP4 sample). Returns len, AAC_AGAIN or an error.
+pub fn AacSendRaw(ctx: int64, buf: int64, len: int64, pts: int64): int64 {
+  if (peek64(ctx + A_DRAIN) != 0) { return AAC_EOF; }
+  if (peek64(ctx + A_PENDING) != 0) { return AAC_AGAIN; }
+  if (peek64(ctx + A_RATE) < 0) { return AAC_E_NO_CONFIG; }
+  if (len < 1 || len > 0x100000) { return AAC_E_DATA; }
+  return _decode(ctx, buf, len, pts);
+}
+
+// The ADTS frame at the start of buf. Returns the frame length in bytes,
+// AAC_AGAIN or an error. The caller resynchronises after AAC_E_DATA.
+pub fn AacSendAdts(ctx: int64, buf: int64, len: int64, pts: int64): int64 {
+  if (peek64(ctx + A_DRAIN) != 0) { return AAC_EOF; }
+  if (peek64(ctx + A_PENDING) != 0) { return AAC_AGAIN; }
+  if (len < 7) { return AAC_E_DATA; }
+  _open(ctx, buf, 7);
+  if (_bits(ctx, 12) != 0xfff) { return AAC_E_DATA; }
+  _skip(ctx, 1);                                 // MPEG-4 / MPEG-2
+  if (_bits(ctx, 2) != 0) { return AAC_E_DATA; }
+  var header: int64 := 7;
+  if (_bit(ctx) == 0) { header := 9; }
+  var profile: int64 := _bits(ctx, 2);
+  var rate: int64 := _bits(ctx, 4);
+  _skip(ctx, 1);
+  var channels: int64 := _bits(ctx, 3);
+  _skip(ctx, 4);
+  var size: int64 := _bits(ctx, 13);
+  _skip(ctx, 11);
+  var blocks: int64 := _bits(ctx, 2);
+  if (rate > 12) { return AAC_E_DATA; }
+  if (size <= header || size > len) { return AAC_E_DATA; }
+  if (profile != 1 || rate == 12 || channels < 1 || channels > 2 || blocks != 0) {
+    return AAC_E_UNSUPPORTED;
+  }
+  _setFormat(ctx, rate, channels);
+  var r: int64 := _decode(ctx, buf + header, size - header, pts);
+  if (r < 0) { return r; }
+  return size;
+}
+
+pub fn AacDrain(ctx: int64): void { poke64(ctx + A_DRAIN, 1); }
+
+// Returns samples per channel, AAC_AGAIN or AAC_EOF.
+pub fn AacReceive(ctx: int64, pcm: int64, pPts: int64): int64 {
+  if (peek64(ctx + A_PENDING) == 0) {
+    if (peek64(ctx + A_DRAIN) != 0) { return AAC_EOF; }
+    return AAC_AGAIN;
+  }
+  var n: int64 := peek64(ctx + A_CHANNELS) * AAC_FRAME_SAMPLES * 2;
+  var i: int64 := 0;
+  while (i < n) { poke8(pcm + i, peek8(ctx + A_PCM + i)); i := i + 1; }
+  if (pPts != 0) { poke64(pPts, peek64(ctx + A_PTS)); }
+  poke64(ctx + A_PENDING, 0);
+  return AAC_FRAME_SAMPLES;
+}

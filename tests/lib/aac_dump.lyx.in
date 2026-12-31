@@ -1,0 +1,119 @@
+// Treiber fuer tests/aac_lc_4176_test.sh (#4176).
+//   aac_dump d <adts> <pcm>   ADTS dekodieren, PCM s16le schreiben
+//   aac_dump r <adts> <pcm>   dasselbe ueber AacConfigure/AacSendRaw
+//   aac_dump c <b0> <b1> ...  AudioSpecificConfig aus Dezimalbytes pruefen
+//   aac_dump m <adts>         jedes n-te Bit gekippt und jede Kuerzung
+// Jeder Rahmen endet unmittelbar vor einer nicht abgebildeten Seite:
+// jedes Ueberlesen faultet.
+unit main;
+import std.io;
+import std.alloc;
+import std.fs;
+import std.string;
+import std.codec.aac;
+
+fn num(v: int64): void { PrintStr(" "c); PrintInt(v); }
+
+fn copy(dst: int64, src: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { poke8(dst + i, peek8(src + i)); i += 1; }
+}
+
+fn frameLen(p: int64): int64 {
+  return ((peek8(p + 3) & 3) << 11) | (peek8(p + 4) << 3) | (peek8(p + 5) >> 5);
+}
+
+// Alle Rahmen; Rueckgabe: Zahl der dekodierten Rahmen, -rc beim ersten Fehler.
+fn run(ctx: int64, src: int64, n: int64, end: int64, raw: bool, out: int64, pLen: int64): int64 {
+  var pos: int64 := 0;
+  var frames: int64 := 0;
+  var pts: int64 := 0;
+  var pPts: int64 := end - 2097152;            // Anfang des Arbeitsbereichs
+  var pcm: int64 := pPts + 8;
+  while (pos + 7 <= n) {
+    var len: int64 := frameLen(src + pos);
+    if (len < 8 || len > n - pos) { len := n - pos; }
+    var data: int64 := end - len;
+    copy(data, src + pos, len);
+    var r: int64 := 0;
+    if (raw) { r := AacSendRaw(ctx, data + 7, len - 7, pts); }
+    else { r := AacSendAdts(ctx, data, len, pts); }
+    if (r < 0) { return r; }
+    var s: int64 := AacReceive(ctx, pcm, pPts);
+    if (s != AAC_FRAME_SAMPLES || peek64(pPts) != pts) { return -100; }
+    if (AacReceive(ctx, pcm, pPts) != AAC_AGAIN) { return -101; }
+    var bytes: int64 := s * AacChannels(ctx) * 2;
+    if (out != 0) { copy(out + peek64(pLen), pcm, bytes); poke64(pLen, peek64(pLen) + bytes); }
+    frames += 1;
+    pts += 1024;
+    pos += len;
+  }
+  return frames;
+}
+
+fn main(): int64 {
+  var mode: int64 := peek8(GetArg(1) as int64);
+  var ctx: int64 := alloc(AAC_CTX_SIZE);
+  AacInit(ctx);
+  if (mode == 99) {                            // c
+    var asc: int64 := alloc(64);
+    var k: int64 := 0;
+    while (k < GetArgC() - 2) { poke8(asc + k, StrToInt(GetArg(k + 2))); k += 1; }
+    var rc: int64 := AacConfigure(ctx, asc, k);
+    PrintStr("asc"c); num(rc); num(AacSampleRateOf(ctx)); num(AacChannels(ctx)); PrintStr("\n"c);
+    return 0;
+  }
+  var file: int64 := alloc(4194304);
+  var n: int64 := ReadFile(GetArg(2) as pchar, file as pchar, 4194304);
+  if (n <= 7) { return 9; }
+  var region: int64 := mmap(0, 2101248, 3, 34, -1, 0);
+  munmap(region + 2097152, 4096);
+  var end: int64 := region + 2097152;
+  var pLen: int64 := alloc(8);
+  poke64(pLen, 0);
+
+  if (mode == 100 || mode == 114) {            // d, r
+    var raw: bool := mode == 114;
+    if (raw) {
+      var asc2: int64 := alloc(8);
+      var rate: int64 := (peek8(file + 2) >> 2) & 15;
+      var ch: int64 := ((peek8(file + 2) & 1) << 2) | (peek8(file + 3) >> 6);
+      poke8(asc2, 16 | (rate >> 1));           // object type 2
+      poke8(asc2 + 1, ((rate & 1) << 7) | (ch << 3));
+      if (AacSendRaw(ctx, file, 8, 0) != AAC_E_NO_CONFIG) { return 8; }
+      if (AacConfigure(ctx, asc2, 2) != 1) { return 7; }
+    }
+    var out: int64 := alloc(33554432);
+    var got: int64 := run(ctx, file, n, end, raw, out, pLen);
+    PrintStr("frames"c); num(got); num(AacSampleRateOf(ctx)); num(AacChannels(ctx)); PrintStr("\n"c);
+    if (got < 0) { return 1; }
+    AacDrain(ctx);
+    if (AacReceive(ctx, out, 0) != AAC_EOF || AacSendRaw(ctx, file, 8, 0) != AAC_EOF) { return 6; }
+    if (WriteFile(GetArg(3) as pchar, out as pchar, peek64(pLen)) < 0) { return 5; }
+    return 0;
+  }
+  // m
+  var cp: int64 := alloc(n + 8);
+  var cases: int64 := 0;
+  var errors: int64 := 0;
+  var bit: int64 := 0;
+  while (bit < n * 8) {
+    copy(cp, file, n);
+    poke8(cp + (bit >> 3), peek8(cp + (bit >> 3)) ^ (1 << (bit & 7)));
+    AacInit(ctx);
+    if (run(ctx, cp, n, end, false, 0, pLen) < 0) { errors += 1; }
+    cases += 1;
+    bit += (n * 8 / 600) | 1;
+    if (cases % 400 == 0) { PrintStr("."c); }
+  }
+  var cut: int64 := 0;
+  while (cut < n) {
+    copy(cp, file, n);
+    AacInit(ctx);
+    if (run(ctx, cp, cut, end, false, 0, pLen) < 0) { errors += 1; }
+    cases += 1;
+    cut += (n / 100) | 1;
+  }
+  PrintStr("\nDONE"c); num(cases); num(errors); PrintStr("\n"c);
+  return 0;
+}
