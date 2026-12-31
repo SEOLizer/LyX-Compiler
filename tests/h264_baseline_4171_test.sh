@@ -68,7 +68,7 @@ schnitt "$TMP/noidr.264" 'i == 0 || i > 4'
 schnitt "$TMP/lost.264"  '!(s && i == 10)'
 schnitt "$TMP/tail.264"  'i < 7'
 fehler "Start ohne IDR"       "$TMP/noidr.264" 1 0 38016
-fehler "fehlende Slice"       "$TMP/lost.264"  2 2 38016
+fehler "fehlende Slice"       "$TMP/lost.264"  1 2 38016
 fehler "abgeschnittenes Bild" "$TMP/tail.264"  1 1 38016
 for n in lost tail; do
   lauf "$DEC" y "$TMP/$n.264" > "$TMP/e.yuv"

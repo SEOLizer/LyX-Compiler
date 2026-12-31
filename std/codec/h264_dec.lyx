@@ -3,9 +3,11 @@
 // Baseline, Main and High, progressive frames: I, P and B slices, CAVLC and
 // CABAC, 4x4 and 8x8 transform, scaling matrices, weighted prediction, 4:0:0,
 // 4:2:0, 4:2:2 and 4:4:4 with 8 to 14 bit, lossless transform bypass.
-// Everything else (fields, FMO/ASO, redundant slices, SP/SI slices, data
-// partitioning, separate colour planes) returns H264_E_UNSUPPORTED: no picture
-// is better than a wrong one. After any error the decoder waits for the next IDR.
+// Slice groups (FMO, all seven map types) and any slice order (ASO). Redundant
+// slices are dropped: the primary picture has to be complete.
+// Everything else (fields, SP/SI slices, data partitioning, separate colour
+// planes) returns H264_E_UNSUPPORTED: no picture is better than a wrong one.
+// After any error the decoder waits for the next IDR.
 //
 //     var d: int64 := H264DecNew();
 //     H264DecExtradata(d, avcc, n);                 // MP4 only
@@ -105,7 +107,6 @@ con D_DPBSIZE: int64 := 4;
 con D_REORDER: int64 := 5;
 con D_PICID:   int64 := 6;
 con D_CUR:     int64 := 7;    // picture being decoded, 0 = none
-con D_NEXTMB:  int64 := 8;
 con D_SLICE:   int64 := 9;
 con D_NEEDIDR: int64 := 10;
 con D_PREVREFFN: int64 := 11;
@@ -197,7 +198,14 @@ con D_CFMT:    int64 := 395;  // chroma_format_idc
 con D_BYPASS:  int64 := 396;  // qpprime_y_zero_transform_bypass_flag
 con D_LOSSLESS: int64 := 397; // the current macroblock bypasses the transform
 con D_RAW:     int64 := 398;  // its residual, up to 16 x 16 words
+con D_GSINK:   int64 := 402;  // explicit slice group map as parsed
+con D_GMAPS:   int64 := 403;  // 256 pointers: the maps per pic_parameter_set_id
+con D_GMAP:    int64 := 404;  // macroblock to slice group map of the picture
+con D_GROUPS:  int64 := 405;  // slice groups of the picture
+con D_DECODED: int64 := 406;  // macroblocks decoded in the picture
+con D_POCKEY:  int64 := 407;  // 407..411: header words that tell pictures apart
 con D_BYTES:   int64 := 4096;
+con MAX_MAP_UNITS: int64 := 139264;
 
 con VLC_NODES: int64 := 160;
 
@@ -2814,6 +2822,145 @@ fn setMbAddr(d: int64, addr: int64): void {
   s(d, D_MB, g(g(d, D_CUR), P_MB) + addr * M_BYTES);
 }
 
+// An explicit map (type 6) arrives with its PPS; keep it under that id.
+fn keepGroupMap(d: int64): void {
+  var sink: int64 := g(d, D_GSINK);
+  var id: int64 := peek64(sink);
+  var pps: int64 := H264Pps(g(d, D_CTX), id);
+  if (pps == 0 || peek64(pps + H264_PPS_SLICE_GROUPS * 8) < 2
+      || peek64(pps + H264_PPS_GROUP_TYPE * 8) != 6) { return; }
+  var maps: int64 := g(d, D_GMAPS);
+  if (g(maps, id) == 0) { s(maps, id, alloc(MAX_MAP_UNITS)); }
+  var i: int64 := 0;
+  while (i < MAX_MAP_UNITS) { poke8(g(maps, id) + i, peek8(sink + 8 + i)); i := i + 1; }
+}
+
+// Macroblock to slice group map of a frame picture, 8.2.2.
+fn buildGroupMap(d: int64, pps: int64, sh: int64): void {
+  var groups: int64 := peek64(pps + H264_PPS_SLICE_GROUPS * 8);
+  s(d, D_GROUPS, groups);
+  if (groups < 2) { return; }
+  var w: int64 := g(d, D_WMBS);
+  var h: int64 := g(d, D_HMBS);
+  var n: int64 := w * h;
+  var map: int64 := g(d, D_GMAP);
+  var par: int64 := pps + H264_PPS_GROUP_PARAM * 8;
+  var kind: int64 := peek64(pps + H264_PPS_GROUP_TYPE * 8);
+  var i: int64 := 0;
+  if (kind == 0) {
+    var group: int64 := 0;
+    while (i < n) {
+      var j: int64 := 0;
+      while (j < g(par, group) && i < n) { poke8(map + i, group); i := i + 1; j := j + 1; }
+      group := (group + 1) % groups;
+    }
+  } else if (kind == 1) {
+    while (i < n) { poke8(map + i, (i % w + (i / w) * groups / 2) % groups); i := i + 1; }
+  } else if (kind == 2) {
+    while (i < n) { poke8(map + i, groups - 1); i := i + 1; }
+    var group: int64 := groups - 2;
+    while (group >= 0) {
+      var tl: int64 := g(par, group);
+      var br: int64 := g(par, 8 + group);
+      var y: int64 := tl / w;
+      while (y <= br / w && y < h) {
+        var x: int64 := tl % w;
+        while (x <= br % w) { poke8(map + y * w + x, group); x := x + 1; }
+        y := y + 1;
+      }
+      group := group - 1;
+    }
+  } else if (kind == 6) {
+    var stored: int64 := g(g(d, D_GMAPS), peek64(sh + H264_SH_PPS_ID * 8));
+    while (i < n) {
+      var v: int64 := 0;
+      if (stored != 0) { v := peek8(stored + i); }
+      poke8(map + i, v);
+      i := i + 1;
+    }
+  } else {
+    var units0: int64 := peek64(sh + H264_SH_GROUP_CYCLE * 8) * peek64(pps + H264_PPS_GROUP_RATE * 8);
+    if (units0 > n) { units0 := n; }
+    var dir: int64 := g(par, 0);
+    var upperLeft: int64 := units0;
+    if (dir != 0) { upperLeft := n - units0; }
+    if (kind == 4) {
+      while (i < n) {
+        if (i < upperLeft) { poke8(map + i, dir); } else { poke8(map + i, 1 - dir); }
+        i := i + 1;
+      }
+    } else if (kind == 5) {
+      var k: int64 := 0;
+      var x: int64 := 0;
+      while (x < w) {
+        var y: int64 := 0;
+        while (y < h) {
+          if (k < upperLeft) { poke8(map + y * w + x, dir); } else { poke8(map + y * w + x, 1 - dir); }
+          k := k + 1;
+          y := y + 1;
+        }
+        x := x + 1;
+      }
+    } else {                                          // 3, box-out
+      while (i < n) { poke8(map + i, 1); i := i + 1; }
+      var x: int64 := (w - dir) / 2;
+      var y: int64 := (h - dir) / 2;
+      var left: int64 := x;
+      var right: int64 := x;
+      var top: int64 := y;
+      var bottom: int64 := y;
+      var xDir: int64 := dir - 1;
+      var yDir: int64 := dir;
+      var k: int64 := 0;
+      while (k < units0) {
+        if (peek8(map + y * w + x) == 1) { poke8(map + y * w + x, 0); k := k + 1; }
+        if (xDir == -1 && x == left) {
+          if (left > 0) { left := left - 1; }
+          x := left;
+          xDir := 0;
+          yDir := 2 * dir - 1;
+        } else if (xDir == 1 && x == right) {
+          if (right < w - 1) { right := right + 1; }
+          x := right;
+          xDir := 0;
+          yDir := 1 - 2 * dir;
+        } else if (yDir == -1 && y == top) {
+          if (top > 0) { top := top - 1; }
+          y := top;
+          xDir := 1 - 2 * dir;
+          yDir := 0;
+        } else if (yDir == 1 && y == bottom) {
+          if (bottom < h - 1) { bottom := bottom + 1; }
+          y := bottom;
+          xDir := 2 * dir - 1;
+          yDir := 0;
+        } else {
+          x := x + xDir;
+          y := y + yDir;
+        }
+      }
+    }
+  }
+}
+
+// NextMbAddress, 8-16: the next macroblock of the same slice group.
+fn nextMb(d: int64, addr: int64): int64 {
+  var i: int64 := addr + 1;
+  if (g(d, D_GROUPS) < 2) { return i; }
+  var total: int64 := g(d, D_WMBS) * g(d, D_HMBS);
+  var map: int64 := g(d, D_GMAP);
+  while (i < total && peek8(map + i) != peek8(map + addr)) { i := i + 1; }
+  return i;
+}
+
+// A macroblock may be decoded once per picture, whatever the slice order.
+fn takeMb(d: int64, addr: int64): bool {
+  if (g(g(g(d, D_CUR), P_MB) + addr * M_BYTES, M_SLICE) != 0) { return false; }
+  setMbAddr(d, addr);
+  s(d, D_DECODED, g(d, D_DECODED) + 1);
+  return true;
+}
+
 fn sliceData(d: int64, first: int64): int64 {
   var total: int64 := g(d, D_WMBS) * g(d, D_HMBS);
   var addr: int64 := first;
@@ -2823,22 +2970,20 @@ fn sliceData(d: int64, first: int64): int64 {
       var run: int64 := ueMax(d, total - addr);
       var i: int64 := 0;
       while (i < run && g(d, D_ERR) == 0) {
-        setMbAddr(d, addr);
+        if (addr >= total || !takeMb(d, addr)) { return H264_E_DATA; }
         skipMb(d);
-        addr := addr + 1;
+        addr := nextMb(d, addr);
         i := i + 1;
       }
       if (run > 0) { more := g(d, D_RPOS) < g(d, D_REND); }
     }
     if (!more) { break; }
-    if (addr >= total) { return H264_E_DATA; }
-    setMbAddr(d, addr);
+    if (addr >= total || !takeMb(d, addr)) { return H264_E_DATA; }
     macroblock(d);
-    addr := addr + 1;
+    addr := nextMb(d, addr);
     if (g(d, D_RPOS) >= g(d, D_REND)) { break; }
   }
   if (g(d, D_ERR) != 0) { return H264_E_DATA; }
-  s(d, D_NEXTMB, addr);
   return 0;
 }
 
@@ -2854,20 +2999,18 @@ fn sliceDataCabac(d: int64, first: int64): int64 {
   H264CabacStart(c, g(d, D_RBUF), (g(d, D_RPOS) + 7) >> 3 << 3, g(d, D_REND));
   var addr: int64 := first;
   while (g(d, D_ERR) == 0) {
-    if (addr >= total) { return H264_E_DATA; }
-    setMbAddr(d, addr);
+    if (addr >= total || !takeMb(d, addr)) { return H264_E_DATA; }
     if (g(d, D_PTYPE) != 2) {
       if (readSkipFlag(d) != 0) { skipMb(d); }
       else { macroblock(d); }
     } else {
       macroblock(d);
     }
-    addr := addr + 1;
+    addr := nextMb(d, addr);
     if (H264CabacOver(c)) { return H264_E_DATA; }
     if (H264CabacTerminate(c) == 1) { break; }
   }
   if (g(d, D_ERR) != 0) { return H264_E_DATA; }
-  s(d, D_NEXTMB, addr);
   return 0;
 }
 
@@ -3607,7 +3750,7 @@ fn startPicture(d: int64, sps: int64, pts: int64): int64 {
   s(d, D_SPS, sps);
   s(d, D_FRAMENUM, fn_);
   s(d, D_PTS, pts);
-  s(d, D_NEXTMB, 0);
+  s(d, D_DECODED, 0);
   s(d, D_SLICE, 0);
   s(d, D_PPSID, peek64(sh + H264_SH_PPS_ID * 8));
   buildScales(d, sps, H264Pps(g(d, D_CTX), g(d, D_PPSID)));
@@ -3635,26 +3778,29 @@ fn decodeSlice(d: int64, nal: int64, len: int64, pts: int64, nalType: int64): in
   if (peek64(sps + H264_SPS_SEPARATE_PLANES * 8) != 0
       || peek64(sps + H264_SPS_DEPTH_LUMA * 8) != peek64(sps + H264_SPS_DEPTH_CHROMA * 8)
       || peek64(sps + H264_SPS_DEPTH_LUMA * 8) > 14
-      || peek64(sps + H264_SPS_FRAME_MBS_ONLY * 8) != 1 || peek64(pps + H264_PPS_SLICE_GROUPS * 8) != 1
-      || peek64(sh + H264_SH_REDUNDANT * 8) != 0 || mbt > 2) {
+      || peek64(sps + H264_SPS_FRAME_MBS_ONLY * 8) != 1 || mbt > 2) {
     return H264_E_UNSUPPORTED;
   }
+  // shortcut: redundant slices are dropped, the primary picture is used. A lost
+  // primary slice is an error here, not a case for the redundant copy.
+  if (peek64(sh + H264_SH_REDUNDANT * 8) != 0) { return 0; }
   var idr: int64 := 0;
   if (nalType == H264_NAL_IDR) { idr := 1; }
   var first: int64 := peek64(sh + H264_SH_FIRST_MB * 8);
   var refIdc: int64 := peek64(sh + H264_SH_NAL_REF_IDC * 8);
   if (g(d, D_CUR) != 0) {
-    if (first == 0) { return H264_E_DATA; }       // the picture before is incomplete
+    var k: int64 := 0;
+    while (k < 5) {                        // idr_pic_id and the picture order count
+      if (peek64(sh + (H264_SH_IDR_PIC_ID + k) * 8) != g(d, D_POCKEY + k)) { return H264_E_DATA; }
+      k := k + 1;
+    }
     if (peek64(sh + H264_SH_FRAME_NUM * 8) != g(d, D_FRAMENUM) || idr != g(d, D_IDR)
         || peek64(sh + H264_SH_PPS_ID * 8) != g(d, D_PPSID)
         || (refIdc == 0) != (g(d, D_REFIDC) == 0)) { return H264_E_DATA; }
   }
-  if (first != g(d, D_NEXTMB) && g(d, D_CUR) != 0) { return H264_E_UNSUPPORTED; }   // ASO
   if (g(d, D_CUR) == 0) {
-    if (first != 0) {
-      if (g(d, D_NEEDIDR) != 0) { return H264_E_DATA; }
-      return H264_E_UNSUPPORTED;
-    }
+    // any slice may come first (ASO); only an IDR picture restarts after an error
+    if (idr == 0 && g(d, D_NEEDIDR) != 0) { return H264_E_DATA; }
     s(d, D_IDR, idr);
     s(d, D_REFIDC, refIdc);
     // an IDR first empties the buffer; its frames have to be fetched before
@@ -3672,6 +3818,9 @@ fn decodeSlice(d: int64, nal: int64, len: int64, pts: int64, nalType: int64): in
     setFormat(g(d, D_DEPTH), g(d, D_CFMT));
     var rc: int64 := startPicture(d, sps, pts);
     if (rc < 0) { return rc; }
+    buildGroupMap(d, pps, sh);
+    var k: int64 := 0;
+    while (k < 5) { s(d, D_POCKEY + k, peek64(sh + (H264_SH_IDR_PIC_ID + k) * 8)); k := k + 1; }
   }
   s(d, D_SLICE, g(d, D_SLICE) + 1);
   s(d, D_PTYPE, mbt);
@@ -3705,7 +3854,7 @@ fn decodeSlice(d: int64, nal: int64, len: int64, pts: int64, nalType: int64): in
   if (g(d, D_CAB) != 0) { rc := sliceDataCabac(d, first); }
   else { rc := sliceData(d, first); }
   if (rc < 0) { return rc; }
-  if (g(d, D_NEXTMB) == g(d, D_WMBS) * g(d, D_HMBS)) { return finishPicture(d); }
+  if (g(d, D_DECODED) == g(d, D_WMBS) * g(d, D_HMBS)) { return finishPicture(d); }
   return 0;
 }
 
@@ -3744,7 +3893,13 @@ pub fn H264DecNew(): int64 {
   s(d, D_DIRECT, alloc(6 * 8));
   s(d, D_WEIGHTS, alloc(2048));
   s(d, D_RAW, alloc(256 * 8));
+  s(d, D_GSINK, alloc(MAX_MAP_UNITS + 8));
+  s(d, D_GMAPS, alloc(256 * 8));
+  s(d, D_GMAP, alloc(MAX_MAP_UNITS));
+  var k: int64 := 0;
+  while (k < 256) { s(g(d, D_GMAPS), k, 0); k := k + 1; }
   H264Init(g(d, D_CTX));
+  H264GroupMapSink(g(d, D_CTX), g(d, D_GSINK), MAX_MAP_UNITS + 8);
   zeroMem(g(d, D_VLC), 38 * VLC_NODES * 16);
   loadTables(d);
   s(d, D_NEEDIDR, 1);
@@ -3778,6 +3933,14 @@ pub fn H264DecFree(d: int64): void {
   free(g(d, D_DIRECT), 6 * 8);
   free(g(d, D_WEIGHTS), 2048);
   free(g(d, D_RAW), 256 * 8);
+  var k: int64 := 0;
+  while (k < 256) {
+    if (g(g(d, D_GMAPS), k) != 0) { free(g(g(d, D_GMAPS), k), MAX_MAP_UNITS); }
+    k := k + 1;
+  }
+  free(g(d, D_GMAPS), 256 * 8);
+  free(g(d, D_GSINK), MAX_MAP_UNITS + 8);
+  free(g(d, D_GMAP), MAX_MAP_UNITS);
   free(d, D_BYTES);
 }
 
@@ -3792,6 +3955,7 @@ pub fn H264DecSend(d: int64, nal: int64, len: int64, pts: int64): int64 {
   s(d, D_HELD, 0);
   var mbt: int64 := H264ParseNal(g(d, D_CTX), nal, len, g(d, D_SH));
   if (mbt < 0) { return abandon(d, mbt); }
+  if (mbt == H264_NAL_PPS) { keepGroupMap(d); }
   if (mbt != H264_NAL_SLICE && mbt != H264_NAL_IDR) { return 0; }
   var rc: int64 := decodeSlice(d, nal, len, pts, mbt);
   if (rc < 0 && rc != H264_E_AGAIN) { return abandon(d, rc); }
