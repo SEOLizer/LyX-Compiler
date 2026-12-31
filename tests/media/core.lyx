@@ -1,0 +1,186 @@
+// Core of std.media without any backend: time, handles, sources (#std.media).
+unit media_core_probe;
+
+import std.alloc;
+import std.thread;
+import std.media;
+import std.media.source;
+import std.media.file;
+
+var _fails: int64 := 0;
+var _checks: int64 := 0;
+var _seen: int64 := 0;
+
+fn check(name: pchar, got: int64, want: int64): void {
+  _checks := _checks + 1;
+  if (got != want) {
+    _fails := _fails + 1;
+    PrintStr("FAIL "); PrintStr(name);
+    PrintStr(" got="); PrintInt(got);
+    PrintStr(" want="); PrintInt(want);
+    PrintStr("\n");
+  }
+}
+
+fn waiter(src: int64): int64 {
+  _seen := MediaPoll(src, 5000);
+  return 0;
+}
+
+fn spaceWaiter(src: int64): int64 {
+  _seen := MediaSourceWaitSpace(src, 5000);
+  return 0;
+}
+
+fn testTime(): void {
+  // constants as seen by an importer
+  check("e_io", MEDIA_E_IO, -115);
+  check("e_invalid", MEDIA_E_INVALID_DATA, -100);
+  check("again", MEDIA_AGAIN, -1);
+  // 30000/1001 over two hours: no accumulated error
+  var n: int64 := 0;
+  var bad: int64 := 0;
+  while (n <= 216000) {
+    if (MediaTimeRescale(n, 1001, 30000, 1, 1000000) != n * 1001000000 / 30000) { bad := bad + 1; }
+    n := n + 1;
+  }
+  check("drift_30000_1001", bad, 0);
+  check("unknown", MediaTimeRescale(MEDIA_TIME_UNKNOWN, 1, 25, 1, 1000000), MEDIA_TIME_UNKNOWN);
+  check("bad_den", MediaTimeRescale(1, 1, 0, 1, 1000000), MEDIA_TIME_UNKNOWN);
+  check("overflow", MediaTimeRescale(9000000000000000000, 1000, 1, 1, 1000000), MEDIA_TIME_UNKNOWN);
+  check("floor_neg", MediaTimeRescale(-1, 1, 3, 1, 1), -1);
+  check("ceil_neg", MediaTimeRescaleUp(-1, 1, 3, 1, 1), 0);
+  check("ceil_pos", MediaTimeRescaleUp(1, 1, 3, 1, 1), 1);
+}
+
+fn testHandles(): void {
+  var data: int64 := alloc(16);
+  poke64(data, 1111);
+  poke64(data + 8, 2222);
+  var s: int64 := MediaSourceFromBuffer(data, 16);
+  poke64(data, 0);                              // the source holds a copy
+  var out: int64 := alloc(16);
+  check("mem_read", MediaSourceRead(s, out, 16), 16);
+  check("mem_copy", peek64(out), 1111);
+  check("mem_eof", MediaSourceRead(s, out, 16), MEDIA_EOF);
+  check("close", MediaSourceClose(s), MEDIA_OK);
+  check("double_close", MediaSourceClose(s), MEDIA_E_HANDLE);
+  check("double_release", MediaRelease(s), MEDIA_E_HANDLE);
+  var s2: int64 := MediaSourceFromBuffer(data, 16);   // reuses the slot
+  check("stale_after_reuse", MediaSourceRead(s, out, 1), MEDIA_E_HANDLE);
+  check("new_differs", (s2 != s) as int64, 1);
+  check("wrong_type", MediaHandleObj(s2, MEDIA_T_FRAME), 0);
+  check("retain", MediaRetain(s2), MEDIA_OK);
+  check("release1", MediaRelease(s2), MEDIA_OK);
+  check("still_usable", MediaSourceRead(s2, out, 4), 4);
+  check("release2", MediaRelease(s2), MEDIA_OK);
+  check("gone", MediaSourceRead(s2, out, 4), MEDIA_E_HANDLE);
+  check("garbage", MediaRelease(12345678), MEDIA_E_HANDLE);
+  check("zero", MediaRelease(0), MEDIA_E_HANDLE);
+  check("bad_arg", MediaSourceFromBuffer(data, 0), MEDIA_E_ARG);
+  var i: int64 := 0;
+  var bad: int64 := 0;
+  while (i < 1000) {
+    var h: int64 := MediaSourceFromBuffer(data, 16);
+    if (h <= 0 || MediaSourceClose(h) != MEDIA_OK) { bad := bad + 1; }
+    i := i + 1;
+  }
+  check("cycles", bad, 0);
+  check("handles_left", MediaHandleCount(), 0);
+  // a full table refuses, and every slot comes back
+  var tab: int64 := alloc(4100 * 8);
+  var n: int64 := 0;
+  var h2: int64 := 1;
+  while (h2 > 0 && n < 4100) {
+    h2 := MediaSourceFromBuffer(data, 16);
+    if (h2 > 0) { poke64(tab + n * 8, h2); n := n + 1; }
+  }
+  check("table_size", n, 4096);
+  check("table_full", h2, MEDIA_E_LIMIT);
+  while (n > 0) {
+    n := n - 1;
+    var rr: int64 := MediaRelease(peek64(tab + n * 8));
+  }
+  check("table_empty", MediaHandleCount(), 0);
+  free(tab, 4100 * 8);
+  free(out, 16);
+  free(data, 16);
+}
+
+fn testPush(): void {
+  var d: int64 := alloc(64);
+  poke64(d, 7);
+  var p: int64 := MediaSourcePushCreate(2, 48);
+  check("empty_again", MediaSourceRead(p, d, 8), MEDIA_AGAIN);
+  check("poll_timeout", MediaPoll(p, 20), MEDIA_AGAIN);
+  check("push1", MediaSourcePush(p, d, 16), MEDIA_OK);
+  check("push2", MediaSourcePush(p, d, 16), MEDIA_OK);
+  check("limit_blocks", MediaSourcePush(p, d, 8), MEDIA_AGAIN);
+  check("read_block", MediaSourceRead(p, d, 64), 16);
+  check("limit_bytes", MediaSourcePush(p, d, 40), MEDIA_AGAIN);
+  check("too_big", MediaSourcePush(p, d, 49), MEDIA_E_LIMIT);
+  check("read_rest", MediaSourceRead(p, d, 64), 16);
+  check("end", MediaSourceEnd(p), MEDIA_OK);
+  check("eof", MediaSourceRead(p, d, 64), MEDIA_EOF);
+  check("push_after_end", MediaSourcePush(p, d, 8), MEDIA_E_ARG);
+  check("close", MediaSourceClose(p), MEDIA_OK);
+
+  var r: int64 := 0;
+  var round: int64 := 0;
+  while (round < 3) {
+    // a blocked reader, woken by data (0), cancel (1) or close (2)
+    p := MediaSourcePushCreate(2, 64);
+    _seen := 99;
+    var t: Thread := ThreadCreate(waiter as int64, p);
+    r := MediaPoll(p, 30);                      // give the thread time to block
+    if (round == 0) { r := MediaSourcePush(p, d, 8); }
+    if (round == 1) { r := MediaCancel(p); }
+    if (round == 2) { r := MediaSourceClose(p); }
+    ThreadJoin(t);
+    if (round == 0) { check("woken_by_data", _seen, MEDIA_OK); }
+    if (round == 1) { check("woken_by_cancel", _seen, MEDIA_E_CANCELLED); }
+    if (round == 2) { check("woken_by_close", _seen, MEDIA_E_CANCELLED); }
+    if (round < 2) { r := MediaSourceClose(p); }
+    round := round + 1;
+  }
+  // a blocked writer
+  p := MediaSourcePushCreate(1, 64);
+  r := MediaSourcePush(p, d, 8);
+  _seen := 99;
+  var w: Thread := ThreadCreate(spaceWaiter as int64, p);
+  r := MediaSourceWaitSpace(p, 30);
+  check("full_again", r, MEDIA_AGAIN);
+  r := MediaCancel(p);
+  ThreadJoin(w);
+  check("writer_cancelled", _seen, MEDIA_E_CANCELLED);
+  check("read_cancelled", MediaSourceRead(p, d, 8), MEDIA_E_CANCELLED);
+  r := MediaSourceClose(p);
+  check("handles_left_push", MediaHandleCount(), 0);
+  free(d, 64);
+}
+
+fn testFile(path: pchar): void {
+  var d: int64 := alloc(64);
+  var f: int64 := MediaFileOpen(path);
+  check("file_open", (f > 0) as int64, 1);
+  check("file_read", MediaSourceRead(f, d, 4), 4);
+  check("file_byte", peek8(d) & 255, 35);       // '#': the file is this script's peer
+  check("file_close", MediaSourceClose(f), MEDIA_OK);
+  check("file_missing", MediaFileOpen("/nonexistent/x"), MEDIA_E_IO);
+  check("file_dir", MediaFileOpen("/tmp"), MEDIA_E_NOT_SEEKABLE);
+  check("file_dev", MediaFileOpen("/dev/null"), MEDIA_E_NOT_SEEKABLE);
+  check("handles_left_file", MediaHandleCount(), 0);
+  free(d, 64);
+}
+
+pub fn main(argc: int64, argv: pchar): int64 {
+  testTime();
+  testHandles();
+  testPush();
+  testFile(ArgvGet(argv, 1));
+  PrintStr("checks="); PrintInt(_checks);
+  PrintStr(" fails="); PrintInt(_fails);
+  PrintStr("\n");
+  if (_fails != 0) { return 1; }
+  return 0;
+}

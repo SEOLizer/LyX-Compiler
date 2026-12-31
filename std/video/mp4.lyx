@@ -1,8 +1,11 @@
 // std/video/mp4.lyx — VID-02: MP4/ISOBMFF Container Reader
 // #3902: ohne Capabilities; Datei lesen: std.video.mp4_file.
 // Parses moov→mvhd (duration), trak→tkhd (w/h), mdia→hdlr+'vide', stsd (codec).
+// #4179: Mp4TrackOpen/Mp4SampleNext liefern Spurdaten (avcC, esds) und jede
+// Probe (Lage, Groesse, DTS, PTS, Schluesselbild) aus dem Puffer, ohne Speicher
+// anzufordern.
 
-@description("MP4 reader: ISOBMFF box traversal, video track metadata, codec detection")
+@description("MP4 reader: video metadata, sample tables, avcC and esds")
 @author("Andreas Röne")
 @copyright("2025-2026 Andreas Röne")
 unit std.video.mp4;
@@ -27,19 +30,34 @@ fn mp4Get64(buf: int64, off: int64): int64 {
     return (hi << 32) | lo;
 }
 
+// Header length of the box at pos (8, or 16 with a 64-bit size).
+fn mp4Hdr(buf: int64, pos: int64): int64 {
+    if (mp4Get32(buf, pos) == 1) { return 16; }
+    return 8;
+}
+
+// Total size of the box at pos, not clamped to end; -1 if the header is broken.
+fn mp4Size(buf: int64, pos: int64, end: int64): int64 {
+    if (pos + 8 > end) { return 0 - 1; }
+    var size: int64 := mp4Get32(buf, pos);
+    if (size == 0) { return end - pos; }                 // box reaches to the end
+    if (size == 1) {
+        if (pos + 16 > end) { return 0 - 1; }
+        size := mp4Get64(buf, pos + 8);
+        if (size < 16 || size > 0x1000000000000) { return 0 - 1; }
+        return size;
+    }
+    if (size < 8) { return 0 - 1; }
+    return size;
+}
+
 // Find first box with given 4CC (BE-encoded int64) in [start, end). Returns box start or -1.
 fn mp4FindBox(buf: int64, start: int64, end: int64, cc: int64): int64 {
     var pos: int64 := start;
     while (pos + 8 <= end) {
-        var bsz: int64 := mp4Get32(buf, pos);
-        if (bsz < 8) { return 0 - 1; }
-        var b0: int64 := peek8(buf + pos + 4);
-        var b1: int64 := peek8(buf + pos + 5);
-        var b2: int64 := peek8(buf + pos + 6);
-        var b3: int64 := peek8(buf + pos + 7);
-        var boxcc: int64 := (b0 << 24) | (b1 << 16) | (b2 << 8) | b3;
-        if (boxcc == cc) { return pos; }
-        if (pos + bsz <= pos) { return 0 - 1; }  // guard against zero-size loop
+        var bsz: int64 := mp4Size(buf, pos, end);
+        if (bsz < 0) { return 0 - 1; }
+        if (mp4Get32(buf, pos + 4) == cc) { return pos; }
         pos += bsz;
     }
     return 0 - 1;
@@ -79,14 +97,14 @@ pub fn Mp4Meta(buf: int64, len: int64, vid: int64): int64 {
     // ---- Duration from mvhd ----
     var durationMs: int64 := 0;
     var mvhd: int64 := mp4FindBox(buf, moovData, moovEnd, 0x6D766864);
-    if (mvhd >= 0) {
+    if (mvhd >= 0 && mvhd + 28 <= moovEnd) {
         var mvhdVersion: int64 := peek8(buf + mvhd + 8);
         var timescale: int64 := 1;
         var dur: int64 := 0;
         if (mvhdVersion == 0) {
             timescale := mp4Get32(buf, mvhd + 20);
             dur        := mp4Get32(buf, mvhd + 24);
-        } else {
+        } else if (mvhd + 40 <= moovEnd) {
             timescale := mp4Get32(buf, mvhd + 28);
             dur        := mp4Get64(buf, mvhd + 32);
         }
@@ -119,7 +137,7 @@ pub fn Mp4Meta(buf: int64, len: int64, vid: int64): int64 {
 
                 // Find hdlr, check handler_type == 'vide' (0x76696465)
                 var hdlr: int64 := mp4FindBox(buf, mdiaData, mdiaEnd, 0x68646C72);
-                if (hdlr >= 0) {
+                if (hdlr >= 0 && hdlr + 20 <= mdiaEnd) {
                     // hdlr FullBox: [size:4][type:4][version:1][flags:3][pre_defined:4][handler:4]
                     var ht0: int64 := peek8(buf + hdlr + 16);
                     var ht1: int64 := peek8(buf + hdlr + 17);
@@ -130,13 +148,15 @@ pub fn Mp4Meta(buf: int64, len: int64, vid: int64): int64 {
 
                         // tkhd dimensions
                         var tkhd: int64 := mp4FindBox(buf, trakData, trakEnd, 0x746B6864);
-                        if (tkhd >= 0) {
+                        if (tkhd >= 0 && tkhd + 9 <= trakEnd) {
                             var tkhdVer: int64 := peek8(buf + tkhd + 8);
                             var woff: int64 := 84;
                             var hoff: int64 := 88;
                             if (tkhdVer == 1) { woff := 100; hoff := 104; }
-                            vw := mp4Get32(buf, tkhd + woff) >> 16;
-                            vh := mp4Get32(buf, tkhd + hoff) >> 16;
+                            if (tkhd + hoff + 4 <= trakEnd) {
+                                vw := mp4Get32(buf, tkhd + woff) >> 16;
+                                vh := mp4Get32(buf, tkhd + hoff) >> 16;
+                            }
                         }
 
                         // Codec from stsd
@@ -182,5 +202,401 @@ pub fn Mp4Meta(buf: int64, len: int64, vid: int64): int64 {
     poke64(vid + VID_OFF_FRAME_COUNT, 0);
     poke64(vid + VID_OFF_FORMAT,      VID_FMT_MP4);
     poke64(vid + VID_OFF_CODEC,       codec);
+    return 1;
+}
+
+// ============================================================================
+// Tracks and samples (#4179)
+// ============================================================================
+
+// Errors of the track and sample functions (success is 1, end of track 0).
+pub con MP4_ERR_FORMAT:      int64 := -1;  // broken, truncated or inconsistent
+pub con MP4_ERR_UNSUPPORTED: int64 := -2;  // fragmented, encrypted, several stsd entries in use
+pub con MP4_ERR_NOTRACK:     int64 := -3;  // no track with this index
+
+pub con MP4_HANDLER_VIDEO: int64 := 0x76696465;  // 'vide'
+pub con MP4_HANDLER_AUDIO: int64 := 0x736F756E;  // 'soun'
+
+// Track record: MP4_TRACK_SIZE bytes, int64 fields, filled by Mp4TrackOpen.
+pub con MP4T_HANDLER:      int64 := 0;    // MP4_HANDLER_* or another 4CC
+pub con MP4T_CODEC:        int64 := 8;    // 4CC of the first sample entry
+pub con MP4T_TIMESCALE:    int64 := 16;   // units per second of DTS, PTS, duration
+pub con MP4T_DURATION:     int64 := 24;
+pub con MP4T_WIDTH:        int64 := 32;
+pub con MP4T_HEIGHT:       int64 := 40;
+pub con MP4T_CHANNELS:     int64 := 48;   // sample entry values; for AAC the
+pub con MP4T_SAMPLE_RATE:  int64 := 56;   // AudioSpecificConfig is authoritative
+pub con MP4T_CONFIG:       int64 := 64;   // address: avcC payload or AudioSpecificConfig
+pub con MP4T_CONFIG_LEN:   int64 := 72;   // 0 = none
+pub con MP4T_OBJECT_TYPE:  int64 := 80;   // esds objectTypeIndication (0x40 = AAC)
+pub con MP4T_SAMPLE_COUNT: int64 := 88;
+// private: table addresses, entry counts and the read cursor
+con MP4T_BUF: int64 := 96;       con MP4T_LEN: int64 := 104;
+con MP4T_STTS: int64 := 112;     con MP4T_STTS_N: int64 := 120;
+con MP4T_CTTS: int64 := 128;     con MP4T_CTTS_N: int64 := 136;
+con MP4T_STSC: int64 := 144;     con MP4T_STSC_N: int64 := 152;
+con MP4T_STSZ: int64 := 160;     con MP4T_SIZE_FIXED: int64 := 168;
+con MP4T_SIZE_BITS: int64 := 176;
+con MP4T_STCO: int64 := 184;     con MP4T_STCO_N: int64 := 192;
+con MP4T_CO_BYTES: int64 := 200;
+con MP4T_STSS: int64 := 208;     con MP4T_STSS_N: int64 := 216;
+con MP4T_I: int64 := 224;        con MP4T_CHUNK: int64 := 232;
+con MP4T_IN_CHUNK: int64 := 240; con MP4T_OFF: int64 := 248;
+con MP4T_STSC_I: int64 := 256;   con MP4T_STTS_I: int64 := 264;
+con MP4T_STTS_LEFT: int64 := 272; con MP4T_CTTS_I: int64 := 280;
+con MP4T_CTTS_LEFT: int64 := 288; con MP4T_DTS: int64 := 296;
+con MP4T_STSS_I: int64 := 304;
+con MP4T_END: int64 := 312;       // scratch: end of the box found last
+pub con MP4_TRACK_SIZE: int64 := 320;
+
+// Sample record filled by Mp4SampleNext.
+pub con MP4S_OFFSET:   int64 := 0;    // from the start of the buffer
+pub con MP4S_SIZE:     int64 := 8;
+pub con MP4S_DTS:      int64 := 16;
+pub con MP4S_PTS:      int64 := 24;   // edit lists are not applied
+pub con MP4S_DURATION: int64 := 32;
+pub con MP4S_KEY:      int64 := 40;   // 1 = sync sample
+pub con MP4_SAMPLE_SIZE: int64 := 48;
+
+fn mp4Get16(buf: int64, off: int64): int64 {
+    return (peek8(buf + off) << 8) | peek8(buf + off + 1);
+}
+
+// Payload start of the first child `cc` of [start, end) if the child lies wholly
+// inside; 0 = absent, -1 = broken. *pEnd receives the payload end.
+fn mp4Child(buf: int64, start: int64, end: int64, cc: int64, pEnd: int64): int64 {
+    var pos: int64 := start;
+    while (pos < end) {
+        var size: int64 := mp4Size(buf, pos, end);
+        if (size < 0 || size > end - pos) { return 0 - 1; }
+        if (mp4Get32(buf, pos + 4) == cc) {
+            poke64(pEnd, pos + size);
+            return pos + mp4Hdr(buf, pos);
+        }
+        pos += size;
+    }
+    return 0;
+}
+
+// FullBox table `cc`: entry count at payload+skip, entries of `width` bytes after
+// it. Returns the address of the first entry, 0 = absent, -1 = broken.
+fn mp4Table(buf: int64, start: int64, end: int64, cc: int64, width: int64, pCount: int64, pEnd: int64): int64 {
+    var p: int64 := mp4Child(buf, start, end, cc, pEnd);
+    if (p <= 0) { return p; }
+    if (peek64(pEnd) - p < 8) { return 0 - 1; }
+    var n: int64 := mp4Get32(buf, p + 4);
+    if (n > (peek64(pEnd) - p - 8) / width) { return 0 - 1; }
+    poke64(pCount, n);
+    return buf + p + 8;
+}
+
+// MPEG-4 descriptor at pos: returns the payload start and stores the payload end
+// in *pEnd; -1 unless the tag matches and the length fits.
+fn mp4Descr(buf: int64, pos: int64, end: int64, tag: int64, pEnd: int64): int64 {
+    if (pos >= end || peek8(buf + pos) != tag) { return 0 - 1; }
+    pos += 1;
+    var n: int64 := 0;
+    var i: int64 := 0;
+    var more: int64 := 1;
+    while (more != 0) {
+        if (i == 4 || pos >= end) { return 0 - 1; }
+        var b: int64 := peek8(buf + pos);
+        pos += 1;
+        i += 1;
+        n := (n << 7) | (b & 127);
+        more := b & 128;
+    }
+    if (n > end - pos) { return 0 - 1; }
+    poke64(pEnd, pos + n);
+    return pos;
+}
+
+// ES_Descriptor → DecoderConfigDescriptor → DecoderSpecificInfo.
+fn mp4Esds(buf: int64, p: int64, end: int64, trk: int64, pEnd: int64): int64 {
+    var es: int64 := mp4Descr(buf, p + 4, end, 3, pEnd);
+    if (es < 0 || peek64(pEnd) - es < 3) { return MP4_ERR_FORMAT; }
+    var esEnd: int64 := peek64(pEnd);
+    var flags: int64 := peek8(buf + es + 2);
+    var q: int64 := es + 3;
+    if ((flags & 128) != 0) { q += 2; }
+    if ((flags & 64) != 0) {
+        if (q >= esEnd) { return MP4_ERR_FORMAT; }
+        q += 1 + peek8(buf + q);
+    }
+    if ((flags & 32) != 0) { q += 2; }
+    var dc: int64 := mp4Descr(buf, q, esEnd, 4, pEnd);
+    if (dc < 0 || peek64(pEnd) - dc < 13) { return MP4_ERR_FORMAT; }
+    var dcEnd: int64 := peek64(pEnd);
+    poke64(trk + MP4T_OBJECT_TYPE, peek8(buf + dc));
+    if (dc + 13 == dcEnd) { return 1; }                   // MP3 in MP4: no specific info
+    var si: int64 := mp4Descr(buf, dc + 13, dcEnd, 5, pEnd);
+    if (si < 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_CONFIG, buf + si);
+    poke64(trk + MP4T_CONFIG_LEN, peek64(pEnd) - si);
+    return 1;
+}
+
+// First stsd entry: codec, picture or sound format and the decoder configuration.
+fn mp4Entry(buf: int64, p: int64, end: int64, trk: int64, pEnd: int64): int64 {
+    if (end - p < 16 || mp4Get32(buf, p + 4) < 1) { return MP4_ERR_FORMAT; }
+    var e: int64 := p + 8;
+    var size: int64 := mp4Size(buf, e, end);
+    if (size < 8 || size > end - e || mp4Get32(buf, e) == 1) { return MP4_ERR_FORMAT; }
+    var eEnd: int64 := e + size;
+    var cc: int64 := mp4Get32(buf, e + 4);
+    poke64(trk + MP4T_CODEC, cc);
+    if (cc == 0x656E6376 || cc == 0x656E6361) { return MP4_ERR_UNSUPPORTED; }  // 'encv', 'enca'
+    var handler: int64 := peek64(trk + MP4T_HANDLER);
+    if (handler == MP4_HANDLER_VIDEO) {
+        if (size < 86) { return MP4_ERR_FORMAT; }
+        poke64(trk + MP4T_WIDTH, mp4Get16(buf, e + 32));
+        poke64(trk + MP4T_HEIGHT, mp4Get16(buf, e + 34));
+        if (cc != 0x61766331 && cc != 0x61766333) { return 1; }               // 'avc1', 'avc3'
+        var c: int64 := mp4Child(buf, e + 86, eEnd, 0x61766343, pEnd);        // 'avcC'
+        if (c <= 0) { return MP4_ERR_FORMAT; }
+        poke64(trk + MP4T_CONFIG, buf + c);
+        poke64(trk + MP4T_CONFIG_LEN, peek64(pEnd) - c);
+    } else if (handler == MP4_HANDLER_AUDIO) {
+        if (size < 36) { return MP4_ERR_FORMAT; }
+        var ver: int64 := mp4Get16(buf, e + 16);
+        if (ver > 1) { return MP4_ERR_UNSUPPORTED; }
+        poke64(trk + MP4T_CHANNELS, mp4Get16(buf, e + 24));
+        poke64(trk + MP4T_SAMPLE_RATE, mp4Get16(buf, e + 32));
+        if (cc != 0x6D703461) { return 1; }                                    // 'mp4a'
+        var kids: int64 := e + 36 + ver * 16;                                  // QuickTime v1: 16 more
+        if (kids > eEnd) { return MP4_ERR_FORMAT; }
+        var d: int64 := mp4Child(buf, kids, eEnd, 0x65736473, pEnd);          // 'esds'
+        if (d <= 0) { return MP4_ERR_FORMAT; }
+        return mp4Esds(buf, d, peek64(pEnd), trk, pEnd);
+    }
+    return 1;
+}
+
+fn mp4Open(buf: int64, len: int64, index: int64, trk: int64, pEnd: int64): int64 {
+    if (len < 8 || index < 0) { return MP4_ERR_FORMAT; }
+    var moof: int64 := mp4FindBox(buf, 0, len, 0x6D6F6F66);
+    if (moof >= 0) { return MP4_ERR_UNSUPPORTED; }
+    var moov: int64 := mp4Child(buf, 0, len, 0x6D6F6F76, pEnd);
+    if (moov <= 0) { return MP4_ERR_FORMAT; }
+    var moovEnd: int64 := peek64(pEnd);
+    var mvex: int64 := mp4Child(buf, moov, moovEnd, 0x6D766578, pEnd);
+    if (mvex != 0) { return MP4_ERR_UNSUPPORTED; }
+
+    // the index-th 'trak'
+    var pos: int64 := moov;
+    var trak: int64 := 0;
+    var trakEnd: int64 := 0;
+    var n: int64 := 0;
+    while (n <= index) {
+        trak := mp4Child(buf, pos, moovEnd, 0x7472616B, pEnd);
+        if (trak == 0) { return MP4_ERR_NOTRACK; }
+        if (trak < 0) { return MP4_ERR_FORMAT; }
+        trakEnd := peek64(pEnd);
+        pos := trakEnd;
+        n += 1;
+    }
+
+    var mdia: int64 := mp4Child(buf, trak, trakEnd, 0x6D646961, pEnd);
+    if (mdia <= 0) { return MP4_ERR_FORMAT; }
+    var mdiaEnd: int64 := peek64(pEnd);
+    var mdhd: int64 := mp4Child(buf, mdia, mdiaEnd, 0x6D646864, pEnd);
+    if (mdhd <= 0 || peek64(pEnd) - mdhd < 20) { return MP4_ERR_FORMAT; }
+    if (peek8(buf + mdhd) == 1) {
+        if (peek64(pEnd) - mdhd < 32) { return MP4_ERR_FORMAT; }
+        poke64(trk + MP4T_TIMESCALE, mp4Get32(buf, mdhd + 20));
+        poke64(trk + MP4T_DURATION, mp4Get64(buf, mdhd + 24));
+    } else {
+        poke64(trk + MP4T_TIMESCALE, mp4Get32(buf, mdhd + 12));
+        poke64(trk + MP4T_DURATION, mp4Get32(buf, mdhd + 16));
+    }
+    if (peek64(trk + MP4T_TIMESCALE) <= 0) { return MP4_ERR_FORMAT; }
+    var hdlr: int64 := mp4Child(buf, mdia, mdiaEnd, 0x68646C72, pEnd);
+    if (hdlr <= 0 || peek64(pEnd) - hdlr < 12) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_HANDLER, mp4Get32(buf, hdlr + 8));
+
+    var minf: int64 := mp4Child(buf, mdia, mdiaEnd, 0x6D696E66, pEnd);
+    if (minf <= 0) { return MP4_ERR_FORMAT; }
+    var stbl: int64 := mp4Child(buf, minf, peek64(pEnd), 0x7374626C, pEnd);
+    if (stbl <= 0) { return MP4_ERR_FORMAT; }
+    var end: int64 := peek64(pEnd);
+
+    var stsd: int64 := mp4Child(buf, stbl, end, 0x73747364, pEnd);
+    if (stsd <= 0) { return MP4_ERR_FORMAT; }
+    var rc: int64 := mp4Entry(buf, stsd, peek64(pEnd), trk, pEnd);
+    if (rc != 1) { return rc; }
+
+    var t: int64 := mp4Table(buf, stbl, end, 0x73747473, 8, trk + MP4T_STTS_N, pEnd);   // 'stts'
+    if (t <= 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_STTS, t);
+    t := mp4Table(buf, stbl, end, 0x63747473, 8, trk + MP4T_CTTS_N, pEnd);              // 'ctts'
+    if (t < 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_CTTS, t);
+    t := mp4Table(buf, stbl, end, 0x73747363, 12, trk + MP4T_STSC_N, pEnd);             // 'stsc'
+    if (t <= 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_STSC, t);
+    t := mp4Table(buf, stbl, end, 0x73747373, 4, trk + MP4T_STSS_N, pEnd);              // 'stss'
+    if (t < 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_STSS, t);
+    var width: int64 := 4;
+    t := mp4Table(buf, stbl, end, 0x7374636F, 4, trk + MP4T_STCO_N, pEnd);              // 'stco'
+    if (t == 0) {
+        width := 8;
+        t := mp4Table(buf, stbl, end, 0x636F3634, 8, trk + MP4T_STCO_N, pEnd);          // 'co64'
+    }
+    if (t <= 0) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_STCO, t);
+    poke64(trk + MP4T_CO_BYTES, width);
+
+    // stsz: fixed size or 32-bit table; stz2: 4, 8 or 16 bit table
+    var bits: int64 := 32;
+    var z: int64 := mp4Child(buf, stbl, end, 0x7374737A, pEnd);                          // 'stsz'
+    var isZ2: int64 := 0;
+    if (z == 0) {
+        z := mp4Child(buf, stbl, end, 0x73747A32, pEnd);                                 // 'stz2'
+        isZ2 := 1;
+    }
+    if (z <= 0 || peek64(pEnd) - z < 12) { return MP4_ERR_FORMAT; }
+    var fixed: int64 := 0;
+    if (isZ2 != 0) {
+        bits := peek8(buf + z + 7);
+        if (bits != 4 && bits != 8 && bits != 16) { return MP4_ERR_FORMAT; }
+    } else {
+        fixed := mp4Get32(buf, z + 4);
+    }
+    var count: int64 := mp4Get32(buf, z + 8);
+    // every sample occupies file bytes; this bounds the iteration
+    if (count > len) { return MP4_ERR_FORMAT; }
+    if (fixed == 0 && (count * bits + 7) / 8 > peek64(pEnd) - z - 12) { return MP4_ERR_FORMAT; }
+    poke64(trk + MP4T_SAMPLE_COUNT, count);
+    poke64(trk + MP4T_STSZ, buf + z + 12);
+    poke64(trk + MP4T_SIZE_FIXED, fixed);
+    poke64(trk + MP4T_SIZE_BITS, bits);
+    return 1;
+}
+
+// Sets the read cursor of an open track back to the first sample.
+pub fn Mp4TrackRewind(trk: int64): void {
+    var i: int64 := MP4T_I;
+    while (i < MP4_TRACK_SIZE) {
+        poke64(trk + i, 0);
+        i += 8;
+    }
+}
+
+// Opens track `index` (0-based, order of the 'trak' boxes) of the MP4 in
+// buf[0..len). trk: MP4_TRACK_SIZE bytes, valid while buf is. Returns 1 or a
+// negative MP4_ERR_*; count tracks by opening until MP4_ERR_NOTRACK.
+pub fn Mp4TrackOpen(buf: int64, len: int64, index: int64, trk: int64): int64 {
+    var i: int64 := 0;
+    while (i < MP4_TRACK_SIZE) {
+        poke64(trk + i, 0);
+        i += 8;
+    }
+    poke64(trk + MP4T_BUF, buf);
+    poke64(trk + MP4T_LEN, len);
+    var rc: int64 := mp4Open(buf, len, index, trk, trk + MP4T_END);
+    if (rc != 1) { poke64(trk + MP4T_SAMPLE_COUNT, 0); }
+    return rc;
+}
+
+// Value of the next sample in a run-length table (stts, ctts). Advances to the next run when the
+// current one is used up; returns 0 when the table is exhausted.
+fn mp4Run(trk: int64, table: int64, count: int64, iOff: int64, leftOff: int64, pVal: int64): int64 {
+    while (peek64(trk + leftOff) == 0) {
+        var i: int64 := peek64(trk + iOff);
+        if (i >= count) { return 0; }
+        poke64(trk + leftOff, mp4Get32(table, i * 8));
+        poke64(trk + iOff, i + 1);
+    }
+    poke64(trk + leftOff, peek64(trk + leftOff) - 1);
+    poke64(pVal, mp4Get32(table, (peek64(trk + iOff) - 1) * 8 + 4));
+    return 1;
+}
+
+// Next sample in decoding order into smp (MP4_SAMPLE_SIZE bytes).
+// Returns 1, 0 after the last sample, or MP4_ERR_*; errors are final until
+// Mp4TrackRewind.
+pub fn Mp4SampleNext(trk: int64, smp: int64): int64 {
+    var i: int64 := peek64(trk + MP4T_I);
+    if (i >= peek64(trk + MP4T_SAMPLE_COUNT)) { return 0; }
+    var buf: int64 := peek64(trk + MP4T_BUF);
+    var len: int64 := peek64(trk + MP4T_LEN);
+
+    // chunk position
+    var stsc: int64 := peek64(trk + MP4T_STSC);
+    var nsc: int64 := peek64(trk + MP4T_STSC_N);
+    var k: int64 := peek64(trk + MP4T_STSC_I);
+    var chunk: int64 := peek64(trk + MP4T_CHUNK);
+    var inChunk: int64 := peek64(trk + MP4T_IN_CHUNK);
+    var newChunk: int64 := 0;
+    if (i == 0) {
+        if (nsc < 1 || mp4Get32(stsc, 0) != 1) { return MP4_ERR_FORMAT; }
+        newChunk := 1;
+    } else if (inChunk >= mp4Get32(stsc, k * 12 + 4)) {
+        chunk += 1;
+        inChunk := 0;
+        newChunk := 1;
+        if (k + 1 < nsc && mp4Get32(stsc, (k + 1) * 12) == chunk + 1) { k += 1; }
+    }
+    if (mp4Get32(stsc, k * 12 + 4) < 1) { return MP4_ERR_FORMAT; }
+    if (mp4Get32(stsc, k * 12 + 8) != 1) { return MP4_ERR_UNSUPPORTED; }
+    var off: int64 := peek64(trk + MP4T_OFF);
+    if (newChunk != 0) {
+        if (chunk >= peek64(trk + MP4T_STCO_N)) { return MP4_ERR_FORMAT; }
+        var tab: int64 := peek64(trk + MP4T_STCO);
+        if (peek64(trk + MP4T_CO_BYTES) == 4) { off := mp4Get32(tab, chunk * 4); }
+        else { off := mp4Get64(tab, chunk * 8); }
+    }
+
+    var size: int64 := peek64(trk + MP4T_SIZE_FIXED);
+    if (size == 0) {
+        var z: int64 := peek64(trk + MP4T_STSZ);
+        var bits: int64 := peek64(trk + MP4T_SIZE_BITS);
+        if (bits == 32) { size := mp4Get32(z, i * 4); }
+        else if (bits == 16) { size := mp4Get16(z, i * 2); }
+        else if (bits == 8) { size := peek8(z + i); }
+        else if ((i & 1) == 0) { size := peek8(z + i / 2) >> 4; }
+        else { size := peek8(z + i / 2) & 15; }
+    }
+    if (off < 0 || off > len || size > len - off) { return MP4_ERR_FORMAT; }
+
+    // time
+    if (mp4Run(trk, peek64(trk + MP4T_STTS), peek64(trk + MP4T_STTS_N),
+               MP4T_STTS_I, MP4T_STTS_LEFT, smp + MP4S_DURATION) == 0) { return MP4_ERR_FORMAT; }
+    var cts: int64 := 0;
+    if (peek64(trk + MP4T_CTTS) != 0) {
+        // a ctts that ends early leaves the remaining samples at offset 0
+        if (mp4Run(trk, peek64(trk + MP4T_CTTS), peek64(trk + MP4T_CTTS_N),
+                   MP4T_CTTS_I, MP4T_CTTS_LEFT, smp + MP4S_PTS) != 0) {
+            cts := peek64(smp + MP4S_PTS);
+            if (cts >= 0x80000000) { cts := cts - 0x100000000; }   // signed (version 1)
+        }
+    }
+
+    // sync sample table: ascending sample numbers; absent = every sample
+    var key: int64 := 1;
+    var stss: int64 := peek64(trk + MP4T_STSS);
+    if (stss != 0) {
+        key := 0;
+        var s: int64 := peek64(trk + MP4T_STSS_I);
+        var ns: int64 := peek64(trk + MP4T_STSS_N);
+        while (s < ns && mp4Get32(stss, s * 4) < i + 1) { s += 1; }
+        if (s < ns && mp4Get32(stss, s * 4) == i + 1) { key := 1; }
+        poke64(trk + MP4T_STSS_I, s);
+    }
+
+    var dts: int64 := peek64(trk + MP4T_DTS);
+    poke64(smp + MP4S_OFFSET, off);
+    poke64(smp + MP4S_SIZE, size);
+    poke64(smp + MP4S_DTS, dts);
+    poke64(smp + MP4S_PTS, dts + cts);
+    poke64(smp + MP4S_KEY, key);
+
+    poke64(trk + MP4T_DTS, dts + peek64(smp + MP4S_DURATION));
+    poke64(trk + MP4T_I, i + 1);
+    poke64(trk + MP4T_CHUNK, chunk);
+    poke64(trk + MP4T_IN_CHUNK, inChunk + 1);
+    poke64(trk + MP4T_STSC_I, k);
+    poke64(trk + MP4T_OFF, off + size);
     return 1;
 }
