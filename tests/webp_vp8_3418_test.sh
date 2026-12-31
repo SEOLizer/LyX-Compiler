@@ -26,8 +26,11 @@
 #                    libwebp bricht in der vollen Transformation bei 16 Bit um (#3489)
 #
 # Nicht abgedeckt: Token-Wahrscheinlichkeits-Updates, Segment-absolut-Modus.
-# Bekannte Abweichung: einzelne stark verzerrte Dateien ergeben andere Pixel als
-# libwebp (4 von 2385 dekodierten Mutanten; ffmpeg liest sie wieder anders).
+# Bekannte Abweichung (3000 Mutanten, Seed 1, nur ungueltige Stroeme):
+#   4 mit anderen Pixeln -- alle mit 0xFF als erstem Byte der Token-Partition
+#     (Bool-Dekoder startet mit Wert >= Bereich; kein Encoder erzeugt das).
+#     libwebp verwirft dann beim Nachladen Bits, dieser Dekoder nicht.
+#   5 mit anderem Annahme-Urteil (3 nimmt nur Lyx an, 2 nur libwebp); Ursache offen.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
