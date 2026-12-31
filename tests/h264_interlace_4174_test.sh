@@ -42,4 +42,14 @@ while read -r name modus soll; do
     echo "SKIP $name: ffmpeg fehlt"
   fi
 done < "$DATA/il.sha256"
+# Gekuerzte und verfaelschte Halbbildstroeme: Fehler oder Bilder, kein Absturz
+f="$TMP/paff_syn.264"; n=$(stat -c %s "$f"); ab=0
+for off in 40 1500 3100 3170 9000 20011 33333 60000; do
+  head -c "$off" "$f" > "$TMP/m.264"
+  lauf "$TMP/h264_dec" y "$TMP/m.264" > /dev/null 2>&1; [ $? -ge 124 ] && ab=1
+  cp "$f" "$TMP/m.264"
+  printf '\377\0\125' | dd of="$TMP/m.264" bs=1 seek=$((off % n)) conv=notrunc status=none
+  lauf "$TMP/h264_dec" y "$TMP/m.264" > /dev/null 2>&1; [ $? -ge 124 ] && ab=1
+done
+[ $ab = 0 ] && ok "gekuerzte und verfaelschte Eingaben" || nok "Absturz bei beschaedigter Eingabe"
 exit $FEHL
