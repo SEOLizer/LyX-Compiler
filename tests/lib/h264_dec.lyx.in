@@ -1,0 +1,138 @@
+// Treiber fuer tests/h264_baseline_4171_test.sh (#4171).
+//   h264_dec y <annexb>   dekodierte Bilder (yuv420p) nach stdout
+//   h264_dec l <annexb>   wie y, holt Bilder erst, wenn Send danach verlangt
+//   h264_dec a <annexb> <avcC>  wie y, Parametersaetze nur aus dem avcC-Satz
+//   h264_dec p <annexb>   je Ausgabebild: pts und POC
+//   h264_dec m <annexb>   verfaelschte und gekuerzte Stroeme
+// Jede NAL-Einheit endet unmittelbar vor einer nicht abgebildeten Seite.
+unit main;
+import std.io;
+import std.alloc;
+import std.fs;
+import std.codec.h264;
+import std.codec.h264_dec;
+
+fn plane(p: int64, stride: int64, w: int64, h: int64): void {
+  var y: int64 := 0;
+  while (y < h) {
+    StdoutWrite((p + y * stride) as pchar, w);
+    y += 1;
+  }
+}
+
+var gLazy: int64 := 0;
+var gNoSets: int64 := 0;
+
+// Alle wartenden Bilder; out 1 schreibt sie, 2 nennt pts und POC.
+fn drainOut(d: int64, frame: int64, out: int64): int64 {
+  var n: int64 := 0;
+  while (H264DecReceive(d, frame) == 1) {
+    if (out == 2) {
+      PrintInt(peek64(frame + H264_FRAME_PTS * 8)); PrintStr(" "c);
+      PrintInt(peek64(frame + H264_FRAME_POC * 8)); PrintStr("\n"c);
+    }
+    if (out == 1) {
+      var w: int64 := peek64(frame + H264_FRAME_WIDTH * 8);
+      var h: int64 := peek64(frame + H264_FRAME_HEIGHT * 8);
+      var sy: int64 := peek64(frame + H264_FRAME_STRIDE_Y * 8);
+      var sc: int64 := peek64(frame + H264_FRAME_STRIDE_C * 8);
+      plane(peek64(frame + H264_FRAME_Y * 8), sy, w, h);
+      plane(peek64(frame + H264_FRAME_CB * 8), sc, w / 2, h / 2);
+      plane(peek64(frame + H264_FRAME_CR * 8), sc, w / 2, h / 2);
+    }
+    n += 1;
+  }
+  return n;
+}
+
+// Ein Strom; Rueckgabe: erster Fehler oder 0. nFrames zaehlt die Bilder.
+fn stream(d: int64, src: int64, n: int64, end: int64, frame: int64, out: int64, pFrames: int64): int64 {
+  var p: int64 := H264AnnexBNext(src, n, 0);
+  var first: int64 := 0;
+  var frames: int64 := 0;
+  var pts: int64 := 0;
+  while (p >= 0) {
+    var e: int64 := H264AnnexBEnd(src, n, p);
+    var len: int64 := e - p;
+    var data: int64 := end - len;
+    var i: int64 := 0;
+    while (i < len) { poke8(data + i, peek8(src + p + i)); i += 1; }
+    var rc: int64 := 0;
+    var kind: int64 := peek8(data) & 31;
+    if (gNoSets == 0 || (kind != 7 && kind != 8)) { rc := H264DecSend(d, data, len, pts); }
+    if (gLazy == 0) { frames += drainOut(d, frame, out); }
+    while (rc == H264_E_AGAIN) {       // ein IDR leert erst den Speicher: ggf. zweimal
+      frames += drainOut(d, frame, out);
+      rc := H264DecSend(d, data, len, pts);
+      if (gLazy == 0) { frames += drainOut(d, frame, out); }
+    }
+    if (rc < 0 && first == 0) { first := rc; }
+    pts += 1;
+    p := H264AnnexBNext(src, n, e);
+  }
+  var rc: int64 := H264DecDrain(d);
+  if (rc < 0 && first == 0) { first := rc; }
+  frames += drainOut(d, frame, out);
+  poke64(pFrames, frames);
+  return first;
+}
+
+fn main(): int64 {
+  var mode: int64 := peek8(GetArg(1) as int64);
+  var cap: int64 := 8388608;
+  var file: int64 := alloc(cap);
+  var n: int64 := ReadFile(GetArg(2) as pchar, file as pchar, cap);
+  if (n <= 0) { return 99; }
+  var region: int64 := mmap(0, cap + 4096, 3, 34, -1, 0);
+  munmap(region + cap, 4096);
+  var end: int64 := region + cap;
+  var frame: int64 := alloc(H264_FRAME_BYTES);
+  var count: int64 := alloc(8);
+
+  if (mode != 109) {          // y l a p
+    var d: int64 := H264DecNew();
+    var out: int64 := 1;
+    if (mode == 108) { gLazy := 1; }
+    if (mode == 112) { out := 2; }
+    if (mode == 97) {
+      var avcc: int64 := alloc(4096);
+      var k: int64 := ReadFile(GetArg(3) as pchar, avcc as pchar, 4096);
+      if (H264DecExtradata(d, avcc, k) != 0) { return 98; }
+      gNoSets := 1;
+    }
+    var rc: int64 := stream(d, file, n, end, frame, out, count);
+    H264DecFree(d);
+    return 0 - rc;
+  }
+  // m: je Fall ein neuer Dekoder und ein verfaelschtes Byte
+  var copy: int64 := alloc(n + 8);
+  var cases: int64 := 0;
+  var errors: int64 := 0;
+  var step: int64 := n / 600 + 1;
+  var off: int64 := 0;
+  while (off < n) {
+    var i: int64 := 0;
+    while (i < n) { poke8(copy + i, peek8(file + i)); i += 1; }
+    var o: int64 := peek8(file + off);
+    var k: int64 := cases % 10;
+    var v: int64 := o ^ (1 << (k & 7));
+    if (k == 8) { v := 0; }
+    if (k == 9) { v := 255; }
+    poke8(copy + off, v);
+    var d: int64 := H264DecNew();
+    if (stream(d, copy, n, end, frame, 0, count) != 0) { errors += 1; }
+    H264DecFree(d);
+    cases += 1;
+    off += step;
+  }
+  var cut: int64 := 1;
+  while (cut < n) {
+    var d: int64 := H264DecNew();
+    stream(d, file, cut, end, frame, 0, count);
+    H264DecFree(d);
+    cases += 1;
+    cut += step * 4;
+  }
+  PrintStr("DONE "c); PrintInt(cases); PrintStr(" "c); PrintInt(errors); PrintStr("\n"c);
+  return 0;
+}
