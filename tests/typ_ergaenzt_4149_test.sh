@@ -32,4 +32,18 @@ fn main(): int64 {
 }
 LYX
 fall typ 530197323 "x86_64 arm64 riscv64" "quelle lyu"
+# `var x := feld[i]` im Rumpf einer als Quelle importierten Unit, feld = Modulvariable.
+quelle modul u.lyx <<'LYX'
+unit u;
+type P = struct { c: int64; d: int64; };
+var feld: [4]P;
+pub fn lauf(): int64 { feld[3].c := 9; var x := feld[3]; x.c := x.c - 1; return x.c * 10 + feld[3].c; }
+LYX
+quelle modul m.lyx <<'LYX'
+import std.io;
+import u;
+fn main(): int64 { PrintInt(lauf()); return 0; }
+LYX
+fall modul 89 "x86_64 arm64 riscv64" "quelle lyu"
+
 ende
