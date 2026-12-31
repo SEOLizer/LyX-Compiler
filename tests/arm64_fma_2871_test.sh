@@ -9,8 +9,7 @@
 #     fma ist GENAU EINE Rundung, das Ergebnis ist also eindeutig),
 #   - Grenzfaelle, bei denen sich eine Rundung von zwei unterscheidet -- ohne
 #     die waere der Test auch von `a*b + c` erfuellt,
-#   - Gegenprobe, dass der Panikzweig fuer riscv BLEIBT: ein Test, der nur die
-#     ARM-Seite prueft, bemerkt nicht, wenn die Weiche zu weit aufgeht (#1823).
+#   - riscv64 rechnet den direkten Aufruf ebenfalls (#4162).
 #
 # qemu ist hier gueltige Evidenz, weil nur Korrektheit geprueft wird. Keine
 # Zahl in diesem Test ist eine Zeitaussage (env:aurum:cross_toolchains).
@@ -126,22 +125,18 @@ else
   pr no "direkte Sonde uebersetzt nicht fuer arm64"
 fi
 
-# 5) Gegenprobe: riscv64 hat den Befehl NICHT, der Panikzweig muss bleiben.
-#    Die Einheit muss trotzdem UEBERSETZEN -- genau das war die Absicht von
-#    #2403 und sie gilt weiter.
+# 5) riscv64 hat FMADD.D (#4162): derselbe direkte Aufruf rechnet dort.
 "$LYXC" --std-path="$REPO" --target=riscv64 "$T/direkt.lyx" -o "$T/d_rv" >> "$T/b1.log" 2>&1
 if [ ! -x "$T/d_rv" ]; then
-  pr no "riscv64 uebersetzt die Einheit nicht mehr -- der Panikzweig muss UEBERSETZEN, nur der Aufruf scheitern"
+  pr no "riscv64 uebersetzt die Einheit nicht"
 elif [ -n "$QEMU_RISCV64" ]; then
-  ( ulimit -v 4000000; timeout 120 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu "$T/d_rv" ) > "$T/rv.out" 2>/dev/null
-  rc=$?
-  if [ "$rc" -ne 0 ] && ! grep -q "ERGEBNIS" "$T/rv.out"; then
-    pr ok "riscv64: der Aufruf scheitert laut (rc $rc), kein Ergebnis"
-  else
-    pr no "riscv64 lieferte rc $rc und '$(cat "$T/rv.out")' -- die Weiche ist zu weit offen"
-  fi
+  d=$( ( ulimit -v 4000000; timeout 120 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu "$T/d_rv" ) 2>/dev/null )
+  case "$d" in
+    *"ERGEBNIS 32"*) pr ok "riscv64: fma(3,7,11) = 32" ;;
+    *) pr no "riscv64 lieferte '$d', erwartet 32" ;;
+  esac
 else
-  echo "SKIP riscv-Gegenprobe: "$QEMU_RISCV64" fehlt"
+  echo "SKIP riscv: qemu-riscv64 fehlt"
 fi
 
 # 6) windows-arm64 teilt den Rumpf (_builtinOhneOS). Wer nur den Linux-Zweig
@@ -155,4 +150,4 @@ fi
 
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ] || exit 1
-echo "OK: FMADD auf AArch64 bitgleich zur einen Rundung; Panikzweig bleibt fuer riscv (#2871)"
+echo "OK: FMADD auf AArch64 bitgleich zur einen Rundung (#2871), riscv64 rechnet (#4162)"

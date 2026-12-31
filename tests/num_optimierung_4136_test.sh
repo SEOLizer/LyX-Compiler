@@ -25,8 +25,6 @@ fn rest(a: Faktor, b: Faktor, c: Faktor, d: Faktor): f64 {
     return (x * y - z * w) as f64;
 }
 
-// fma() nur ueber `return`: direkt in eine Variable wandelt x86-64 das
-// Bitmuster faelschlich als Ganzzahl.
 fn verschmolzen(a: f64, b: f64, c: f64): f64 { return fma(a, b, c); }
 
 fn main(): int64 {
@@ -55,15 +53,11 @@ lauf() {   # lauf NAME QEMU SCHALTER...
   local out; out="$(timeout 30 $q ./acc 2>&1 | tr '\n' ' ')"
   # erste Zahl: num-Rumpf (getrennt gerundet), zweite: Gegenprobe (verschmolzen)
   local soll="0 -1 "
-  # riscv64 zaehlt nur das erste Feld: die Gegenprobe haengt an fma() dort
-  [ "$n" = riscv64 ] && { soll="0"; out="${out%% *}"; }
   if [ "$out" = "$soll" ]; then ok "$n"; else nok "$n" "$out"; fi
 }
 lauf x86_ohne_opt "" --no-opt
 lauf x86_O3       "" -O3
 lauf arm64        "${QEMU_ARM64:-fehlt_arm64}" --target=arm64
-# riscv64: ein Programm mit fma() endet dort ohne Ausgabe mit Exit 1; darum
-# zaehlt nur die erste Zahl, der num-Rumpf.
 lauf riscv64      "${QEMU_RISCV64:-fehlt_riscv64}" --target=riscv64
 [ $FAIL = 0 ] && echo "ALL PASS"
 exit $FAIL
