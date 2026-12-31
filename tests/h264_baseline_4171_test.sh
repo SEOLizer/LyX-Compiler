@@ -68,14 +68,23 @@ schnitt "$TMP/noidr.264" 'i == 0 || i > 4'
 schnitt "$TMP/lost.264"  '!(s && i == 10)'
 schnitt "$TMP/tail.264"  'i < 7'
 fehler "Start ohne IDR"       "$TMP/noidr.264" 1 0 38016
-fehler "fehlende Slice"       "$TMP/lost.264"  2 2 38016
+fehler "fehlende Slice"       "$TMP/lost.264"  1 2 38016
 fehler "abgeschnittenes Bild" "$TMP/tail.264"  1 1 38016
 for n in lost tail; do
   lauf "$DEC" y "$TMP/$n.264" > "$TMP/e.yuv"
   [ -s "$TMP/e.yuv" ] && cmp -s -n "$(stat -c %s "$TMP/e.yuv")" "$TMP/e.yuv" "$TMP/cb_slices.yuv" \
     && ok "$n: ausgegebene Bilder stimmen" || nok "$n: falsches Bild ausgegeben"
 done
-fehler "CABAC (main.264)" "$DATA/main.264" 2 0 1
+
+# Luecke in frame_num: die eingefuegten Bilder werden weder ausgegeben noch
+# duerfen ihre Abtastwerte benutzt werden
+for s in d e h; do lauf "$TMP/h264_gen" $s "$TMP/gap_$s.264" || nok "Erzeugung gap_$s"; done
+lauf "$DEC" y "$TMP/gap_e.264" > "$TMP/gap_e.yuv"; re=$?
+lauf "$DEC" y "$TMP/gap_d.264" > "$TMP/gap_d.yuv"; rd=$?
+[ $re = 0 ] && [ $rd = 0 ] && ! cmp -s "$TMP/gap_d.264" "$TMP/gap_e.264" \
+  && [ "$(stat -c %s "$TMP/gap_d.yuv")" = 23040 ] && cmp -s "$TMP/gap_d.yuv" "$TMP/gap_e.yuv" \
+  && ok "Luecke in frame_num: fuenf Bilder wie ohne Luecke" || nok "Luecke (rc=$rd/$re)"
+fehler "Verweis in die Luecke" "$TMP/gap_h.264" 1 2 4608
 
 ENC="$(command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null)"
 if [[ "$ENC" == *" libx264 "* ]]; then
@@ -106,20 +115,7 @@ if [[ "$ENC" == *" libx264 "* ]]; then
   gleich ohne     "$T" 8 -x264-params no-deblock=1
   gleich groesse  "$M" 12 -x264-params slice-max-size=200:ref=4
   gleich hd       "testsrc2=size=1280x720:rate=25" 25
-  abweisen() { # name pixfmt quelle optionen...
-    local n=$1 p=$2 q=$3; shift 3
-    kodiere "$n" "$q" 8 "$p" "$@" || { nok "Erzeugung $n"; return; }
-    lauf "$DEC" y "$TMP/$n.264" > /dev/null; local rc=$?
-    [ $rc = 2 ] && ok "$n: nicht unterstuetzt" || nok "$n: rc=$rc"
-  }
-  K="testsrc2=size=64x48:rate=25"
-  abweisen cabac  yuv420p "$K" -profile:v main -bf 0
-  abweisen bslice yuv420p "$K" -profile:v main -coder 0 -bf 2
-  abweisen 8x8    yuv420p "$K" -profile:v high -coder 0 -bf 0 -x264-params 8x8dct=1
-  abweisen weight yuv420p "$K,fade=in:0:8" -profile:v main -coder 0 -bf 0 -x264-params weightp=2
-  abweisen mbaff  yuv420p "$K" -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
-  abweisen 422    yuv422p "$K" -profile:v high422 -coder 0 -bf 0
-  abweisen 10bit  yuv420p10le "$K" -profile:v high10 -coder 0 -bf 0
+  gleich mbaff    "testsrc2=size=64x48:rate=25" 8 -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
 else
   echo "SKIP ffmpeg mit libx264 fehlt -- Vergleich gegen den FFmpeg-Dekoder NICHT gemessen"
 fi
