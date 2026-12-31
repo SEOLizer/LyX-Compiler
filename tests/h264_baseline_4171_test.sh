@@ -75,7 +75,6 @@ for n in lost tail; do
   [ -s "$TMP/e.yuv" ] && cmp -s -n "$(stat -c %s "$TMP/e.yuv")" "$TMP/e.yuv" "$TMP/cb_slices.yuv" \
     && ok "$n: ausgegebene Bilder stimmen" || nok "$n: falsches Bild ausgegeben"
 done
-fehler "CABAC (main.264)" "$DATA/main.264" 2 0 1
 
 ENC="$(command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null)"
 if [[ "$ENC" == *" libx264 "* ]]; then
@@ -113,10 +112,6 @@ if [[ "$ENC" == *" libx264 "* ]]; then
     [ $rc = 2 ] && ok "$n: nicht unterstuetzt" || nok "$n: rc=$rc"
   }
   K="testsrc2=size=64x48:rate=25"
-  abweisen cabac  yuv420p "$K" -profile:v main -bf 0
-  abweisen bslice yuv420p "$K" -profile:v main -coder 0 -bf 2
-  abweisen 8x8    yuv420p "$K" -profile:v high -coder 0 -bf 0 -x264-params 8x8dct=1
-  abweisen weight yuv420p "$K,fade=in:0:8" -profile:v main -coder 0 -bf 0 -x264-params weightp=2
   abweisen mbaff  yuv420p "$K" -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
   abweisen 422    yuv422p "$K" -profile:v high422 -coder 0 -bf 0
   abweisen 10bit  yuv420p10le "$K" -profile:v high10 -coder 0 -bf 0

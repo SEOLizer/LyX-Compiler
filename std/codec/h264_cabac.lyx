@@ -1,0 +1,158 @@
+// std/codec/h264_cabac.lyx — CABAC arithmetic decoding engine
+// (ITU-T H.264 06/26, 9.3.1 and 9.3.3.2). Binarisations and context selection
+// belong to the picture decoder, std.codec.h264_dec.
+
+@description("H.264 CABAC arithmetic decoding engine")
+@author("Andreas Röne")
+@copyright("2026 Andreas Röne")
+unit std.codec.h264_cabac;
+
+import std.codec.h264_tables;
+
+// State block, H264_CABAC_BYTES long: 64 bytes of registers, one byte per
+// context (pStateIdx * 2 + valMPS), rangeTabLPS, transIdxLPS.
+pub con H264_CABAC_BYTES: int64 := 1408;
+
+con C_BUF:   int64 := 0;
+con C_POS:   int64 := 8;     // bit position
+con C_END:   int64 := 16;    // bits available
+con C_RANGE: int64 := 24;
+con C_OFF:   int64 := 32;
+con C_OVER:  int64 := 40;    // set when a bit behind the end was asked for
+con C_CTX:   int64 := 64;    // 1024 bytes
+con C_LPS:   int64 := 1088;  // 64 x 4
+con C_TRANS: int64 := 1344;  // 64
+
+fn h264cNumbers(t: pchar, dst: int64): int64 {
+  var p: int64 := t as int64;
+  var i: int64 := 0;
+  var k: int64 := 0;
+  var v: int64 := 0;
+  while (true) {
+    var ch: int64 := peek8(p + i) & 255;
+    if (ch == 0 || ch == 32) {
+      poke8(dst + k, v);
+      k := k + 1;
+      v := 0;
+      if (ch == 0) { break; }
+    } else {
+      v := v * 10 + ch - 48;
+    }
+    i := i + 1;
+  }
+  return k;
+}
+
+// Loads the constant tables; once per state block.
+pub fn H264CabacSetup(c: int64): void {
+  h264cNumbers(h264tLps(), c + C_LPS);
+  h264cNumbers(h264tTransLps(), c + C_TRANS);
+}
+
+// Context variables for a slice (9.3.1.1). model 0: I slices, 1..3:
+// cabac_init_idc 0..2. tmp: 256 bytes of scratch.
+pub fn H264CabacContexts(c: int64, model: int64, qp: int64, tmp: int64): void {
+  if (qp < 0) { qp := 0; }
+  if (qp > 51) { qp := 51; }
+  var chunk: int64 := 0;
+  var ctx: int64 := 0;
+  while (chunk < 16) {
+    h264cNumbers(h264tCtxInit(model * 16 + chunk), tmp);
+    var i: int64 := 0;
+    while (i < 64) {
+      var m: int64 := (peek8(tmp + 2 * i) & 255) - 128;
+      var n: int64 := (peek8(tmp + 2 * i + 1) & 255) - 128;
+      var pre: int64 := ((m * qp) >> 4) + n;
+      if (pre < 1) { pre := 1; }
+      if (pre > 126) { pre := 126; }
+      if (pre <= 63) { poke8(c + C_CTX + ctx, (63 - pre) * 2); }
+      else { poke8(c + C_CTX + ctx, (pre - 64) * 2 + 1); }
+      ctx := ctx + 1;
+      i := i + 1;
+    }
+    chunk := chunk + 1;
+  }
+}
+
+fn h264cRead(c: int64): int64 {
+  var p: int64 := peek64(c + C_POS);
+  if (p >= peek64(c + C_END)) { poke64(c + C_OVER, 1); return 0; }
+  poke64(c + C_POS, p + 1);
+  return ((peek8(peek64(c + C_BUF) + (p >> 3)) & 255) >> (7 - (p & 7))) & 1;
+}
+
+fn h264cReadBits(c: int64, n: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) { v := (v << 1) | h264cRead(c); i := i + 1; }
+  return v;
+}
+
+// 9.3.1.2: starts the engine at bit position pos of buf, which holds end bits.
+pub fn H264CabacStart(c: int64, buf: int64, pos: int64, end: int64): void {
+  poke64(c + C_BUF, buf);
+  poke64(c + C_POS, pos);
+  poke64(c + C_END, end);
+  poke64(c + C_OVER, 0);
+  poke64(c + C_RANGE, 510);
+  poke64(c + C_OFF, h264cReadBits(c, 9));
+}
+
+// Bit position behind the last one consumed.
+pub fn H264CabacPos(c: int64): int64 { return peek64(c + C_POS); }
+
+// True once the data ran out: the slice is damaged.
+pub fn H264CabacOver(c: int64): bool { return peek64(c + C_OVER) != 0; }
+
+// DecodeDecision (9.3.3.2.1) with context ctxIdx.
+pub fn H264CabacBit(c: int64, ctxIdx: int64): int64 {
+  var at: int64 := c + C_CTX + ctxIdx;
+  var st: int64 := peek8(at) & 255;
+  var p: int64 := st >> 1;
+  var mps: int64 := st & 1;
+  var range: int64 := peek64(c + C_RANGE);
+  var off: int64 := peek64(c + C_OFF);
+  var lps: int64 := peek8(c + C_LPS + p * 4 + ((range >> 6) & 3)) & 255;
+  range := range - lps;
+  var bin: int64 := mps;
+  if (off >= range) {
+    bin := 1 - mps;
+    off := off - range;
+    range := lps;
+    if (p == 0) { mps := 1 - mps; }
+    poke8(at, (peek8(c + C_TRANS + p) & 255) * 2 + mps);
+  } else {
+    if (p < 62) { p := p + 1; }
+    poke8(at, p * 2 + mps);
+  }
+  while (range < 256) {
+    range := range << 1;
+    off := (off << 1) | h264cRead(c);
+  }
+  poke64(c + C_RANGE, range);
+  poke64(c + C_OFF, off);
+  return bin;
+}
+
+pub fn H264CabacBypass(c: int64): int64 {
+  var off: int64 := (peek64(c + C_OFF) << 1) | h264cRead(c);
+  var range: int64 := peek64(c + C_RANGE);
+  var bin: int64 := 0;
+  if (off >= range) { off := off - range; bin := 1; }
+  poke64(c + C_OFF, off);
+  return bin;
+}
+
+// DecodeTerminate (end_of_slice_flag, I_PCM).
+pub fn H264CabacTerminate(c: int64): int64 {
+  var range: int64 := peek64(c + C_RANGE) - 2;
+  var off: int64 := peek64(c + C_OFF);
+  if (off >= range) { poke64(c + C_RANGE, range); return 1; }
+  while (range < 256) {
+    range := range << 1;
+    off := (off << 1) | h264cRead(c);
+  }
+  poke64(c + C_RANGE, range);
+  poke64(c + C_OFF, off);
+  return 0;
+}
