@@ -45,6 +45,10 @@ double t_fd(float a, double b) { return (double)a * 10.0 + b; }
 int t_minus_eins(void) { return -1; }
 unsigned int t_u32_max(void) { return 0xFFFFFFFFu; }
 signed char t_s8(void) { return -2; }
+/* #3481: schmale Rueckgabe mit Muell in den oberen Bits (AAPCS64 laesst sie
+ * undefiniert) -- der Rufer muss selbst kuerzen. */
+long t_u8_dreck(void) { return 0xABCDEF01L; }
+long t_bool_falsch(void) { return 0xABCDEF00L; }
 /* Zehn Parameter, ein double vorn: neun Ganzzahlen, davon zwei auf dem Stapel
  * (x0..x7 voll), der double in d0. Gewichte 1..9 machen jede Lage sichtbar. */
 double t_viele(double f, long a, long b, long c, long d, long e, long g, long h,
@@ -81,6 +85,7 @@ static struct sym g_syms[] = {
   {"t_u32_max", (void *)t_u32_max}, {"t_s8", (void *)t_s8},
   {"t_viele", (void *)t_viele}, {"t_acht", (void *)t_acht},
   {"t_neun_i", (void *)t_neun_i},
+  {"t_u8_dreck", (void *)t_u8_dreck}, {"t_bool_falsch", (void *)t_bool_falsch},
   {0, 0}};
 
 static void *finde(const char *n) {
