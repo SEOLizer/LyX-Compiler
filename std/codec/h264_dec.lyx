@@ -97,7 +97,8 @@ con M_D16:    int64 := 120;  // B_Skip or B_Direct_16x16
 con M_REFGT0: int64 := 121;  // per 4x4 and list: ref_idx > 0 was parsed
 con M_MVD:    int64 := 122;  // bytes: |mvd| x, y per 4x4, lists 0, 1, capped
 con M_FIELD:  int64 := 130;  // field macroblock: of a field picture or a field pair
-con M_BYTES:  int64 := 1048;
+con M_UNI:    int64 := 131;  // one 16x16 partition: no inner edge without coefficients
+con M_BYTES:  int64 := 1056;
 
 con T_I4:    int64 := 0;
 con T_I8:    int64 := 1;
@@ -606,6 +607,7 @@ fn mbAtU(d: int64, x: int64, y: int64, w: int64, h: int64, side_: int64): int64 
   if (y >= h || (x >= w && y >= 0)) { return 0; }
   if (x >= 0 && x < w && y >= 0) { poke64(d + (D_NY) * 8, y); return cur; }
   if (g(d, D_MBAFF) != 0) {
+    if (side_ == 0) { side_ := 16 / w; }
     var xN: int64 := x * side_;
     var yN: int64 := y * side_;
     if (x < 0) { xN := -1; }
@@ -615,7 +617,8 @@ fn mbAtU(d: int64, x: int64, y: int64, w: int64, h: int64, side_: int64): int64 
     poke64(d + (D_NY) * 8, g(d, D_NY) / side_);
     return n;
   }
-  poke64(d + (D_NY) * 8, (y + h) % h);
+  if (y < 0) { poke64(d + (D_NY) * 8, y + h); }
+  else { poke64(d + (D_NY) * 8, y); }
   var wm: int64 := g(d, D_WMBS);
   var col: int64 := g(d, D_MBX);
   var row: int64 := g(d, D_MBY);
@@ -630,7 +633,7 @@ fn mbAtU(d: int64, x: int64, y: int64, w: int64, h: int64, side_: int64): int64 
 
 // Luma blocks and whole macroblocks: w blocks span 16 samples.
 fn mbAt(d: int64, x: int64, y: int64, w: int64, h: int64): int64 {
-  return mbAtU(d, x, y, w, h, 16 / w);
+  return mbAtU(d, x, y, w, h, 0);       // 16 / w, only MBAFF needs it
 }
 
 fn isIntra(m: int64): bool { return g(m, M_TYPE) <= T_PCM; }
@@ -2533,6 +2536,23 @@ fn weighted(dst: int64, stride: int64, a: int64, b: int64, aStride: int64, w: in
       return;
     }
   }
+  if (wide == 0 && w1 == 0) {             // one reference: b is not read
+    var y: int64 := 0;
+    while (y < h) {
+      var i: int64 := 0;
+      while (i < w) {
+        var v: int64 := (((peek8(a + i) & 255) * w0 + round) >> shift) + offset;
+        if (v < 0) { v := 0; }
+        if (v > 255) { v := 255; }
+        poke8(dst + i, v);
+        i := i + 1;
+      }
+      a := a + aStride;
+      dst := dst + stride;
+      y := y + 1;
+    }
+    return;
+  }
   var r: int64 := 0;
   while (r < h) {
     var p: int64 := dst + ((r * stride) << wide);
@@ -2644,6 +2664,9 @@ fn motionCompensate(d: int64): void {
   var col: int64 := g(d, D_MBX);
   var row: int64 := g(d, D_MBY);
   var i: int64 := 0;
+  if (g(d, D_NPART) == 1 && g(g(d, D_PART), 2) == 4 && g(g(d, D_PART), 3) == 4) {
+    poke64(g(d, D_MB) + (M_UNI) * 8, 1);
+  }
   while (i < g(d, D_NPART) && g(d, D_ERR) == 0) {
     var p: int64 := g(d, D_PART) + i * 32;
     var bx: int64 := g(p, 0);
@@ -3683,6 +3706,11 @@ fn filterLine(p: int64, step: int64, bS: int64, alpha: int64, beta: int64, tc0: 
   }
 }
 
+// All inner edges of m have bS 0: one motion and no luma coefficients.
+fn flat(m: int64): bool {
+  return g(m, M_UNI) != 0 && (g(m, M_NNZ) | g(m, M_NNZ + 1)) == 0;
+}
+
 // Whether the transform block that contains 4x4 block k has coefficients.
 fn coded(m: int64, k: int64): bool {
   if (g(m, M_T8) == 0) { return ub(m + M_NNZ * 8, k) != 0; }
@@ -3695,7 +3723,10 @@ fn coded(m: int64, k: int64): bool {
 fn mvApart(p: int64, q: int64, bp: int64, bq: int64, lp: int64, lq: int64): bool {
   var i: int64 := M_MV + 2 * (lp * 16 + bp);
   var j: int64 := M_MV + 2 * (lq * 16 + bq);
-  return abs64(g(p, i) - g(q, j)) >= 4 || abs64(g(p, i + 1) - g(q, j + 1)) >= gMvY;
+  // without abs64(): lyxc does not inline it
+  var x: int64 := g(p, i) - g(q, j);
+  var y: int64 := g(p, i + 1) - g(q, j + 1);
+  return x >= 4 || x <= -4 || y >= gMvY || y <= 0 - gMvY;
 }
 
 fn strength(p: int64, q: int64, bp: int64, bq: int64, mbEdge: bool, intraEdge: int64): int64 {
@@ -3853,10 +3884,12 @@ fn deblockMbaff(d: int64): void {
     var sc: int64 := (wm * gCW) << f;
     var base: int64 := (py * 32 + b + (1 - f) * 15 * b) * wm * 16 + px * 16;
     var cbase: int64 := (py * 2 * gCH + b + (1 - f) * (gCH - 1) * b) * wm * gCW + px * gCW;
+    var edges: int64 := 4;
+    if (flat(q)) { edges := 1; }
     var dir: int64 := 0;
     while (dir < 2 && idc != 1) {
       var e: int64 := 0;
-      while (e < 4) {
+      while (e < edges) {
         var p: int64 := q;
         var twice: bool := false;                   // frame macroblock below a field pair
         if (e == 0) {
@@ -3956,10 +3989,12 @@ fn deblock(d: int64): void {
     var row: int64 := a / wm;
     var q: int64 := mbs + (row * mbrow + col) * M_BYTES;
     var idc: int64 := g(q, M_DBIDC);
+    var edges: int64 := 4;
+    if (flat(q)) { edges := 1; }
     var dir: int64 := 0;
     while (dir < 2 && idc != 1) {       // vertical edges, then horizontal
       var e: int64 := 0;
-      while (e < 4) {
+      while (e < edges) {
         var p: int64 := q;
         if (e == 0) {
           p := 0;
