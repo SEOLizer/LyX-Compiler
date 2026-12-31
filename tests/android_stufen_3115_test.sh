@@ -10,7 +10,7 @@
 #                 Bindung des externen Symbols. Gegenprobe ohne extern.
 # Nicht hier: der PLT-Eintrag (R_AARCH64_JUMP_SLOT) -- das ist #3110 und
 # steht als bekannter Rot-Eintrag in tests/known-red.txt.
-# Stufe Emulator: benannter Rest (braucht AVD-Start und adb, siehe #3115).
+# Stufe Emulator: tools/android_avd_nachweis.sh (braucht laufendes AVD, #3481).
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -81,6 +81,6 @@ else
   no "Gegenprobe uebersetzt" "lyxc scheitert"
 fi
 
-echo "Stufe Emulator: benannter Rest (AVD-Start, adb install, Logcat) -- nicht in diesem Test"
+echo "Stufe Emulator: tools/android_avd_nachweis.sh (braucht AVD), nicht in diesem Test"
 echo "PASS=$PASS FAIL=$FAIL"
 [ "$FAIL" -eq 0 ]

@@ -94,6 +94,10 @@ extern fn t_viele(f: f64, a: int64, b: int64, c: int64, d: int64, e: int64, g: i
 extern fn t_acht(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64, g: f64, h: f64): f64 link "libtest.so";
 @cap(system.ffi)
 extern fn t_neun_i(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64, i: int64): int64 link "libtest.so";
+@cap(system.ffi)
+extern fn t_u8_dreck(): uint8 link "libtest.so";
+@cap(system.ffi)
+extern fn t_bool_falsch(): bool link "libtest.so";
 var zaehler: int64 := 40;
 fn main(): int64 {
   PrintLn(FloatToStr(pow(2.0, 10.0), 1));
@@ -111,6 +115,8 @@ fn main(): int64 {
   PrintInt(t_neun_i(1, 1, 1, 1, 1, 1, 1, 1, 2)); PrintLn("");
   zaehler := zaehler + 2;
   PrintInt(zaehler); PrintLn("");
+  PrintInt(t_u8_dreck()); PrintLn("");
+  if t_bool_falsch() { PrintLn("wahr"); } else { PrintLn("falsch"); }
   return 0;
 }
 EOF
@@ -119,7 +125,7 @@ EOF
 # int32 -1 | uint32 max | int8 -2 | t_viele 0.5 + Summe k*k (k=1..9; zwei
 # Ganzzahlen auf dem Stapel) | t_acht d0..d7 = 36 | t_neun_i 36+18 |
 # Modulvariable im dynamisch gelinkten Abbild.
-SOLL="1024.0|0.785398|8.0|5|1234.0|1.50|15.25|-1|4294967295|-2|285.5|36.0|54|42|"
+SOLL="1024.0|0.785398|8.0|5|1234.0|1.50|15.25|-1|4294967295|-2|285.5|36.0|54|42|1|falsch|"
 
 for t in arm64 android-arm64; do
   rm -f "$TMP/ffi.$t"
