@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # tests/h264_high_4173_test.sh -- #4173: std.codec.h264_dec dekodiert hoehere
-# Bittiefen bitgleich zu FFmpeg.
+# Bittiefen (High 10) und 4:2:2 (High 4:2:2) bitgleich zu FFmpeg.
 #
 # 1. Eingecheckte x264-Stroeme: Pruefsumme der Ausgabe gegen FFmpeg
 #    (tests/data/h264/hi.sha256, ohne ffmpeg aussagekraeftig).
@@ -56,6 +56,22 @@ if [[ "$ENC" == *" libx264 "* ]]; then
   gleich d10_gray   "$M" 8  gray10le -profile:v high10
   gleich d10_cqm    "$M" 10 $P -profile:v high10 -x264-params cqm=jvt
   gleich d10_def    "$T" 30 $P -profile:v high10
+  N="nullsrc=size=80x64:rate=25,format=yuv422p,geq=random(1)*255:random(2)*255:random(3)*255"
+  P=yuv422p; H="-profile:v high422"
+  gleich c_i        "$M" 4  $P $H -x264-params keyint=1:8x8dct=0
+  gleich c_i_cavlc  "$M" 4  $P $H -coder 0 -x264-params keyint=1:8x8dct=0
+  gleich c_i8       "$M" 4  $P $H -x264-params keyint=1
+  gleich c_ip       "$M" 20 $P $H -bf 0 -x264-params ref=4:weightp=0:8x8dct=0
+  gleich c_b        "$M" 30 $P $H -bf 3 -x264-params direct=temporal:weightp=0
+  gleich c_cavlc    "$M" 20 $P $H -coder 0
+  gleich c_wp       "$T,fade=in:0:20" 30 $P $H -x264-params weightp=2:weightb=1
+  gleich c_noise    "$N" 6  $P $H -qp 4 -x264-params partitions=all
+  gleich c_noise2   "$N" 6  $P $H -qp 30 -x264-params partitions=all
+  gleich c_noisec   "$N" 6  $P $H -qp 8 -coder 0 -x264-params partitions=all
+  gleich c_def      "$T" 30 $P $H
+  gleich c_10       "$M" 20 yuv422p10le $H
+  gleich c_10c      "$T" 20 yuv422p10le $H -coder 0
+  gleich c_cqm      "$M" 10 $P $H -x264-params cqm=jvt
 else
   echo "SKIP ffmpeg mit libx264 fehlt -- Vergleich gegen den FFmpeg-Dekoder NICHT gemessen"
 fi

@@ -113,7 +113,6 @@ if [[ "$ENC" == *" libx264 "* ]]; then
   }
   K="testsrc2=size=64x48:rate=25"
   abweisen mbaff  yuv420p "$K" -profile:v main -coder 0 -bf 0 -x264-params interlaced=1
-  abweisen 422    yuv422p "$K" -profile:v high422 -coder 0 -bf 0
 else
   echo "SKIP ffmpeg mit libx264 fehlt -- Vergleich gegen den FFmpeg-Dekoder NICHT gemessen"
 fi
