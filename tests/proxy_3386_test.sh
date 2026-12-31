@@ -117,5 +117,10 @@ udp ub 'network.udp.bind(host: "127.0.0.1", port: 80)' && { o="$(lauf ub | tail 
 # Gegenseite: unter tcp.connect gibt es gar keinen UDP-Socket
 udp tc 'network.tcp.connect(host: "127.0.0.1", port: 80)' && { o="$(lauf tc | tail -1)"; [ "$o" = "-13" ] && ok "tcp.connect(host:,port:): UDP-Socket abgewiesen (-EACCES)" || no "tcp.connect UDP-Socket" "erhalten '$o'"; }
 
+# Ohne Proxy (arm64, riscv64) meldet der Compiler die Angabe
+for t in arm64 riscv64; do
+  "$LYXC" --target=$t --std-path="$ROOT" "$TMP/ub.lyx" -o "$TMP/ub_$t" >"$TMP/ub_$t.log" 2>&1 && grep -q "NICHT durchgesetzt" "$TMP/ub_$t.log" && ok "$t: host:/port: wird als nicht durchgesetzt gemeldet" || no "$t: Meldung fehlt"
+done
+
 echo; echo "Ergebnis: $PASS PASS, $FAIL FAIL"
 [ "$FAIL" = "0" ]
