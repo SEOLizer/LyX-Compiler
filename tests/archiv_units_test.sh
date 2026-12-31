@@ -289,5 +289,30 @@ fn main(): int64 {
   return 0;
 }' "1243676672 1243676672 2162688"
 
+# #4163 — obere Formatgrenze: ab 2108-01-01 (Unix 4354819200) wird begrenzt,
+# nicht umgebrochen. 0xFF9FBF7D = 4288659325 = 2107-12-31 23:59:58.
+out "#4163: ZipDosTimeFromUnix begrenzt oben" 'import std.io;
+import std.zip;
+fn main(): int64 {
+  PrintStr(IntToStr(ZipDosTimeFromUnix(4354819199))); PrintStr(" ");
+  PrintStr(IntToStr(ZipDosTimeFromUnix(4354819200))); PrintStr(" ");
+  PrintLn(IntToStr(ZipDosTimeFromUnix(315532799)));
+  return 0;
+}' "4288659325 4288659325 2162688"
+
+# Beide Writer, beide Header: 7d bf 9f ff (Zeit, Datum) je einmal lokal und zentral.
+for save in ZipWriterSaveStore ZipWriterSave; do
+  rm -f "$TMP/g.zip"
+  printf 'import std.zip;\nfn main(): int64 { var w: int64 := ZipWriterNew(); ZipWriterAddAt(w, "g.txt"c, "hallo"c as int64, 5, ZipDosTimeFromUnix(4354819200)); %s(w, "g.zip"c); return 0; }\n' "$save" > "$TMP/g.lyx"
+  if "$LYXC" --std-path="$ROOT" "$TMP/g.lyx" -o "$TMP/g" >/dev/null 2>&1 && (cd "$TMP" && ./g); then
+    n="$(od -An -v -tx1 "$TMP/g.zip" | tr -s ' \n' '  ' | grep -o '7d bf 9f ff' | wc -l)"
+    d3="$(cd "$TMP" && unzip -l g.zip 2>/dev/null | awk '/g\.txt/{print $2}')"
+    if [ "$n" -eq 2 ] && [ "$d3" = "2107-12-31" ]; then ok "#4163: $save schreibt die Grenze in beide Header"
+    else no "#4163: $save schreibt die Grenze in beide Header" "n=$n datum='$d3'"; fi
+  else
+    no "#4163: $save schreibt die Grenze in beide Header" "uebersetzt oder laeuft nicht"
+  fi
+done
+
 echo "--- $PASS PASS, $FAIL FAIL"
 [ "$FAIL" -eq 0 ]
