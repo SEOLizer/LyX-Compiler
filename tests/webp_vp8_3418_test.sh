@@ -16,14 +16,21 @@
 #   Partitionen      2 und 8 Token-Partitionen (libwebp-Encoder mit low_memory=1)
 #   Segmente         Segmentkarte mit 4 Segmenten; Quantisierung je Segment
 #   Qualitaet        q1 (grob) bis q100 (fein), Methode 0
-#   Ablehnung        VP8X+ALPH (benannter Rest), ANIM/ANMF, Zwischenbild,
-#                    abgeschnittene Datei; Bool-Decoder liest hinter das Partitionsende
+#   VP8X             abl_alpha/abl_anim waren bis #3489 Ablehnungsfaelle und
+#                    liefern jetzt Pixel (mehr in webp_alph_anim_3489_test.sh)
+#   Ablehnung        Zwischenbild, abgeschnittene Datei; Bool-Decoder liest hinter das Partitionsende
 #                    (libwebp: NOT_ENOUGH_DATA; zwei Faelle aus dem Fuzzing)
 #
-# Nicht abgedeckt, siehe Bericht zu #3418: Lf-Delta (ref/mode), Token-Wahrscheinlich-
-# keits-Updates, Segment-absolut-Modus; der libwebp-Encoder erzeugt sie hier nicht.
-# Bekannte Abweichung: Koeffizienten jenseits [-2048, 2047] (verzerrte Dateien aus dem
-# Fuzzing) ergeben in libwebp andere Pixel als die C-Formel; dafuer gibt es kein Fixture.
+#   Lf-Delta         ph_lfdelta (libvpx-Schluesselbild, ref/mode-Delta, #3489)
+#   16-Bit-IDCT      ph_idct16_a..c: verzerrte Dateien mit extremen Koeffizienten;
+#                    libwebp bricht in der vollen Transformation bei 16 Bit um (#3489)
+#
+# Nicht abgedeckt: Token-Wahrscheinlichkeits-Updates, Segment-absolut-Modus.
+# Bekannte Abweichung (3000 Mutanten, Seed 1, nur ungueltige Stroeme):
+#   4 mit anderen Pixeln -- alle mit 0xFF als erstem Byte der Token-Partition
+#     (Bool-Dekoder startet mit Wert >= Bereich; kein Encoder erzeugt das).
+#     libwebp verwirft dann beim Nachladen Bits, dieser Dekoder nicht.
+#   5 mit anderem Annahme-Urteil (3 nimmt nur Lyx an, 2 nur libwebp); Ursache offen.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -52,8 +59,12 @@ ph80_m0.webp 80 64 20480 523370815
 ph80_seg4.webp 80 64 20480 1907190457
 ph200_parts2.webp 200 150 120000 573392193
 ph200_parts8.webp 200 150 120000 573392193
-abl_alpha.webp REJECT
-abl_anim.webp REJECT
+ph_lfdelta.webp 10 68 2720 3328234444
+ph_idct16_a.webp 80 64 20480 1165078374
+ph_idct16_b.webp 80 64 20480 2100036173
+ph_idct16_c.webp 80 64 20480 2671573910
+abl_alpha.webp 24 20 1920 2966776222
+abl_anim.webp 16 16 1024 204932549
 abl_interframe.webp REJECT
 abl_abgeschnitten.webp REJECT
 abl_eof_datenende_a.webp REJECT

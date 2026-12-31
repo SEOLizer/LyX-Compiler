@@ -330,9 +330,23 @@ Standardausgabe".
 | `process.fork` | Kindprozesse erzeugen |
 | `process.exec` | Andere Programme ausführen |
 
-Mit `process.exec` startet ein Helferprozess (Proxy) die Programme; der Hauptprozess selbst darf kein `execve` ausführen (#3386, Linux x86-64). `std.os.exec`, `std.process.run`, `spawn`, `shell` und `SpawnWithPipes` gehen darüber. Der Proxy läuft dabei **ohne Filter**, weil ein Filter an jedes gestartete Programm vererbt würde und es sonst beim ersten verbotenen Systemaufruf beendet. Folge: Die Rechte der gestarteten Programme sind nicht durch `@capabilities` begrenzt. Eine Begrenzung von Host und Port (`network.tcp.connect(host:, port:)`) wird zur Laufzeit nicht durchgesetzt, Offen: Issue #3386.
+Mit `process.exec` startet ein Helferprozess (Proxy) die Programme; der Hauptprozess selbst darf kein `execve` ausführen (#3386, Linux x86-64). `std.os.exec`, `std.process.run`, `spawn`, `shell` und `SpawnWithPipes` gehen darüber. Der Proxy läuft dabei **ohne Filter**, weil ein Filter an jedes gestartete Programm vererbt würde und es sonst beim ersten verbotenen Systemaufruf beendet. Folge: Die Rechte der gestarteten Programme sind nicht durch `@capabilities` begrenzt.
 | `process.signal` | Signale an andere Prozesse senden (`kill`, `tgkill`); die eigene Signalmaske braucht es nicht, dafür reicht `io.wait` (#2111) |
 | `process.sched` | Prozess-Priorität ändern und Planung abfragen |
+
+##### Grenzen des Proxys (#3482)
+
+Der Proxy prüft `host:` und `port:` vor `connect`, `bind` und `listen` (Linux x86-64).
+Die vollständige Liste der Angaben steht in `docs/cdc-registry.md`.
+Diese Grenzen bleiben so:
+
+- `network.udp.bind(host:, port:)` begrenzt nur die eigene Adresse. `sys_sendto` sendet weiter an jede Adresse.
+- Ein über `process.exec` gestartetes Programm unterliegt keiner `@capabilities`-Grenze. Das gilt auch für `host:` und `port:`.
+- `std.os.exec` übergibt dem gestarteten Programm eine leere Umgebung, mit und ohne `@capabilities`.
+- Der Proxy sendet keine Signale. `sys_kill` braucht `process.signal`, sonst endet das Programm mit `SIGSYS`. `process.signal` erlaubt Signale an jeden Prozess, den der Benutzer erreichen darf.
+- Auf arm64 und riscv64 gibt es keinen Proxy. Der Compiler meldet `host:` und `port:` dort als „NICHT durchgesetzt“.
+
+Nachweis: `tests/proxy_3386_test.sh`.
 
 ---
 

@@ -9,8 +9,8 @@
 #   Pillow (Adobe-Transform 0, CMYK): 4:4:4, 4:2:2, 4:2:0, ungerade Groesse, Breite 3.
 #     Grenze max 2. Vorher bis 15 (4:2:0), Mittel 1.7.
 #   ImageMagick (Transform 2, YCCK): 1x2 vertikal, 2x1, 2x2 progressiv, 4x1 (ganzzahlig,
-#     Replikation), 1x1 als Kontrolle. Grenze max 4: die YCC-Umrechnung rundet anders
-#     als libjpeg (Rest, im Bericht zu #3440); der Kontroll-Fall 1x1 hat denselben Wert.
+#     Replikation), 1x1 als Kontrolle. Grenze max 4 (gemessen 3):
+#     die IDCT rundet anders als libjpeg; die YCC-Umrechnung ist seit #3489 gleich.
 #     Vorher bis 13 (1x2 / 2x1), 15 (2x2 progressiv).
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -125,12 +125,36 @@ fall c420odd 97 81 2 pillow 2
 fall c422w3   3  3 2 pillow 1
 fall c420w3   3  3 2 pillow 2
 
+# #3489: CMYK ohne APP14 -- libjpeg/Pillow lesen die Werte wie mit Adobe-Marke.
+python3 -I - "$TMP/c444.jpg" "$TMP/noadobe.jpg" <<'PYEOF'
+import sys, struct
+d = open(sys.argv[1], 'rb').read()
+i = d.index(b'\xff\xee'); n = struct.unpack('>H', d[i+2:i+4])[0]
+open(sys.argv[2], 'wb').write(d[:i] + d[i+2+n:])
+PYEOF
+if (ulimit -v 4000000; timeout 60 "$TMP/dec" "$TMP/noadobe.jpg" "$TMP/noadobe.rgba") && cmp -s "$TMP/noadobe.rgba" "$TMP/c444.rgba"; then
+  ok "CMYK ohne APP14: dieselben Pixel wie mit"
+else no "CMYK ohne APP14" "Pixel weichen ab oder rc != 1"; fi
+
 if command -v magick >/dev/null 2>&1; then
   fall m11   96 80 4 magick -sampling-factor 1x1
   fall mh2   96 80 4 magick -sampling-factor 2x1
   fall mv2   96 80 4 magick -sampling-factor 1x2
   fall m22p  96 80 4 magick -interlace Plane -sampling-factor 2x2
   fall mh4   96 80 4 magick -sampling-factor 4x1
+  # #3489: einfarbige 8x8-Bloecke -- die IDCT ist hier exakt, gemessen wird nur
+  # die YCCK-Umrechnung. Sie muss auf den Wert wie libjpeg runden (vorher bis 2).
+  python3 -I - "$TMP/flach.tif" <<'PYEOF'
+import sys, random
+from PIL import Image
+r = random.Random(1); im = Image.new('CMYK', (128, 128))
+for by in range(16):
+    for bx in range(16):
+        im.paste(tuple(r.randrange(256) for _ in range(4)), (bx*8, by*8, bx*8+8, by*8+8))
+im.save(sys.argv[1])
+PYEOF
+  cp "$TMP/flach.tif" "$TMP/src.tif"
+  fall flach 128 128 0 magick -sampling-factor 1x1 -quality 100
 else
   echo "SKIP magick fehlt -- die YCCK-Faelle (1x2, 2x1, progressiv, 4x1) entfallen"
 fi
