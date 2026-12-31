@@ -5,6 +5,7 @@
 // 4:2:0, 4:2:2 and 4:4:4 with 8 to 14 bit, lossless transform bypass.
 // Slice groups (FMO, all seven map types) and any slice order (ASO). Redundant
 // slices are dropped: the primary picture has to be complete.
+// Gaps in frame_num insert "non-existing" frames (8.2.5.2).
 // Everything else (fields, SP/SI slices, data partitioning, separate colour
 // planes) returns H264_E_UNSUPPORTED: no picture is better than a wrong one.
 // After any error the decoder waits for the next IDR.
@@ -64,6 +65,7 @@ con P_QUEUED: int64 := 9;    // in the output queue
 con P_PTS:   int64 := 10;
 con P_ID:    int64 := 11;    // serial number, identifies reference pictures
 con P_MB:    int64 := 12;    // per-macroblock records, read again by direct mode
+con P_NONEX: int64 := 13;   // inserted for a gap in frame_num, has no samples
 con P_WORDS: int64 := 16;
 
 // Macroblock record, word index.
@@ -96,7 +98,7 @@ con T_INTER: int64 := 4;
 con T_SKIP:  int64 := 5;
 
 con MAX_DPB: int64 := 16;
-con POOL:    int64 := 18;    // DPB + current picture + one frame held by the caller
+con POOL:    int64 := 34;      // MAX_DPB + 2, doubled when frame_num may leave gaps
 
 // Decoder state, word index.
 con D_CTX:     int64 := 0;
@@ -167,8 +169,8 @@ con D_OUTH:    int64 := 60;
 con D_FULL:    int64 := 61;
 con D_MATRIX:  int64 := 62;
 con D_FNMAX:   int64 := 63;
-con D_POOL:    int64 := 64;   // POOL pictures of P_WORDS
-con D_QUEUE:   int64 := 352;  // POOL words
+con D_POOL:    int64 := 512;  // POOL pictures of P_WORDS
+con D_QUEUE:   int64 := 1056;  // POOL words
 con D_HELD:    int64 := 370;  // picture last handed out, 0 = none
 con D_NPOOL:   int64 := 371;
 con D_CABAC:   int64 := 372;  // CABAC state block
@@ -205,7 +207,7 @@ con D_GROUPS:  int64 := 405;  // slice groups of the picture
 con D_DECODED: int64 := 406;  // macroblocks decoded in the picture
 con D_MCTMP:   int64 := 412;  // two blocks of 16 x 16 half samples
 con D_POCKEY:  int64 := 407;  // 407..411: header words that tell pictures apart
-con D_BYTES:   int64 := 4096;
+con D_BYTES:   int64 := 9216;
 con MAX_MAP_UNITS: int64 := 139264;
 
 con VLC_NODES: int64 := 160;
@@ -2330,7 +2332,7 @@ fn predictPlane(d: int64, comp: int64, x: int64, y: int64, w: int64, h: int64, k
     if (list == 1) { ref := ref1; }
     if (ref >= 0) {
       var pic: int64 := listPic(d, list, ref);
-      if (pic == 0) { poke64(d + (D_ERR) * 8, H264_E_DATA); return; }
+      if (pic == 0 || g(pic, P_NONEX) != 0) { poke64(d + (D_ERR) * 8, H264_E_DATA); return; }
       var at: int64 := list * 16 + k;
       var mvx: int64 := g(m, M_MV + 2 * at);
       var mvy: int64 := g(m, M_MV + 2 * at + 1);
@@ -3739,18 +3741,7 @@ fn finishPicture(d: int64): int64 {
         i := i + 1;
       }
     } else if (countRefs(d) >= maxRefs) {       // sliding window
-      var best: int64 := 0;
-      var k: int64 := 0;
-      while (k < g(d, D_NPOOL)) {
-        var p: int64 := picAt(d, k);
-        if (p != cur && g(p, P_REF) == 1) {
-          if (best == 0) { best := p; }
-          else if (g(p, P_PICNUM) < g(best, P_PICNUM)) { best := p; }
-        }
-        k := k + 1;
-      }
-      if (best == 0) { return H264_E_DATA; }
-      poke64(best + (P_REF) * 8, 0);
+      if (!dropOldest(d, cur)) { return H264_E_DATA; }
     }
     if (countRefs(d) >= maxRefs) { return H264_E_DATA; }
   }
@@ -3859,16 +3850,19 @@ fn activate(d: int64, sps: int64): int64 {
   poke64(d + (D_CFMT) * 8, peek64(sps + H264_SPS_CHROMA_FORMAT * 8));
   poke64(d + (D_BYPASS) * 8, peek64(sps + H264_SPS_BYPASS * 8));
   setFormat(g(d, D_DEPTH), g(d, D_CFMT));
-  if (wm != g(d, D_WMBS) || hm != g(d, D_HMBS) || size + 2 != g(d, D_NPOOL)
+  // a gap in frame_num can push several pictures into the output queue at once
+  var count: int64 := size + 2;
+  if (peek64(sps + H264_SPS_GAPS * 8) != 0) { count := 2 * size + 2; }
+  if (wm != g(d, D_WMBS) || hm != g(d, D_HMBS) || count != g(d, D_NPOOL)
       || pictureBytes(wm, hm) != g(d, D_PICBYTES)) {
     releasePool(d);
     poke64(d + (D_WMBS) * 8, wm);
     poke64(d + (D_HMBS) * 8, hm);
-    poke64(d + (D_NPOOL) * 8, size + 2);
+    poke64(d + (D_NPOOL) * 8, count);
     poke64(d + (D_PICBYTES) * 8, pictureBytes(wm, hm));
     var luma: int64 := wm * hm * 256;
     var i: int64 := 0;
-    while (i < size + 2) {
+    while (i < count) {
       // one block per picture: macroblock records, then Y, Cb, Cr
       var mem: int64 := alloc(pictureBytes(wm, hm));
       if (mem <= 0) { releasePool(d); poke64(d + (D_WMBS) * 8, 0); return H264_E_DATA; }
@@ -3941,6 +3935,79 @@ fn abandon(d: int64, rc: int64): int64 {
   return rc;
 }
 
+// Sliding window, 8.2.5.3: the short term frame with the smallest PicNum goes.
+// setPicNums has to be up to date.
+fn dropOldest(d: int64, cur: int64): bool {
+  var best: int64 := 0;
+  var k: int64 := 0;
+  while (k < g(d, D_NPOOL)) {
+    var p: int64 := picAt(d, k);
+    if (p != cur && g(p, P_REF) == 1) {
+      if (best == 0) { best := p; }
+      else if (g(p, P_PICNUM) < g(best, P_PICNUM)) { best := p; }
+    }
+    k := k + 1;
+  }
+  if (best == 0) { return false; }
+  poke64(best + (P_REF) * 8, 0);
+  return true;
+}
+
+fn freePic(d: int64): int64 {
+  var i: int64 := 0;
+  while (i < g(d, D_NPOOL)) {
+    var p: int64 := picAt(d, i);
+    if (g(p, P_REF) == 0 && g(p, P_OUT) == 0 && g(p, P_QUEUED) == 0) { return p; }
+    i := i + 1;
+  }
+  return 0;
+}
+
+// A gap in frame_num, 8.2.5.2: every value left out becomes a "non-existing"
+// short term frame. It takes part in marking and list building, is never output
+// and using its samples is an error.
+fn fillGap(d: int64, sps: int64, fn_: int64): int64 {
+  var max: int64 := g(d, D_FNMAX);
+  var maxRefs: int64 := peek64(sps + H264_SPS_MAX_REF_FRAMES * 8);
+  if (maxRefs < 1) { maxRefs := 1; }
+  var n: int64 := (g(d, D_PREVREFFN) + 1) % max;
+  while (n != fn_) {
+    poke64(d + (D_FRAMENUM) * 8, n);
+    setPicNums(d);
+    if (countRefs(d) >= maxRefs && !dropOldest(d, 0)) { return H264_E_DATA; }
+    while (true) {                        // C.4.2: bump until a frame fits
+      var used: int64 := 0;
+      var i: int64 := 0;
+      while (i < g(d, D_NPOOL)) {
+        var p: int64 := picAt(d, i);
+        if (g(p, P_REF) != 0 || g(p, P_OUT) != 0) { used := used + 1; }
+        i := i + 1;
+      }
+      if (used < g(d, D_DPBSIZE)) { break; }
+      var low: int64 := lowestWaiting(d);
+      if (low == 0) { return H264_E_DATA; }
+      enqueue(d, low);
+    }
+    var pic: int64 := freePic(d);
+    if (pic == 0) { return H264_E_DATA; }
+    poke64(d + (D_PICID) * 8, g(d, D_PICID) + 1);
+    poke64(pic + (P_ID) * 8, g(d, D_PICID));
+    poke64(pic + (P_NONEX) * 8, 1);
+    poke64(pic + (P_REF) * 8, 1);
+    poke64(pic + (P_FRAMENUM) * 8, n);
+    poke64(pic + (P_POC) * 8, 0);
+    var total: int64 := g(d, D_WMBS) * g(d, D_HMBS);
+    var k: int64 := 0;
+    while (k < total) { poke64(g(pic, P_MB) + k * M_BYTES + (M_SLICE) * 8, 0); k := k + 1; }
+    // FrameNumOffset of POC types 1 and 2 follows the inserted frames
+    if (g(d, D_PREVFN) > n) { poke64(d + (D_FNOFFSET) * 8, g(d, D_FNOFFSET) + max); }
+    poke64(d + (D_PREVFN) * 8, n);
+    poke64(d + (D_PREVREFFN) * 8, n);
+    n := (n + 1) % max;
+  }
+  return 0;
+}
+
 fn startPicture(d: int64, sps: int64, pts: int64): int64 {
   var sh: int64 := g(d, D_SH);
   var idr: bool := g(d, D_IDR) != 0;
@@ -3955,9 +4022,9 @@ fn startPicture(d: int64, sps: int64, pts: int64): int64 {
         || (1 << peek64(sps + H264_SPS_FRAME_NUM_BITS * 8)) != g(d, D_FNMAX)) { return H264_E_DATA; }
     var prev: int64 := g(d, D_PREVREFFN);
     if (fn_ != prev && fn_ != (prev + 1) % g(d, D_FNMAX)) {
-      // a gap: inserting the "non-existing" frames of 8.2.5.2 is not done
-      if (peek64(sps + H264_SPS_GAPS * 8) != 0) { return H264_E_UNSUPPORTED; }
-      return H264_E_DATA;
+      if (peek64(sps + H264_SPS_GAPS * 8) == 0) { return H264_E_DATA; }
+      var rc: int64 := fillGap(d, sps, fn_);
+      if (rc < 0) { return rc; }
     }
   } else {
     var rc: int64 := activate(d, sps);
@@ -3965,16 +4032,12 @@ fn startPicture(d: int64, sps: int64, pts: int64): int64 {
     unrefAll(d);
     poke64(d + (D_NEEDIDR) * 8, 0);
   }
-  var pic: int64 := 0;
+  var pic: int64 := freePic(d);
   var i: int64 := 0;
-  while (i < g(d, D_NPOOL)) {
-    var p: int64 := picAt(d, i);
-    if (g(p, P_REF) == 0 && g(p, P_OUT) == 0 && g(p, P_QUEUED) == 0) { pic := p; break; }
-    i := i + 1;
-  }
   if (pic == 0) { return H264_E_DATA; }
   poke64(d + (D_PICID) * 8, g(d, D_PICID) + 1);
   poke64(pic + (P_ID) * 8, g(d, D_PICID));
+  poke64(pic + (P_NONEX) * 8, 0);
   var total: int64 := g(d, D_WMBS) * g(d, D_HMBS);
   i := 0;
   while (i < total) { poke64(g(pic, P_MB) + i * M_BYTES + (M_SLICE) * 8, 0); i := i + 1; }

@@ -76,6 +76,16 @@ for n in lost tail; do
     && ok "$n: ausgegebene Bilder stimmen" || nok "$n: falsches Bild ausgegeben"
 done
 
+# Luecke in frame_num: die eingefuegten Bilder werden weder ausgegeben noch
+# duerfen ihre Abtastwerte benutzt werden
+for s in d e h; do lauf "$TMP/h264_gen" $s "$TMP/gap_$s.264" || nok "Erzeugung gap_$s"; done
+lauf "$DEC" y "$TMP/gap_e.264" > "$TMP/gap_e.yuv"; re=$?
+lauf "$DEC" y "$TMP/gap_d.264" > "$TMP/gap_d.yuv"; rd=$?
+[ $re = 0 ] && [ $rd = 0 ] && ! cmp -s "$TMP/gap_d.264" "$TMP/gap_e.264" \
+  && [ "$(stat -c %s "$TMP/gap_d.yuv")" = 23040 ] && cmp -s "$TMP/gap_d.yuv" "$TMP/gap_e.yuv" \
+  && ok "Luecke in frame_num: fuenf Bilder wie ohne Luecke" || nok "Luecke (rc=$rd/$re)"
+fehler "Verweis in die Luecke" "$TMP/gap_h.264" 1 2 4608
+
 ENC="$(command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null)"
 if [[ "$ENC" == *" libx264 "* ]]; then
   kodiere() { # name quelle bilder pixfmt optionen...
