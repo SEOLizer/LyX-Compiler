@@ -2,6 +2,13 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.20B — MP4-Demux und AAC-LC ohne FFmpeg (#4179, #4176)
+
+- `std.video.mp4` liefert je Spur die Samples mit Position, Größe, DTS, PTS und Keyframe-Kennung, dazu `avcC` und AudioSpecificConfig. Edit-Listen und fragmentiertes MP4 werden nicht unterstützt.
+- Neue Unit `std.codec.aac`: AAC-LC, Mono und Stereo. SBR und PS (HE-AAC) werden abgewiesen (#4177, #4178).
+- Die Tabellen stammen aus `libxaac` (Apache-2.0) und `oxideav-aac` (MIT), Nachweis in `std/codec/aac_tables.LICENSE`.
+- AAC-Patente deckt keine dieser Lizenzen ab.
+
 ### 1.3.20A — `std.media`: Medien lesen und dekodieren (#4166)
 
 - Neue Units: `std.media`, `std.media.source`, `std.media.file`, `std.media.demux`, `std.media.decode`, `std.media.convert`.
