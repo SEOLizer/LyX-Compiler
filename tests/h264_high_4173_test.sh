@@ -31,6 +31,22 @@ while read -r name soll; do
   fi
 done < "$DATA/hi.sha256"
 
+# zwei Dekoder verschiedenen Formats, NAL fuer NAL verschraenkt
+for paar in "mh_gray hi444_10" "hi444_10 mh_gray" "mh_gray hi422_10"; do
+  set -- $paar
+  lauf "$DEC" y "$DATA/$1.264" > "$TMP/solo.yuv"
+  lauf "$DEC" 2 "$DATA/$1.264" "$DATA/$2.264" > "$TMP/paar.yuv" && [ -s "$TMP/paar.yuv" ] \
+    && cmp -s "$TMP/solo.yuv" "$TMP/paar.yuv" && ok "verschraenkt $1 neben $2" || nok "verschraenkt $1 neben $2"
+done
+
+for name in hi10_inter hi422_inter hi444_10 hi444_lossless; do
+  if H264_FRIST=600 lauf "$DEC" m "$DATA/$name.264" > "$TMP/mut.log" && grep -q '^DONE ' "$TMP/mut.log"; then
+    ok "Mutation $name: $(cat "$TMP/mut.log")"
+  else
+    nok "Mutation $name"; tail -3 "$TMP/mut.log"
+  fi
+done
+
 ENC="$(command -v ffmpeg >/dev/null 2>&1 && ffmpeg -hide_banner -encoders 2>/dev/null)"
 if [[ "$ENC" == *" libx264 "* ]]; then
   gleich() { # name quelle bilder pixfmt optionen...
