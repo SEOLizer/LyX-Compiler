@@ -20,9 +20,9 @@
 # kann: dann scheitert eben alles. Darum zwei Haelften:
 #   positiv -- eine Klasse sagt das Interface zu: der Aufruf muss den
 #              richtigen Wert liefern, aus der Quelle UND aus der .lyu;
-#   negativ -- keine Klasse hat die Methode: beide Wege muessen dieselbe
-#              Meldung geben und rc 1. Vor dem Fix war der .lyu-Weg hier
-#              still rc 0.
+#   negativ -- keine Klasse hat die Methode: der Aufruf muss zur Laufzeit
+#              laut scheitern (#4160). Vor dem Fix von #2604 kehrte der
+#              .lyu-Weg hier still zurueck.
 #
 # WARUM arm64 UND riscv
 # ---------------------
@@ -84,9 +84,9 @@ fn main(): int64 {
 LYX
 
 # ── Teil 2: negativ ───────────────────────────────────────────────────────
-# Keine Klasse hat `Zzz`. Der Aufruf ist nicht aufloesbar und MUSS gemeldet
-# werden -- der Wortlaut traegt die Issue-Nummer #1787, an der die Meldung
-# haengt.
+# Keine Klasse hat `Zzz`. Seit #4160 uebersetzt das (wie auf x86); der Aufruf
+# auf einem Objekt muss dann zur Laufzeit LAUT scheitern. Der Empfaenger ist
+# absichtlich nicht null: ein still statisch gerufener Aufruf kehrte zurueck.
 mkdir -p "$T/neg"
 cat > "$T/neg/na.lyx" <<'LYX'
 unit na;
@@ -102,7 +102,14 @@ pub type THold = class {
 LYX
 cat > "$T/neg/nm.lyx" <<'LYX'
 import na; import nb;
-fn main(): int64 { var h: THold := new THold(); PrintInt(h.Ruf()); return 0; }
+type TFremd = class { X: int64; };
+fn main(): int64 {
+  var h: THold := new THold();
+  var f: TFremd := new TFremd();
+  h.F := (f as int64) as IY;
+  PrintInt(h.Ruf());
+  return 0;
+}
 LYX
 
 for zp in $ZIELE; do
@@ -147,17 +154,15 @@ for zp in $ZIELE; do
   N="$T/n_$ziel"; rm -rf "$N"; cp -r "$T/neg" "$N"
   "$LYXC" "$N/na.lyx" --compile-unit --target="$ziel" -I "$N" -o "$N/na.lyu" >/dev/null 2>&1
   mv "$N/na.lyx" "$N/na.lyx.weg"
-  "$LYXC" "$N/nm.lyx" --target="$ziel" -I "$N" -o "$N/x" >"$N/c.log" 2>&1
-  rc=$?
-  if [ "$rc" != "0" ] && [ ! -f "$N/x" ]; then
-    pr ok "$ziel negativ: nicht aufloesbarer Interface-Aufruf scheitert (rc=$rc, kein Erzeugnis)"
+  if "$LYXC" "$N/nm.lyx" --target="$ziel" -I "$N" -o "$N/x" >"$N/c.log" 2>&1 && [ -f "$N/x" ]; then
+    out=$( ulimit -c 0; "$lauf" "$N/x" 2>&1 ); rc=$?
+    case "$rc:$out" in
+      0:*) pr fail "$ziel negativ: Aufruf kehrte still zurueck ('$out') -- statisch gerufen (#2604)" ;;
+      *"#4160"*) pr ok "$ziel negativ: Aufruf scheitert laut (rc=$rc)" ;;
+      *) pr fail "$ziel negativ: rc=$rc ohne Meldung -- '$out'" ;;
+    esac
   else
-    pr fail "$ziel negativ: rc=$rc, Erzeugnis $([ -f "$N/x" ] && echo da || echo weg) -- stille Fehluebersetzung (#2604)"
-  fi
-  if grep -q '#1787' "$N/c.log"; then
-    pr ok "$ziel negativ: Meldung nennt die Ursache (#1787)"
-  else
-    pr fail "$ziel negativ: Meldung ohne #1787 -- $(tail -1 "$N/c.log")"
+    pr fail "$ziel negativ: uebersetzt nicht -- $(tail -1 "$N/c.log")"
   fi
 done
 
