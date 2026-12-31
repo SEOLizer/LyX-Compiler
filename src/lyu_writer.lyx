@@ -514,6 +514,7 @@ pub type LyuWriter = class {
   erzPtr:   int64;   // #2783: erzeugender Compilerstand als Text
   vlList:   int64;   // #3281: Typvorlagen, Records 32 Byte {Name, Namenslaenge, Text, Textlaenge}
   vlN:      int64;
+  hlfKette: int64;   // #4149: Ruecknahme der umbenannten Helfer
   vlCap:    int64;
   erzLen:   int64;
   objPtr:   int64;
@@ -551,6 +552,7 @@ pub type LyuWriter = class {
     self.resOffPos    := 0;   // #1971
     self.expList      := 0;   // #2035
     self.vlList := 0; self.vlN := 0; self.vlCap := 0;   // #3281
+    self.hlfKette := 0;
     self.expCount     := 0;
     self.expCap       := 0;
     self.expAktiv     := 0;
@@ -2622,6 +2624,123 @@ pub type LyuWriter = class {
     poke64(r, nm as int64); poke64(r + 8, nl);
     poke64(r + 16, txt as int64); poke64(r + 24, tl);
     self.vlN := self.vlN + 1;
+  }
+
+  // #4149: ein privater Helfer, den eine Vorlage nennt, geht unter seinem Objektnamen
+  // "<Unit>_<Name>" (wie cg_mangleInto/_irPrivMangle) in Deklaration, Symbole und
+  // Vorlagentext -- unter dem Quellnamen war er beim Verbraucher ein pub-Name und
+  // kollidierte. Generische und extern-Funktionen bleiben, wie sie sind.
+  // Nach Serialize macht LywHelferZurueck den AST wieder heil (Linter).
+  pub fn LywHelferUmbenennen(nodes: int64, astRoot: int64, src: pchar, tag: pchar, tagL: int64) {
+    var cur: int64 := astRoot;
+    while (cur >= 0 && self.vlN > 0 && tagL > 0) {
+      var off: int64 := nodes + cur * PARSER_NODE_SIZE;
+      var tp: int64 := peek64(off + NODE_OFF_C0 + 24);
+      var nm: pchar := src + peek64(off + NODE_OFF_SVAL);
+      var nl: int64 := peek64(off + NODE_OFF_SLEN);
+      if (peek64(off) == NK_FUNC_DECL && peek64(off + NODE_OFF_ISPUB) == 0 && (peek64(off + NODE_OFF_IVAL) & 1) == 0
+          && nl > 0 && (tp < 0 || peek64(nodes + tp * PARSER_NODE_SIZE) != NK_TYPE_PARAM)
+          && self._vorlageNennt(nm, nl) != 0) {
+        var neu: int64 := alloc(tagL + 1 + nl + 1);
+        memcpy(neu, tag as int64, tagL);
+        poke8(neu + tagL, 95);
+        memcpy(neu + tagL + 1, nm as int64, nl);
+        poke8(neu + tagL + 1 + nl, 0);
+        var vi: int64 := 0;
+        while (vi < self.vlN) {
+          self._vorlageErsetzen(self.vlList + vi * 32, nm, nl, neu as pchar, tagL + 1 + nl);
+          vi := vi + 1;
+        }
+        var u: int64 := alloc(32);
+        poke64(u, off); poke64(u + 8, peek64(off + NODE_OFF_SVAL)); poke64(u + 16, nl); poke64(u + 24, self.hlfKette);
+        self.hlfKette := u;
+        poke64(off + NODE_OFF_SVAL, neu - (src as int64));
+        poke64(off + NODE_OFF_SLEN, tagL + 1 + nl);
+      }
+      cur := peek64(off + NODE_OFF_NEXT);
+    }
+  }
+
+  pub fn LywHelferZurueck() {
+    while (self.hlfKette != 0) {
+      var u: int64 := self.hlfKette;
+      poke64(peek64(u) + NODE_OFF_SVAL, peek64(u + 8));
+      poke64(peek64(u) + NODE_OFF_SLEN, peek64(u + 16));
+      self.hlfKette := peek64(u + 24);
+    }
+  }
+
+  // Ersetzt im Text einer Vorlage (Satz `vr`) die Bezeichner, die den Helfer meinen.
+  // Nicht: `.name`, `fn name` (Methode), `name:` (Feld/Deklaration), Kommentare, Literale.
+  // Deklariert die Vorlage den Namen selbst (`name:`, `var name`), meint sie ihn nirgends.
+  fn _vorlageErsetzen(vr: int64, nm: pchar, nl: int64, neu: pchar, neuL: int64) {
+    var t: int64 := peek64(vr + 16);
+    var tl: int64 := peek64(vr + 24);
+    var out: int64 := alloc(tl + (tl / nl + 1) * neuL + 1);
+    var o: int64 := 0;
+    var i: int64 := 0;
+    var letzt: int64 := 0;       // letztes Zeichen ausserhalb von Leerraum/Kommentar
+    var wort: int64 := 0;        // 1 = davor stand `fn`, 2 = `var`/`con`
+    while (i < tl) {
+      var c: int64 := peek8(t + i);
+      var e: int64 := i + 1;
+      var komm: int64 := 0;
+      if (c == 47 && i + 1 < tl && peek8(t + i + 1) == 47) {
+        while (e < tl && peek8(t + e) != 10) { e := e + 1; }
+        komm := 1;
+      } else if (c == 47 && i + 1 < tl && peek8(t + i + 1) == 42) {
+        e := i + 2;
+        while (e + 1 < tl && (peek8(t + e) != 42 || peek8(t + e + 1) != 47)) { e := e + 1; }
+        e := e + 2;
+        if (e > tl) { e := tl; }
+        komm := 1;
+      } else if (c == 34 || c == 39) {
+        while (e < tl && peek8(t + e) != c) {
+          if (peek8(t + e) == 92) { e := e + 1; }
+          e := e + 1;
+        }
+        e := e + 1;
+        if (e > tl) { e := tl; }
+      } else if (self._idZeichen(c) != 0) {
+        while (e < tl && self._idZeichen(peek8(t + e)) != 0) { e := e + 1; }
+      }
+      var treffer: int64 := 0;
+      if (self._idZeichen(c) != 0 && e - i == nl) {
+        treffer := 1;
+        var j: int64 := 0;
+        while (j < nl) {
+          if (peek8(t + i + j) != peek8((nm as int64) + j)) { treffer := 0; }
+          j := j + 1;
+        }
+      }
+      if (treffer != 0) {
+        var k: int64 := e;
+        while (k < tl && peek8(t + k) <= 32) { k := k + 1; }
+        var dekl: int64 := 0;
+        if (k < tl && peek8(t + k) == 58 && (k + 1 >= tl || peek8(t + k + 1) != 61)) { dekl := 1; }   // `:`, nicht `:=`
+        if (letzt != 46 && (dekl != 0 || wort == 2)) { return; }
+        if (letzt == 46 || wort == 1 || dekl != 0) { treffer := 0; }
+      }
+      if (treffer != 0) {
+        memcpy(out + o, neu as int64, neuL);
+        o := o + neuL;
+      } else {
+        var n: int64 := e - i;
+        if (e > tl) { n := tl - i; }
+        memcpy(out + o, t + i, n);
+        o := o + n;
+      }
+      if (komm == 0 && c > 32) {
+        letzt := c;
+        wort := 0;
+        if (e - i == 2 && c == 102 && peek8(t + i + 1) == 110) { wort := 1; }
+        if (e - i == 3 && c == 118 && peek8(t + i + 1) == 97 && peek8(t + i + 2) == 114) { wort := 2; }
+        if (e - i == 3 && c == 99 && peek8(t + i + 1) == 111 && peek8(t + i + 2) == 110) { wort := 2; }
+      }
+      i := e;
+    }
+    poke64(vr + 16, out);
+    poke64(vr + 24, o);
   }
 
   pub fn LywErzeuger(p: pchar, l: int64) {

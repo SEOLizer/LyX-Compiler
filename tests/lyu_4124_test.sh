@@ -188,8 +188,8 @@ fn main(): int64 {
   PrintInt(diff); PrintInt(fehler); return 0;
 }
 EOF
-# x86 nicht: dort ist der Fall schon vorher offen (Ableitung aus einer zweiten Unit).
-fall dispose_zwei_units 00 "arm64 riscv64"
+# #4149: auch x86 (Ableitung aus einer zweiten Unit).
+fall dispose_zwei_units 00
 
 # Teil 3: Interfaces aus .lyu (x86 nahm die Slotnummern der Unit: Segfault).
 mkdir -p "$TMP/ifc_zwei_units"
