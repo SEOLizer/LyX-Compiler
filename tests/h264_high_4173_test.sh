@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # tests/h264_high_4173_test.sh -- #4173: std.codec.h264_dec dekodiert hoehere
-# Bittiefen (High 10) und 4:2:2 (High 4:2:2) bitgleich zu FFmpeg.
+# Bittiefen (High 10) und 4:2:2/4:4:4
+# samt verlustfreiem Modus bitgleich zu FFmpeg.
 #
 # 1. Eingecheckte x264-Stroeme: Pruefsumme der Ausgabe gegen FFmpeg
 #    (tests/data/h264/hi.sha256, ohne ffmpeg aussagekraeftig).
@@ -72,6 +73,32 @@ if [[ "$ENC" == *" libx264 "* ]]; then
   gleich c_10       "$M" 20 yuv422p10le $H
   gleich c_10c      "$T" 20 yuv422p10le $H -coder 0
   gleich c_cqm      "$M" 10 $P $H -x264-params cqm=jvt
+  N="nullsrc=size=80x64:rate=25,format=yuv444p,geq=random(1)*255:random(2)*255:random(3)*255"
+  P=yuv444p; H="-profile:v high444"
+  gleich f_i        "$M" 4  $P $H -x264-params keyint=1:8x8dct=0
+  gleich f_i_cavlc  "$M" 4  $P $H -coder 0 -x264-params keyint=1:8x8dct=0
+  gleich f_i8       "$M" 4  $P $H -x264-params keyint=1
+  gleich f_i8_cavlc "$M" 4  $P $H -coder 0 -x264-params keyint=1
+  gleich f_ip       "$M" 20 $P $H -bf 0 -x264-params ref=4:weightp=0:8x8dct=0
+  gleich f_b        "$M" 30 $P $H -bf 3 -x264-params direct=temporal:weightp=0
+  gleich f_cavlc    "$M" 20 $P $H -coder 0
+  gleich f_wp       "$T,fade=in:0:20" 30 $P $H -x264-params weightp=2:weightb=1
+  gleich f_noise    "$N" 6  $P $H -qp 4 -x264-params partitions=all
+  gleich f_noise2   "$N" 6  $P $H -qp 30 -x264-params partitions=all
+  gleich f_noisec   "$N" 6  $P $H -qp 8 -coder 0 -x264-params partitions=all
+  gleich f_noise1   "$N" 3  $P $H -qp 1
+  gleich f_def      "$T" 30 $P $H
+  gleich f_10       "$M" 20 yuv444p10le $H
+  gleich f_10c      "$T" 20 yuv444p10le $H -coder 0
+  gleich f_cqm      "$M" 10 $P $H -x264-params cqm=jvt
+  gleich f_cr       "$M" 10 $P $H -x264-params chroma-qp-offset=6
+  # verlustfrei (qpprime_y_zero_transform_bypass_flag)
+  for p in yuv420p yuv422p yuv444p yuv420p10le gray; do
+    gleich l_${p}_i  "$M" 4  $p -qp 0 -x264-params keyint=1
+    gleich l_${p}_i4 "$M" 4  $p -qp 0 -x264-params keyint=1:8x8dct=0
+    gleich l_${p}_p  "$M" 12 $p -qp 0
+    gleich l_${p}_v  "$M" 8  $p -qp 0 -coder 0
+  done
 else
   echo "SKIP ffmpeg mit libx264 fehlt -- Vergleich gegen den FFmpeg-Dekoder NICHT gemessen"
 fi

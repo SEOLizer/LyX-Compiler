@@ -2,10 +2,10 @@
 //
 // Baseline, Main and High, progressive frames: I, P and B slices, CAVLC and
 // CABAC, 4x4 and 8x8 transform, scaling matrices, weighted prediction, 4:0:0,
-// 4:2:0 and 4:2:2 with 8 to 10 bit. Everything else (fields, FMO/ASO, redundant slices,
-// SP/SI slices, data partitioning, other chroma formats,
-// lossless bypass) returns H264_E_UNSUPPORTED: no picture is better than a
-// wrong one. After any error the decoder waits for the next IDR.
+// 4:2:0, 4:2:2 and 4:4:4 with 8 to 14 bit, lossless transform bypass.
+// Everything else (fields, FMO/ASO, redundant slices, SP/SI slices, data
+// partitioning, separate colour planes) returns H264_E_UNSUPPORTED: no picture
+// is better than a wrong one. After any error the decoder waits for the next IDR.
 //
 //     var d: int64 := H264DecNew();
 //     H264DecExtradata(d, avcc, n);                 // MP4 only
@@ -180,7 +180,7 @@ con D_SPATIAL: int64 := 378;  // direct_spatial_mv_pred_flag
 con D_WMODE:   int64 := 379;  // 0 default, 1 explicit, 2 implicit weights
 con D_MONO:    int64 := 380;  // chroma_format_idc == 0
 con D_LS4:     int64 := 381;  // LevelScale4x4: 6 lists x 6 qP%6 x 16 words
-con D_LS8:     int64 := 382;  // LevelScale8x8: 2 lists x 6 qP%6 x 64 words
+con D_LS8:     int64 := 382;  // LevelScale8x8: 6 lists x 6 qP%6 x 64 words
 con D_QPDNZ:   int64 := 383;  // the previous macroblock had mb_qp_delta != 0
 con D_IMPL:    int64 := 384;  // implicit w1 per (refIdxL0, refIdxL1), 32 x 32
 con D_DSF:     int64 := 385;  // temporal DistScaleFactor per refIdxL0, 32 words
@@ -194,6 +194,9 @@ con D_WEIGHTS: int64 := 392;  // scaling weights: 6 lists x 16, 2 x 64 words
 con D_PICBYTES: int64 := 393; // size of one picture block
 con D_DEPTH:   int64 := 394;
 con D_CFMT:    int64 := 395;  // chroma_format_idc
+con D_BYPASS:  int64 := 396;  // qpprime_y_zero_transform_bypass_flag
+con D_LOSSLESS: int64 := 397; // the current macroblock bypasses the transform
+con D_RAW:     int64 := 398;  // its residual, up to 16 x 16 words
 con D_BYTES:   int64 := 4096;
 
 con VLC_NODES: int64 := 160;
@@ -234,6 +237,7 @@ var gWide: int64 := 0;      // 0: bytes, 1: 16-bit words
 var gMax: int64 := 255;     // largest sample value
 var gScale: int64 := 0;     // BitDepth - 8
 var gCH: int64 := 8;        // chroma height of a macroblock: 8, or 16 in 4:2:2
+var gCW: int64 := 8;        // chroma width: 16 in 4:4:4
 
 fn rd(p: int64, i: int64): int64 {
   if (gWide == 0) { return peek8(p + i) & 255; }
@@ -250,7 +254,9 @@ fn clip1(v: int64): int64 {
 }
 fn setFormat(depth: int64, chromaFormat: int64): void {
   gCH := 8;
-  if (chromaFormat == 2) { gCH := 16; }
+  gCW := 8;
+  if (chromaFormat >= 2) { gCH := 16; }
+  if (chromaFormat == 3) { gCW := 16; }
   gScale := depth - 8;
   gMax := (1 << depth) - 1;
   gWide := 0;
@@ -858,11 +864,22 @@ fn residualCabac(d: int64, coef: int64, scan: int64, cat: int64, start: int64, m
   var sigBase: int64 := 105;
   var lastBase: int64 := 166;
   var absBase: int64 := 227;
+  if (cat > 5) {            // Cb and Cr of 4:4:4: 6..9 and 10..13
+    var comp: int64 := 1 + (cat - 6) / 4;
+    cat := (cat - 6) % 4;
+    if (cat == 3) { cat := 5; }
+    if (comp == 1) { sigBase := 484; lastBase := 572; absBase := 952; }
+    else { sigBase := 528; lastBase := 616; absBase := 982; }
+    if (cat == 5) {
+      if (comp == 1) { sigBase := 660; lastBase := 690; absBase := 708; }
+      else { sigBase := 718; lastBase := 748; absBase := 766; }
+    }
+  }
   if (cat == 1) { sigBase := sigBase + 15; lastBase := lastBase + 15; absBase := absBase + 10; }
   if (cat == 2) { sigBase := sigBase + 29; lastBase := lastBase + 29; absBase := absBase + 20; }
   if (cat == 3) { sigBase := sigBase + 44; lastBase := lastBase + 44; absBase := absBase + 30; }
   if (cat == 4) { sigBase := sigBase + 47; lastBase := lastBase + 47; absBase := absBase + 39; }
-  if (cat == 5) { sigBase := 402; lastBase := 417; absBase := 426; }
+  if (cat == 5 && sigBase == 105) { sigBase := 402; lastBase := 417; absBase := 426; }
   var tab: int64 := g(d, D_TAB);
   var list: int64 := g(d, D_MARKS) + 1024;   // 64 words: significant positions
   var n: int64 := 0;
@@ -932,14 +949,23 @@ fn dcCond(d: int64, which: int64, x: int64, y: int64): int64 {
   return (g(m, M_DC) >> which) & 1;
 }
 
+// ctxBlockCat of kind 0 (Intra 16x16 DC), 1 (AC), 2 (4x4) or 3 (8x8) of
+// colour component comp.
+fn lumaCat(comp: int64, kind: int64): int64 {
+  if (comp == 0) { if (kind == 3) { return 5; } return kind; }
+  return 6 + (comp - 1) * 4 + kind;
+}
+
 // One 4x4 (cat 1, 2, 4) block with coded_block_flag or coeff_token: its count.
 fn block4(d: int64, coef: int64, base: int64, bx: int64, by: int64, side: int64, cat: int64, start: int64, maxN: int64): int64 {
   var scan: int64 := g(d, D_TAB) + TB_ZIG;
   if (g(d, D_CAB) == 0) {
     return residualVlc(d, coef, scan, nCOf(d, base, bx, by, side), start, maxN);
   }
-  var catOff: int64 := cat * 4;
-  var ctx: int64 := 85 + catOff + cbfCond(d, base, bx - 1, by, side) + 2 * cbfCond(d, base, bx, by - 1, side);
+  var first: int64 := 85 + cat * 4;
+  if (cat > 5) { first := 460 + (cat - 6) * 4; }
+  if (cat > 9) { first := 472 + (cat - 10) * 4; }
+  var ctx: int64 := first + cbfCond(d, base, bx - 1, by, side) + 2 * cbfCond(d, base, bx, by - 1, side);
   if (cabBit(d, ctx) == 0) { return 0; }
   return residualCabac(d, coef, scan, cat, start, maxN);
 }
@@ -947,18 +973,25 @@ fn block4(d: int64, coef: int64, base: int64, bx: int64, by: int64, side: int64,
 // DC block: which = 0 Intra 16x16 luma, 1 Cb, 2 Cr.
 fn blockDc(d: int64, coef: int64, which: int64): void {
   var m: int64 := g(d, D_MB);
+  // which: 0 luma, 1 Cb, 2 Cr; in 4:4:4 all three are Intra 16x16 DC blocks
+  var luma: bool := which == 0 || g(d, D_CFMT) == 3;
   if (g(d, D_CAB) == 0) {
-    if (which == 0) { residualVlc(d, coef, g(d, D_TAB) + TB_ZIG, nCOf(d, 0, 0, 0, 4), 0, 16); }
+    if (luma) { residualVlc(d, coef, g(d, D_TAB) + TB_ZIG, nCOf(d, 16 * which, 0, 0, 4), 0, 16); }
     else if (gCH == 8) { residualVlc(d, coef, 0, -1, 0, 4); }
     else { residualVlc(d, coef, g(d, D_TAB) + TB_DC422, -2, 0, 8); }
     return;
   }
   var cat: int64 := 0;
-  if (which != 0) { cat := 3; }
-  var ctx: int64 := 85 + cat * 4 + dcCond(d, which, -1, 0) + 2 * dcCond(d, which, 0, -1);
+  var first: int64 := 85;
+  if (which != 0) {
+    cat := 3;
+    first := 97;
+    if (luma) { cat := lumaCat(which, 0); first := 460; if (which == 2) { first := 472; } }
+  }
+  var ctx: int64 := first + dcCond(d, which, -1, 0) + 2 * dcCond(d, which, 0, -1);
   if (cabBit(d, ctx) == 0) { return; }
   s(m, M_DC, g(m, M_DC) | (1 << which));
-  if (which == 0) { residualCabac(d, coef, g(d, D_TAB) + TB_ZIG, 0, 0, 16); }
+  if (luma) { residualCabac(d, coef, g(d, D_TAB) + TB_ZIG, cat, 0, 16); }
   else if (gCH == 8) { residualCabac(d, coef, 0, 3, 0, 4); }
   else { residualCabac(d, coef, g(d, D_TAB) + TB_DC422, 3, 0, 8); }
 }
@@ -980,17 +1013,36 @@ fn nCOf(d: int64, base: int64, bx: int64, by: int64, side: int64): int64 {
 
 fn coefBlock(d: int64, i: int64): int64 { return g(d, D_COEF) + i * 128; }
 
-fn parseLuma8(d: int64, b8: int64): void {
+// coded_block_flag ctxIdxInc contribution of an 8x8 block in 4:4:4
+// (9.3.3.1.1.9): a neighbour without 8x8 transform counts as not coded.
+fn cbfCond8(d: int64, comp: int64, bx: int64, by: int64): int64 {
+  var m: int64 := mbAt(d, bx, by, 2, 2);
+  if (m == 0) { if (isIntra(g(d, D_MB))) { return 1; } return 0; }
+  if (g(m, M_TYPE) == T_PCM) { return 1; }
+  if (g(m, M_T8) == 0) { return 0; }
+  if (ub(m + M_NNZ * 8, 16 * comp + (by + 2) % 2 * 8 + (bx + 2) % 2 * 2) != 0) { return 1; }
+  return 0;
+}
+
+fn parseLuma8(d: int64, comp: int64, b8: int64): void {
   var m: int64 := g(d, D_MB);
-  var coef: int64 := g(d, D_COEF8) + b8 * 512;
+  var coef: int64 := g(d, D_COEF8) + (comp * 4 + b8) * 512;
   var scan: int64 := g(d, D_TAB) + TB_ZIG8;
   var bx: int64 := (b8 & 1) * 2;
   var by: int64 := (b8 >> 1) * 2;
+  var nnz: int64 := M_NNZ * 8 + 16 * comp;
   if (g(d, D_CAB) != 0) {
-    // coded_block_flag of an 8x8 block is inferred to be 1 in 4:2:0 (7.4.5.3.3)
-    var n: int64 := residualCabac(d, coef, scan, 5, 0, 64);
+    var n: int64 := 0;
+    var coded_: bool := true;
+    // the flag is only sent in 4:4:4, else inferred 1 (7.4.5.3.3)
+    if (g(d, D_CFMT) == 3) {
+      var ctx: int64 := 1012 + 4 * comp + cbfCond8(d, comp, (b8 & 1) - 1, b8 >> 1)
+                        + 2 * cbfCond8(d, comp, b8 & 1, (b8 >> 1) - 1);
+      coded_ := cabBit(d, ctx) == 1;
+    }
+    if (coded_) { n := residualCabac(d, coef, scan, lumaCat(comp, 3), 0, 64); }
     var i: int64 := 0;
-    while (i < 4) { poke8(m + M_NNZ * 8 + (by + (i >> 1)) * 4 + bx + (i & 1), n); i := i + 1; }
+    while (i < 4) { poke8(m + nnz + (by + (i >> 1)) * 4 + bx + (i & 1), n); i := i + 1; }
     return;
   }
   // CAVLC codes the block as four interleaved 4x4 blocks
@@ -1000,49 +1052,60 @@ fn parseLuma8(d: int64, b8: int64): void {
     var x: int64 := bx + (i & 1);
     var y: int64 := by + (i >> 1);
     zeroMem(part, 128);
-    var n: int64 := residualVlc(d, part, 0, nCOf(d, 0, x, y, 4), 0, 16);
-    poke8(m + M_NNZ * 8 + y * 4 + x, n);
+    var n: int64 := residualVlc(d, part, 0, nCOf(d, 16 * comp, x, y, 4), 0, 16);
+    poke8(m + nnz + y * 4 + x, n);
     var k: int64 := 0;
     while (k < 16) { s(coef, ub(scan, 4 * k + i), g(part, k)); k := k + 1; }
     i := i + 1;
   }
 }
 
-// residual() for 4:2:0 and 4:0:0: parses every block of the macroblock.
-fn parseResidual(d: int64, isI16: bool, cbp: int64): void {
-  zeroMem(g(d, D_COEF), 35 * 128);
+// residual_luma() of one colour component.
+fn parseComp(d: int64, comp: int64, isI16: bool, cbp: int64): void {
   var m: int64 := g(d, D_MB);
   var t8: bool := g(m, M_T8) != 0;
-  if (t8) { zeroMem(g(d, D_COEF8), 4 * 512); }
   var first: int64 := 0;
-  var cat: int64 := 2;
+  var cat: int64 := lumaCat(comp, 2);
   if (isI16) {
     first := 1;
-    cat := 1;
-    blockDc(d, coefBlock(d, 32), 0);
+    cat := lumaCat(comp, 1);
+    blockDc(d, coefBlock(d, 48 + comp), comp);
   }
   var i: int64 := 0;
   while (i < 16 && g(d, D_ERR) == 0) {
     if ((cbp & (1 << (i >> 2))) != 0) {
       if (t8) {
-        parseLuma8(d, i >> 2);
+        parseLuma8(d, comp, i >> 2);
         i := i + 3;
       } else {
         var bx: int64 := (i & 1) | ((i >> 1) & 2);
         var by: int64 := ((i >> 1) & 1) | ((i >> 2) & 2);
         var k: int64 := by * 4 + bx;
-        var n: int64 := block4(d, coefBlock(d, k), 0, bx, by, 4, cat, first, 16 - first);
-        poke8(m + M_NNZ * 8 + k, n);
+        var n: int64 := block4(d, coefBlock(d, 16 * comp + k), 16 * comp, bx, by, 4, cat, first, 16 - first);
+        poke8(m + M_NNZ * 8 + 16 * comp + k, n);
       }
     }
     i := i + 1;
   }
+}
+
+// residual(): parses every block of the macroblock.
+fn parseResidual(d: int64, isI16: bool, cbp: int64): void {
+  zeroMem(g(d, D_COEF), 51 * 128);
+  var m: int64 := g(d, D_MB);
+  if (g(m, M_T8) != 0) { zeroMem(g(d, D_COEF8), 12 * 512); }
+  parseComp(d, 0, isI16, cbp);
+  if (g(d, D_CFMT) == 3) {
+    parseComp(d, 1, isI16, cbp);
+    parseComp(d, 2, isI16, cbp);
+    return;
+  }
   if ((cbp >> 4) == 0) { return; }
-  blockDc(d, coefBlock(d, 33), 1);
-  blockDc(d, coefBlock(d, 34), 2);
+  blockDc(d, coefBlock(d, 49), 1);
+  blockDc(d, coefBlock(d, 50), 2);
   if ((cbp >> 4) != 2) { return; }
-  i := 0;
   var per: int64 := gCH >> 1;                // 4x4 blocks per chroma component
+  var i: int64 := 0;
   while (i < 2 * per && g(d, D_ERR) == 0) {
     var base: int64 := 16 + 8 * (i / per);
     var bx: int64 := i & 1;
@@ -1384,7 +1447,7 @@ fn scaleList(d: int64, out: int64, sent: int64, mask: int64, i: int64, fall: int
     size := 64;
     at := out + 96 + (i - 6) * 64;
     src := sent + 96 + (i - 6) * 64;
-    def := 32 + (i - 6) * 64;
+    def := 32 + ((i - 6) & 1) * 64;     // Intra and Inter alternate
   }
   var from: int64 := fall;
   if ((mask & (1 << i)) != 0) {
@@ -1393,7 +1456,10 @@ fn scaleList(d: int64, out: int64, sent: int64, mask: int64, i: int64, fall: int
   } else if (fall == 0) {
     from := g(d, D_TAB) + TB_DEF + def;
   }
-  if (from == 0 - 1) { from := at - size; }
+  if (from == 0 - 1) {
+    from := at - size;
+    if (i >= 8) { from := at - 2 * size; }     // 8x8 Cb, Cr fall back by two
+  }
   var k: int64 := 0;
   while (k < size) { poke8(at + k, ub(from, k)); k := k + 1; }
 }
@@ -1401,13 +1467,15 @@ fn scaleList(d: int64, out: int64, sent: int64, mask: int64, i: int64, fall: int
 fn buildScales(d: int64, sps: int64, pps: int64): void {
   var work: int64 := g(d, D_WEIGHTS);
   var seq: int64 := work + 512;       // lists of the sequence, scan order
-  var pic: int64 := work + 768;       // lists of the picture
+  var pic: int64 := work + 1024;       // lists of the picture
   var i: int64 := 0;
-  while (i < 224) { poke8(seq + i, 16); poke8(pic + i, 16); i := i + 1; }
+  while (i < 480) { poke8(seq + i, 16); poke8(pic + i, 16); i := i + 1; }
   var seqHas: bool := peek64(sps + H264_SPS_SCALING * 8) != 0;
   var picHas: bool := peek64(pps + H264_PPS_SCALING * 8) != 0;
   i := 0;
-  while (i < 8 && seqHas) {
+  var count: int64 := 8;
+  if (g(d, D_CFMT) == 3) { count := 12; }
+  while (i < count && seqHas) {
     // fall-back rule A: default for the first of each kind, else the previous
     var fall: int64 := 0 - 1;
     if (i == 0 || i == 3 || i >= 6) { fall := 0; }
@@ -1416,9 +1484,9 @@ fn buildScales(d: int64, sps: int64, pps: int64): void {
     i := i + 1;
   }
   i := 0;
-  while (i < 224) { poke8(pic + i, ub(seq, i)); i := i + 1; }
+  while (i < 480) { poke8(pic + i, ub(seq, i)); i := i + 1; }
   i := 0;
-  while (i < 8 && picHas) {
+  while (i < count && picHas) {
     var fall: int64 := 0 - 1;
     if (i == 0 || i == 3 || i >= 6) {
       fall := 0;                      // rule A: the default matrix
@@ -1452,7 +1520,7 @@ fn buildScales(d: int64, sps: int64, pps: int64): void {
     i := i + 1;
   }
   i := 0;
-  while (i < 12) {
+  while (i < count * 6 - 36) {
     var list: int64 := i / 6;
     var m: int64 := i % 6;
     var k: int64 := 0;
@@ -1644,13 +1712,13 @@ fn halfAt(win: int64, o: int64, step: int64): int64 {
                     g(win, o + 2 * step), g(win, o + 3 * step)) + 16) >> 5);
 }
 
-fn lumaMc(d: int64, dst: int64, stride: int64, ref: int64, x: int64, y: int64, w: int64, h: int64): void {
+fn lumaMc(d: int64, dst: int64, stride: int64, plane: int64, x: int64, y: int64, w: int64, h: int64): void {
   // x, y: position in quarter samples
   var fx: int64 := x & 3;
   var fy: int64 := y & 3;
   var ww: int64 := w + 5;
   var lw: int64 := g(d, D_WMBS) * 16;
-  window(d, g(ref, P_Y), lw, lw, g(d, D_HMBS) * 16, (x >> 2) - 2, (y >> 2) - 2, ww, h + 5);
+  window(d, plane, lw, lw, g(d, D_HMBS) * 16, (x >> 2) - 2, (y >> 2) - 2, ww, h + 5);
   var win: int64 := g(d, D_REFWIN);
   var half: int64 := g(d, D_HALF);
   var needJ: bool := (fx == 2 && fy != 0) || (fy == 2 && fx != 0);
@@ -2076,7 +2144,7 @@ fn predictPlane(d: int64, comp: int64, x: int64, y: int64, w: int64, h: int64, k
   var m: int64 := g(d, D_MB);
   var cur: int64 := g(d, D_CUR);
   var stride: int64 := g(d, D_WMBS) * 16;
-  if (comp != 0) { stride := g(d, D_WMBS) * 8; }
+  if (comp != 0) { stride := g(d, D_WMBS) * gCW; }
   var dst: int64 := g(cur, P_Y + comp) + ((y * stride + x) << gWide);
   var bi: int64 := g(d, D_BI);
   var ref0: int64 := sb(m + M_REF * 8, k);
@@ -2096,7 +2164,7 @@ fn predictPlane(d: int64, comp: int64, x: int64, y: int64, w: int64, h: int64, k
       var out: int64 := bi + (list * 256 << gWide);
       var outStride: int64 := 16;
       if (direct) { out := dst; outStride := stride; }
-      if (comp == 0) { lumaMc(d, out, outStride, pic, x * 4 + mvx, y * 4 + mvy, w, h); }
+      if (comp == 0 || gCW == 16) { lumaMc(d, out, outStride, g(pic, P_Y + comp), x * 4 + mvx, y * 4 + mvy, w, h); }
       else { chromaMc(d, out, outStride, g(pic, P_Y + comp), x * 8 + mvx, y * 8 + mvy * (gCH >> 3), w, h); }
     }
     list := list + 1;
@@ -2121,7 +2189,10 @@ fn motionCompensate(d: int64): void {
     var bh: int64 := g(p, 3);
     var k: int64 := by * 4 + bx;
     predictPlane(d, 0, col * 16 + bx * 4, row * 16 + by * 4, bw * 4, bh * 4, k);
-    if (g(d, D_MONO) == 0) {
+    if (g(d, D_CFMT) == 3) {
+      predictPlane(d, 1, col * 16 + bx * 4, row * 16 + by * 4, bw * 4, bh * 4, k);
+      predictPlane(d, 2, col * 16 + bx * 4, row * 16 + by * 4, bw * 4, bh * 4, k);
+    } else if (g(d, D_MONO) == 0) {
       var ry: int64 := gCH >> 2;         // chroma rows per 4x4 luma block
       predictPlane(d, 1, col * 8 + bx * 2, row * gCH + by * ry, bw * 2, bh * ry, k);
       predictPlane(d, 2, col * 8 + bx * 2, row * gCH + by * ry, bw * 2, bh * ry, k);
@@ -2189,12 +2260,12 @@ fn pcm(d: int64): void {
   var row: int64 := g(d, D_MBADDR) / wm;
   var cur: int64 := g(d, D_CUR);
   var comps: int64 := 3;
-  if (g(d, D_MONO) != 0) { comps := 1; }
+  if (g(d, D_CFMT) == 0) { comps := 1; }
   var c: int64 := 0;
   while (c < comps) {
     var size: int64 := 16;
     var rows: int64 := 16;
-    if (c > 0) { size := 8; rows := gCH; }
+    if (c > 0) { size := gCW; rows := gCH; }
     var stride: int64 := wm * size;
     var p: int64 := g(cur, P_Y + c) + ((row * rows * stride + col * size) << gWide);
     var i: int64 := 0;
@@ -2273,6 +2344,100 @@ fn chromaQp(d: int64, qp: int64, offset: int64): int64 {
   return ub(g(d, D_TAB), TB_QPC + i);
 }
 
+// Lossless macroblocks (8.5.15): the levels are the residual. They are placed
+// in D_RAW, a side x side block at (x, y) of a residual nw samples wide.
+fn rawPut(d: int64, coef: int64, side: int64, x: int64, y: int64, nw: int64): void {
+  var raw: int64 := g(d, D_RAW);
+  var i: int64 := 0;
+  while (i < side * side) {
+    s(raw, (y + i / side) * nw + x + i % side, g(coef, i));
+    i := i + 1;
+  }
+}
+
+// Adds D_RAW to the prediction. dir: 0 sums down the columns (vertical intra
+// prediction), 1 along the rows (horizontal), anything else not at all.
+fn rawAdd(d: int64, p: int64, stride: int64, nw: int64, nh: int64, dir: int64): void {
+  var raw: int64 := g(d, D_RAW);
+  var y: int64 := 0;
+  while (y < nh) {
+    var x: int64 := 0;
+    while (x < nw) {
+      var i: int64 := y * nw + x;
+      if (dir == 0 && y > 0) { s(raw, i, g(raw, i) + g(raw, i - nw)); }
+      if (dir == 1 && x > 0) { s(raw, i, g(raw, i) + g(raw, i - 1)); }
+      wr(p, y * stride + x, clip1(rd(p, y * stride + x) + g(raw, i)));
+      x := x + 1;
+    }
+    y := y + 1;
+  }
+}
+
+// Prediction (intra) and residual of one colour component coded like luma.
+fn reconLike(d: int64, comp: int64, plane: int64, stride: int64, mbt: int64, i16Mode: int64, qp: int64, inter: int64): void {
+  var first: int64 := 0;
+  var lossless: bool := g(d, D_LOSSLESS) != 0;
+  if (mbt == T_I16) {
+    predPlane(d, plane, stride, 16, i16Mode);
+    first := 1;
+    if (lossless) {
+      var k: int64 := 0;
+      while (k < 16) {
+        s(coefBlock(d, 16 * comp + k), 0, g(coefBlock(d, 48 + comp), k));
+        rawPut(d, coefBlock(d, 16 * comp + k), 4, (k & 3) * 4, (k >> 2) * 4, 16);
+        k := k + 1;
+      }
+      rawAdd(d, plane, stride, 16, 16, i16Mode);
+      return;
+    }
+    var dc: int64 := coefBlock(d, 48 + comp);
+    hadamard4(dc);
+    var scale: int64 := g(levelScale4(d, comp, qp), 0);
+    var i: int64 := 0;
+    while (i < 16) {
+      var v: int64 := g(dc, i) * scale;
+      if (qp >= 36) { v := v << (qp / 6 - 6); }
+      else { v := (v + (1 << (5 - qp / 6))) >> (6 - qp / 6); }
+      s(coefBlock(d, 16 * comp + i), 0, v);
+      i := i + 1;
+    }
+  }
+  if (g(g(d, D_MB), M_T8) != 0) {
+    var b8: int64 := 0;
+    while (b8 < 4 && g(d, D_ERR) == 0) {
+      var p: int64 := plane + (((b8 >> 1) * 8 * stride + (b8 & 1) * 8) << gWide);
+      if (mbt == T_I8) { intra8x8Block(d, p, stride, b8); }
+      var block: int64 := g(d, D_COEF8) + (comp * 4 + b8) * 512;
+      if (lossless) {
+        var dir: int64 := -1;
+        if (mbt == T_I8) { dir := ub(g(d, D_MB) + M_MODE * 8, (b8 >> 1) * 8 + (b8 & 1) * 2); }
+        rawPut(d, block, 8, 0, 0, 8);
+        rawAdd(d, p, stride, 8, 8, dir);
+      } else {
+        addResidual8(d, p, stride, block, qp, 2 * comp + inter);
+      }
+      b8 := b8 + 1;
+    }
+  } else {
+    var i: int64 := 0;
+    while (i < 16 && g(d, D_ERR) == 0) {
+      var bx: int64 := (i & 1) | ((i >> 1) & 2);
+      var by: int64 := ((i >> 1) & 1) | ((i >> 2) & 2);
+      var p: int64 := plane + ((by * 4 * stride + bx * 4) << gWide);
+      if (mbt == T_I4) { intra4x4Block(d, p, stride, bx, by); }
+      if (lossless) {
+        var dir: int64 := -1;
+        if (mbt == T_I4) { dir := ub(g(d, D_MB) + M_MODE * 8, by * 4 + bx); }
+        rawPut(d, coefBlock(d, 16 * comp + by * 4 + bx), 4, 0, 0, 4);
+        rawAdd(d, p, stride, 4, 4, dir);
+      } else {
+        addResidual(d, p, stride, coefBlock(d, 16 * comp + by * 4 + bx), qp, first, 3 * inter + comp);
+      }
+      i := i + 1;
+    }
+  }
+}
+
 // Intra prediction and residual of the current macroblock. Inter samples are
 // already predicted.
 fn reconstruct(d: int64, mbt: int64, i16Mode: int64, chromaMode: int64): void {
@@ -2282,45 +2447,23 @@ fn reconstruct(d: int64, mbt: int64, i16Mode: int64, chromaMode: int64): void {
   var cur: int64 := g(d, D_CUR);
   var lw: int64 := wm * 16;
   var cw: int64 := wm * 8;
-  var luma: int64 := g(cur, P_Y) + ((row * 16 * lw + col * 16) << gWide);
-  var qp: int64 := g(d, D_QP) + 6 * gScale;
   var inter: int64 := 0;
   if (mbt > T_PCM) { inter := 1; }
-  var first: int64 := 0;
-  if (mbt == T_I16) {
-    predPlane(d, luma, lw, 16, i16Mode);
-    first := 1;
-    var dc: int64 := coefBlock(d, 32);
-    hadamard4(dc);
-    var scale: int64 := g(levelScale4(d, 0, qp), 0);
-    var i: int64 := 0;
-    while (i < 16) {
-      var v: int64 := g(dc, i) * scale;
-      if (qp >= 36) { v := v << (qp / 6 - 6); }
-      else { v := (v + (1 << (5 - qp / 6))) >> (6 - qp / 6); }
-      s(coefBlock(d, i), 0, v);
-      i := i + 1;
+  // TransformBypassModeFlag: QP'Y == 0 in a lossless sequence
+  s(d, D_LOSSLESS, 0);
+  if (g(d, D_BYPASS) != 0 && g(d, D_QP) + 6 * gScale == 0) { s(d, D_LOSSLESS, 1); }
+  var offset: int64 := (row * 16 * lw + col * 16) << gWide;
+  reconLike(d, 0, g(cur, P_Y) + offset, lw, mbt, i16Mode, g(d, D_QP) + 6 * gScale, inter);
+  if (g(d, D_CFMT) == 3) {             // Cb and Cr like luma (8.3, 8.5)
+    var k: int64 := 1;
+    while (k < 3 && g(d, D_ERR) == 0) {
+      var q: int64 := chromaQp(d, g(d, D_QP), g(d, D_CQP0 + k - 1)) + 6 * gScale;
+      reconLike(d, k, g(cur, P_Y + k) + offset, lw, mbt, i16Mode, q, inter);
+      k := k + 1;
     }
+    return;
   }
-  if (g(g(d, D_MB), M_T8) != 0) {
-    var b8: int64 := 0;
-    while (b8 < 4 && g(d, D_ERR) == 0) {
-      var p: int64 := luma + (((b8 >> 1) * 8 * lw + (b8 & 1) * 8) << gWide);
-      if (mbt == T_I8) { intra8x8Block(d, p, lw, b8); }
-      addResidual8(d, p, lw, g(d, D_COEF8) + b8 * 512, qp, inter);
-      b8 := b8 + 1;
-    }
-  } else {
-    var i: int64 := 0;
-    while (i < 16 && g(d, D_ERR) == 0) {
-      var bx: int64 := (i & 1) | ((i >> 1) & 2);
-      var by: int64 := ((i >> 1) & 1) | ((i >> 2) & 2);
-      var p: int64 := luma + ((by * 4 * lw + bx * 4) << gWide);
-      if (mbt == T_I4) { intra4x4Block(d, p, lw, bx, by); }
-      addResidual(d, p, lw, coefBlock(d, by * 4 + bx), qp, first, 3 * inter);
-      i := i + 1;
-    }
-  }
+  var qp: int64 := g(d, D_QP) + 6 * gScale;
   if (g(d, D_MONO) != 0) { return; }
   var c: int64 := 0;
   while (c < 2 && g(d, D_ERR) == 0) {
@@ -2334,8 +2477,22 @@ fn reconstruct(d: int64, mbt: int64, i16Mode: int64, chromaMode: int64): void {
     }
     var list: int64 := 3 * inter + 1 + c;
     var qpc: int64 := chromaQp(d, g(d, D_QP), g(d, D_CQP0 + c)) + 6 * gScale;
-    var dc: int64 := coefBlock(d, 33 + c);
+    var dc: int64 := coefBlock(d, 49 + c);
     var rows: int64 := gCH >> 2;
+    if (g(d, D_LOSSLESS) != 0) {
+      var k: int64 := 0;
+      while (k < 2 * rows) {
+        s(coefBlock(d, 16 + 8 * c + k), 0, g(dc, k));
+        rawPut(d, coefBlock(d, 16 + 8 * c + k), 4, (k & 1) * 4, (k >> 1) * 4, 8);
+        k := k + 1;
+      }
+      var dir: int64 := -1;               // chroma mode 1 horizontal, 2 vertical
+      if (inter == 0 && chromaMode == 1) { dir := 1; }
+      if (inter == 0 && chromaMode == 2) { dir := 0; }
+      rawAdd(d, plane, cw, 8, gCH, dir);
+      c := c + 1;
+      continue;
+    }
     // transform of the chroma DC array, rows x 2 (8.5.11.1)
     if (rows == 2) {
       var a0: int64 := g(dc, 0);
@@ -2852,6 +3009,7 @@ fn deblock(d: int64): void {
         }
         var lumaOn: bool := g(q, M_T8) == 0 || (e & 1) == 0;
         var chromaOn: bool := g(d, D_MONO) == 0 && ((e & 1) == 0 || (dir == 1 && gCH == 16));
+        var likeLuma: bool := g(d, D_CFMT) == 3;    // luma filter, chroma QP
         if (p != 0 && (lumaOn || chromaOn)) {
           var k: int64 := 0;
           while (k < 4) {
@@ -2864,6 +3022,16 @@ fn deblock(d: int64): void {
           var across: int64 := 1;
           var along: int64 := lw;
           if (dir == 1) { across := lw; along := 1; }
+          if (lumaOn && likeLuma) {
+            var c3: int64 := 0;
+            while (c3 < 2) {
+              var q3: int64 := (chromaQp(d, g(p, M_QP), g(q, M_CQP + c3))
+                                + chromaQp(d, g(q, M_QP), g(q, M_CQP + c3)) + 1) >> 1;
+              filterEdge(d, g(cur, P_CB + c3) + ((row * 16 * lw + col * 16 + e * 4 * across) << gWide), across, along, 16,
+                         q3, q, false);
+              c3 := c3 + 1;
+            }
+          }
           if (lumaOn) {
             filterEdge(d, g(cur, P_Y) + ((row * 16 * lw + col * 16 + e * 4 * across) << gWide), across, along, 16,
                        (g(p, M_QP) + g(q, M_QP) + 1) >> 1, q, false);
@@ -3266,7 +3434,7 @@ fn finishPicture(d: int64): int64 {
 // Activation
 // ============================================================================
 
-fn pictureBytes(wmbs: int64, hmbs: int64): int64 { return wmbs * hmbs * (((256 + 16 * gCH) << gWide) + M_BYTES); }
+fn pictureBytes(wmbs: int64, hmbs: int64): int64 { return wmbs * hmbs * (((256 + 2 * gCW * gCH) << gWide) + M_BYTES); }
 
 fn releasePool(d: int64): void {
   var i: int64 := 0;
@@ -3314,6 +3482,7 @@ fn activate(d: int64, sps: int64): int64 {
   if (peek64(sps + H264_SPS_POC_TYPE * 8) == 2) { reorder := 0; }
   s(d, D_DEPTH, peek64(sps + H264_SPS_DEPTH_LUMA * 8));
   s(d, D_CFMT, peek64(sps + H264_SPS_CHROMA_FORMAT * 8));
+  s(d, D_BYPASS, peek64(sps + H264_SPS_BYPASS * 8));
   setFormat(g(d, D_DEPTH), g(d, D_CFMT));
   if (wm != g(d, D_WMBS) || hm != g(d, D_HMBS) || size + 2 != g(d, D_NPOOL)
       || pictureBytes(wm, hm) != g(d, D_PICBYTES)) {
@@ -3332,13 +3501,14 @@ fn activate(d: int64, sps: int64): int64 {
       s(p, P_MB, mem);
       s(p, P_Y, mem + wm * hm * M_BYTES);
       s(p, P_CB, g(p, P_Y) + (luma << gWide));
-      s(p, P_CR, g(p, P_CB) + (wm * hm * 8 * gCH << gWide));
+      s(p, P_CR, g(p, P_CB) + (wm * hm * gCW * gCH << gWide));
       i := i + 1;
     }
   }
   s(d, D_DPBSIZE, size);
   s(d, D_MONO, 0);
-  if (peek64(sps + H264_SPS_CHROMA_FORMAT * 8) == 0) { s(d, D_MONO, 1); }
+  // no chroma syntax of its own: 4:0:0 and 4:4:4 (coded like luma)
+  if (g(d, D_CFMT) == 0 || g(d, D_CFMT) == 3) { s(d, D_MONO, 1); }
   s(d, D_REORDER, reorder);
   s(d, D_CROPL, peek64(sps + H264_SPS_CROP_LEFT * 8));
   s(d, D_CROPT, peek64(sps + H264_SPS_CROP_TOP * 8));
@@ -3406,6 +3576,7 @@ fn startPicture(d: int64, sps: int64, pts: int64): int64 {
         || peek64(sps + H264_SPS_HEIGHT_UNITS * 8) != g(d, D_HMBS)
         || peek64(sps + H264_SPS_CHROMA_FORMAT * 8) != g(d, D_CFMT)
         || peek64(sps + H264_SPS_DEPTH_LUMA * 8) != g(d, D_DEPTH)
+        || peek64(sps + H264_SPS_BYPASS * 8) != g(d, D_BYPASS)
         || (1 << peek64(sps + H264_SPS_FRAME_NUM_BITS * 8)) != g(d, D_FNMAX)) { return H264_E_DATA; }
     var prev: int64 := g(d, D_PREVREFFN);
     if (fn_ != prev && fn_ != (prev + 1) % g(d, D_FNMAX)) {
@@ -3440,8 +3611,8 @@ fn startPicture(d: int64, sps: int64, pts: int64): int64 {
   s(d, D_SLICE, 0);
   s(d, D_PPSID, peek64(sh + H264_SH_PPS_ID * 8));
   buildScales(d, sps, H264Pps(g(d, D_CTX), g(d, D_PPSID)));
-  if (g(d, D_MONO) != 0) {              // chroma planes stay mid grey
-    var cn: int64 := g(d, D_WMBS) * g(d, D_HMBS) * 16 * gCH;
+  if (g(d, D_CFMT) == 0) {              // chroma planes stay mid grey
+    var cn: int64 := g(d, D_WMBS) * g(d, D_HMBS) * 2 * gCW * gCH;
     i := 0;
     while (i < cn) { wr(g(pic, P_CB), i, (gMax + 1) >> 1); i := i + 1; }
   }
@@ -3461,10 +3632,9 @@ fn decodeSlice(d: int64, nal: int64, len: int64, pts: int64, nalType: int64): in
   var pps: int64 := H264Pps(ctx, peek64(sh + H264_SH_PPS_ID * 8));
   var sps: int64 := H264Sps(ctx, peek64(pps + H264_PPS_SPS_ID * 8));
   var mbt: int64 := peek64(sh + H264_SH_TYPE * 8) % 5;
-  if (peek64(sps + H264_SPS_CHROMA_FORMAT * 8) > 2
+  if (peek64(sps + H264_SPS_SEPARATE_PLANES * 8) != 0
       || peek64(sps + H264_SPS_DEPTH_LUMA * 8) != peek64(sps + H264_SPS_DEPTH_CHROMA * 8)
-      || peek64(sps + H264_SPS_DEPTH_LUMA * 8) > 10      // 11..14 bit: not measured
-      || peek64(sps + H264_SPS_BYPASS * 8) != 0
+      || peek64(sps + H264_SPS_DEPTH_LUMA * 8) > 14
       || peek64(sps + H264_SPS_FRAME_MBS_ONLY * 8) != 1 || peek64(pps + H264_PPS_SLICE_GROUPS * 8) != 1
       || peek64(sh + H264_SH_REDUNDANT * 8) != 0 || mbt > 2) {
     return H264_E_UNSUPPORTED;
@@ -3552,7 +3722,7 @@ pub fn H264DecNew(): int64 {
   s(d, D_SH, alloc(H264_SH_BYTES));
   s(d, D_VLC, alloc(38 * VLC_NODES * 16));
   s(d, D_TAB, alloc(TB_BYTES));
-  s(d, D_COEF, alloc(35 * 128));
+  s(d, D_COEF, alloc(51 * 128));
   s(d, D_EDGE, alloc(1024));
   s(d, D_REFWIN, alloc(21 * 21 * 8));
   s(d, D_HALF, alloc(16 * 21 * 8));
@@ -3562,14 +3732,15 @@ pub fn H264DecNew(): int64 {
   s(d, D_LIST1, alloc(34 * 8));
   s(d, D_CABAC, alloc(H264_CABAC_BYTES));
   s(d, D_LS4, alloc(36 * 128));
-  s(d, D_LS8, alloc(12 * 512));
+  s(d, D_LS8, alloc(36 * 512));
   s(d, D_IMPL, alloc(32 * 32 * 8));
   s(d, D_DSF, alloc(32 * 8));
   s(d, D_BI, alloc(1024));
-  s(d, D_COEF8, alloc(4 * 512));
+  s(d, D_COEF8, alloc(12 * 512));
   s(d, D_PART, alloc(16 * 32));
   s(d, D_DIRECT, alloc(6 * 8));
-  s(d, D_WEIGHTS, alloc(1024));
+  s(d, D_WEIGHTS, alloc(2048));
+  s(d, D_RAW, alloc(256 * 8));
   H264Init(g(d, D_CTX));
   zeroMem(g(d, D_VLC), 38 * VLC_NODES * 16);
   loadTables(d);
@@ -3585,7 +3756,7 @@ pub fn H264DecFree(d: int64): void {
   free(g(d, D_SH), H264_SH_BYTES);
   free(g(d, D_VLC), 38 * VLC_NODES * 16);
   free(g(d, D_TAB), TB_BYTES);
-  free(g(d, D_COEF), 35 * 128);
+  free(g(d, D_COEF), 51 * 128);
   free(g(d, D_EDGE), 1024);
   free(g(d, D_REFWIN), 21 * 21 * 8);
   free(g(d, D_HALF), 16 * 21 * 8);
@@ -3595,14 +3766,15 @@ pub fn H264DecFree(d: int64): void {
   free(g(d, D_LIST1), 34 * 8);
   free(g(d, D_CABAC), H264_CABAC_BYTES);
   free(g(d, D_LS4), 36 * 128);
-  free(g(d, D_LS8), 12 * 512);
+  free(g(d, D_LS8), 36 * 512);
   free(g(d, D_IMPL), 32 * 32 * 8);
   free(g(d, D_DSF), 32 * 8);
   free(g(d, D_BI), 1024);
-  free(g(d, D_COEF8), 4 * 512);
+  free(g(d, D_COEF8), 12 * 512);
   free(g(d, D_PART), 16 * 32);
   free(g(d, D_DIRECT), 6 * 8);
-  free(g(d, D_WEIGHTS), 1024);
+  free(g(d, D_WEIGHTS), 2048);
+  free(g(d, D_RAW), 256 * 8);
   free(d, D_BYTES);
 }
 
@@ -3633,20 +3805,22 @@ pub fn H264DecReceive(d: int64, frame: int64): int64 {
   s(d, D_HELD, pic);
   setFormat(g(d, D_DEPTH), g(d, D_CFMT));
   var sy: int64 := g(d, D_WMBS) * 16;
-  var sc: int64 := g(d, D_WMBS) * 8;
+  var sc: int64 := g(d, D_WMBS) * gCW;
   var x: int64 := g(d, D_CROPL);
   var y: int64 := g(d, D_CROPT);
   s(frame, H264_FRAME_Y, g(pic, P_Y) + ((y * sy + x) << gWide));
   var cy: int64 := y / 2;
   if (gCH == 16) { cy := y; }
-  s(frame, H264_FRAME_CB, g(pic, P_CB) + ((cy * sc + x / 2) << gWide));
-  s(frame, H264_FRAME_CR, g(pic, P_CR) + ((cy * sc + x / 2) << gWide));
+  var cx: int64 := x / 2;
+  if (gCW == 16) { cx := x; }
+  s(frame, H264_FRAME_CB, g(pic, P_CB) + ((cy * sc + cx) << gWide));
+  s(frame, H264_FRAME_CR, g(pic, P_CR) + ((cy * sc + cx) << gWide));
   s(frame, H264_FRAME_STRIDE_Y, sy << gWide);        // bytes
   s(frame, H264_FRAME_STRIDE_C, sc << gWide);
   s(frame, H264_FRAME_WIDTH, g(d, D_OUTW));
   s(frame, H264_FRAME_HEIGHT, g(d, D_OUTH));
   s(frame, H264_FRAME_PTS, g(pic, P_PTS));
-  s(frame, H264_FRAME_CHROMA, g(d, D_CFMT));    // 0, 1 (4:2:0) or 2 (4:2:2)
+  s(frame, H264_FRAME_CHROMA, g(d, D_CFMT));    // chroma_format_idc 0..3
   s(frame, H264_FRAME_DEPTH, 8 + gScale);
   s(frame, H264_FRAME_POC, g(pic, P_POC));
   s(frame, H264_FRAME_FULL_RANGE, g(d, D_FULL));
