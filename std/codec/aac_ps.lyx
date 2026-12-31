@@ -1,0 +1,760 @@
+// std/codec/aac_ps.lyx — Parametric Stereo (HE-AACv2), #4178.
+//
+// ISO/IEC 14496-3, 8.6.4: ps_data, hybrid filterbank, decorrelator and stereo
+// mixing in the QMF domain of SBR. Used by std.codec.aac_sbr; a caller does not
+// need this unit. It works on memory only. Tables and their origin:
+// std.codec.aac_sbr_tables.
+//
+//     PsInit(p);                     // p: PS_STATE_SIZE bytes, zeroed here
+//     PsReset(p);                    // new stream
+//     PsParse(p, buf, pos, end);     // ps_data of one frame, bits pos..end
+//     PsActive(p);                   // true once a header has been read
+//     PsApply(p, x, ahead, xr, top); // x: mono in, left out; xr: right out
+//
+// x and xr are 32 slots x 64 bands, complex f64. ahead holds bands 0..4 of the
+// six slots behind x. top is the first QMF band without signal (kx + M).
+// Baseline PS: the IPD/OPD extension is skipped.
+
+unit std.codec.aac_ps;
+
+import std.mathx;
+import std.codec.aac_sbr_tables;
+
+con SLOTS: int64 := 32;
+
+// ── State layout (bytes) ────────────────────────────────────────────────────
+con P_HDR:     int64 := 0;       // 1: header seen
+con P_EIID:    int64 := 8;
+con P_MIID:    int64 := 16;
+con P_EICC:    int64 := 24;
+con P_MICC:    int64 := 32;
+con P_EEXT:    int64 := 40;
+con P_IS34:    int64 := 48;
+con P_NENV:    int64 := 56;      // envelopes of the last ps_data, 0 = hold
+                                 // (a frame without ps_data repeats them, as FFmpeg does)
+con P_BUF:     int64 := 64;
+con P_POS:     int64 := 72;
+con P_END:     int64 := 80;
+con P_BAD:     int64 := 88;
+con P_COUNT:   int64 := 96;      // slot counter of the delay lines
+con P_BORDER:  int64 := 104;     // 5 words
+con P_IID:     int64 := 144;     // 6 x 34 indices, row 5 = last of the previous frame
+con P_ICC:     int64 := 1776;    // 6 x 34
+con P_HPREV:   int64 := 3408;    // 34 x 4 f64
+con P_PEAK:    int64 := 4496;    // 34 f64 each
+con P_SMOOTH:  int64 := 4768;
+con P_DIFF:    int64 := 5040;
+con P_GAIN:    int64 := 5312;    // 34 f64, transient gain of the current slot
+con P_POW:     int64 := 5584;
+con P_HENV:    int64 := 5856;    // 34 x 4 f64, target of the current envelope
+con P_HNOW:    int64 := 6944;    // 32 x 34 x 4 f64
+con P_HIST:    int64 := 41760;   // 5 bands x 6 slots complex
+con P_LINE:    int64 := 42240;   // 44 complex, input of one hybrid filter bank
+con P_FILT:    int64 := 42944;   // 44 filters x 13 complex
+con P_PHI:     int64 := 52096;   // 50 complex, one set per resolution
+con P_Q:       int64 := 52896;   // 50 x 3 complex
+con P_AIN:     int64 := 55296;   // 50 x 2 complex, all-pass input delay
+con P_LINK:    int64 := 56896;   // 50 x (3 + 4 + 5) complex
+con P_DELAY:   int64 := 66496;   // 91 x 14 complex
+con P_S:       int64 := 86880;   // 32 x 91 complex
+con P_D:       int64 := 133472;  // 32 x 91 complex
+
+pub con PS_STATE_SIZE: int64 := 180064;
+
+fn _get(p: int64, at: int64): int64 { return peek64(p + at); }
+fn _set(p: int64, at: int64, v: int64): void { poke64(p + at, v); }
+fn _getf(p: int64, at: int64): f64 { return peekf64(p + at); }
+fn _setf(p: int64, at: int64, v: f64): void { pokef64(p + at, v); }
+fn _clear(a: int64, n: int64): void {
+  var i: int64 := 0;
+  while (i < n) { poke64(a + i, 0); i := i + 8; }
+}
+fn _pi(): f64 { return 3.141592653589793; }
+fn _fix(v: int64): f64 { return (v as f64) / 1125899906842624.0; }   // 2^50
+
+// Centre frequency of the sub-subbands, in units of pi/8 (20) and pi/24 (34).
+con _fc20: [10]int64 := [-3, -1, 1, 3, 5, 7, 10, 14, 18, 22];
+con _fc34: [32]int64 := [
+    2, 6, 10, 14, 18, 22, 26, 30, 34, -10, -6, -2, 51, 57, 15, 21,
+    27, 33, 39, 45, 54, 66, 78, 42, 102, 66, 78, 90, 102, 114, 126, 90
+];
+// Parameter band of the 20 layout behind each of the 34 bands (two = mean).
+con _to34: [68]int64 := [
+    0,0, 0,1, 1,1, 2,2, 2,3, 3,3, 4,4, 4,4, 5,5, 5,5, 6,6, 7,7, 8,8, 8,8, 9,9, 9,9, 10,10,
+    11,11, 12,12, 13,13, 14,14, 14,14, 15,15, 15,15, 16,16, 16,16, 17,17, 17,17, 18,18,
+    18,18, 18,18, 18,18, 19,19, 19,19
+];
+// Bands of the 34 layout behind each of the 20 bands: mean of four; the first
+// four bands are (2 a + b) / 3 of their first two entries.
+con _to20: [80]int64 := [
+    0,1,0,0, 2,1,0,0, 3,4,0,0, 5,4,0,0, 6,6,7,7, 8,8,9,9, 10,10,10,10, 11,11,11,11,
+    12,12,13,13, 14,14,15,15, 16,16,16,16, 17,17,17,17, 18,18,18,18, 19,19,19,19,
+    20,20,21,21, 22,22,23,23, 24,24,25,25, 26,26,27,27, 28,29,30,31, 32,32,33,33
+];
+
+// ── Init ────────────────────────────────────────────────────────────────────
+// One complex 13 tap filter; typeA: modulated at (q + 1/2), else real.
+fn _filter(p: int64, idx: int64, proto: int64, q: int64, count: int64, typeA: bool): void {
+  var m: int64 := 0;
+  while (m < 13) {
+    var g: f64 := _fix(AacPsHybrid(proto * 13 + m));
+    var t: f64 := (m - 6) as f64;
+    var re: f64 := 0.0;
+    var im: f64 := 0.0;
+    if (typeA) {
+      var a: f64 := 2.0 * _pi() / (count as f64) * ((q as f64) + 0.5) * t;
+      re := g * MxCos(a);
+      im := g * MxSin(a);
+    } else {
+      re := g * MxCos(2.0 * _pi() * (q as f64) / (count as f64) * t);
+    }
+    _setf(p, P_FILT + (idx * 13 + m) * 16, re);
+    _setf(p, P_FILT + (idx * 13 + m) * 16 + 8, im);
+    m := m + 1;
+  }
+}
+
+// Filters 0..11: 8 + 2 + 2 of the 20 layout, 12..43: 12 + 8 + 3 x 4 of the 34.
+fn _filters(p: int64): void {
+  var q: int64 := 0;
+  while (q < 8) { _filter(p, q, 0, q, 8, true); q := q + 1; }
+  q := 0;
+  while (q < 2) {
+    _filter(p, 8 + q, 1, q, 2, false);
+    _filter(p, 10 + q, 1, q, 2, false);
+    q := q + 1;
+  }
+  q := 0;
+  while (q < 12) { _filter(p, 12 + q, 2, q, 12, true); q := q + 1; }
+  q := 0;
+  while (q < 8) { _filter(p, 24 + q, 3, q, 8, true); q := q + 1; }
+  q := 0;
+  while (q < 4) {
+    _filter(p, 32 + q, 4, q, 4, true);
+    _filter(p, 36 + q, 4, q, 4, true);
+    _filter(p, 40 + q, 4, q, 4, true);
+    q := q + 1;
+  }
+}
+
+// Fractional delay phases of the all-pass bands for the current resolution.
+fn _phases(p: int64): void {
+  var is34: bool := _get(p, P_IS34) == 1;
+  var n: int64 := 30;
+  if (is34) { n := 50; }
+  var k: int64 := 0;
+  while (k < n) {
+    var f: f64 := 0.0;
+    if (is34) {
+      if (k < 32) { f := (_fc34[k] as f64) / 24.0; } else { f := ((k - 27) as f64) + 0.5; }
+    } else {
+      if (k < 10) { f := (_fc20[k] as f64) / 8.0; } else { f := ((k - 7) as f64) + 0.5; }
+    }
+    var a: f64 := -(_pi() * 0.39 * f);
+    _setf(p, P_PHI + k * 16, MxCos(a));
+    _setf(p, P_PHI + k * 16 + 8, MxSin(a));
+    var m: int64 := 0;
+    while (m < 3) {
+      var b: f64 := -(_pi() * _fix(AacPsAllpassQ(m)) * f);
+      _setf(p, P_Q + (k * 3 + m) * 16, MxCos(b));
+      _setf(p, P_Q + (k * 3 + m) * 16 + 8, MxSin(b));
+      m := m + 1;
+    }
+    k := k + 1;
+  }
+}
+
+fn _resetDecorr(p: int64): void {
+  _clear(p + P_PEAK, 816);
+  _clear(p + P_AIN, P_S - P_AIN);
+  _set(p, P_COUNT, 0);
+}
+
+pub fn PsReset(p: int64): void {
+  _clear(p, P_LINE);                      // parameters, mixing and hybrid history
+  _set(p, P_IS34, 0);
+  _resetDecorr(p);
+  _phases(p);
+}
+
+pub fn PsInit(p: int64): void {
+  _clear(p, PS_STATE_SIZE);
+  _filters(p);
+  PsReset(p);
+}
+
+pub fn PsActive(p: int64): bool { return _get(p, P_HDR) == 1; }
+
+// ── ps_data ─────────────────────────────────────────────────────────────────
+fn _bit(p: int64): int64 {
+  var at: int64 := _get(p, P_POS);
+  if (at >= _get(p, P_END)) { _set(p, P_BAD, 1); return 0; }
+  _set(p, P_POS, at + 1);
+  return (peek8(_get(p, P_BUF) + (at >> 3)) >> (7 - (at & 7))) & 1;
+}
+
+fn _bits(p: int64, n: int64): int64 {
+  var v: int64 := 0;
+  var i: int64 := 0;
+  while (i < n) { v := (v << 1) | _bit(p); i := i + 1; }
+  return v;
+}
+
+// Books 10..15 of the table unit; symbol minus the largest absolute value.
+fn _huff(p: int64, book: int64): int64 {
+  var n: int64 := AacSbrHuffCount(book);
+  var code: int64 := 0;
+  var len: int64 := 1;
+  while (len <= 24) {
+    code := (code << 1) | _bit(p);
+    var i: int64 := 0;
+    while (i < n) {
+      var e: int64 := AacSbrHuffEntry(book, i);
+      if ((e >> 24) == len && (e & 16777215) == code) { return i - (n - 1) / 2; }
+      i := i + 1;
+    }
+    len := len + 1;
+  }
+  _set(p, P_BAD, 1);
+  return 0;
+}
+
+// The indices of one parameter (IID or ICC) for all envelopes.
+fn _envelopes(p: int64, at: int64, enabled: bool, mode: int64, bookDf: int64, lo: int64, hi: int64): void {
+  var nenv: int64 := _get(p, P_NENV);
+  var nr: int64 := 10;
+  if (mode % 3 == 1) { nr := 20; }
+  if (mode % 3 == 2) { nr := 34; }
+  var e: int64 := 0;
+  while (e < nenv) {
+    var row: int64 := at + e * 272;
+    var prev: int64 := at + 5 * 272;
+    if (e > 0) { prev := row - 272; }
+    var dt: int64 := 0;
+    if (enabled) { dt := _bit(p); }
+    var last: int64 := 0;
+    var b: int64 := 0;
+    while (b < 34) {
+      var v: int64 := 0;
+      if (enabled && b < nr) {
+        if (dt == 1) { v := _get(p, prev + b * 8) + _huff(p, bookDf + 1); }
+        else { v := last + _huff(p, bookDf); }
+        if (v < lo) { v := lo; }
+        if (v > hi) { v := hi; }
+      }
+      _set(p, row + b * 8, v);
+      last := v;
+      b := b + 1;
+    }
+    e := e + 1;
+  }
+  if (nenv > 0) {
+    var i: int64 := 0;
+    while (i < 34) { _set(p, at + 5 * 272 + i * 8, _get(p, at + (nenv - 1) * 272 + i * 8)); i := i + 1; }
+  }
+}
+
+pub fn PsParse(p: int64, buf: int64, pos: int64, end: int64): int64 {
+  _set(p, P_BUF, buf);
+  _set(p, P_POS, pos);
+  _set(p, P_END, end);
+  _set(p, P_BAD, 0);
+  _set(p, P_NENV, 0);
+  if (_bit(p) == 1) {                                        // header
+    var eiid: int64 := _bit(p);
+    var miid: int64 := 0;
+    if (eiid == 1) { miid := _bits(p, 3); }
+    var eicc: int64 := _bit(p);
+    var micc: int64 := 0;
+    if (eicc == 1) { micc := _bits(p, 3); }
+    if (miid > 5 || micc > 5) { return -1; }
+    _set(p, P_EIID, eiid);
+    _set(p, P_MIID, miid);
+    _set(p, P_EICC, eicc);
+    _set(p, P_MICC, micc);
+    _set(p, P_EEXT, _bit(p));
+    _set(p, P_HDR, 1);
+  }
+  if (_get(p, P_HDR) == 0) { return 0; }                     // wait for a header
+  var frameClass: int64 := _bit(p);
+  var nenv: int64 := _bits(p, 2);
+  if (frameClass == 1) { nenv := nenv + 1; }
+  else if (nenv == 3) { nenv := 4; }
+  var e: int64 := 0;
+  var lastBorder: int64 := -1;
+  while (e < nenv) {
+    var border: int64 := SLOTS * (e + 1) / nenv - 1;
+    if (frameClass == 1) {
+      border := _bits(p, 5);
+      if (border <= lastBorder) { return -1; }
+    }
+    _set(p, P_BORDER + e * 8, border);
+    lastBorder := border;
+    e := e + 1;
+  }
+  var eIid: bool := _get(p, P_EIID) == 1;
+  var eIcc: bool := _get(p, P_EICC) == 1;
+  var mIid: int64 := _get(p, P_MIID);
+  if (nenv == 0) {
+    // the previous values hold, but under the flags of this frame
+    var b: int64 := 0;
+    while (b < 34) {
+      var iid: int64 := 0;
+      var icc: int64 := 0;
+      if (eIid) { iid := _get(p, P_IID + 5 * 272 + b * 8); }
+      if (eIcc) { icc := _get(p, P_ICC + 5 * 272 + b * 8); }
+      _set(p, P_IID + b * 8, iid);
+      _set(p, P_ICC + b * 8, icc);
+      _set(p, P_IID + 5 * 272 + b * 8, iid);
+      _set(p, P_ICC + 5 * 272 + b * 8, icc);
+      b := b + 1;
+    }
+    _set(p, P_BORDER, SLOTS - 1);
+  }
+  _set(p, P_NENV, nenv);
+  if (mIid >= 3) { _envelopes(p, P_IID, eIid, mIid, 12, -15, 15); }
+  else { _envelopes(p, P_IID, eIid, mIid, 10, -7, 7); }
+  _envelopes(p, P_ICC, eIcc, _get(p, P_MICC), 14, 0, 7);
+  if (_get(p, P_EEXT) == 1) {                                // IPD/OPD: skipped
+    var cnt: int64 := _bits(p, 4);
+    if (cnt == 15) { cnt := cnt + _bits(p, 8); }
+    if (_get(p, P_POS) + cnt * 8 > _get(p, P_END)) { _set(p, P_BAD, 1); }
+  }
+  if (_get(p, P_BAD) != 0) { _set(p, P_NENV, 0); return -1; }
+  if (nenv == 0) { _set(p, P_NENV, 1); }
+  return 0;
+}
+
+// ── Mixing matrices ─────────────────────────────────────────────────────────
+// Indices of one parameter band in the current resolution.
+fn _param(p: int64, row: int64, mode: int64, b: int64): int64 {
+  var is34: bool := _get(p, P_IS34) == 1;
+  if (mode % 3 == 2) { return _get(p, row + b * 8); }
+  var i: int64 := b;
+  var j: int64 := b;
+  if (is34) { i := _to34[b * 2]; j := _to34[b * 2 + 1]; }
+  if (mode % 3 == 0) { i := i / 2; j := j / 2; }
+  return (_get(p, row + i * 8) + _get(p, row + j * 8)) / 2;
+}
+
+// h11, h12, h21, h22 of envelope e into P_HENV.
+fn _matrices(p: int64, e: int64): void {
+  var nb: int64 := 20;
+  if (_get(p, P_IS34) == 1) { nb := 34; }
+  var mIid: int64 := _get(p, P_MIID);
+  var mIcc: int64 := _get(p, P_MICC);
+  var sq2: f64 := sqrt(2.0);
+  var b: int64 := 0;
+  while (b < nb) {
+    var iid: int64 := _param(p, P_IID + e * 272, mIid, b);
+    var icc: int64 := _param(p, P_ICC + e * 272, mIcc, b);
+    var db: f64 := 0.0;
+    if (mIid >= 3) { db := AacPsIidFineDb(iid + 15) as f64; }
+    else { db := AacPsIidDb(iid + 7) as f64; }   // plain dB
+    var c: f64 := MxPow(10.0, db / 20.0);
+    var rho: f64 := _fix(AacPsRho(icc));
+    var h11: f64 := 0.0;
+    var h12: f64 := 0.0;
+    var h21: f64 := 0.0;
+    var h22: f64 := 0.0;
+    if (mIcc < 3) {                                          // mixing Ra
+      var c1: f64 := sq2 / sqrt(1.0 + c * c);
+      var c2: f64 := c * c1;
+      var alpha: f64 := 0.5 * MxAtan2(sqrt(1.0 - rho * rho), rho);
+      var beta: f64 := alpha * (c1 - c2) / sq2;
+      h11 := c2 * MxCos(beta + alpha);
+      h12 := c1 * MxCos(beta - alpha);
+      h21 := c2 * MxSin(beta + alpha);
+      h22 := c1 * MxSin(beta - alpha);
+    } else {                                                 // mixing Rb
+      if (rho < 0.05) { rho := 0.05; }
+      var a: f64 := _pi() / 4.0;
+      if (c != 1.0) {
+        a := 0.5 * MxAtan(2.0 * c * rho / (c * c - 1.0));
+        if (a < 0.0) { a := a + _pi() / 2.0; }
+      }
+      var s: f64 := c + 1.0 / c;
+      var mu: f64 := 1.0 + (4.0 * rho * rho - 4.0) / (s * s);
+      if (mu < 0.0) { mu := 0.0; }
+      var t: f64 := (1.0 - sqrt(mu)) / (1.0 + sqrt(mu));
+      if (t < 0.0) { t := 0.0; }
+      var g: f64 := MxAtan(sqrt(t));
+      h11 := sq2 * MxCos(a) * MxCos(g);
+      h12 := sq2 * MxSin(a) * MxCos(g);
+      h21 := -(sq2 * MxSin(a) * MxSin(g));
+      h22 := sq2 * MxCos(a) * MxSin(g);
+    }
+    var at: int64 := P_HENV + b * 32;
+    _setf(p, at, h11);
+    _setf(p, at + 8, h12);
+    _setf(p, at + 16, h21);
+    _setf(p, at + 24, h22);
+    b := b + 1;
+  }
+}
+
+// The matrices of every slot: linear from border to border.
+fn _interpolate(p: int64): void {
+  var nenv: int64 := _get(p, P_NENV);
+  var from: int64 := -1;
+  var e: int64 := 0;
+  while (e < nenv) {
+    var to_: int64 := _get(p, P_BORDER + e * 8);
+    _matrices(p, e);
+    var n: int64 := from + 1;
+    while (n <= to_) {
+      var t: f64 := ((n - from) as f64) / ((to_ - from) as f64);
+      var i: int64 := 0;
+      while (i < 136) {
+        var h0: f64 := _getf(p, P_HPREV + i * 8);
+        _setf(p, P_HNOW + (n * 136 + i) * 8, h0 + (_getf(p, P_HENV + i * 8) - h0) * t);
+        i := i + 1;
+      }
+      n := n + 1;
+    }
+    var j: int64 := 0;
+    while (j < 136) { poke64(p + P_HPREV + j * 8, peek64(p + P_HENV + j * 8)); j := j + 1; }
+    from := to_;
+    e := e + 1;
+  }
+  var n2: int64 := from + 1;                                  // hold the last one
+  while (n2 < SLOTS) {
+    var k: int64 := 0;
+    while (k < 136) { poke64(p + P_HNOW + (n2 * 136 + k) * 8, peek64(p + P_HPREV + k * 8)); k := k + 1; }
+    n2 := n2 + 1;
+  }
+}
+
+// 20 <-> 34 bands: the held matrices move along.
+fn _remap(p: int64, is34: bool): void {
+  var tmp: int64 := p + P_HNOW;                               // 34 x 4 scratch
+  var i: int64 := 0;
+  while (i < 136) { poke64(tmp + i * 8, peek64(p + P_HPREV + i * 8)); i := i + 1; }
+  var b: int64 := 0;
+  var n: int64 := 20;
+  if (is34) { n := 34; }
+  while (b < n) {
+    var c: int64 := 0;
+    while (c < 4) {
+      var v: f64 := 0.0;
+      if (is34) {
+        v := (peekf64(tmp + (_to34[b * 2] * 4 + c) * 8) + peekf64(tmp + (_to34[b * 2 + 1] * 4 + c) * 8)) / 2.0;
+      } else {
+        var k: int64 := 0;
+        while (k < 4) { v := v + peekf64(tmp + (_to20[b * 4 + k] * 4 + c) * 8); k := k + 1; }
+        v := v / 4.0;
+        if (b < 4) {
+          v := (2.0 * peekf64(tmp + (_to20[b * 4] * 4 + c) * 8) + peekf64(tmp + (_to20[b * 4 + 1] * 4 + c) * 8)) / 3.0;
+        }
+      }
+      _setf(p, P_HPREV + (b * 4 + c) * 8, v);
+      c := c + 1;
+    }
+    b := b + 1;
+  }
+}
+
+// ── Hybrid filterbank ───────────────────────────────────────────────────────
+// Output band of filter q of QMF band band.
+fn _subband(is34: bool, band: int64, q: int64): int64 {
+  if (is34) {
+    if (band == 0) { return q; }
+    if (band == 1) { return 12 + q; }
+    return 20 + (band - 2) * 4 + q;
+  }
+  if (band == 1) { return 7 - q; }
+  if (band == 2) { return 8 + q; }
+  if (q >= 6) { return q - 6; }
+  if (q < 2) { return q + 2; }
+  if (q == 2 || q == 5) { return 4; }
+  return 5;
+}
+
+fn _analyze(p: int64, x: int64, ahead: int64): void {
+  var is34: bool := _get(p, P_IS34) == 1;
+  var split: int64 := 3;
+  var nbands: int64 := 71;
+  var filt: int64 := 0;
+  if (is34) { split := 5; nbands := 91; filt := 12; }
+  var s: int64 := p + P_S;
+  _clear(s, SLOTS * 1456);
+  var line: int64 := p + P_LINE;
+  var band: int64 := 0;
+  while (band < 5) {
+    var i: int64 := 0;
+    while (i < 6) {                                          // 6 before
+      poke64(line + i * 16, peek64(p + P_HIST + (band * 6 + i) * 16));
+      poke64(line + i * 16 + 8, peek64(p + P_HIST + (band * 6 + i) * 16 + 8));
+      i := i + 1;
+    }
+    i := 0;
+    while (i < SLOTS + 6) {                                  // the frame and 6 after
+      var from: int64 := x + (i * 64 + band) * 16;
+      if (i >= SLOTS) { from := ahead + ((i - SLOTS) * 5 + band) * 16; }
+      poke64(line + (6 + i) * 16, peek64(from));
+      poke64(line + (6 + i) * 16 + 8, peek64(from + 8));
+      i := i + 1;
+    }
+    i := 0;
+    while (i < 6) {
+      poke64(p + P_HIST + (band * 6 + i) * 16, peek64(x + ((SLOTS - 6 + i) * 64 + band) * 16));
+      poke64(p + P_HIST + (band * 6 + i) * 16 + 8, peek64(x + ((SLOTS - 6 + i) * 64 + band) * 16 + 8));
+      i := i + 1;
+    }
+    if (band < split) {
+      var count: int64 := 2;
+      if (band == 0) { count := 8; }
+      if (is34) {
+        count := 4;
+        if (band == 0) { count := 12; }
+        if (band == 1) { count := 8; }
+      }
+      var q: int64 := 0;
+      while (q < count) {
+        var h: int64 := p + P_FILT + filt * 13 * 16;
+        var k: int64 := _subband(is34, band, q);
+        var n: int64 := 0;
+        while (n < SLOTS) {
+          var re: f64 := 0.0;
+          var im: f64 := 0.0;
+          var m: int64 := 0;
+          while (m < 13) {
+            var hr: f64 := peekf64(h + m * 16);
+            var hi: f64 := peekf64(h + m * 16 + 8);
+            var vr: f64 := peekf64(line + (n + 12 - m) * 16);
+            var vi: f64 := peekf64(line + (n + 12 - m) * 16 + 8);
+            re := re + hr * vr - hi * vi;
+            im := im + hr * vi + hi * vr;
+            m := m + 1;
+          }
+          var at: int64 := s + (n * 91 + k) * 16;
+          pokef64(at, peekf64(at) + re);
+          pokef64(at + 8, peekf64(at + 8) + im);
+          n := n + 1;
+        }
+        filt := filt + 1;
+        q := q + 1;
+      }
+    }
+    band := band + 1;
+  }
+  var off: int64 := nbands - 64;
+  var n2: int64 := 0;
+  while (n2 < SLOTS) {
+    var k2: int64 := split;
+    while (k2 < 64) {
+      poke64(s + (n2 * 91 + off + k2) * 16, peek64(x + (n2 * 64 + k2) * 16));
+      poke64(s + (n2 * 91 + off + k2) * 16 + 8, peek64(x + (n2 * 64 + k2) * 16 + 8));
+      k2 := k2 + 1;
+    }
+    n2 := n2 + 1;
+  }
+}
+
+// Sum the sub-subbands of one hybrid domain signal back into 64 QMF bands.
+fn _synthesize(p: int64, h: int64, x: int64): void {
+  var is34: bool := _get(p, P_IS34) == 1;
+  var split: int64 := 3;
+  var nbands: int64 := 71;
+  if (is34) { split := 5; nbands := 91; }
+  var off: int64 := nbands - 64;
+  _clear(x, SLOTS * 1024);
+  var n: int64 := 0;
+  while (n < SLOTS) {
+    var k: int64 := 0;
+    while (k < nbands) {
+      var band: int64 := k - off;
+      if (is34) {
+        if (k < 32) {
+          if (k < 12) { band := 0; }
+          else if (k < 20) { band := 1; }
+          else { band := 2 + (k - 20) / 4; }
+        }
+      } else {
+        if (k < 10) {
+          if (k < 6) { band := 0; }
+          else if (k < 8) { band := 1; }
+          else { band := 2; }
+        }
+      }
+      var at: int64 := x + (n * 64 + band) * 16;
+      pokef64(at, peekf64(at) + peekf64(h + (n * 91 + k) * 16));
+      pokef64(at + 8, peekf64(at + 8) + peekf64(h + (n * 91 + k) * 16 + 8));
+      k := k + 1;
+    }
+    n := n + 1;
+  }
+}
+
+// ── Decorrelator ────────────────────────────────────────────────────────────
+fn _paramBand(is34: bool, k: int64): int64 {
+  if (is34) { return AacPsBand34(k); }
+  return AacPsBand20(k);
+}
+
+// S -> D: all-pass chain below, plain delay above, ducked at transients.
+fn _decorrelate(p: int64): void {
+  var is34: bool := _get(p, P_IS34) == 1;
+  var npar: int64 := 20;
+  var nbands: int64 := 71;
+  var nall: int64 := 30;
+  var shortFrom: int64 := 42;
+  var cutoff: int64 := 10;
+  if (is34) { npar := 34; nbands := 91; nall := 50; shortFrom := 62; cutoff := 32; }
+  var count: int64 := _get(p, P_COUNT);
+  var n: int64 := 0;
+  while (n < SLOTS) {
+    var s: int64 := p + P_S + n * 1456;
+    var d: int64 := p + P_D + n * 1456;
+    _clear(p + P_POW, 272);
+    var k: int64 := 0;
+    while (k < nbands) {
+      var at: int64 := P_POW + _paramBand(is34, k) * 8;
+      var re: f64 := peekf64(s + k * 16);
+      var im: f64 := peekf64(s + k * 16 + 8);
+      _setf(p, at, _getf(p, at) + re * re + im * im);
+      k := k + 1;
+    }
+    var b: int64 := 0;
+    while (b < npar) {
+      var pw: f64 := _getf(p, P_POW + b * 8);
+      var peak: f64 := 0.76592833836465 * _getf(p, P_PEAK + b * 8);
+      if (peak < pw) { peak := pw; }
+      _setf(p, P_PEAK + b * 8, peak);
+      var sm: f64 := _getf(p, P_SMOOTH + b * 8);
+      sm := sm + 0.25 * (pw - sm);
+      _setf(p, P_SMOOTH + b * 8, sm);
+      var diff: f64 := _getf(p, P_DIFF + b * 8);
+      diff := diff + 0.25 * (peak - pw - diff);
+      _setf(p, P_DIFF + b * 8, diff);
+      var g: f64 := 1.0;
+      if (1.5 * diff > sm) { g := sm / (1.5 * diff); }
+      _setf(p, P_GAIN + b * 8, g);
+      b := b + 1;
+    }
+    k := 0;
+    while (k < nall) {
+      var z2: int64 := p + P_AIN + (k * 2 + (count & 1)) * 16;  // input two slots ago
+      var zr: f64 := peekf64(z2);
+      var zi: f64 := peekf64(z2 + 8);
+      poke64(z2, peek64(s + k * 16));
+      poke64(z2 + 8, peek64(s + k * 16 + 8));
+      var pr: f64 := _getf(p, P_PHI + k * 16);
+      var pi_: f64 := _getf(p, P_PHI + k * 16 + 8);
+      var ur: f64 := pr * zr - pi_ * zi;
+      var ui: f64 := pr * zi + pi_ * zr;
+      var decay: f64 := 1.0;
+      if (k > cutoff) { decay := 1.0 - 0.05 * ((k - cutoff) as f64); }
+      if (decay < 0.0) { decay := 0.0; }
+      var base: int64 := 0;
+      var m: int64 := 0;
+      while (m < 3) {
+        var len: int64 := 3 + m;
+        var line: int64 := p + P_LINK + (k * 12 + base + count % len) * 16;
+        var a: f64 := _fix(AacPsAllpassA(m)) * decay;
+        var qr: f64 := _getf(p, P_Q + (k * 3 + m) * 16);
+        var qi: f64 := _getf(p, P_Q + (k * 3 + m) * 16 + 8);
+        var wr: f64 := peekf64(line);
+        var wi: f64 := peekf64(line + 8);
+        var tr: f64 := qr * wr - qi * wi;                       // Q z^-d w
+        var ti: f64 := qr * wi + qi * wr;
+        var nr: f64 := ur + tr * a;
+        var ni: f64 := ui + ti * a;
+        ur := tr - nr * a;
+        ui := ti - ni * a;
+        pokef64(line, nr);
+        pokef64(line + 8, ni);
+        base := base + len;
+        m := m + 1;
+      }
+      var g1: f64 := _getf(p, P_GAIN + _paramBand(is34, k) * 8);
+      pokef64(d + k * 16, ur * g1);
+      pokef64(d + k * 16 + 8, ui * g1);
+      k := k + 1;
+    }
+    while (k < nbands) {
+      var len2: int64 := 14;
+      if (k >= shortFrom) { len2 := 1; }
+      var line2: int64 := p + P_DELAY + (k * 14 + count % len2) * 16;
+      var g2: f64 := _getf(p, P_GAIN + _paramBand(is34, k) * 8);
+      var vr: f64 := peekf64(line2);
+      var vi: f64 := peekf64(line2 + 8);
+      poke64(line2, peek64(s + k * 16));
+      poke64(line2 + 8, peek64(s + k * 16 + 8));
+      pokef64(d + k * 16, vr * g2);
+      pokef64(d + k * 16 + 8, vi * g2);
+      k := k + 1;
+    }
+    count := (count + 1) % 420;                               // lcm of 2, 3, 4, 5, 14
+    n := n + 1;
+  }
+  _set(p, P_COUNT, count);
+}
+
+// Silence the delay lines above the signal.
+fn _clearAbove(p: int64, top: int64): void {
+  var is34: bool := _get(p, P_IS34) == 1;
+  var k: int64 := top + 7;
+  var nbands: int64 := 71;
+  var nall: int64 := 30;
+  if (is34) { k := top + 27; nbands := 91; nall := 50; }
+  while (k < nbands) {
+    if (k < nall) {
+      _clear(p + P_AIN + k * 32, 32);
+      _clear(p + P_LINK + k * 192, 192);
+    } else {
+      _clear(p + P_DELAY + k * 224, 224);
+    }
+    k := k + 1;
+  }
+}
+
+pub fn PsApply(p: int64, x: int64, ahead: int64, xr: int64, top: int64): void {
+  var is34: int64 := _get(p, P_IS34);
+  var want: int64 := is34;
+  var eiid: bool := _get(p, P_EIID) == 1;
+  var eicc: bool := _get(p, P_EICC) == 1;
+  if (eiid || eicc) {
+    want := 0;
+    if (eiid && _get(p, P_MIID) % 3 == 2) { want := 1; }
+    if (eicc && _get(p, P_MICC) % 3 == 2) { want := 1; }
+  }
+  if (want != is34) {
+    _set(p, P_IS34, want);
+    _remap(p, want == 1);
+    _resetDecorr(p);
+    _phases(p);
+  }
+  _clearAbove(p, top);
+  _analyze(p, x, ahead);
+  _decorrelate(p);
+  _interpolate(p);
+  var is34b: bool := _get(p, P_IS34) == 1;
+  var nbands: int64 := 71;
+  if (is34b) { nbands := 91; }
+  var n: int64 := 0;
+  while (n < SLOTS) {
+    var k: int64 := 0;
+    while (k < nbands) {
+      var h: int64 := P_HNOW + (n * 136 + _paramBand(is34b, k) * 4) * 8;
+      var h11: f64 := _getf(p, h);
+      var h12: f64 := _getf(p, h + 8);
+      var h21: f64 := _getf(p, h + 16);
+      var h22: f64 := _getf(p, h + 24);
+      var s: int64 := p + P_S + (n * 91 + k) * 16;
+      var d: int64 := p + P_D + (n * 91 + k) * 16;
+      var sr: f64 := peekf64(s);
+      var si: f64 := peekf64(s + 8);
+      var dr: f64 := peekf64(d);
+      var di: f64 := peekf64(d + 8);
+      pokef64(s, h11 * sr + h21 * dr);
+      pokef64(s + 8, h11 * si + h21 * di);
+      pokef64(d, h12 * sr + h22 * dr);
+      pokef64(d + 8, h12 * si + h22 * di);
+      k := k + 1;
+    }
+    n := n + 1;
+  }
+  _synthesize(p, p + P_S, x);
+  _synthesize(p, p + P_D, xr);
+}

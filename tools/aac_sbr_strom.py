@@ -4,7 +4,12 @@ SBR-Nutzlast (#4177), so dass alle Zweige vorkommen: vier Gitterklassen,
 Zeit- und Frequenzdeltas, Kopplung an/aus, beide Aufloesungen, Sinusoide,
 Inversfilter-Modi, Kopfwechsel mitten im Strom, Glaettung, Limiter.
 
-Aufruf: python3 -I tools/aac_sbr_strom.py <std/codec/aac_sbr_tables.lyx> <kern.aac> <ziel> <kanaele>
+Aufruf: python3 -I tools/aac_sbr_strom.py <std/codec/aac_sbr_tables.lyx> <kern.aac> <ziel> <kanaele> [ps]
+
+Mit "ps" (nur Mono) traegt jeder Rahmen ps_data (#4178): IID grob/fein und
+ICC in 10, 20 und 34 Baendern, Mischung Ra und Rb, Aufloesungswechsel, feste
+und freie Huellkurvengrenzen, 0 bis 4 Huellkurven. Ohne IPD/OPD, ein
+SBR-Kopf fuer den ganzen Strom.
 
 Der Kern stammt vom FFmpeg-Encoder (22050 Hz). Ob richtig dekodiert wird,
 entscheidet FFmpeg (tests/aac_sbr_4177_test.sh), nicht dieses Skript. Die
@@ -17,7 +22,9 @@ def feld(n):
     return [int(v, 0) for v in re.search(r'con %s: \[\d+\]int64 := \[(.*?)\];' % n, quelle, re.S).group(1).split(',')]
 huff, hstart, versatz = feld('_sbrHuff'), feld('_sbrHuffStart'), feld('_sbrOffset')
 KAN = int(sys.argv[4])
-r = random.Random(4177 + KAN)
+PS = sys.argv[5:] == ['ps']
+assert not PS or KAN == 1
+r = random.Random(4178 if PS else 4177 + KAN)
 FS = 44100
 
 class Bits:
@@ -74,6 +81,10 @@ KOEPFE = [
     dict(amp=1, start=7, stop=10, xover=0, scale=0, alter=0, noise=1, limb=3, limg=3, interpol=1, glatt=0),
     dict(amp=0, start=3, stop=6, xover=2, scale=3, alter=1, noise=0, limb=0, limg=0, interpol=0, glatt=1),
 ]
+
+# PS-Strom: k0 = 8 bei 35 Baendern darueber, das braucht sechs HF-Patches, von
+# denen der letzte entfaellt (so auch die Testdateien von Coding Technologies).
+KOPF_PS = dict(amp=1, start=0, stop=8, xover=0, scale=0, alter=0, noise=2, limb=2, limg=2, interpol=1, glatt=1)
 
 def kopf(o, h):
     o.put(h['amp'], 1); o.put(h['start'], 4); o.put(h['stop'], 4); o.put(h['xover'], 3); o.put(0, 2)
@@ -183,6 +194,55 @@ def sinus(o, hoch):
     if an:
         for _ in range(len(hoch) - 1): o.put(r.random() < 0.25, 1)
 
+ps = dict(iid=[0] * 34, icc=[0] * 34)
+
+def ps_data(o, nr):
+    """Kopf alle 4 Rahmen, neue Betriebsart alle 8 (mit Kopf). Im ersten
+    Rahmen einer Betriebsart keine Zeitdeltas: ueber zwei Aufloesungen hinweg
+    ist offen, welches Band Vorgaenger ist."""
+    if nr % 8 == 0:
+        ps['eiid'], ps['eicc'] = int(r.random() < 0.9), int(r.random() < 0.9)
+        # zuerst jede Aufloesung mit jeder Quantisierung, dann Zufall
+        fest = [(1, 1), (2, 5), (0, 0), (5, 2), (4, 4), (3, 3), (1, 4), (2, 2)]
+        ps['miid'], ps['micc'] = fest[nr // 8] if nr // 8 < len(fest) else (r.randrange(6), r.randrange(6))
+        ps['ext'] = r.randrange(2)
+    kopf_da = nr % 4 == 0
+    o.put(kopf_da, 1)
+    if kopf_da:
+        o.put(ps['eiid'], 1)
+        if ps['eiid']: o.put(ps['miid'], 3)
+        o.put(ps['eicc'], 1)
+        if ps['eicc']: o.put(ps['micc'], 3)
+        o.put(ps['ext'], 1)
+    klasse = r.randrange(2)
+    breit = (ps['eiid'] and ps['miid'] % 3 == 2) or (ps['eicc'] and ps['micc'] % 3 == 2)
+    idx = r.randrange(3 - klasse if breit else 4)  # Fuellelement: hoechstens 269 Byte
+    if nr % 8 == 0 and klasse == 0 and idx == 0: idx = 1
+    n = [[0, 1, 2, 4], [1, 2, 3, 4]][klasse][idx]
+    o.put(klasse, 1); o.put(idx, 2)
+    if klasse:
+        for g in sorted(r.sample(range(32), n)): o.put(g, 5)
+    fein = ps['miid'] >= 3
+    for name, an, mode, buch, lo, hi in (
+            ('iid', ps['eiid'], ps['miid'], 12 if fein else 10, -15 if fein else -7, 15 if fein else 7),
+            ('icc', ps['eicc'], ps['micc'], 14, 0, 7)):
+        anzahl = (10, 20, 34)[mode % 3]
+        if not an:
+            ps[name] = [0] * 34
+            continue
+        for e in range(n):
+            dt = 0 if nr % 8 == 0 and e == 0 else r.randrange(2)
+            o.put(dt, 1)
+            neu = [0] * 34
+            for b in range(anzahl):
+                ziel = r.randrange(lo, hi + 1)
+                vor = ps[name][b] if dt else (neu[b - 1] if b else 0)
+                o.huff(buch + dt, ziel - vor)
+                neu[b] = ziel
+            ps[name] = neu
+    if ps['ext']:                                  # reservierte PS-Erweiterung
+        o.put(1, 4); o.put(3, 2); o.put(0x2a, 6)
+
 def dtdf(g):
     return [r.randrange(2) for _ in range(g['ne'])], [r.randrange(2) for _ in range(2)]
 
@@ -192,7 +252,7 @@ ueberhang = [0, 0]
 def nutzlast(nr):
     o = Bits()
     mit_kopf = nr % 4 == 0
-    h = KOEPFE[(nr // 12) % len(KOEPFE)]
+    h = KOPF_PS if PS else KOEPFE[(nr // 12) % len(KOEPFE)]
     if nr % 12 == 0:
         for k in kanaele: k.clear()
     o.put(mit_kopf, 1)
@@ -225,7 +285,15 @@ def nutzlast(nr):
     elif kopplung: env(0); rau(0); env(1); rau(1)
     else: env(0); env(1); rau(0); rau(1)
     for _ in range(KAN): sinus(o, hoch)
-    if nr % 5 == 0:                                # reservierte SBR-Erweiterung
+    if PS:                                         # EXTENSION_ID_PS
+        d = Bits(); d.put(2, 2); ps_data(d, nr)
+        d.b += [0] * (-len(d.b) % 8)
+        n = len(d.b) // 8
+        o.put(1, 1)
+        if n < 15: o.put(n, 4)
+        else: o.put(15, 4); o.put(n - 15, 8)
+        o.b += d.b
+    elif nr % 5 == 0:                   # reservierte SBR-Erweiterung
         o.put(1, 1); o.put(2, 4); o.put(1, 2); o.put(0x2aaa, 14)
     else: o.put(0, 1)
     return o.b
