@@ -2,6 +2,38 @@
 
 ## Unveröffentlicht (develop)
 
+### 1.3.20D — Compilerfehler, stdlib, Android und Codecs (#4149, #4159–#4165, #3618, #4169)
+
+**Verhaltensänderungen**
+
+- Ein Interface-Aufruf ohne implementierende Klasse übersetzt jetzt auch auf dem IR-Weg. Er bricht erst zur Laufzeit ab (#4160).
+- `std.yaml` weist Dokumente mit einer Sammlung als Schlüssel ab. `ParseString` und `LoadFile` liefern `YAML_FEHLER` (#3490).
+- `std.zip` begrenzt DOS-Zeitstempel ab 2108 auf 2107-12-31 23:59:58 (#4163).
+- `std.validate` meldet für die GS1-Präfixe 612, 894 und 956 `Unknown` (#4092).
+- `std.android`: Die `int64`-Structs sind durch Offset-Konstanten ersetzt (#3481).
+
+**Compiler**
+
+- `--target=lyxos`: `MemZero` und Felder aus einer Basis in einer dritten Unit übersetzen (#4159, #4161).
+- arm64 und riscv64 laden schmale Felder und `f32`-Felder aus einer Basis in einer dritten Unit richtig. Vorher waren die Werte still falsch (#4161).
+- `fma()` liefert bei der Initialisierung einer Variablen ein `f64` (#4162).
+- `property` funktioniert über Modulvariablen und Modul-Arrays importierter Units (#4165).
+- Klassen und `.lyu`: Abstürze in Methoden mit `defer` und lokalen Arrays behoben. Private Funktionen generischer Vorlagen kollidieren nicht mehr (#4149).
+
+**Bibliothek**
+
+- Neue Funktionen `WebpDecodeFrame`, `WebpGetFrameCount` und `WebpGetFrameDuration`: WebP mit Alphakanal und Animation (#3489).
+- JPEG in YCCK rundet wie libjpeg (#3489).
+- Android ARM64: Programme ohne `--shared` tragen Sektionsköpfe. NDK-Signaturen für Eingabe, Sensoren, Fenster und Assets ergänzt (#3481).
+- `std.codec.aac` dekodiert HE-AAC (SBR) und HE-AACv2 (Baseline-PS). IPD/OPD und heruntergetaktetes SBR fehlen (#4177, #4178).
+- `std.codec.h264_dec` dekodiert Main und High, 8 bis 14 Bit, 4:2:2, 4:4:4, PAFF, MBAFF, FMO und ASO (#4172–#4175).
+- `std.codec.h264_dec` weist SP/SI-Slices und getrennte Farbebenen ab.
+- Tempo bei 720p (#4183): rund 31 Bilder je Sekunde bei leichtem Material, rund 14 bei 7 Mbit/s mit Rauschen.
+
+**Bauen**
+
+- Der Seed `src/lyxc_bootstrap` liegt nicht mehr im Git-Baum. `make` lädt ihn mit `tools/seed_holen.sh` als Release-Asset und prüft die SHA-256-Summe (#3618).
+
 ### 1.3.20C — H.264 Constrained Baseline dekodieren (#4171)
 
 - Neue Unit `std.codec.h264_dec`: dekodiert Constrained-Baseline-Ströme zu YUV 4:2:0 mit 8 Bit.
