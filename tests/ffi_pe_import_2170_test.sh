@@ -247,20 +247,7 @@ else
   fi
 fi
 
-# --- 6: macos-arm64 bleibt abgewiesen -------------------------------------
-# Die Mach-O-Haelfte von #2170 (dyld-Bindungen, ad-hoc-Signatur) ist NICHT
-# umgesetzt. Dieser Punkt haelt die Meldung dort am Leben: faellt sie weg,
-# weil jemand die Sperre pauschal entfernt, wird dieser Test rot statt eines
-# Erzeugnisses, das zur Laufzeit nach 0 springt.
-if baue "$TMP/pow.lyx" "$TMP/pow.macho" macos-arm64; then
-  nok "macos-arm64: extern fn uebersetzt, obwohl es dort keine Bindung gibt"
-else
-  if grep -q "nicht gebunden" "$TMP/pow.macho.log"; then
-    ok "macos-arm64 weiterhin laut abgewiesen (#2169)"
-  else
-    nok "macos-arm64: andere Meldung: $(grep -m1 -iE 'error' "$TMP/pow.macho.log")"
-  fi
-fi
+# --- 6: macos-arm64 bindet seit #2836 -- siehe tests/ffi_macho_2836_test.sh.
 
 echo
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"
