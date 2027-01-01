@@ -26,12 +26,14 @@ void snd_pcm_hw_params_free(void *p) {}
 int snd_pcm_hw_params_any(void *h, void *p) { return rc("any"); }
 int snd_pcm_hw_params_set_access(void *h, void *p, int a) { return rc("access"); }
 int snd_pcm_hw_params_set_format(void *h, void *p, int f) { return rc("format"); }
-int snd_pcm_hw_params_set_rate_near(void *h, void *p, int r, int d) { return rc("rate"); }
+// the loaded symbol version returns the rate it set
+int snd_pcm_hw_params_set_rate_near(void *h, void *p, int r, int d) { return rc("rate") < 0 ? -22 : r; }
 int snd_pcm_hw_params_set_channels(void *h, void *p, int c) { return rc("channels"); }
 int snd_pcm_hw_params(void *h, void *p) { return rc("params"); }
 int snd_pcm_prepare(void *h) { return rc("prepare"); }
 long snd_pcm_writei(void *h, const void *b, unsigned long n) { return rc("writei") < 0 ? -32 : (long)n; }
 int snd_pcm_drain(void *h) { return 0; }
+int snd_pcm_recover(void *h, int e, int s) { return e; }
 CEOF
 gcc -w -shared -fPIC -o "$TMP/libasound.so.2" "$TMP/fake.c" || { echo "FAIL: gcc"; exit 1; }
 
