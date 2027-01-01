@@ -59,6 +59,19 @@ dispatch:
   einfach 166, 60          // umask
   einfach 221, 59          // execve
   einfach 260, 7           // wait4
+  einfach 45, 200          // truncate
+  einfach 49, 12           // chdir
+  einfach 65, 120          // readv
+  einfach 66, 121          // writev
+  einfach 67, 153          // pread64
+  einfach 68, 154          // pwrite64
+  einfach 204, 32          // getsockname
+  einfach 205, 31          // getpeername
+  wenn 36, l_symlinkat
+  wenn 48, l_faccessat
+  wenn 53, l_fchmodat
+  wenn 78, l_readlinkat
+  wenn 233, l_madvise
   einfach 198, 97          // socket
   einfach 199, 135         // socketpair
   einfach 200, 104         // bind
@@ -88,7 +101,15 @@ dispatch:
   wenn 278, l_getrandom
   b l_unbekannt
 
-ende:
+ende:                      // -BSD-errno -> -Linux-errno (dieselbe Tabelle wie x86)
+  cmn x0, #106
+  b.lt 1f
+  tbz x0, #63, 1f
+  neg x9, x0
+  adr x10, errtab - 1
+  ldrb w0, [x10, x9]
+  neg x0, x0
+1:
   ldp x17, x9, [sp, #128]
   msr nzcv, x9
   ldp x1, x2, [sp]
@@ -106,8 +127,8 @@ ende:
 einval:
   mov x0, #-22
   b ende
-enosys:
-  mov x0, #-38
+enosys:                    // BSD ENOSYS 78 -> Linux 38
+  mov x0, #-78
   b ende
 
 l_exit:
@@ -115,18 +136,52 @@ l_exit:
   svc #0x80
   brk #0
 
-l_dup3:                    // dup3(old, neu, flags): flags nur 0
-  cbnz x2, einval
-  bsd 90
-  b ende
+errtab:                    // Index = BSD-errno 1..106, Wert = Linux-errno
+  .byte 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 35, 12, 13, 14, 15, 16
+  .byte 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32
+  .byte 33, 34, 11, 115, 114, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98
+  .byte 99, 100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 40, 36, 112
+  .byte 113, 39, 11, 87, 122, 116, 66, 71, 71, 71, 71, 71, 37, 38, 22, 13
+  .byte 13, 5, 5, 75, 8, 8, 8, 8, 125, 43, 42, 84, 61, 74, 72, 61
+  .byte 67, 63, 60, 71, 62, 95, 1, 131, 130, 105
+  .balign 4
 
-// AT_FDCWD: Linux -100, BSD -2
 .macro atfd reg
   cmn \reg, #100
   b.ne 2f
   mov \reg, #-2
 2:
 .endm
+l_symlinkat:               // (ziel, dirfd, pfad)
+  atfd x1
+  bsd 474
+  b ende
+l_readlinkat:
+  atfd x0
+  bsd 473
+  b ende
+l_faccessat:               // der Linux-Syscall hat kein flags-Argument
+  atfd x0
+  mov x3, #0
+  bsd 466
+  b ende
+l_fchmodat:
+  atfd x0
+  mov x3, #0
+  bsd 467
+  b ende
+l_madvise:                 // Werte 0..4 sind gleich, sonst EINVAL
+  cmp x2, #4
+  b.hi einval
+  bsd 75
+  b ende
+
+l_dup3:                    // dup3(old, neu, flags): flags nur 0
+  cbnz x2, einval
+  bsd 90
+  b ende
+
+// AT_FDCWD: Linux -100, BSD -2
 
 l_mkdirat:
   atfd x0
@@ -178,7 +233,13 @@ l_openat:
   b ende
 
 l_fcntl:                   // F_GETFL/F_SETFL: O_NONBLOCK/O_APPEND umrechnen
-  cmp x1, #4
+  cmp x1, #1030            // F_DUPFD_CLOEXEC: BSD 67
+  b.ne 9f
+  mov x1, #67
+  b 5f
+9:
+  cmp x1, #4               // Linux-Sperrkommandos (5..) heissen unter BSD anderes
+  b.hi einval
   b.ne 5f
   mov x9, #~0xC03
   tst x2, x9
@@ -252,6 +313,10 @@ l_nanosleep_frei:          // x0 = ts, [sp..sp+32) gehoert diesem Rumpf
   movk x11, #0x3B9A, lsl #16
   cmp x10, x11
   b.hs 7f
+  movz x11, #0xE100        // select nimmt hoechstens 1e8 s
+  movk x11, #0x5F5, lsl #16
+  cmp x9, x11
+  csel x9, x11, x9, gt
   add x10, x10, #999       // aufrunden auf Mikrosekunden
   mov x11, #1000
   udiv x10, x10, x11

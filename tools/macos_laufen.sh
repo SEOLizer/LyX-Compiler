@@ -15,5 +15,5 @@ lauf() { # name erwarteter-rc erwartete-ausgabe(regex) args...
 }
 lauf hallo 7 '^probe ok$'
 lauf werte 0 '^ALL PASS 42$' eins zweiundzwanzig
-if [ "$arch" = arm64 ]; then lauf ffi 0 '^FFI PASS$'; fi   # extern fn gibt es nur auf arm64
+if [ "$arch" = arm64 ]; then lauf ffi 0 '^FFI PASS$'; lauf ffi 0 '^cputs$'; fi   # extern fn gibt es nur auf arm64
 exit $bad
