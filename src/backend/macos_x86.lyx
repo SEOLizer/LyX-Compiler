@@ -4,10 +4,10 @@
 // The ISA and ABI (System V AMD64) are identical to the Linux backend;
 // only the syscall numbers and binary output format (Mach-O vs ELF) differ.
 //
-// Strategy: after Codegen.Generate() produces a Linux x86_64 code buffer,
-// MacosX86Backend re-emits the helper stubs (offsets 0..286) with BSD syscall
-// numbers, then copies the user-function section unchanged (offsets 287+),
-// preserving all intra-buffer relative call addresses.
+// Strategy: Codegen.Generate() produces Linux x86_64 code and records every
+// `syscall` site (macSys). MacosX86Backend redirects each to a BSD stub placed in
+// front of the code -- without changing any instruction length -- replaces
+// _start, moves absolute addresses to the Mach-O base and maps data RW.
 
 // ============================================================================
 // BSD (macOS) Syscall Numbers  — all have the 0x2000000 kernel-call prefix
@@ -98,16 +98,11 @@ con MACOS_S_ATTR_PURE_INSTR:   int64 := 0x80000000;
 con MACOS_TEXT_BASE:           int64 := 0x100000000;  // traditional macOS x86_64 base
 con MACOS_PAGE_SIZE:           int64 := 0x1000;       // 4 KB (x86_64)
 
-// Size of first 6 helper stubs — MUST match Linux layout so CG_H_STRLEN/PRINTSTR/etc. are correct.
-// WP-D1: fixed from 287 to 301 so helpers are at identical offsets as Linux:
-//   _start: 0..78 (79 bytes), strlen: 79..93 (15), printstr: 94..119 (26),
-//   printint: 120..223 (104), strsub: 224..294 (71), strcharat: 295..300 (6)
-// Total: 301 = Linux offset 301 (start of eprint_str), where verbatim copy begins.
-con MACOS_HELPERS_SZ:     int64 := 301;
+con MACOS_CG_ARGC:        int64 := 32;   // CG_ARGC/CG_ARGV/CG_CODE_OFF in codegen_x86.lyx
+con MACOS_CG_ARGV:        int64 := 40;
+con MACOS_CG_CODE_OFF:    int64 := 176;
 // Linux ELF base and code offset (from codegen_x86.lyx) for VMT patching
 con MACOS_LINUX_BASE:     int64 := 4194480;   // CG_ELF_BASE + CG_CODE_OFF = 0x4000B0
-// macOS code VA base: MACOS_TEXT_BASE + page (4096)
-con MACOS_CODE_BASE:      int64 := 4294971392; // 0x100001000
 
 // ============================================================================
 // MacosX86Backend
@@ -180,58 +175,16 @@ pub type MacosX86Backend = class {
   outLen: int64;
   outCap: int64;
 
-  // WP-D1: VMT patch state (set via SetVMTInfo before WriteMachO)
-  vmtPatch:     int64;  // cg.vmtPatches
-  vmtCnt:       int64;  // cg.vmtPatchCount
-  vmtMeth:      int64;  // cg.vmtMethodPatches
-  vmtMethCnt:   int64;  // cg.vmtMethodPatchCount
-  cgDataPtr:    int64;  // cg.data
-  cgDataLen_:   int64;  // cg.dataLen
-
-  // #3335: Syscall-Aufrufstellen (code-Versatz, Laenge, Linux-Nummer) und die am
-  // Dateiende angehaengten Umsetzer (Stubs): je Linux-Nummer EIN Stub, der die
-  // BSD-Nummer setzt, den Fehler als -errno meldet (BSD: Carry + positiver
-  // errno) und, wo Linux und BSD verschiedene Strukturen/Flags haben, umrechnet.
-  siteBuf:   int64;
-  siteCnt:   int64;
-  siteCap:   int64;
+  hNum:     int64;  // 128 Huellen: Linux-Nummer
+  hOff:     int64;  // Versatz der Huelle im Stub-Puffer
+  hCnt:     int64;
+  stubA:    int64;  // Laenge des Stub-Bereichs vor dem Code (16er-Vielfaches)
+  codeOffP: int64;  // Dateioffset des Codes
   wbuf:      int64;
   wlen:      int64;
   wNum:      int64;  // 64 Eintraege: Linux-Nummer
   wOff:      int64;  // 64 Eintraege: Versatz im Stub-Puffer
   wCnt:      int64;
-
-  // ------------------------------------------------------------------
-  // Code buffer helpers
-  // ------------------------------------------------------------------
-
-  fn mxb_cGrow(n: int64) {
-    if (self.codeCap >= self.codeLen + n) { return; }
-    var nc: int64 := self.codeCap * 2;
-    while (nc < self.codeLen + n) { nc := nc * 2; }
-    var nb: int64 := alloc(nc);
-    var i: int64 := 0;
-    while (i < self.codeLen) { poke8(nb + i, peek8(self.code + i)); i := i + 1; }
-    self.code    := nb;
-    self.codeCap := nc;
-  }
-
-  fn mxb_ce8(v: int64) {
-    self.mxb_cGrow(1);
-    poke8(self.code + self.codeLen, v & 0xFF);
-    self.codeLen := self.codeLen + 1;
-  }
-
-  fn mxb_ce32(v: int64) {
-    self.mxb_ce8(v & 0xFF);
-    self.mxb_ce8((v >> 8)  & 0xFF);
-    self.mxb_ce8((v >> 16) & 0xFF);
-    self.mxb_ce8((v >> 24) & 0xFF);
-  }
-
-  // ------------------------------------------------------------------
-  // Output buffer helpers
-  // ------------------------------------------------------------------
 
   fn mxb_oGrow(n: int64) {
     if (self.outCap >= self.outLen + n) { return; }
@@ -281,118 +234,11 @@ pub type MacosX86Backend = class {
   // All offsets and sizes must match CG_H_USER layout in codegen_x86.lyx.
   // ------------------------------------------------------------------
 
-  // _start / entry (79 bytes, offsets 0..78) — WP-D1: matches Linux _start size.
-  // This ensures strlen (79), printstr (94), printint (120), etc. are at correct offsets.
-  // Layout:
-  //  [0..47]:  48 NOPs
-  //  [48..52]: E8 rel32 — call main (argc in rdi, argv in rsi from LC_MAIN)
-  //  [53..55]: 48 89 C7 — mov rdi, rax (pass main's return value to exit)
-  //  [56..71]: 16 NOPs (padding to 72)
-  //  [72..76]: B8 01 00 00 02 — mov eax, 0x2000001 (MACOS_SYS_EXIT)
-  //  [77..78]: 0F 05 — syscall
-  //  Total: 48+5+3+16+5+2 = 79 bytes ✓
-  fn mxb_emitStart(rel32: int64) {
-    var i: int64 := 0;
-    while (i < 48) { self.mxb_ce8(0x90); i := i + 1; }         // [0..47] 48 NOPs
-    self.mxb_ce8(0xE8); self.mxb_ce32(rel32);                    // [48..52] call main
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0xC7); // [53..55] mov rdi, rax
-    i := 0;
-    while (i < 16) { self.mxb_ce8(0x90); i := i + 1; }         // [56..71] 16 NOPs
-    self.mxb_ce8(0xB8);                                           // [72] mov eax, imm32
-    self.mxb_ce8(0x01); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x02); // [73..76] MACOS_SYS_EXIT
-    self.mxb_ce8(0x0F); self.mxb_ce8(0x05);                      // [77..78] syscall
-  }
 
-  // _lyx_strlen (15 bytes, offset 65..79) — no syscalls, identical to Linux
-  fn mxb_emitStrlen() {
-    self.mxb_ce8(0x48); self.mxb_ce8(0x31); self.mxb_ce8(0xC0);        // xor rax, rax
-    self.mxb_ce8(0x80); self.mxb_ce8(0x3C); self.mxb_ce8(0x07); self.mxb_ce8(0x00); // cmp byte[rdi+rax], 0
-    self.mxb_ce8(0x74); self.mxb_ce8(0x05);                             // jz +5
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xC0);        // inc rax
-    self.mxb_ce8(0xEB); self.mxb_ce8(0xF5);                             // jmp -11
-    self.mxb_ce8(0xC3);                                                  // ret
-  }
 
-  // _lyx_print_str (26 bytes, offset 80..105) — MACOS_SYS_WRITE
-  fn mxb_emitPrintStr() {
-    self.mxb_ce8(0x57);                                                  // push rdi
-    self.mxb_ce8(0xE8); self.mxb_ce32(-21);                             // call strlen (next=86, target=65, rel=-21)
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0xC2);        // mov rdx, rax
-    self.mxb_ce8(0x5F);                                                  // pop rdi
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0xFE);        // mov rsi, rdi
-    self.mxb_ce8(0xBF); self.mxb_ce8(0x01); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov edi, 1
-    self.mxb_ce8(0xB8); self.mxb_ce8(0x04); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x02); // mov eax, MACOS_SYS_WRITE
-    self.mxb_ce8(0x0F); self.mxb_ce8(0x05);                             // syscall
-    self.mxb_ce8(0xC3);                                                  // ret
-  }
 
-  // _lyx_print_int (104 bytes, offset 106..209) — MACOS_SYS_WRITE
-  fn mxb_emitPrintInt() {
-    self.mxb_ce8(0x48); self.mxb_ce8(0x83); self.mxb_ce8(0xEC); self.mxb_ce8(0x18); // sub rsp, 24
-    self.mxb_ce8(0x48); self.mxb_ce8(0x8D); self.mxb_ce8(0x74); self.mxb_ce8(0x24); self.mxb_ce8(0x17); // lea rsi, [rsp+23]
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0xF8);        // mov rax, rdi
-    self.mxb_ce8(0x48); self.mxb_ce8(0x85); self.mxb_ce8(0xC0);        // test rax, rax
-    self.mxb_ce8(0x75); self.mxb_ce8(0x08);                             // jnz +8
-    self.mxb_ce8(0xC6); self.mxb_ce8(0x06); self.mxb_ce8(0x30);        // mov byte[rsi], '0'
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xCE);        // dec rsi
-    self.mxb_ce8(0xEB); self.mxb_ce8(0x30);                             // jmp +48
-    self.mxb_ce8(0x48); self.mxb_ce8(0x85); self.mxb_ce8(0xC0);        // test rax, rax
-    self.mxb_ce8(0x7D); self.mxb_ce8(0x03);                             // jge +3
-    self.mxb_ce8(0x48); self.mxb_ce8(0xF7); self.mxb_ce8(0xD8);        // neg rax
-    self.mxb_ce8(0x48); self.mxb_ce8(0x85); self.mxb_ce8(0xC0);        // test rax, rax
-    self.mxb_ce8(0x74); self.mxb_ce8(0x18);                             // jz +24
-    self.mxb_ce8(0x48); self.mxb_ce8(0x31); self.mxb_ce8(0xD2);        // xor rdx, rdx
-    self.mxb_ce8(0x48); self.mxb_ce8(0xC7); self.mxb_ce8(0xC1); self.mxb_ce8(0x0A); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov rcx, 10
-    self.mxb_ce8(0x48); self.mxb_ce8(0xF7); self.mxb_ce8(0xF9);        // idiv rcx
-    self.mxb_ce8(0x48); self.mxb_ce8(0x83); self.mxb_ce8(0xC2); self.mxb_ce8(0x30); // add rdx, 48
-    self.mxb_ce8(0x88); self.mxb_ce8(0x16);                             // mov [rsi], dl
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xCE);        // dec rsi
-    self.mxb_ce8(0xEB); self.mxb_ce8(0xE3);                             // jmp -29
-    self.mxb_ce8(0x48); self.mxb_ce8(0x85); self.mxb_ce8(0xFF);        // test rdi, rdi
-    self.mxb_ce8(0x79); self.mxb_ce8(0x06);                             // jns +6
-    self.mxb_ce8(0xC6); self.mxb_ce8(0x06); self.mxb_ce8(0x2D);        // mov byte[rsi], '-'
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xCE);        // dec rsi
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xC6);        // inc rsi
-    self.mxb_ce8(0x48); self.mxb_ce8(0x8D); self.mxb_ce8(0x54); self.mxb_ce8(0x24); self.mxb_ce8(0x17); // lea rdx, [rsp+23]
-    self.mxb_ce8(0x48); self.mxb_ce8(0x29); self.mxb_ce8(0xF2);        // sub rdx, rsi
-    self.mxb_ce8(0x48); self.mxb_ce8(0xFF); self.mxb_ce8(0xC2);        // inc rdx
-    self.mxb_ce8(0xBF); self.mxb_ce8(0x01); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov edi, 1
-    self.mxb_ce8(0xB8); self.mxb_ce8(0x04); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x02); // mov eax, MACOS_SYS_WRITE
-    self.mxb_ce8(0x0F); self.mxb_ce8(0x05);                             // syscall
-    self.mxb_ce8(0x48); self.mxb_ce8(0x83); self.mxb_ce8(0xC4); self.mxb_ce8(0x18); // add rsp, 24
-    self.mxb_ce8(0xC3);                                                  // ret
-  }
 
-  // _lyx_strsub (71 bytes, offset 210..280) — MACOS_SYS_MMAP
-  fn mxb_emitStrSub() {
-    self.mxb_ce8(0x57);                                                  // push rdi
-    self.mxb_ce8(0x56);                                                  // push rsi
-    self.mxb_ce8(0x52);                                                  // push rdx
-    self.mxb_ce8(0x48); self.mxb_ce8(0xC7); self.mxb_ce8(0xC7); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov rdi, 0
-    self.mxb_ce8(0x48); self.mxb_ce8(0x8D); self.mxb_ce8(0x54); self.mxb_ce8(0x24); self.mxb_ce8(0x10); // lea rsi, [rsp+16]
-    self.mxb_ce8(0xBA); self.mxb_ce8(0x03); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov edx, 3
-    self.mxb_ce8(0x49); self.mxb_ce8(0xC7); self.mxb_ce8(0xC2); self.mxb_ce8(0x02); self.mxb_ce8(0x10); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov r10, 0x1002 (MAP_PRIVATE|MAP_ANON macOS)
-    self.mxb_ce8(0x49); self.mxb_ce8(0xC7); self.mxb_ce8(0xC0); self.mxb_ce8(0xFF); self.mxb_ce8(0xFF); self.mxb_ce8(0xFF); self.mxb_ce8(0xFF); // mov r8, -1
-    self.mxb_ce8(0x49); self.mxb_ce8(0xC7); self.mxb_ce8(0xC1); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x00); // mov r9, 0
-    self.mxb_ce8(0xB8); self.mxb_ce8(0xC5); self.mxb_ce8(0x00); self.mxb_ce8(0x00); self.mxb_ce8(0x02); // mov eax, MACOS_SYS_MMAP
-    self.mxb_ce8(0x0F); self.mxb_ce8(0x05);                             // syscall
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0x44); self.mxb_ce8(0x24); self.mxb_ce8(0x18); // mov [rsp+24], rax
-    self.mxb_ce8(0x5A);                                                  // pop rcx
-    self.mxb_ce8(0x5E);                                                  // pop rsi
-    self.mxb_ce8(0x5F);                                                  // pop rdi
-    self.mxb_ce8(0x48); self.mxb_ce8(0x01); self.mxb_ce8(0xFE);        // add rsi, rdi
-    self.mxb_ce8(0x48); self.mxb_ce8(0x89); self.mxb_ce8(0xC7);        // mov rdi, rax
-    self.mxb_ce8(0xF3); self.mxb_ce8(0xA4);                             // rep movsb
-    self.mxb_ce8(0x48); self.mxb_ce8(0x01); self.mxb_ce8(0xC8);        // add rax, rcx
-    self.mxb_ce8(0xC6); self.mxb_ce8(0x00); self.mxb_ce8(0x00);        // mov byte[rax], 0
-    self.mxb_ce8(0xC3);                                                  // ret
-  }
 
-  // _lyx_strcharat (6 bytes, offset 295..300) — no syscalls, identical to Linux
-  fn mxb_emitStrCharAt() {
-    self.mxb_ce8(0x48); self.mxb_ce8(0x0F); self.mxb_ce8(0xB6); self.mxb_ce8(0x04); self.mxb_ce8(0x37); // movzx rax, byte[rdi+rsi]
-    self.mxb_ce8(0xC3);                                                  // ret
-  }
 
   // ------------------------------------------------------------------
   // WP-D1: Linux→macOS syscall number translation
@@ -471,32 +317,6 @@ pub type MacosX86Backend = class {
   }
 
 
-  // ------------------------------------------------------------------
-  // #3335: Syscall-Stubs am Dateiende
-  //
-  // Der x86-Codegen emittiert Linux-Syscalls (`mov eax, N; syscall`). Die BSD-
-  // Nummer allein genuegt nicht: (1) macOS meldet einen Fehler mit gesetztem
-  // Carry und POSITIVEM errno, Linux mit -errno -- ein gescheitertes open sah
-  // wie ein Deskriptor aus; (2) stat/getdents/open-Flags/Zeitwerte haben dort
-  // andere Strukturen bzw. Werte. Jede Aufrufstelle (7 bzw. 12 Byte) wird darum
-  // zu `call stub` + NOPs; der Stub fuer die Linux-Nummer steht NACH den Daten
-  // (RIP-relative Datenzugriffe setzen "Daten direkt hinter dem Code" voraus).
-  // Nur exit/exit_group bleiben als Nummer an Ort und Stelle (kehren nie zurueck).
-  //
-  // Die Stubs sind auf einem Linux-Rechner nicht ausfuehrbar; geprueft sind sie
-  // am Bytemuster (tests/macos_socket_syscalls_test.sh) und im Disassembler.
-  // ------------------------------------------------------------------
-  fn mxb_site(off: int64, len: int64, linuxNum: int64) {
-    if self.siteCnt >= self.siteCap {
-      var nc: int64 := self.siteCap * 2;
-      var nb: int64 := alloc(nc * 24);
-      memcpy(nb, self.siteBuf, self.siteCnt * 24);
-      self.siteBuf := nb; self.siteCap := nc;
-    }
-    var r: int64 := self.siteBuf + self.siteCnt * 24;
-    poke64(r, off); poke64(r + 8, len); poke64(r + 16, linuxNum);
-    self.siteCnt := self.siteCnt + 1;
-  }
 
   fn mxw_b(v: int64) {
     if self.wlen >= 16384 {
@@ -799,218 +619,149 @@ pub type MacosX86Backend = class {
       if bsd == 0 {
         self.mxw_abbruch(n);
       } else {
+        if n == 9 {
+          // mmap: Linux MAP_ANONYMOUS 0x20 -> BSD MAP_ANON 0x1000 (r10 = flags)
+          self.mxw_hex("41 F6 C2 20 74 0B 49 83 E2 DF 49 81 CA 00 10 00 00");
+        }
         self.mxw_sys(bsd);
         self.mxw_hex("73 03 48 F7 D8 C3");        // jnc +3; neg rax; ret
       }
     }
-    if self.wCnt >= 64 { EPrintStrLn("error: macOS-Backend: zu viele Syscall-Stubs (#3335)."c); exit(1); }
+    if self.wCnt >= 128 { EPrintStrLn("error: macOS-Backend: zu viele Syscall-Stubs (#3335)."c); exit(1); }
     poke64(self.wNum + self.wCnt * 8, n);
     poke64(self.wOff + self.wCnt * 8, start);
     self.wCnt := self.wCnt + 1;
     return start;
   }
 
-  // Alle Aufrufstellen durch `call stub` ersetzen. `base` = Versatz (im Text)
-  // des Stub-Puffers = Code + Daten.
-  fn mxb_stubsAnlegen(base: int64) {
-    self.wbuf := alloc(16384); self.wlen := 0;
-    self.wNum := alloc(512); self.wOff := alloc(512); self.wCnt := 0;
-    var k: int64 := 0;
-    while k < self.siteCnt {
-      var r: int64 := self.siteBuf + k * 24;
-      var off: int64 := peek64(r);
-      var len: int64 := peek64(r + 8);
-      var so: int64 := self.mxw_get(peek64(r + 16));
-      var rel: int64 := (base + so) - (off + 5);
-      poke8(self.code + off, 0xE8);
-      poke8(self.code + off + 1, rel & 0xFF);
-      poke8(self.code + off + 2, (rel >> 8) & 0xFF);
-      poke8(self.code + off + 3, (rel >> 16) & 0xFF);
-      poke8(self.code + off + 4, (rel >> 24) & 0xFF);
-      var p: int64 := 5;
-      while p < len { poke8(self.code + off + p, 0x90); p := p + 1; }
-      k := k + 1;
-    }
-  }
 
-  // WP-D1: Patch Linux syscall numbers in the code buffer (offsets startOff..codeLen).
-  // Handles both 10-byte form (48 B8 <imm64> 0F 05) from user code
-  // and 5-byte form (B8 <imm32> 0F 05) from verbatim-copied Linux helper stubs.
-  fn mxb_patchCode(startOff: int64) {
-    var i: int64 := startOff;
-    var linuxNum: int64 := 0;
-    var macosNum: int64 := 0;
-    while (i < self.codeLen - 7) {
-      // 10-byte REX.W form: 48 B8 <8-byte LE imm64> 0F 05
-      if peek8(self.code + i) == 0x48 && peek8(self.code + i + 1) == 0xB8 &&
-         peek8(self.code + i + 6) == 0 && peek8(self.code + i + 7) == 0 &&
-         peek8(self.code + i + 8) == 0 && peek8(self.code + i + 9) == 0 &&
-         peek8(self.code + i + 10) == 0x0F && peek8(self.code + i + 11) == 0x05 {
-        linuxNum := peek8(self.code + i + 2) | (peek8(self.code + i + 3) << 8) |
-                    (peek8(self.code + i + 4) << 16) | (peek8(self.code + i + 5) << 24);
-        macosNum := self.mxb_linuxToMacos(linuxNum);
-        {
-          if linuxNum == 60 || linuxNum == 231 {
-            poke8(self.code + i + 2,  macosNum & 0xFF);
-            poke8(self.code + i + 3, (macosNum >> 8) & 0xFF);
-            poke8(self.code + i + 4, (macosNum >> 16) & 0xFF);
-            poke8(self.code + i + 5, (macosNum >> 24) & 0xFF);
-          } else {
-            self.mxb_site(i, 12, linuxNum);   // #3335: Stub-Aufruf statt Nummer
-          }
-          i := i + 11; // skip past the patched instruction
-        }
-      // 5-byte form: B8 <4-byte LE imm32> 0F 05
-      } else if peek8(self.code + i) == 0xB8 &&
-                peek8(self.code + i + 5) == 0x0F && peek8(self.code + i + 6) == 0x05 {
-        linuxNum := peek8(self.code + i + 1) | (peek8(self.code + i + 2) << 8) |
-                    (peek8(self.code + i + 3) << 16) | (peek8(self.code + i + 4) << 24);
-        macosNum := self.mxb_linuxToMacos(linuxNum);
-        {
-          if linuxNum == 60 || linuxNum == 231 {
-            poke8(self.code + i + 1,  macosNum & 0xFF);
-            poke8(self.code + i + 2, (macosNum >> 8) & 0xFF);
-            poke8(self.code + i + 3, (macosNum >> 16) & 0xFF);
-            poke8(self.code + i + 4, (macosNum >> 24) & 0xFF);
-          } else {
-            self.mxb_site(i, 7, linuxNum);
-          }
-          i := i + 6;
-        }
-      }
-      i := i + 1;
-    }
-  }
 
-  // WP-02: Patch Linux mmap flags (34 = MAP_PRIVATE|MAP_ANON) to macOS (0x1002).
-  // Three instruction forms that embed flag value 34 before a syscall:
-  //   5-byte:  B8 22 00 00 00  49 89 C2   (mov eax,34; mov r10,rax)
-  //  10-byte: 48 B8 22 00..00  49 89 C2   (mov rax,34; mov r10,rax)
-  //  10+push: 48 B8 22 00..00  50         (mov rax,34; push rax  — for 6-arg push form)
-  fn mxb_patchMmapFlags(startOff: int64) {
-    var i: int64 := startOff;
-    while (i < self.codeLen - 12) {
-      // 5-byte form: B8 22 00 00 00 49 89 C2
-      if peek8(self.code + i) == 0xB8 &&
-         peek8(self.code + i + 1) == 0x22 &&
-         peek8(self.code + i + 2) == 0 &&
-         peek8(self.code + i + 3) == 0 &&
-         peek8(self.code + i + 4) == 0 &&
-         peek8(self.code + i + 5) == 0x49 &&
-         peek8(self.code + i + 6) == 0x89 &&
-         peek8(self.code + i + 7) == 0xC2 {
-        poke8(self.code + i + 1, 0x02);
-        poke8(self.code + i + 2, 0x10);
-        poke8(self.code + i + 3, 0);
-        poke8(self.code + i + 4, 0);
-        i := i + 7;
-      // 10-byte REX form: 48 B8 22 00 00 00 00 00 00 00 49 89 C2
-      } else if peek8(self.code + i) == 0x48 &&
-                peek8(self.code + i + 1) == 0xB8 &&
-                peek8(self.code + i + 2) == 0x22 &&
-                peek8(self.code + i + 3) == 0 &&
-                peek8(self.code + i + 4) == 0 &&
-                peek8(self.code + i + 5) == 0 &&
-                peek8(self.code + i + 6) == 0 &&
-                peek8(self.code + i + 7) == 0 &&
-                peek8(self.code + i + 8) == 0 &&
-                peek8(self.code + i + 9) == 0 &&
-                peek8(self.code + i + 10) == 0x49 &&
-                peek8(self.code + i + 11) == 0x89 &&
-                peek8(self.code + i + 12) == 0xC2 {
-        poke8(self.code + i + 2, 0x02);
-        poke8(self.code + i + 3, 0x10);
-        i := i + 12;
-      // 10-byte REX form + push: 48 B8 22 00 00 00 00 00 00 00 50
-      } else if peek8(self.code + i) == 0x48 &&
-                peek8(self.code + i + 1) == 0xB8 &&
-                peek8(self.code + i + 2) == 0x22 &&
-                peek8(self.code + i + 3) == 0 &&
-                peek8(self.code + i + 4) == 0 &&
-                peek8(self.code + i + 5) == 0 &&
-                peek8(self.code + i + 6) == 0 &&
-                peek8(self.code + i + 7) == 0 &&
-                peek8(self.code + i + 8) == 0 &&
-                peek8(self.code + i + 9) == 0 &&
-                peek8(self.code + i + 10) == 0x50 {
-        poke8(self.code + i + 2, 0x02);
-        poke8(self.code + i + 3, 0x10);
-        i := i + 10;
-      }
-      i := i + 1;
-    }
-  }
 
-  // WP-D1: Patch VMT addresses from Linux ELF base to macOS Mach-O base.
-  // Uses fields set by SetVMTInfo: vmtPatch, vmtCnt, vmtMeth, vmtMethCnt, cgDataPtr.
-  fn mxb_patchVMTAddrs() {
-    var delta: int64 := MACOS_CODE_BASE - MACOS_LINUX_BASE;
-    if self.vmtCnt <= 0 { return; }
-    var j: int64 := 0;
-    while (j < self.vmtCnt) {
-      var rec: int64 := self.vmtPatch + j * 24;
-      var codeOff: int64 := peek64(rec);
-      if codeOff >= 0 && codeOff < self.codeLen - 7 {
-        var oldAddr: int64 := peek64(self.code + codeOff);
-        poke64(self.code + codeOff, oldAddr + delta);
-      }
-      j := j + 1;
-    }
-    if self.vmtMethCnt <= 0 { return; }
-    j := 0;
-    while (j < self.vmtMethCnt) {
-      var rec2: int64 := self.vmtMeth + j * 16;
-      var slotOff: int64 := peek64(rec2);
-      var oldMeth: int64 := peek64(self.cgDataPtr + slotOff);
-      poke64(self.cgDataPtr + slotOff, oldMeth + delta);
-      j := j + 1;
-    }
-  }
 
   // ------------------------------------------------------------------
   // Build the macOS code buffer from a Codegen-produced Linux buffer
   // WP-D1: stubs now at correct Linux-matching offsets (MACOS_HELPERS_SZ=301)
   // ------------------------------------------------------------------
 
-  fn mxb_buildCode(cgBuf: int64, cgLen: int64) {
-    // WP-D1 fix: Linux _start (79 bytes) has call-main E8 at byte 62, rel32 at 63..66.
-    // (Bytes 49..52 are the CG_ARGC data-patch, NOT the call-main rel32.)
-    // macOS _start puts E8 at byte 48 (next IP = 53); Linux next IP = 67.
-    // Adjust: rel32_macos = rel32_linux + (67 - 53) = rel32_linux + 14.
-    var b0: int64 := peek8(cgBuf + 63);
-    var b1: int64 := peek8(cgBuf + 64);
-    var b2: int64 := peek8(cgBuf + 65);
-    var b3: int64 := peek8(cgBuf + 66);
-    var rel32: int64 := b0 | (b1 << 8) | (b2 << 16) | (b3 << 24);
-    // Sign-extend 32 bits to int64
-    if rel32 > 0x7FFFFFFF { rel32 := rel32 - 0x100000000; }
-    rel32 := rel32 + 14;  // macOS E8@48 nextIP=53 vs Linux E8@62 nextIP=67
 
-    // Emit macOS stubs at same offsets as Linux (WP-D1):
-    // _start:    0..78   (79 bytes)  = CG_H_STRLEN base
-    // strlen:    79..93  (15 bytes)  = CG_H_STRLEN = 79 ✓
-    // printstr:  94..119 (26 bytes)  = CG_H_PRINTSTR = 94 ✓
-    // printint:  120..223(104 bytes) = CG_H_PRINTINT = 120 ✓
-    // strsub:    224..294(71 bytes)  = CG_H_STRSUB = 224 ✓
-    // strcharat: 295..300(6 bytes)   = CG_H_STRCHARAT = 295 ✓
-    // Total: 79+15+26+104+71+6 = 301 = MACOS_HELPERS_SZ ✓
-    self.mxb_emitStart(rel32);
-    self.mxb_emitStrlen();
-    self.mxb_emitPrintStr();
-    self.mxb_emitPrintInt();
-    self.mxb_emitStrSub();
-    self.mxb_emitStrCharAt();
+  // #3384: Linux-Nummer und Lage der Ladung vor der `syscall`-Stelle `s`.
+  // Rueckgabe p*256 + laenge der Ladung, -1 = keine gefunden.
+  fn mxb_ladung(s: int64): int64 {
+    var p: int64 := s - 2;
+    while p >= 79 && p > s - 96 {
+      var c: int64 := self.code + p;
+      if p + 10 <= s && peek8(c) == 0x48 && peek8(c + 1) == 0xB8 && peek32(c + 6) == 0 && peek16(c + 4) == 0 && peek16(c + 2) < 1000 { return p * 256 + 10; }
+      if p + 7 <= s && peek8(c) == 0x48 && peek8(c + 1) == 0xC7 && peek8(c + 2) == 0xC0 && peek16(c + 5) == 0 && peek16(c + 3) < 1000 { return p * 256 + 7; }
+      if p + 5 <= s && peek8(c) == 0xB8 && peek16(c + 3) == 0 && peek16(c + 1) < 1000 && peek8(c - 1) != 0x48 { return p * 256 + 5; }
+      if p + 2 <= s && peek8(c) == 0x31 && peek8(c + 1) == 0xC0 { return p * 256 + 2; }
+      p := p - 1;
+    }
+    return 0 - 1;
+  }
 
-    // Copy Linux helpers 301+ and user code verbatim, then patch Linux syscall numbers
-    var i: int64 := MACOS_HELPERS_SZ;
-    while (i < cgLen) {
-      self.mxb_ce8(peek8(cgBuf + i));
+  fn mxb_nummer(p: int64, len: int64): int64 {
+    if len == 10 { return peek16(self.code + p + 2); }
+    if len == 7  { return peek16(self.code + p + 3); }
+    if len == 5  { return peek16(self.code + p + 1); }
+    return 0;
+  }
+
+  fn mxb_poke32(off: int64, v: int64) {
+    poke8(self.code + off, v & 0xFF);            poke8(self.code + off + 1, (v >> 8) & 0xFF);
+    poke8(self.code + off + 2, (v >> 16) & 0xFF); poke8(self.code + off + 3, (v >> 24) & 0xFF);
+  }
+
+  // Huelle um einen Stub: Linux-`syscall` zerstoert nur rax, rcx und r11; die
+  // Stubs (und XNU selbst, rdx) zerstoeren mehr. CF/rax bleiben aus dem Kern.
+  fn mxw_wrap(n: int64): int64 {
+    var i: int64 := 0;
+    while i < self.hCnt {
+      if peek64(self.hNum + i * 8) == n { return peek64(self.hOff + i * 8); }
       i := i + 1;
     }
-    // Scan and patch Linux syscall numbers in all verbatim-copied code
-    self.mxb_patchCode(MACOS_HELPERS_SZ);
-    // WP-02: patch Linux mmap flags (34) to macOS (0x1002) in all verbatim-copied code
-    self.mxb_patchMmapFlags(MACOS_HELPERS_SZ);
+    var kern: int64 := self.mxw_get(n);
+    var start: int64 := self.wlen;
+    self.mxw_hex("52 56 57 41 50 41 51 41 52");   // push rdx,rsi,rdi,r8,r9,r10
+    self.mxw_b(0xE8); self.mxw_d(kern - (self.wlen + 4));
+    self.mxw_hex("41 5A 41 59 41 58 5F 5E 5A C3");
+    if self.hCnt >= 128 { EPrintStrLn("error: macOS-Backend: zu viele Syscall-Huellen (#3384)."c); exit(1); }
+    poke64(self.hNum + self.hCnt * 8, n);
+    poke64(self.hOff + self.hCnt * 8, start);
+    self.hCnt := self.hCnt + 1;
+    return start;
+  }
+
+  // Jede vom Codegen gemerkte `syscall`-Stelle umsetzen. Zwei Durchlaeufe: erst
+  // alle Stubs bauen (ihre Gesamtlaenge bestimmt ihre Lage VOR dem Code), dann
+  // die Aufrufe eintragen. Keine Laenge aendert sich, Sprungweiten bleiben.
+  fn mxb_syscalls(sites: int64, n: int64, pass: int64) {
+    var i: int64 := 0;
+    while i < n {
+      var s: int64 := peek64(sites + i * 8);
+      i := i + 1;
+      // Stellen im ersetzten _start und vom Codegen verworfene (zurueckgerollte)
+      // oder schon umgesetzte Stellen
+      if s < 79 || s + 2 > self.codeLen { continue; }
+      if peek8(self.code + s) != 0x0F || peek8(self.code + s + 1) != 0x05 { continue; }
+      var l: int64 := self.mxb_ladung(s);
+      if l < 0 {
+        EPrintStr("error: macOS-Backend: syscall ohne erkennbare Nummer an Codeversatz "c); EPrintInt(s);
+        EPrintStrLn(" (#3384)."c);
+        exit(1);
+      }
+      var p: int64 := l >> 8;
+      var len: int64 := l & 255;
+      var w: int64 := self.mxw_wrap(self.mxb_nummer(p, len));
+      var adj: bool := p + len == s && len >= 5;
+      var getter: int64 := 0;
+      if !adj && len == 5 {
+        getter := self.wlen;
+        self.mxw_hex("48 8D 05"); self.mxw_d(w - (self.wlen + 4));
+        self.mxw_b(0xC3);
+      }
+      if pass == 0 {
+        if getter != 0 { self.wlen := getter; }
+        continue;
+      }
+      var a: int64 := self.stubA;
+      if adj {
+        poke8(self.code + p, 0xE8);
+        self.mxb_poke32(p + 1, (w - a) - (p + 5));
+        var k: int64 := p + 5;
+        while k < s + 2 { poke8(self.code + k, 0x90); k := k + 1; }
+      } else if len == 7 || len == 10 {
+        poke8(self.code + p, 0x48); poke8(self.code + p + 1, 0x8D); poke8(self.code + p + 2, 0x05);
+        self.mxb_poke32(p + 3, (w - a) - (p + 7));
+        var k2: int64 := p + 7;
+        while k2 < p + len { poke8(self.code + k2, 0x90); k2 := k2 + 1; }
+        poke8(self.code + s, 0xFF); poke8(self.code + s + 1, 0xD0);   // call rax
+      } else if len == 5 {
+        poke8(self.code + p, 0xE8);
+        self.mxb_poke32(p + 1, (getter - a) - (p + 5));
+        poke8(self.code + s, 0xFF); poke8(self.code + s + 1, 0xD0);
+      } else {
+        EPrintStr("error: macOS-Backend: syscall mit `xor eax,eax` an Codeversatz "c); EPrintInt(s);
+        EPrintStrLn(" nicht umsetzbar (#3384)."c);
+        exit(1);
+      }
+    }
+  }
+
+  // _start (79 Byte wie unter Linux): LC_MAIN ruft wie eine C-Funktion mit
+  // argc in rdi und argv in rsi -- beides fuer GetArgC/GetArgV ablegen.
+  fn mxb_start(exitStub: int64) {
+    var rel: int64 := peek32(self.code + 63);
+    if rel > 0x7FFFFFFF { rel := rel - 0x100000000; }
+    var main: int64 := 67 + rel;
+    var k: int64 := 0;
+    while k < 79 { poke8(self.code + k, 0x90); k := k + 1; }
+    poke8(self.code + 0, 0x48); poke8(self.code + 1, 0x89); poke8(self.code + 2, 0x3D);    // mov [rip+argc], rdi
+    self.mxb_poke32(3, self.codeLen + MACOS_CG_ARGC - 7);
+    poke8(self.code + 7, 0x48); poke8(self.code + 8, 0x89); poke8(self.code + 9, 0x35);    // mov [rip+argv], rsi
+    self.mxb_poke32(10, self.codeLen + MACOS_CG_ARGV - 14);
+    poke8(self.code + 14, 0xE8); self.mxb_poke32(15, main - 19);                           // call main
+    poke8(self.code + 19, 0x48); poke8(self.code + 20, 0x89); poke8(self.code + 21, 0xC7); // mov rdi, rax
+    poke8(self.code + 22, 0xE8); self.mxb_poke32(23, (exitStub - self.stubA) - 27);        // call exit
   }
 
   // ------------------------------------------------------------------
@@ -1029,24 +780,14 @@ pub type MacosX86Backend = class {
   // LC_MAIN entryoff = P  (byte offset within file to _start at code[0])
 
   fn mxb_writeMachO(path: pchar, cgData: int64, cgDataLen: int64) {
-    var codeSize: int64 := self.codeLen;
-
-    // Load-command sizes
-    var segPZSize:   int64 := 72;          // LC_SEGMENT_64 __PAGEZERO (no sections)
-    var segTextSize: int64 := 152;         // LC_SEGMENT_64 __TEXT + 1 section (72+80)
-    var lcMainSize:  int64 := 24;          // LC_MAIN
-    var numCmds:     int64 := 3 + MACHO_LADER_KMDS;
-    var totalCmdSz:  int64 := segPZSize + segTextSize + lcMainSize + MACHO_LADER_BYTES;
-    var H:           int64 := 32 + totalCmdSz;
-
-    // Page-align to get code offset P
-    var P: int64 := (H + MACOS_PAGE_SIZE - 1) & ~(MACOS_PAGE_SIZE - 1);  // 4096
-
-    // #3335: die Syscall-Stubs stehen hinter den Daten (siehe mxb_site)
-    self.mxb_stubsAnlegen(codeSize + cgDataLen);
-    var textEnd: int64 := P + codeSize + cgDataLen + self.wlen;  // WP-D1: include data section
-    // #4020: __LINKEDIT beginnt auf der naechsten Seite
-    var textVMSz: int64 := (textEnd + MACOS_PAGE_SIZE - 1) & ~(MACOS_PAGE_SIZE - 1);
+    var dataVM: int64 := (cgDataLen + MACOS_PAGE_SIZE - 1) & -MACOS_PAGE_SIZE;
+    if dataVM == 0 { dataVM := MACOS_PAGE_SIZE; }
+    var numCmds:    int64 := 4 + MACHO_LADER_KMDS;
+    var totalCmdSz: int64 := 72 + 152 + 152 + 24 + MACHO_LADER_BYTES;
+    var H:          int64 := 32 + totalCmdSz;
+    var P: int64 := self.codeOffP;
+    var dataOff: int64 := P + self.codeLen;      // seitenrund, siehe Build
+    var linkOff: int64 := dataOff + dataVM;
 
     // ---- Mach-O header (32 bytes) ----
     self.mxb_oe32(MACOS_MH_MAGIC_64);
@@ -1055,7 +796,8 @@ pub type MacosX86Backend = class {
     self.mxb_oe32(MACOS_MH_EXECUTE);
     self.mxb_oe32(numCmds);
     self.mxb_oe32(totalCmdSz);
-    self.mxb_oe32(MACOS_MH_NOUNDEFS | MACOS_MH_PIE | 0x84);   // #4020: DYLDLINK|TWOLEVEL
+    // ohne MH_PIE: VMT- und Ressourcenadressen sind absolut und ohne Rebase
+    self.mxb_oe32(MACOS_MH_NOUNDEFS | 0x84);   // #4020: DYLDLINK|TWOLEVEL
     self.mxb_oe32(0);  // reserved
 
     // ---- LC_SEGMENT_64 __PAGEZERO (72 bytes) ----
@@ -1071,37 +813,20 @@ pub type MacosX86Backend = class {
     self.mxb_oe32(0);                  // nsects = 0
     self.mxb_oe32(0);                  // flags
 
-    // ---- LC_SEGMENT_64 __TEXT (72 + 80 = 152 bytes) ----
-    self.mxb_oe32(MACOS_LC_SEGMENT_64);
-    self.mxb_oe32(152);
-    self.mxb_oName16("__TEXT"c, 6);
-    self.mxb_oe64(MACOS_TEXT_BASE);    // vmaddr = 0x100000000
-    self.mxb_oe64(textVMSz);           // vmsize = P + code
-    self.mxb_oe64(0);                  // fileoff = 0 (segment covers whole file)
-    self.mxb_oe64(textVMSz);           // filesize
-    self.mxb_oe32(MACOS_VM_PROT_READ | MACOS_VM_PROT_EXEC);
-    self.mxb_oe32(MACOS_VM_PROT_READ | MACOS_VM_PROT_EXEC);
-    self.mxb_oe32(1);                  // nsects = 1
-    self.mxb_oe32(0);                  // flags
-
-    // Section64 __text (80 bytes)
-    self.mxb_oName16("__text"c, 6);             // sectname
-    self.mxb_oName16("__TEXT"c, 6);             // segname
-    self.mxb_oe64(MACOS_TEXT_BASE + P);          // addr = base + P
-    self.mxb_oe64(codeSize);                     // size
-    self.mxb_oe32(P);                            // offset in file
-    self.mxb_oe32(4);                            // align = 2^4 = 16
-    self.mxb_oe32(0);                            // reloff
-    self.mxb_oe32(0);                            // nreloc
-    self.mxb_oe32(MACOS_S_ATTR_PURE_INSTR);      // flags
-    self.mxb_oe32(0); self.mxb_oe32(0); self.mxb_oe32(0);  // reserved1/2/3
+    // ---- LC_SEGMENT_64 __TEXT + __text: Kopf, Syscall-Stubs, Code ----
+    self.mxb_segment("__TEXT"c, 6, "__text"c, 6, MACOS_TEXT_BASE, 0, dataOff,
+                     P - self.stubA, self.stubA + self.codeLen,
+                     MACOS_VM_PROT_READ | MACOS_VM_PROT_EXEC, MACOS_S_ATTR_PURE_INSTR);
+    // ---- __DATA: RIP-relativ direkt hinter dem Code ----
+    self.mxb_segment("__DATA"c, 6, "__data"c, 6, MACOS_TEXT_BASE + dataOff, dataOff, dataVM,
+                     dataOff, cgDataLen, MACOS_VM_PROT_READ | 2, 0);
 
     // ---- #4020: __LINKEDIT, dyld, libSystem ----
     var kmd: int64 := alloc(MACHO_LADER_BYTES);
     var k: int64 := 0;
     var uuidAt: int64 := self.outLen + MACHO_UUID_AT;
     while (k < MACHO_LADER_BYTES) { poke8(kmd + k, 0); k := k + 1; }
-    MachoLaderKommandos(kmd, 0, MACOS_TEXT_BASE, textVMSz, 8, MACOS_PAGE_SIZE);
+    MachoLaderKommandos(kmd, 0, MACOS_TEXT_BASE, linkOff, 8, MACOS_PAGE_SIZE);
     k := 0;
     while (k < MACHO_LADER_BYTES) { self.mxb_oe8(peek8(kmd + k)); k := k + 1; }
     free(kmd, MACHO_LADER_BYTES);
@@ -1112,64 +837,84 @@ pub type MacosX86Backend = class {
     self.mxb_oe64(P);    // entryoff = file offset of _start = P
     self.mxb_oe64(0);    // stacksize = 0 (use default)
 
-    // ---- Pad header region to page boundary ----
-    var pad: int64 := P - self.outLen;
-    self.mxb_oZeros(pad);
-
-    // ---- Code section ----
+    if self.outLen != H { EPrintStrLn("error: macOS-Backend: Ladekommandos falsch lang (#3384)."c); exit(1); }
+    self.mxb_oZeros(P - self.stubA - self.outLen);
     var i: int64 := 0;
-    while (i < self.codeLen) {
-      self.mxb_oe8(peek8(self.code + i));
-      i := i + 1;
-    }
-    // ---- Data section (strings, VMT tables) — immediately follows code ----
-    // WP-D1: RIP-relative string/VMT accesses assume data is at code_end + dataOff
+    while (i < self.wlen) { self.mxb_oe8(peek8(self.wbuf + i)); i := i + 1; }
+    self.mxb_oZeros(P - self.outLen);
     i := 0;
-    while (i < cgDataLen) {
-      self.mxb_oe8(peek8(cgData + i));
-      i := i + 1;
-    }
-
-    // ---- #3335: Syscall-Stubs ----
+    while (i < self.codeLen) { self.mxb_oe8(peek8(self.code + i)); i := i + 1; }
     i := 0;
-    while (i < self.wlen) {
-      self.mxb_oe8(peek8(self.wbuf + i));
-      i := i + 1;
-    }
+    while (i < cgDataLen) { self.mxb_oe8(peek8(cgData + i)); i := i + 1; }
 
     // ---- #4020: __LINKEDIT: 8 Byte leere Stringtabelle ----
-    self.mxb_oZeros(textVMSz - self.outLen);
+    self.mxb_oZeros(linkOff - self.outLen);
     self.mxb_oe8(32);
     self.mxb_oZeros(7);
 
-    MachoUuidSetzen(self.out + uuidAt, self.out + P, textVMSz - P);
+    MachoUuidSetzen(self.out + uuidAt, self.out + P, linkOff - P);
 
-    // ---- Write to file (O_WRONLY|O_CREAT|O_TRUNC=577, mode 0755=493) ----
-    EmitWriteFile(path, self.out, self.outLen);   // #1682
+    EmitWriteFile(path, self.out, self.outLen);   // #1682, Modus 0755
+  }
+
+  // LC_SEGMENT_64 mit genau einer Section.
+  fn mxb_segment(seg: pchar, segLen: int64, sect: pchar, sectLen: int64, vm: int64, fileOff: int64,
+                 size: int64, sectOff: int64, sectSize: int64, prot: int64, flags: int64) {
+    self.mxb_oe32(MACOS_LC_SEGMENT_64);
+    self.mxb_oe32(152);
+    self.mxb_oName16(seg, segLen);
+    self.mxb_oe64(vm); self.mxb_oe64(size);
+    self.mxb_oe64(fileOff); self.mxb_oe64(size);
+    self.mxb_oe32(prot); self.mxb_oe32(prot);
+    self.mxb_oe32(1); self.mxb_oe32(0);
+    self.mxb_oName16(sect, sectLen);
+    self.mxb_oName16(seg, segLen);
+    self.mxb_oe64(MACOS_TEXT_BASE + sectOff); self.mxb_oe64(sectSize);
+    self.mxb_oe32(sectOff); self.mxb_oe32(4);
+    self.mxb_oe32(0); self.mxb_oe32(0);
+    self.mxb_oe32(flags);
+    self.mxb_oe32(0); self.mxb_oe32(0); self.mxb_oe32(0);
   }
 
   // ------------------------------------------------------------------
   // Public API
   // ------------------------------------------------------------------
 
-  pub fn Build(cgBuf: int64, cgLen: int64) {
-    self.mxb_buildCode(cgBuf, cgLen);
-  }
+  // cgBuf/cgLen: Linux-Code; sites: gemerkte `syscall`-Versaetze (Codegen.macSites);
+  // relocs: Codegen.baseRelocBuf (Lage absoluter Adressen, CG_CODE_OFF-relativ).
+  pub fn Build(path: pchar, cgBuf: int64, cgLen: int64, sites: int64, siteN: int64,
+               relocs: int64, relocN: int64, data: int64, dataLen: int64) {
+    // Der Codegen fuellt so auf, dass CG_CODE_OFF + Codelaenge seitenrund ist;
+    // darauf beruht, dass __DATA ohne Umrechnung hinter dem Code liegt.
+    if ((cgLen + MACOS_CG_CODE_OFF) & (MACOS_PAGE_SIZE - 1)) != 0 {
+      EPrintStrLn("error: macOS-Backend: Codelaenge nicht seitenrund (#3384)."c);
+      exit(1);
+    }
+    self.code := alloc(cgLen + 16); self.codeLen := cgLen;
+    memcpy(self.code, cgBuf, cgLen);
+    self.wbuf := alloc(16384); self.wlen := 0;
+    self.wNum := alloc(1024); self.wOff := alloc(1024); self.wCnt := 0;
+    self.hNum := alloc(1024); self.hOff := alloc(1024); self.hCnt := 0;
 
-  // WP-D1: Set VMT patch state. Call after Build(), before WriteMachO().
-  pub fn SetVMTInfo(vPatch: int64, vCnt: int64, vMeth: int64, vMethCnt: int64) {
-    self.vmtPatch   := vPatch;
-    self.vmtCnt     := vCnt;
-    self.vmtMeth    := vMeth;
-    self.vmtMethCnt := vMethCnt;
-  }
+    var exitStub: int64 := self.mxw_wrap(231);
+    self.mxb_syscalls(sites, siteN, 0);
+    // Getter (5-Byte-Ladung fern vom syscall) kommen erst im zweiten Lauf dazu.
+    self.stubA := (self.wlen + siteN * 8 + 15) & -16;
+    var H: int64 := 32 + 72 + 152 + 152 + 24 + MACHO_LADER_BYTES;
+    self.codeOffP := ((H + self.stubA + MACOS_PAGE_SIZE - 1 - MACOS_CG_CODE_OFF) & -MACOS_PAGE_SIZE) + MACOS_CG_CODE_OFF;
+    self.mxb_syscalls(sites, siteN, 1);
+    self.mxb_start(exitStub);
 
-  // WP-D1: Write Mach-O with data section appended after code + VMT patching.
-  pub fn WriteMachO(path: pchar, cgData: int64, cgDataLen: int64) {
-    self.cgDataPtr  := cgData;
-    self.cgDataLen_ := cgDataLen;
-    self.mxb_patchVMTAddrs();
-    self.mxb_writeMachO(path, cgData, cgDataLen);
+    var delta: int64 := MACOS_TEXT_BASE + self.codeOffP - MACOS_LINUX_BASE;
+    var j: int64 := 0;
+    while j < relocN {
+      var off: int64 := peek64(relocs + j * 8) - MACOS_CG_CODE_OFF;
+      var at: int64 := self.code + off;
+      if off >= cgLen { at := data + (off - cgLen); }
+      poke64(at, peek64(at) + delta);
+      j := j + 1;
+    }
+    self.mxb_writeMachO(path, data, dataLen);
   }
 
   pub fn GetCodeSize(): int64 { return self.codeLen; }
@@ -1181,9 +926,6 @@ pub type MacosX86Backend = class {
     self.outCap  := 65536;
     self.out     := alloc(self.outCap);
     self.outLen  := 0;
-    self.siteCap := 4096;
-    self.siteBuf := alloc(self.siteCap * 24);
-    self.siteCnt := 0;
   }
 
 };
