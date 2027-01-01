@@ -51,6 +51,10 @@ fn main(): int64 {
   zeige("Z subnormal"c, BitsF64(0x0000000000000001), 0.5, 0.0);
   zeige("Z ueberlauf"c, BitsF64(0x7FE0000000000000), 2.0, BitsF64(0xFFE0000000000000));
   zeige("Z gewoehnlich"c, 3.0, 7.0, 11.0);
+  // NaN und unendlich: auch dort dasselbe Bitmuster wie der exakte Weg.
+  zeige("Z inf_mal_null"c, BitsF64(0x7FF0000000000000), 0.0, 1.0);
+  zeige("Z nan"c, BitsF64(0xFFF8000000000001), 1.0, 1.0);
+  zeige("Z inf"c, BitsF64(0x7FF0000000000000), 2.0, 1.0);
   return 0;
 }
 LYX
@@ -73,10 +77,13 @@ fi
 out=$( ( ulimit -v 4000000; timeout 120 "$QEMU_ARM64" -L /usr/aarch64-linux-gnu "$T/probe_arm" ) 2>/dev/null )
 
 # 1) Bitgleichheit Hardware gegen Software, Fall fuer Fall.
+nanart() { if [ $(( ($1 >> 52) & 2047 )) -eq 2047 ] && [ $(( $1 & 4503599627370495 )) -ne 0 ]; then echo NaN; else echo "$1"; fi; }
 n=0
 while read -r _z name hw soft naiv; do
   [ -z "$name" ] && continue
   n=$((n+1))
+  # NaN-Nutzlast ist nicht zugesagt: FMADD auf AArch64 reicht sie durch.
+  if [ "$name" = nan ]; then hw=$(nanart "$hw"); soft=$(nanart "$soft"); fi
   if [ "$hw" = "$soft" ]; then
     pr ok "$name: Hardwareweg bitgleich zum exakten Weg ($hw)"
   else
@@ -85,8 +92,8 @@ while read -r _z name hw soft naiv; do
 done <<EOF
 $(printf '%s\n' "$out" | sed -n 's/^Z /Z /p')
 EOF
-if [ "$n" -ne 5 ]; then
-  pr no "erwartet 5 Faelle, gemessen $n -- die Sonde lief nicht durch"
+if [ "$n" -ne 8 ]; then
+  pr no "erwartet 8 Faelle, gemessen $n -- die Sonde lief nicht durch"
 fi
 
 # 2) Der Test muss diskriminieren: in mindestens zwei Faellen unterscheidet
@@ -135,6 +142,28 @@ elif [ -n "$QEMU_RISCV64" ]; then
     *"ERGEBNIS 32"*) pr ok "riscv64: fma(3,7,11) = 32" ;;
     *) pr no "riscv64 lieferte '$d', erwartet 32" ;;
   esac
+else
+  echo "SKIP riscv: qemu-riscv64 fehlt"
+fi
+
+# 5b) #4191: std.fma nimmt auf riscv64 FMADD.D, bitgleich zum exakten Weg.
+"$LYXC" --std-path="$REPO" --target=riscv64 "$T/probe.lyx" -o "$T/probe_rv" >> "$T/b1.log" 2>&1
+if [ ! -x "$T/probe_rv" ]; then
+  pr no "riscv64 uebersetzt die MathFma-Sonde nicht"
+elif [ -n "$QEMU_RISCV64" ]; then
+  rv=$( ( ulimit -v 4000000; timeout 120 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu "$T/probe_rv" ) 2>/dev/null )
+  ok=$(printf '%s\n' "$rv" | awk '$1=="Z" && ($3 "")==($4 "") {n++} END{print n+0}')
+  if [ "$ok" -eq 8 ]; then
+    pr ok "riscv64: 8 Faelle Hardwareweg bitgleich zum exakten Weg"
+  else
+    pr no "riscv64: nur $ok von 8 bitgleich: $rv"
+  fi
+  # Der Befehl muss LAUFEN: im Erzeugnis steht er auch im toten Zweig.
+  # qemu -d in_asm nennt nur uebersetzte (= betretene) Bloecke.
+  ( ulimit -v 4000000; timeout 120 "$QEMU_RISCV64" -L /usr/riscv64-linux-gnu -d in_asm -D "$T/rv.asm" "$T/probe_rv" ) >/dev/null 2>&1
+  nf=$(grep -c 'fmadd\.d' "$T/rv.asm" 2>/dev/null)
+  if [ "${nf:-0}" -ge 1 ]; then pr ok "riscv64: MathFma fuehrt fmadd.d aus"
+  else pr no "riscv64: fmadd.d laeuft nicht -- std.fma rechnet in Software"; fi
 else
   echo "SKIP riscv: qemu-riscv64 fehlt"
 fi
