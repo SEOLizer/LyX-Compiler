@@ -483,9 +483,11 @@ CpuDirective        = "@cpu" "(" CpuName { "," CpuName } ")" [ ";" ] ;
 CpuName             = CpuLevel | CpuFeature ;
 CpuLevel            = "baseline" | "sse4" | "avx2" | "avx512" ;
 CpuFeature          = "bmi1" | "bmi2" | "adx" | "fma" | "f16c"
+                    | "vpclmulqdq" | "avx512vnni" | "avxvnni" | "gfni" | "amxint8"
                     | "+" Ident ;
 (* "+" Ident: die ARM-/RISC-V-Namen aus src/backend/cpu_merkmale.lyx.
-   bmi1/bmi2/adx/fma/f16c stehen nicht zusammen mit mehr als einer Stufe. *)
+   bmi1/bmi2/adx/fma/f16c und die fuenf Namen ab vpclmulqdq stehen nicht zusammen
+   mit mehr als einer Stufe. *)
 
 DalAttr             = "@dal" "(" DalLevel ")" ;
 DalLevel            = "A" | "B" | "C" | "D" | "E" ;

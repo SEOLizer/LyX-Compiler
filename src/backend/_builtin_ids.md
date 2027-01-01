@@ -769,3 +769,16 @@ Zusage entsteht die LDAXR/STLXR-Schleife (Grundbestand jedes AArch64).
 | 881 | #2669 Vektor-Builtin | `v_unpack_hi8` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
 | 882 | #2669 Vektor-Builtin | `v_pack_u8s` | x86 (codegen_x86) und lyxos (emit_lyxos) in SSE; sonst skalar in ir_lower `_vqScalar` | #2669 |
 | 869 | #2901 Stufe 3: gepackter Schnellweg tanh | `v_tanh_kern_f64(ein, aus, n)` | wie 866, src/backend/vlibm_tanh.s (hält vor |x| < 1e-8, > 20, NaN, Inf; braucht 32 Byte Stapel) | #2901 |
+
+## 883–890 — x86-Hardwarekerne unter Zusage (#2663, #3296)
+
+| ID | Bedeutung | Aufruf | Abdeckung |
+|---|---|---|---|
+| 883 | GHASH, vier Bloecke je Reduktion (VPCLMULQDQ) | `ghash_blocks4(z, hpow, data, groups)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #2663 |
+| 884 | int8-Skalarprodukt, AVX-VNNI | `dot_s8_vnni256(a, b, blocks32)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #3296 |
+| 885 | int8-Skalarprodukt, AVX-512 VNNI | `dot_s8_vnni512(a, b, blocks64)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #3296 |
+| 886 | AES-S-Box auf 8 Byte (GFNI) | `gfni_sbox64(x)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #3296 |
+| 887 | inverse S-Box (GFNI) | `gfni_inv_sbox64(x)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #3296 |
+| 888 | GF(2^8)-Produkt, 8 Byte (GFNI) | `gfni_mul64(a, b)` | x86 und lyxos; Bytes aus x86_hw_kern.s | #3296 |
+| 889 | arch_prctl fuer AMX-Kacheln | `amx_enable()` | x86 Linux-Familie; Bytes aus x86_hw_kern.s | #3296 |
+| 890 | 16 Zeilen int8-Matrix mal Vektor (AMX-INT8) | `amx_gemv_s8(out, w, x, cols)` | x86 Linux-Familie; Bytes aus x86_hw_kern.s | #3296 |
