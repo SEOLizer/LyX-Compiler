@@ -30,7 +30,7 @@
 # ungueltige Stroeme:
 #   andere Pixel bzw. anderes Urteil, wenn eine Partition mit 0xFF beginnt
 #     (Bool-Dekoder startet mit Wert >= Bereich; kein Encoder erzeugt das).
-#     libwebp verwirft dann beim Nachladen Bits, je nach Wortbreite seines Baus.
+#     Vermutlich verwirft libwebp dann beim Nachladen Bits (ungeprueft).
 #   libwebp liest die letzte Partition bis zum Dateiende, auch ueber die
 #     Chunk-Laenge hinaus (Fuellbyte); dieser Dekoder endet an der Chunk-Laenge.
 set -u
