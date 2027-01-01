@@ -744,6 +744,10 @@ pub type CompilerConfig = class {
   // #3611: Literal-Pool des arm64-ELF-Wegs (Bytes; Literalsaetze {ADRP-Offset, Poolversatz}).
   // Die drei Schreiber (writeELF, writeELFExecDynamic, writeELFSharedLib) legen ihn ins RW-Segment.
   litPoolBuf:       int64;
+  macExternBuf:     int64;   // #2836: extern fn auf macos-arm64
+  macExternCount:   int64;
+  gotCallBuf:       int64;
+  gotCallCount:     int64;
   litPoolLen:       int64;
   litRecBuf:        int64;
   litRecCount:      int64;
@@ -7311,7 +7315,11 @@ pub type CompilerConfig = class {
       self.litPoolLen       := emitter.getLitLen();
       self.litRecBuf        := emitter.getLitRecBuf();
       self.litRecCount      := emitter.getLitRecCount();
-      self._ffiOhneImportAbweisen(irMod, emitter.getExternBuf(), emitter.getExternCount(), "macos-arm64"c);   // #2169
+      // #2836: extern fn -> GOT-Plaetze in __DATA, dyld bindet sie (writeMachO)
+      self.macExternBuf   := emitter.getExternBuf();
+      self.macExternCount := emitter.getExternCount();
+      self.gotCallBuf     := emitter.getGotCallBuf();
+      self.gotCallCount   := emitter.getGotCallCount();
       var irCodeLen: int64 := emitter.getCodeLen();
       var irCodeBuf: int64 := emitter.getCodeBuf();
       var totalLen: int64 := 16 + irCodeLen;
@@ -9640,6 +9648,37 @@ pub type CompilerConfig = class {
     }
   }
 
+  // #2836: `link`-Bibliothek -> macOS-Ladename; "" = die Unit gehoert zu
+  // libSystem (Ordinal 1). Eine Linux-Bibliothek ohne Entsprechung bricht ab,
+  // statt eine zu raten.
+  fn _machoDylib(lib: pchar): pchar {
+    if StrCmp(lib, "libc.so.6"c) == 0 || StrCmp(lib, "libm.so.6"c) == 0 || StrCmp(lib, "libpthread.so.0"c) == 0
+       || StrCmp(lib, "libdl.so.2"c) == 0 || StrCmp(lib, "librt.so.1"c) == 0 || StrCmp(lib, "libc"c) == 0 || StrCmp(lib, "libm"c) == 0
+       || StrCmp(lib, "libc.dylib"c) == 0 || StrCmp(lib, "libSystem.dylib"c) == 0 || StrCmp(lib, "libSystem.B.dylib"c) == 0
+       || StrCmp(lib, "/usr/lib/libSystem.B.dylib"c) == 0 { return ""c; }
+    var n: int64 := StrLen(lib);
+    var dylib: bool := n > 6 && StrCmp((lib as int64 + n - 6) as pchar, ".dylib"c) == 0;
+    var i: int64 := 0;
+    while i + 11 <= n {
+      if StrStartsWith((lib as int64 + i) as pchar, ".framework/"c) { dylib := true; }
+      i := i + 1;
+    }
+    if !dylib {
+      EPrintStr("error: macos-arm64: die Bibliothek \""c); EPrintStr(lib);
+      EPrintStrLn("\" hat keine macOS-Entsprechung -- den dylib-Namen angeben, z. B. \"libz.dylib\" (#2836)."c);
+      exit(1);
+    }
+    if peek8(lib as int64) == 47 || peek8(lib as int64) == 64 { return lib; }   // "/" oder "@"
+    return StrConcat("/usr/lib/"c, lib);
+  }
+
+  fn _machoUleb(buf: int64, at: int64, v: int64): int64 {
+    var x: int64 := v;
+    while x >= 128 { poke8(buf + at, (x & 127) | 128); at := at + 1; x := x >> 7; }
+    poke8(buf + at, x);
+    return at + 1;
+  }
+
   fn writeMachO(path: pchar, code: int64, size: int64): bool {
     // macOS ARM64 Mach-O binary layout (Apple Silicon, 16KB pages):
     //   Mach-O header (32 bytes)
@@ -9675,7 +9714,43 @@ pub type CompilerConfig = class {
       gblSize := peek64(self.irModulePtr + IR_MOD_OFF_GLOBALLEN) * 8;
       litLen := self.litPoolLen;
     }
+    // #2836: GOT-Plaetze hinter Globals und Literalen, je Symbol 8 Byte
+    var nExt: int64 := 0;
+    if self.target == LYX_TC_MACOS_ARM64 { nExt := self.macExternCount; }
+    var gotRel: int64 := (gblSize + litLen + 7) & -8;
+    // zusaetzliche Bibliotheken (ausser libSystem, Ordinal 1) und je Symbol das Ordinal
+    var libCap: int64 := nExt + 1;
+    var libNamen: int64 := alloc(libCap * 8);
+    var ordinals: int64 := alloc(libCap * 8);
+    var nLib: int64 := 0;
+    var libCmdSz: int64 := 0;
+    var bindCap: int64 := 16;
+    var ei: int64 := 0;
+    while ei < nExt {
+      var eb: int64 := self.macExternBuf + ei * 32;
+      var strB: int64 := peek64(self.irModulePtr + IR_MOD_OFF_STRBUF);
+      var nm: pchar := self._machoDylib((strB + peek64(eb + 16)) as pchar);
+      var ord: int64 := 1;
+      if StrLen(nm) > 0 {
+        var k: int64 := 0;
+        while k < nLib && StrCmp(peek64(libNamen + k * 8) as pchar, nm) != 0 { k := k + 1; }
+        if k == nLib {
+          poke64(libNamen + k * 8, nm as int64);
+          nLib := nLib + 1;
+          libCmdSz := libCmdSz + ((24 + StrLen(nm) + 8) & -8);
+        }
+        ord := k + 2;
+      }
+      if ord > 15 {
+        EPrintStrLn("error: macos-arm64: mehr als 14 Bibliotheken neben libSystem (#2836)."c);
+        exit(1);
+      }
+      poke64(ordinals + ei * 8, ord);
+      bindCap := bindCap + peek64(eb + 8) + 32;
+      ei := ei + 1;
+    }
     var dataSize: int64 := gblSize + litLen;
+    if nExt > 0 { dataSize := gotRel + nExt * 8; }
     var dataOff: int64 := 0;
     var dataVM: int64 := 0;
     if dataSize > 0 {
@@ -9687,7 +9762,31 @@ pub type CompilerConfig = class {
 
     var linkOff: int64 := textVMSz;
     if dataSize > 0 { linkOff := dataOff + dataVM; }
-    var sigOff: int64 := linkOff + 16;     // davor: 8 Byte leere Stringtabelle
+    // #2836: Bind-Opcodes (LC_DYLD_INFO_ONLY) direkt hinter der Stringtabelle
+    var bind: int64 := alloc(bindCap);
+    memset(bind, 0, bindCap);
+    var bl: int64 := 0;
+    ei := 0;
+    while ei < nExt {
+      var eb2: int64 := self.macExternBuf + ei * 32;
+      var strB2: int64 := peek64(self.irModulePtr + IR_MOD_OFF_STRBUF);
+      poke8(bind + bl, 0x10 | peek64(ordinals + ei * 8)); bl := bl + 1;   // SET_DYLIB_ORDINAL_IMM
+      poke8(bind + bl, 0x40); poke8(bind + bl + 1, 95); bl := bl + 2;     // SET_SYMBOL "_name"
+      memcpy(bind + bl, strB2 + peek64(eb2), peek64(eb2 + 8)); bl := bl + peek64(eb2 + 8);
+      poke8(bind + bl, 0); bl := bl + 1;
+      poke8(bind + bl, 0x51); bl := bl + 1;                               // SET_TYPE_IMM pointer
+      poke8(bind + bl, 0x72); bl := bl + 1;                               // Segment 2 = __DATA
+      bl := self._machoUleb(bind, bl, gotRel + ei * 8);
+      poke8(bind + bl, 0x90); bl := bl + 1;                               // DO_BIND
+      ei := ei + 1;
+    }
+    var bindLen: int64 := 0;
+    if nExt > 0 {
+      bindLen := (bl + 1 + 7) & -8;                                       // + DONE
+      numCmds := numCmds + 1 + nLib;
+      totalCmdSz := totalCmdSz + 48 + libCmdSz;
+    }
+    var sigOff: int64 := (linkOff + 8 + bindLen + 15) & -16;   // davor: 8 Byte leere Stringtabelle
     var sigSlots: int64 := (sigOff + 4095) / 4096;
     var sigLen: int64 := 20 + 88 + 4 + sigSlots * 32;
     var outCap: int64 := sigOff + sigLen;
@@ -9797,6 +9896,24 @@ pub type CompilerConfig = class {
     off := off + MACHO_LADER_BYTES;
     poke8(outBuf + linkOff, 32);
 
+    // #2836: weitere Bibliotheken NACH libSystem (Ordinale ab 2) und die Bindungen
+    var li: int64 := 0;
+    while li < nLib {
+      var lname: pchar := peek64(libNamen + li * 8) as pchar;
+      var lsz: int64 := (24 + StrLen(lname) + 8) & -8;
+      poke32(outBuf + off, 0xC); poke32(outBuf + off + 4, lsz);
+      poke32(outBuf + off + 8, 24); poke32(outBuf + off + 12, 2);
+      memcpy(outBuf + off + 24, lname as int64, StrLen(lname));
+      off := off + lsz;
+      li := li + 1;
+    }
+    if nExt > 0 {
+      poke32(outBuf + off, 0x80000022); poke32(outBuf + off + 4, 48);    // LC_DYLD_INFO_ONLY
+      poke32(outBuf + off + 16, linkOff + 8); poke32(outBuf + off + 20, bindLen);
+      off := off + 48;
+      memcpy(outBuf + linkOff + 8, bind, bindLen);
+    }
+
     // --- LC_CODE_SIGNATURE (16 bytes) ---
     poke32(outBuf + off, 0x1D); poke32(outBuf + off + 4, 16);
     poke32(outBuf + off + 8, sigOff); poke32(outBuf + off + 12, sigLen);
@@ -9821,6 +9938,14 @@ pub type CompilerConfig = class {
         i += 8;
       }
       if litLen > 0 { memcpy(outBuf + dataOff + gblSize, self.litPoolBuf, litLen); }
+      // #2836: jede Aufrufstelle (ADRP x9 + LDR x9) auf den GOT-Platz ihres Symbols
+      i := 0;
+      while i < self.gotCallCount && nExt > 0 {
+        var grc: int64 := self.gotCallBuf + i * 16;
+        self._a64PatchAdrp(outBuf, P + self.codeStubOff + peek64(grc),
+                           dataOff + gotRel + peek64(grc + 8) * 8, 1);
+        i += 1;
+      }
       i := 0;
       while i < self.globalRelocCount {
         var grec: int64 := self.globalRelocBuf + i * GRELOCBUF_SZ;
