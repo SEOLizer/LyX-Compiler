@@ -81,6 +81,7 @@ dispatch:
   wenn 80, l_fstat
   wenn 101, l_nanosleep
   wenn 113, l_clock
+  wenn 115, l_clock_nanosleep
   wenn 220, l_clone
   wenn 222, l_mmap
   wenn 276, l_renameat2
@@ -243,16 +244,17 @@ l_getrandom:               // getentropy(buf, <= 256) in Stuecken
   b ende
 
 l_nanosleep:               // select(0,0,0,0,timeval); ts = {sec, nsec}
+  sub sp, sp, #32
+l_nanosleep_frei:          // x0 = ts, [sp..sp+32) gehoert diesem Rumpf
   ldp x9, x10, [x0]
-  tbnz x9, #63, einval
+  tbnz x9, #63, 7f
   movz x11, #0xCA00
   movk x11, #0x3B9A, lsl #16
   cmp x10, x11
-  b.hs einval
+  b.hs 7f
   add x10, x10, #999       // aufrunden auf Mikrosekunden
   mov x11, #1000
   udiv x10, x10, x11
-  sub sp, sp, #16
   stp x9, x10, [sp]
   mov x0, #0
   mov x1, #0
@@ -261,15 +263,21 @@ l_nanosleep:               // select(0,0,0,0,timeval); ts = {sec, nsec}
   mov x4, sp
   mov x16, #93
   svc #0x80
-  add sp, sp, #16
+  add sp, sp, #32
   b.cc 6f
   neg x0, x0
   b ende
 6:
   mov x0, #0
   b ende
+7:
+  add sp, sp, #32
+  b einval
 
 l_clock:                   // clock_gettime(id, ts)
+  bl jetzt
+  b ende
+jetzt:                     // x0 = clk, x1 = ts; x0 = 0 oder -errno
   cmp x0, #0
   b.eq 2f
   cmp x0, #5               // REALTIME_COARSE
@@ -282,7 +290,8 @@ l_clock:                   // clock_gettime(id, ts)
   b.eq 3f
   cmp x0, #7
   b.eq 3f
-  b einval
+  mov x0, #-22
+  ret
 3:
   mrs x9, cntvct_el0
   mrs x10, cntfrq_el0
@@ -294,7 +303,7 @@ l_clock:                   // clock_gettime(id, ts)
   udiv x12, x12, x10
   stp x11, x12, [x1]
   mov x0, #0
-  b ende
+  ret
 2:
   mov x9, x1
   sub sp, sp, #16
@@ -312,11 +321,44 @@ l_clock:                   // clock_gettime(id, ts)
   stp x10, x11, [x9]
   add sp, sp, #16
   mov x0, #0
-  b ende
+  ret
 5:
   add sp, sp, #16
   neg x0, x0
+  ret
+
+l_clock_nanosleep:         // (clk, flags, req, rem); TIMER_ABSTIME = Differenz warten
+  cbz x1, 6f
+  cmp x1, #1
+  b.ne einval
+  sub sp, sp, #32
+  str x2, [sp, #16]
+  mov x1, sp
+  bl jetzt
+  cbnz x0, 5f
+  ldr x2, [sp, #16]
+  ldp x9, x10, [x2]
+  ldp x11, x12, [sp]
+  sub x9, x9, x11
+  subs x10, x10, x12
+  b.ge 4f
+  movz x11, #0xCA00
+  movk x11, #0x3B9A, lsl #16
+  add x10, x10, x11
+  sub x9, x9, #1
+4:
+  tbnz x9, #63, 7f
+  stp x9, x10, [sp]
+  mov x0, sp
+  b l_nanosleep_frei
+7:
+  mov x0, #0
+5:
+  add sp, sp, #32
   b ende
+6:
+  mov x0, x2
+  b l_nanosleep
 
 l_pipe2:                   // BSD pipe liefert die Deskriptoren in x0/x1
   cbnz x1, einval
