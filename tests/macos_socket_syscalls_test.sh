@@ -105,6 +105,31 @@ PY
 echo 'fn main(): int64 { return 0; }' > "$TMP/leer.lyx"
 "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/leer.lyx" -o "$TMP/leer.bin" >/dev/null 2>&1
 BASIS="$(python3 "$TMP/nums.py" "$TMP/leer.bin")"
+# #3384: bis 1.3.20D blieben die Ladungen `mov rax, imm` fern vom `syscall`
+# (Canary-Init 318, Abbruchpfade 231) Linux-Nummern -- SIGSYS auf echtem macOS.
+# Dazu lagen die Daten im R-X-Segment.
+if python3 -I - "$TMP/leer.bin" <<'PY'
+import struct, sys
+d = open(sys.argv[1], "rb").read()
+assert bytes.fromhex("48C7C03E010000") not in d, "getrandom 318 als Linux-Nummer"
+assert bytes.fromhex("48C7C0E7000000") not in d, "exit_group 231 als Linux-Nummer"
+ncmds = struct.unpack_from("<I", d, 16)[0]; o = 32; prot = {}
+for _ in range(ncmds):
+    c, n = struct.unpack_from("<II", d, o)
+    if c == 0x19: prot[d[o+8:o+24].rstrip(b"\0").decode()] = struct.unpack_from("<I", d, o+60)[0]
+    o += n
+assert prot["__TEXT"] == 5 and prot["__DATA"] == 3, prot
+PY
+then echo "PASS keine Linux-Nummer im Leerprogramm, __TEXT r-x, __DATA rw"; PASS=$((PASS+1))
+else echo "FAIL Linux-Nummer uebrig oder Daten nicht beschreibbar"; FAIL=$((FAIL+1)); fi
+muster() { # name, datei, hex
+  if python3 - "$2" "$3" <<'PY'
+import sys
+d = open(sys.argv[1], "rb").read()
+sys.exit(0 if bytes.fromhex(sys.argv[2].replace(" ", "")) in d else 1)
+PY
+  then echo "PASS $1"; PASS=$((PASS+1)); else echo "FAIL $1: Bytemuster fehlt"; FAIL=$((FAIL+1)); fi
+}
 datei_call() { # name, erwartete Nummern (hex, durch Leerzeichen), aufruf
   printf 'fn main(): int64 {\n  var b: int64 := mmap(0, 512, 3, 34, -1, 0);\n  var r: int64 := %s;\n  return r;\n}\n' "$3" > "$TMP/d_$1.lyx"
   if ! "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/d_$1.lyx" -o "$TMP/d_$1.bin" >/dev/null 2>&1; then
@@ -134,21 +159,15 @@ datei_call rename 0x2000080 'rename("/x"c, "/y"c)'
 datei_call stat       0x2000152 'stat("/x"c, b)'
 datei_call lstat      0x2000154 'lstat("/x"c, b)'
 datei_call fstat      0x2000153 'sys_fstat(3, b)'
-datei_call newfstatat '0x2000152 0x2000154' 'sys_newfstatat(0 - 100, "/x"c, b, 0)'
+datei_call newfstatat '0x2000152 0x2000154 0x20001D6' 'sys_newfstatat(0 - 100, "/x"c, b, 0)'
 datei_call getdents64 0x2000158 'getdents64(3, b, 256)'
 datei_call nanosleep  0x200005D 'nanosleep(b, 0)'
 datei_call clock      0x2000074 'clock_gettime(0, b)'
-datei_call getrandom  0x20001F4 'sys_getrandom(b, 8, 0)'
+# getrandom steckt schon im Programmkopf (Canary-Init), neu ist also nichts:
+datei_call getrandom  '' 'sys_getrandom(b, 8, 0)'
+muster "getrandom -> getentropy" "$TMP/d_getrandom.bin" "B8 F4 01 00 02 0F 05"
 
 # Bytemuster der Umrechnung (die Stubs laufen auf Linux nicht; hier gilt das Muster).
-muster() { # name, datei, hex
-  if python3 - "$2" "$3" <<'PY'
-import sys
-d = open(sys.argv[1], "rb").read()
-sys.exit(0 if bytes.fromhex(sys.argv[2].replace(" ", "")) in d else 1)
-PY
-  then echo "PASS $1"; PASS=$((PASS+1)); else echo "FAIL $1: Bytemuster fehlt"; FAIL=$((FAIL+1)); fi
-}
 # open-Flags Linux -> BSD: O_CREAT 0x40 -> 0x200, O_TRUNC 0x200 -> 0x400, O_APPEND 0x400 -> 0x8,
 # O_EXCL 0x80 -> 0x800, O_NONBLOCK 0x800 -> 0x4, O_DIRECTORY 0x10000 -> 0x100000,
 # O_NOFOLLOW 0x20000 -> 0x100, O_CLOEXEC 0x80000 -> 0x1000000

@@ -37,7 +37,7 @@ assert name(0xC) == b'/usr/lib/libSystem.B.dylib'
 assert 0x32 in cmds and 2 in cmds and 0xB in cmds and 0x80000028 in cmds
 va, vs, fo, fs = seg['__LINKEDIT']
 # #4045: LC_UUID aus dem Inhalt ab der ersten Seite bis __LINKEDIT
-code_at = 0x1000 if struct.unpack_from('<I', b, 4)[0] == 0x01000007 else 0x4000
+code_at = struct.unpack_from('<Q', b, cmds[0x80000028][0]+8)[0]   # LC_MAIN entryoff
 u = bytearray(hashlib.sha256(b[code_at:fo]).digest()[:16]); u[6] = u[6] & 15 | 0x80; u[8] = u[8] & 63 | 0x80
 assert len(cmds.get(0x1B, [])) == 1 and b[cmds[0x1B][0]+8:cmds[0x1B][0]+24] == bytes(u), 'LC_UUID'
 seite = 0x1000 if struct.unpack_from('<I', b, 4)[0] == 0x01000007 else 0x4000
