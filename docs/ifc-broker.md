@@ -96,7 +96,7 @@ Stand 2026-12-27, gemessen mit `tests/ifc_abnahme_3726_test.sh`.
 | linux-x86_64 | ja | ja | |
 | linux-arm64 | ja | **nein** | keine `libsqlite3` für das Ziel, nicht ausgeführt |
 | linux-riscv64 | ja | **nein** | wie arm64 |
-| macOS x86_64 | ja | **nein** | keine Ausführung möglich |
+| macOS x86_64 | **nein** | **nein** | `extern fn` wird auf diesem Ziel nicht gebunden (#2836) |
 | macOS arm64 | **nein** | **nein** | `libsqlite3.so.0` hat keine macOS-Entsprechung (#2836) |
 | Android arm64 | ja | **nein** | nicht ausgeführt |
 | Android x86_64 | **nein** | **nein** | nur mit `--shared` (#2118) |
