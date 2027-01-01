@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# tests/x86_avx512_maske_2896_test.sh -- AVX-512-Maskenregister: die letzte
-# Runde der 512-Bit-Schleife laeuft maskiert ueber k1, ohne 256/128-Bit- und
-# ohne skalaren Nachlauf (#2896). f32/f64/i32/i64 brauchen AVX-512F, i8/i16
+# tests/x86_avx512_maske_2896_test.sh -- AVX-512-Maskenregister: der Rest der
+# 512-Bit-Schleife laeuft maskiert ueber k1, ohne skalare Schleife (#2896).
+# Ein Rest, der ein Vielfaches von 16 Byte ist, geht ohne Maske in die
+# ymm/xmm-Stufe (maskiert war er auf Zen4 bei n=100 rund 16 % langsamer). f32/f64/i32/i64 brauchen AVX-512F, i8/i16
 # wie schon vorher AVX-512BW.
 #
 # Werte nur auf AVX-512: jede Laenge 0..130, dazu 255/1000/10007; die Felder
@@ -103,8 +104,8 @@ hat      "$TMP/avx512" "vmovdqu8 zmm0{k1}{z}"    "62f17fc96f0407"
 hatnicht "$TMP/avx2"   "kmovw k1,edx"            "c5f892ca"
 hatnicht "$TMP/avx2"   "kmovq k1,rdx"            "c4e1fb92ca"
 hatnicht "$TMP/avx2"   "EVEX-Last"               "62f17c..100407"
-# Ohne Nachlauf: die Staffelung zur 32er-Stufe (sub rcx,64 ... add rcx,32) ist weg.
-hatnicht "$TMP/avx512" "Staffelung zur 32-Byte-Stufe" "4883e940.\{0,200\}4883c120"
+hat      "$TMP/avx512" "Rest-Weiche test cl,15; jz" "f6c10f74"
+hatnicht "$TMP/avx2"   "Rest-Weiche test cl,15; jz" "f6c10f74"
 
 erw="$("$TMP/avx2" 2>&1 | tail -2 | tr '\n' ' ')"
 case "$erw" in *"abweichungen=0 "*) ok "Referenzlauf avx2: $erw" ;; *) no "Referenzlauf avx2" "$erw" ;; esac
