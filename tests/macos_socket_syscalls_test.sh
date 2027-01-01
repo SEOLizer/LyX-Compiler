@@ -192,6 +192,15 @@ muster "getdents: d_type und Name verschoben" "$TMP/d_getdents64.bin" "41 8A 40 
 # clock_gettime: nur REALTIME/REALTIME_COARSE, usec * 1000
 muster "clock_gettime: usec -> nsec"      "$TMP/d_clock.bin" "8B 44 24 08 48 69 C0 E8 03 00 00"
 
+# pipe/pread/pwrite/truncate, errno in Linux-Zaehlung, fcntl-Sperren (Rest von #3384)
+datei_call pipe     0x200002A 'pipe(b)'
+datei_call pread64  0x2000099 'sys_pread64(3, b, 1, 0)'
+datei_call pwrite64 0x200009A 'sys_pwrite64(3, b, 1, 0)'
+datei_call truncate 0x20000C8 'sys_truncate("/x"c, 0)'
+muster "errno-Tabelle: BSD 35 (EAGAIN) -> 11, ab 36: 115 114 88" "$TMP/d_open.bin" "21 22 0B 73 72 58 59"
+datei_call fcntl    0x200005C 'sys_fcntl(3, 6, 0)'
+muster "fcntl: Kommando ueber 4 -> -EINVAL" "$TMP/d_fcntl.bin" "83 FE 04 77"
+
 # Eine Linux-Nummer ohne BSD-Entsprechung (hier futex = 202) uebersetzt, meldet es
 # beim Uebersetzen (warning:) und bricht erst dort ab, wo ein Programm sie erreicht:
 # der Stub traegt den Text und beendet mit 1. Bis hier standen solche Nummern still
