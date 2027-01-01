@@ -42,6 +42,9 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 is_exempt() {
   case "$1" in
     ppas.sh)                 return 0 ;;  # Artefakt des FPC-Assemblers
+    win_ci/*)                return 0 ;;  # #4192/#3290/#3324: Pruefprogramme fuer echtes
+                                          # Windows, gefahren von .github/workflows/windows.yml;
+                                          # lokal: tests/win_lauf_ci_4192_test.sh.
     run_lyx_tests.sh)        return 0 ;;  # Runner fuer tests/lyx/
     run_lyx_suite.sh)        return 0 ;;  # Runner der Suiten
     run_snapshot_tests.sh)   return 0 ;;  # Runner fuer tests/snapshot/
