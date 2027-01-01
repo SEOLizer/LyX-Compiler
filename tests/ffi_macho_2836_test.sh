@@ -99,4 +99,7 @@ abweisen "schmaler Parameter ab dem neunten" \
   'extern fn f(a: int64, b: int64, c: int64, d: int64, e: int64, f: int64, g: int64, h: int64, i: int32): int64 link "libc.so.6";' \
   'f(1,2,3,4,5,6,7,8,9)' "schmaler als 8 Byte"
 
+if ! "$LYXC" --target=macosx64 --std-path="$ROOT" "$TMP/ffi.lyx" -o "$TMP/x64" >"$TMP/x64.log" 2>&1 && grep -q "nur macos-arm64" "$TMP/x64.log" && [ ! -e "$TMP/x64" ]; then ok "macosx64: extern fn laut abgewiesen"
+else nok "macosx64: extern fn nicht abgewiesen"; fi
+
 echo "Ergebnis: $PASS PASS, $FAIL FAIL"; [ "$FAIL" -eq 0 ]
