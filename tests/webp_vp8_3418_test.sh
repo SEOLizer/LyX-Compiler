@@ -26,11 +26,13 @@
 #                    libwebp bricht in der vollen Transformation bei 16 Bit um (#3489)
 #
 # Nicht abgedeckt: Token-Wahrscheinlichkeits-Updates, Segment-absolut-Modus.
-# Bekannte Abweichung (3000 Mutanten, Seed 1, nur ungueltige Stroeme):
-#   4 mit anderen Pixeln -- alle mit 0xFF als erstem Byte der Token-Partition
+# Bekannte Abweichungen (4 x 6000 Mutanten gegen libwebp 1.5.0, #4189), nur
+# ungueltige Stroeme:
+#   andere Pixel bzw. anderes Urteil, wenn eine Partition mit 0xFF beginnt
 #     (Bool-Dekoder startet mit Wert >= Bereich; kein Encoder erzeugt das).
-#     libwebp verwirft dann beim Nachladen Bits, dieser Dekoder nicht.
-#   5 mit anderem Annahme-Urteil (3 nimmt nur Lyx an, 2 nur libwebp); Ursache offen.
+#     libwebp verwirft dann beim Nachladen Bits, je nach Wortbreite seines Baus.
+#   libwebp liest die letzte Partition bis zum Dateiende, auch ueber die
+#     Chunk-Laenge hinaus (Fuellbyte); dieser Dekoder endet an der Chunk-Laenge.
 set -u
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
@@ -66,6 +68,7 @@ ph_idct16_c.webp 80 64 20480 2671573910
 abl_alpha.webp 24 20 1920 2966776222
 abl_anim.webp 16 16 1024 204932549
 abl_interframe.webp REJECT
+abl_unsichtbar.webp REJECT
 abl_abgeschnitten.webp REJECT
 abl_eof_datenende_a.webp REJECT
 abl_eof_datenende_b.webp REJECT
