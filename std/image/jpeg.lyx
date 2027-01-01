@@ -175,41 +175,60 @@ fn jpgBuildHuff(dhtData: int64, dhtLen: int64, ctx: int64): int64 {
     return 17 + totalCodes;
 }
 
-// Integer IDCT for one 8x8 block (AAN/Chen approximation, integer scaled ×256).
-// Writes 64 values into out[0..63] (in 8x8 row-major order), dequantized by qtable.
-// coeff: 64 int64 zigzag-order coefficients, qtable: 64 int64 quant table.
-// #3041: Die Kosinustabelle der IDCT.
+// ── IDCT: Port von libjpeg jidctint.c (JDCT_ISLOW, CONST_BITS 13, PASS1_BITS 2) ─
 //
-// K(n, k) = c(k) * cos((2n+1) * k * pi / 16) / 2, mit c(0) = 1/sqrt(2) und
-// c(k) = 1 sonst, in Festkomma mit Skala 4096. Das ist genau die normierte
-// eindimensionale IDCT aus T.81 Anhang A.3.3 -- zweimal angewandt (Zeilen,
-// dann Spalten) ergibt sie die zweidimensionale Transformation ohne weiteren
-// Faktor.
+// #4189: die vorige direkte Form war richtig, rundete aber anders als libjpeg
+// (Graustufen bis 2 Stufen, YCCK bis 3). Jetzt Bit fuer Bit dieselbe Rechnung:
+// erst Spalten, dann Zeilen, je eine Rundung. Die Kurzwege fuer leere Spalten
+// fehlen -- sie liefern dasselbe Ergebnis.
 //
-// Hier stand vorher eine Butterfly-Form, die als "Chen integer approximation"
-// bezeichnet war, aber keine war: haelt man ihre Ausgabe gegen die exakte
-// Transformation, ist das Verhaeltnis nur fuer k = 0 und k = 4 konstant
-// (sqrt(2)); fuer k = 1, 2, 3, 5, 6, 7 schwankt es zwischen 1,84 und 3,06. Eine
-// skalierte IDCT hat ein KONSTANTES Verhaeltnis -- diese war schlicht falsch.
-// Jeder Frequenzanteil ausser dem Gleichanteil bekam damit ein eigenes,
-// falsches Gewicht. Messbar: ein Graustufen-Verlauf wich im Maximum um 6 ab,
-// obwohl kein Chroma-Weg beteiligt war.
-//
-// Die direkte Form kostet 8 Multiplikationen je Ausgabewert statt der 5 einer
-// schnellen Butterfly. Das ist die bewusste Wahl: nachrechenbar und richtig
-// vor schnell. Wer sie spaeter durch eine echte schnelle Form ersetzt, muss
-// genau diese Gegenprobe fahren (Verhaeltnis zur exakten Transformation je k,
-// und es muss konstant sein).
-fn jpgIdctK(i: int64): int64 {
-    if (i == 0) { return 1448; } if (i == 1) { return 2009; } if (i == 2) { return 1892; } if (i == 3) { return 1703; } if (i == 4) { return 1448; } if (i == 5) { return 1138; } if (i == 6) { return 784; } if (i == 7) { return 400; }
-    if (i == 8) { return 1448; } if (i == 9) { return 1703; } if (i == 10) { return 784; } if (i == 11) { return -400; } if (i == 12) { return -1448; } if (i == 13) { return -2009; } if (i == 14) { return -1892; } if (i == 15) { return -1138; }
-    if (i == 16) { return 1448; } if (i == 17) { return 1138; } if (i == 18) { return -784; } if (i == 19) { return -2009; } if (i == 20) { return -1448; } if (i == 21) { return 400; } if (i == 22) { return 1892; } if (i == 23) { return 1703; }
-    if (i == 24) { return 1448; } if (i == 25) { return 400; } if (i == 26) { return -1892; } if (i == 27) { return -1138; } if (i == 28) { return 1448; } if (i == 29) { return 1703; } if (i == 30) { return -784; } if (i == 31) { return -2009; }
-    if (i == 32) { return 1448; } if (i == 33) { return -400; } if (i == 34) { return -1892; } if (i == 35) { return 1138; } if (i == 36) { return 1448; } if (i == 37) { return -1703; } if (i == 38) { return -784; } if (i == 39) { return 2009; }
-    if (i == 40) { return 1448; } if (i == 41) { return -1138; } if (i == 42) { return -784; } if (i == 43) { return 2009; } if (i == 44) { return -1448; } if (i == 45) { return -400; } if (i == 46) { return 1892; } if (i == 47) { return -1703; }
-    if (i == 48) { return 1448; } if (i == 49) { return -1703; } if (i == 50) { return 784; } if (i == 51) { return 400; } if (i == 52) { return -1448; } if (i == 53) { return 2009; } if (i == 54) { return -1892; } if (i == 55) { return 1138; }
-    if (i == 56) { return 1448; } if (i == 57) { return -2009; } if (i == 58) { return 1892; } if (i == 59) { return -1703; } if (i == 60) { return 1448; } if (i == 61) { return -1138; } if (i == 62) { return 784; } if (i == 63) { return -400; }
-    return 0;
+// Eine Achse: 8 Werte ab p im Abstand `schritt`, Ergebnis ab q.
+fn jpgIdct1D(p: int64, q: int64, schritt: int64, shift: int64): void {
+    var d0: int64 := peek64(p);
+    var d1: int64 := peek64(p + schritt);
+    var d2: int64 := peek64(p + 2 * schritt);
+    var d3: int64 := peek64(p + 3 * schritt);
+    var d4: int64 := peek64(p + 4 * schritt);
+    var d5: int64 := peek64(p + 5 * schritt);
+    var d6: int64 := peek64(p + 6 * schritt);
+    var d7: int64 := peek64(p + 7 * schritt);
+    // gerader Teil
+    var z1: int64 := (d2 + d6) * 4433;          // 0.541196100
+    var t2: int64 := z1 - d6 * 15137;           // 1.847759065
+    var t3: int64 := z1 + d2 * 6270;            // 0.765366865
+    var t0: int64 := (d0 + d4) * 8192;
+    var t1: int64 := (d0 - d4) * 8192;
+    var e0: int64 := t0 + t3;
+    var e3: int64 := t0 - t3;
+    var e1: int64 := t1 + t2;
+    var e2: int64 := t1 - t2;
+    // ungerader Teil
+    var y1: int64 := d7 + d1;
+    var y2: int64 := d5 + d3;
+    var y3: int64 := d7 + d3;
+    var y4: int64 := d5 + d1;
+    var z5: int64 := (y3 + y4) * 9633;          // 1.175875602
+    var o0: int64 := d7 * 2446;                 // 0.298631336
+    var o1: int64 := d5 * 16819;                // 2.053119869
+    var o2: int64 := d3 * 25172;                // 3.072711026
+    var o3: int64 := d1 * 12299;                // 1.501321110
+    y1 := 0 - y1 * 7373;                        // 0.899976223
+    y2 := 0 - y2 * 20995;                       // 2.562915447
+    y3 := z5 - y3 * 16069;                      // 1.961570560
+    y4 := z5 - y4 * 3196;                       // 0.390180644
+    o0 += y1 + y3;
+    o1 += y2 + y4;
+    o2 += y2 + y3;
+    o3 += y1 + y4;
+    var h: int64 := 1 << (shift - 1);
+    poke64(q,               (e0 + o3 + h) >> shift);
+    poke64(q + 7 * schritt, (e0 - o3 + h) >> shift);
+    poke64(q + schritt,     (e1 + o2 + h) >> shift);
+    poke64(q + 6 * schritt, (e1 - o2 + h) >> shift);
+    poke64(q + 2 * schritt, (e2 + o1 + h) >> shift);
+    poke64(q + 5 * schritt, (e2 - o1 + h) >> shift);
+    poke64(q + 3 * schritt, (e3 + o0 + h) >> shift);
+    poke64(q + 4 * schritt, (e3 - o0 + h) >> shift);
 }
 
 // jpgIDCT8x8 — Dequantisierung und zweidimensionale IDCT.
@@ -219,49 +238,18 @@ fn jpgIdctK(i: int64): int64 {
 // out: 64 Werte, noch ohne den Pegelversatz von 128.
 fn jpgIDCT8x8(coeff: int64, qtable: int64, out: int64): void {
     var dq: int64 := alloc(512);
-    var tmp: int64 := alloc(512);
 
-    var qi: int64 := 0;
-    while (qi < 64) {
-        poke64(dq + qi * 8, peek64(coeff + qi * 8) * peek64(qtable + qi * 8));
-        qi += 1;
+    var i: int64 := 0;
+    while (i < 64) {
+        poke64(dq + i * 8, peek64(coeff + i * 8) * peek64(qtable + i * 8));
+        i += 1;
     }
 
-    // Durchgang 1: jede Zeile
-    var row: int64 := 0;
-    while (row < 8) {
-        var n: int64 := 0;
-        while (n < 8) {
-            var acc: int64 := 0;
-            var k: int64 := 0;
-            while (k < 8) {
-                acc += jpgIdctK(n * 8 + k) * peek64(dq + (row * 8 + k) * 8);
-                k += 1;
-            }
-            poke64(tmp + (row * 8 + n) * 8, (acc + 2048) >> 12);
-            n += 1;
-        }
-        row += 1;
-    }
+    i := 0;
+    while (i < 8) { jpgIdct1D(dq + i * 8, dq + i * 8, 64, 11); i += 1; }    // Spalten
+    i := 0;
+    while (i < 8) { jpgIdct1D(dq + i * 64, out + i * 64, 8, 18); i += 1; }  // Zeilen
 
-    // Durchgang 2: jede Spalte
-    var col: int64 := 0;
-    while (col < 8) {
-        var n: int64 := 0;
-        while (n < 8) {
-            var acc: int64 := 0;
-            var k: int64 := 0;
-            while (k < 8) {
-                acc += jpgIdctK(n * 8 + k) * peek64(tmp + (k * 8 + col) * 8);
-                k += 1;
-            }
-            poke64(out + (n * 8 + col) * 8, (acc + 2048) >> 12);
-            n += 1;
-        }
-        col += 1;
-    }
-
-    free(tmp, 512);
     free(dq, 512);
 }
 

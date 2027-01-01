@@ -7,11 +7,10 @@
 #
 # Faelle:
 #   Pillow (Adobe-Transform 0, CMYK): 4:4:4, 4:2:2, 4:2:0, ungerade Groesse, Breite 3.
-#     Grenze max 2. Vorher bis 15 (4:2:0), Mittel 1.7.
+#     Bitgleich (Grenze 0). Bis #3440 bis 15 (4:2:0), bis #4189 bis 2.
 #   ImageMagick (Transform 2, YCCK): 1x2 vertikal, 2x1, 2x2 progressiv, 4x1 (ganzzahlig,
-#     Replikation), 1x1 als Kontrolle. Grenze max 4 (gemessen 3):
-#     die IDCT rundet anders als libjpeg; die YCC-Umrechnung ist seit #3489 gleich.
-#     Vorher bis 13 (1x2 / 2x1), 15 (2x2 progressiv).
+#     Replikation), 1x1 als Kontrolle. Bitgleich: die IDCT ist seit #4189 die
+#     von libjpeg (vorher bis 3), die YCC-Umrechnung seit #3489.
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 LYXC="${LYXC:-$ROOT/lyxc}"
 _g="$(dirname "$0")/lib/lyxc_guard.sh"; [ -f "$_g" ] || _g="$(dirname "$0")/../lib/lyxc_guard.sh"; . "$_g"
@@ -117,13 +116,13 @@ PYEOF
   fi
 }
 
-fall c444  96 80 2 pillow 0
-fall c422  96 80 2 pillow 1
-fall c420  96 80 2 pillow 2
-fall c422odd 97 81 2 pillow 1
-fall c420odd 97 81 2 pillow 2
-fall c422w3   3  3 2 pillow 1
-fall c420w3   3  3 2 pillow 2
+fall c444  96 80 0 pillow 0
+fall c422  96 80 0 pillow 1
+fall c420  96 80 0 pillow 2
+fall c422odd 97 81 0 pillow 1
+fall c420odd 97 81 0 pillow 2
+fall c422w3   3  3 0 pillow 1
+fall c420w3   3  3 0 pillow 2
 
 # #3489: CMYK ohne APP14 -- libjpeg/Pillow lesen die Werte wie mit Adobe-Marke.
 python3 -I - "$TMP/c444.jpg" "$TMP/noadobe.jpg" <<'PYEOF'
@@ -137,11 +136,11 @@ if (ulimit -v 4000000; timeout 60 "$TMP/dec" "$TMP/noadobe.jpg" "$TMP/noadobe.rg
 else no "CMYK ohne APP14" "Pixel weichen ab oder rc != 1"; fi
 
 if command -v magick >/dev/null 2>&1; then
-  fall m11   96 80 4 magick -sampling-factor 1x1
-  fall mh2   96 80 4 magick -sampling-factor 2x1
-  fall mv2   96 80 4 magick -sampling-factor 1x2
-  fall m22p  96 80 4 magick -interlace Plane -sampling-factor 2x2
-  fall mh4   96 80 4 magick -sampling-factor 4x1
+  fall m11   96 80 0 magick -sampling-factor 1x1
+  fall mh2   96 80 0 magick -sampling-factor 2x1
+  fall mv2   96 80 0 magick -sampling-factor 1x2
+  fall m22p  96 80 0 magick -interlace Plane -sampling-factor 2x2
+  fall mh4   96 80 0 magick -sampling-factor 4x1
   # #3489: einfarbige 8x8-Bloecke -- die IDCT ist hier exakt, gemessen wird nur
   # die YCCK-Umrechnung. Sie muss auf den Wert wie libjpeg runden (vorher bis 2).
   python3 -I - "$TMP/flach.tif" <<'PYEOF'

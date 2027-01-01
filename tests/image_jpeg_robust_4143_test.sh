@@ -101,11 +101,11 @@ B64
 
 bild_erwarte "Absturz-Eingabe liefert 0" jpeg "$TMP/crash.jpg" "0"
 bild_erwarte_extra "JpegMeta" jpeg "$TMP/s420.jpg" "17009"
-bild_erwarte "s420 pixelgleich" jpeg "$TMP/s420.jpg" "1 17 9 2198754761"
-bild_erwarte "s422 pixelgleich" jpeg "$TMP/s422.jpg" "1 17 9 4281592331"
-bild_erwarte "sgray pixelgleich" jpeg "$TMP/sgray.jpg" "1 17 9 2896021562"
-bild_erwarte "sprog pixelgleich" jpeg "$TMP/sprog.jpg" "1 17 9 2198754761"
-bild_erwarte "sdri pixelgleich" jpeg "$TMP/sdri.jpg" "1 17 9 2198754761"
-bild_erwarte "scmyk pixelgleich" jpeg "$TMP/scmyk.jpg" "1 17 9 1389172522"
+bild_erwarte "s420 pixelgleich" jpeg "$TMP/s420.jpg" "1 17 9 2677337178"
+bild_erwarte "s422 pixelgleich" jpeg "$TMP/s422.jpg" "1 17 9 2744835743"
+bild_erwarte "sgray pixelgleich" jpeg "$TMP/sgray.jpg" "1 17 9 1069207326"
+bild_erwarte "sprog pixelgleich" jpeg "$TMP/sprog.jpg" "1 17 9 2677337178"
+bild_erwarte "sdri pixelgleich" jpeg "$TMP/sdri.jpg" "1 17 9 2677337178"
+bild_erwarte "scmyk pixelgleich" jpeg "$TMP/scmyk.jpg" "1 17 9 3384725260"
 for f in crash sgray sprog scmyk; do bild_mutiere "$f" jpeg "$TMP/$f.jpg"; done
 exit $FEHL
