@@ -1,0 +1,465 @@
+// #3785: Verteiler fuer macos-arm64. EmitARM64 setzt an jede Syscall-Stelle
+// `bl dispatch` statt `svc #0`; x8 = Linux-arm64-Nummer, x0..x5 = Argumente.
+// Ergebnis in x0, Fehler als -errno (BSD: Carry + positives errno). Alle
+// anderen Register und NZCV bleiben wie beim Linux-Kern erhalten.
+// Nach Aenderungen: tests/macos_dispatch_3785_test.sh --neu erzeugt die Bytes
+// in macos_dispatch.lyx neu.
+.macro bsd nr
+  mov x16, #\nr
+  svc #0x80
+  b.cc 1f
+  neg x0, x0
+1:
+.endm
+.macro wenn nr, ziel
+  cmp x8, #\nr
+  b.ne 9f
+  b \ziel
+9:
+.endm
+.macro einfach linux, nr
+  cmp x8, #\linux
+  b.ne 9f
+  bsd \nr
+  b ende
+9:
+.endm
+
+dispatch:
+  stp x29, x30, [sp, #-16]!
+  sub sp, sp, #144
+  stp x1, x2, [sp]
+  stp x3, x4, [sp, #16]
+  stp x5, x6, [sp, #32]
+  stp x7, x8, [sp, #48]
+  stp x9, x10, [sp, #64]
+  stp x11, x12, [sp, #80]
+  stp x13, x14, [sp, #96]
+  stp x15, x16, [sp, #112]
+  mrs x9, nzcv
+  stp x17, x9, [sp, #128]
+
+  wenn 93, l_exit
+  wenn 94, l_exit
+  einfach 63, 3            // read
+  einfach 64, 4            // write
+  einfach 57, 6            // close
+  einfach 62, 199          // lseek
+  einfach 172, 20          // getpid
+  einfach 129, 37          // kill
+  einfach 215, 73          // munmap
+  einfach 226, 74          // mprotect
+  einfach 23, 41           // dup
+  einfach 46, 201          // ftruncate
+  einfach 82, 95           // fsync
+  einfach 83, 187          // fdatasync
+  einfach 173, 39          // getppid
+  einfach 174, 24          // getuid
+  einfach 176, 47          // getgid
+  einfach 166, 60          // umask
+  einfach 221, 59          // execve
+  einfach 260, 7           // wait4
+  einfach 198, 97          // socket
+  einfach 199, 135         // socketpair
+  einfach 200, 104         // bind
+  einfach 201, 106         // listen
+  einfach 202, 30          // accept
+  einfach 203, 98          // connect
+  einfach 206, 133         // sendto
+  einfach 207, 29          // recvfrom
+  einfach 208, 105         // setsockopt
+  einfach 209, 118         // getsockopt
+  einfach 210, 134         // shutdown
+  wenn 24, l_dup3
+  wenn 25, l_fcntl
+  wenn 34, l_mkdirat
+  wenn 35, l_unlinkat
+  wenn 56, l_openat
+  wenn 59, l_pipe2
+  wenn 61, l_getdents
+  wenn 79, l_fstatat
+  wenn 80, l_fstat
+  wenn 101, l_nanosleep
+  wenn 113, l_clock
+  wenn 220, l_clone
+  wenn 222, l_mmap
+  wenn 276, l_renameat2
+  wenn 278, l_getrandom
+  b l_unbekannt
+
+ende:
+  ldp x17, x9, [sp, #128]
+  msr nzcv, x9
+  ldp x1, x2, [sp]
+  ldp x3, x4, [sp, #16]
+  ldp x5, x6, [sp, #32]
+  ldp x7, x8, [sp, #48]
+  ldp x9, x10, [sp, #64]
+  ldp x11, x12, [sp, #80]
+  ldp x13, x14, [sp, #96]
+  ldp x15, x16, [sp, #112]
+  add sp, sp, #144
+  ldp x29, x30, [sp], #16
+  ret
+
+einval:
+  mov x0, #-22
+  b ende
+enosys:
+  mov x0, #-38
+  b ende
+
+l_exit:
+  mov x16, #1
+  svc #0x80
+  brk #0
+
+l_dup3:                    // dup3(old, neu, flags): flags nur 0
+  cbnz x2, einval
+  bsd 90
+  b ende
+
+// AT_FDCWD: Linux -100, BSD -2
+.macro atfd reg
+  cmn \reg, #100
+  b.ne 2f
+  mov \reg, #-2
+2:
+.endm
+
+l_mkdirat:
+  atfd x0
+  bsd 475
+  b ende
+l_unlinkat:                // AT_REMOVEDIR: Linux 0x200, BSD 0x80
+  atfd x0
+  cbz x2, 3f
+  cmp x2, #0x200
+  b.ne einval
+  mov x2, #0x80
+3:
+  bsd 472
+  b ende
+l_renameat2:
+  cbnz x4, enosys
+  atfd x0
+  atfd x2
+  bsd 465
+  b ende
+
+// O_*-Flags Linux (arm64 und x86-Werte fuer DIRECTORY/NOFOLLOW) -> BSD.
+.macro flag lin, bsdw
+  tst x2, #\lin
+  b.eq 4f
+  mov x10, #\bsdw
+  orr x9, x9, x10
+4:
+.endm
+l_openat:
+  atfd x0
+  movz x9, #0xCFC3
+  movk x9, #0xB, lsl #16
+  bics xzr, x2, x9
+  b.ne einval
+  and x9, x2, #3
+  flag 0x40, 0x200         // O_CREAT
+  flag 0x80, 0x800         // O_EXCL
+  flag 0x200, 0x400        // O_TRUNC
+  flag 0x400, 0x8          // O_APPEND
+  flag 0x800, 0x4          // O_NONBLOCK
+  flag 0x4000, 0x100000    // O_DIRECTORY (arm64)
+  flag 0x10000, 0x100000   // O_DIRECTORY (x86-Wert der stdlib)
+  flag 0x8000, 0x100       // O_NOFOLLOW (arm64)
+  flag 0x20000, 0x100      // O_NOFOLLOW (x86-Wert)
+  flag 0x80000, 0x1000000  // O_CLOEXEC
+  mov x2, x9
+  bsd 463
+  b ende
+
+l_fcntl:                   // F_GETFL/F_SETFL: O_NONBLOCK/O_APPEND umrechnen
+  cmp x1, #4
+  b.ne 5f
+  mov x9, #~0xC03
+  tst x2, x9
+  b.ne einval
+  and x9, x2, #3
+  tbz x2, #11, 6f
+  orr x9, x9, #4
+6:
+  tbz x2, #10, 7f
+  orr x9, x9, #8
+7:
+  mov x2, x9
+5:
+  cmp x1, #3
+  b.eq 8f
+  bsd 92
+  b ende
+8:
+  bsd 92
+  tbnz x0, #63, ende
+  and x9, x0, #3
+  tbz x0, #2, 6f
+  orr x9, x9, #0x800
+6:
+  tbz x0, #3, 7f
+  orr x9, x9, #0x400
+7:
+  mov x0, x9
+  b ende
+
+l_mmap:                    // MAP_ANONYMOUS 0x20 -> MAP_ANON 0x1000
+  tbz x3, #5, 3f
+  and x3, x3, #~0x20
+  orr x3, x3, #0x1000
+3:
+  bsd 197
+  b ende
+
+l_getrandom:               // getentropy(buf, <= 256) in Stuecken
+  mov x9, x0               // buf
+  mov x10, x1              // len
+  mov x11, x1              // Rest
+2:
+  cbz x11, 3f
+  mov x0, x9
+  mov x1, x11
+  cmp x1, #256
+  b.ls 4f
+  mov x1, #256
+4:
+  mov x12, x1
+  mov x16, #500
+  svc #0x80
+  b.cs 5f
+  add x9, x9, x12
+  sub x11, x11, x12
+  b 2b
+3:
+  mov x0, x10
+  b ende
+5:
+  neg x0, x0
+  b ende
+
+l_nanosleep:               // select(0,0,0,0,timeval); ts = {sec, nsec}
+  ldp x9, x10, [x0]
+  tbnz x9, #63, einval
+  movz x11, #0xCA00
+  movk x11, #0x3B9A, lsl #16
+  cmp x10, x11
+  b.hs einval
+  add x10, x10, #999       // aufrunden auf Mikrosekunden
+  mov x11, #1000
+  udiv x10, x10, x11
+  sub sp, sp, #16
+  stp x9, x10, [sp]
+  mov x0, #0
+  mov x1, #0
+  mov x2, #0
+  mov x3, #0
+  mov x4, sp
+  mov x16, #93
+  svc #0x80
+  add sp, sp, #16
+  b.cc 6f
+  neg x0, x0
+  b ende
+6:
+  mov x0, #0
+  b ende
+
+l_clock:                   // clock_gettime(id, ts)
+  cmp x0, #0
+  b.eq 2f
+  cmp x0, #5               // REALTIME_COARSE
+  b.eq 2f
+  cmp x0, #1               // MONOTONIC, RAW, COARSE, BOOTTIME: Zaehler des Kerns
+  b.eq 3f
+  cmp x0, #4
+  b.eq 3f
+  cmp x0, #6
+  b.eq 3f
+  cmp x0, #7
+  b.eq 3f
+  b einval
+3:
+  mrs x9, cntvct_el0
+  mrs x10, cntfrq_el0
+  udiv x11, x9, x10
+  msub x12, x11, x10, x9
+  movz x13, #0xCA00
+  movk x13, #0x3B9A, lsl #16
+  mul x12, x12, x13
+  udiv x12, x12, x10
+  stp x11, x12, [x1]
+  mov x0, #0
+  b ende
+2:
+  mov x9, x1
+  sub sp, sp, #16
+  stp xzr, xzr, [sp]
+  mov x0, sp
+  mov x1, #0
+  mov x2, #0
+  mov x16, #116            // gettimeofday
+  svc #0x80
+  b.cs 5f
+  ldr x10, [sp]
+  ldr w11, [sp, #8]
+  mov x12, #1000
+  mul x11, x11, x12
+  stp x10, x11, [x9]
+  add sp, sp, #16
+  mov x0, #0
+  b ende
+5:
+  add sp, sp, #16
+  neg x0, x0
+  b ende
+
+l_pipe2:                   // BSD pipe liefert die Deskriptoren in x0/x1
+  cbnz x1, einval
+  mov x9, x0
+  mov x16, #42
+  svc #0x80
+  b.cs 5f
+  stp w0, w1, [x9]
+  mov x0, #0
+  b ende
+5:
+  neg x0, x0
+  b ende
+
+l_clone:                   // nur fork: flags == SIGCHLD, kein Kind-Stack
+  cmp x0, #17
+  b.ne enosys
+  cbnz x1, enosys
+  mov x16, #2
+  svc #0x80
+  b.cs 5f
+  cbz x1, ende             // x1 = 1 im Kind
+  mov x0, #0
+  b ende
+5:
+  neg x0, x0
+  b ende
+
+l_getdents:                // getdirentries64; d_type 20->18, Name 21->19
+  sub sp, sp, #16
+  mov x3, sp
+  mov x16, #344
+  svc #0x80
+  add sp, sp, #16
+  b.cc 2f
+  neg x0, x0
+  b ende
+2:
+  ldr x1, [sp]             // buf (gerettetes x1)
+  add x2, x1, x0           // Ende
+3:
+  cmp x1, x2
+  b.hs ende
+  ldrh w9, [x1, #16]       // d_reclen
+  cbz w9, ende
+  ldrb w10, [x1, #20]
+  strb w10, [x1, #18]
+  add x11, x1, #21
+  add x12, x1, #19
+4:
+  ldrb w10, [x11], #1
+  strb w10, [x12], #1
+  cbnz w10, 4b
+  add x1, x1, x9
+  b 3b
+
+// BSD stat64 (144 Byte) -> Linux asm-generic struct stat (128 Byte).
+l_fstat:
+  mov x9, x1
+  sub sp, sp, #144
+  mov x1, sp
+  mov x16, #339
+  svc #0x80
+  b wandeln
+l_fstatat:                 // AT_SYMLINK_NOFOLLOW: Linux 0x100, BSD 0x20
+  atfd x0
+  cbz x3, 2f
+  cmp x3, #0x100
+  b.ne einval
+  mov x3, #0x20
+2:
+  mov x9, x2
+  sub sp, sp, #144
+  mov x2, sp
+  mov x16, #470
+  svc #0x80
+wandeln:
+  b.cc 2f
+  add sp, sp, #144
+  neg x0, x0
+  b ende
+2:
+  ldrsw x10, [sp]
+  str x10, [x9]            // st_dev
+  ldr x10, [sp, #8]
+  str x10, [x9, #8]        // st_ino
+  ldrh w10, [sp, #4]
+  str w10, [x9, #16]       // st_mode
+  ldrh w10, [sp, #6]
+  str w10, [x9, #20]       // st_nlink
+  ldr x10, [sp, #16]
+  str x10, [x9, #24]       // st_uid, st_gid
+  ldrsw x10, [sp, #24]
+  str x10, [x9, #32]       // st_rdev
+  str xzr, [x9, #40]
+  ldr x10, [sp, #96]
+  str x10, [x9, #48]       // st_size
+  ldr w10, [sp, #112]
+  str x10, [x9, #56]       // st_blksize
+  ldr x10, [sp, #104]
+  str x10, [x9, #64]       // st_blocks
+  ldp x10, x11, [sp, #32]
+  stp x10, x11, [x9, #72]  // atime
+  ldp x10, x11, [sp, #48]
+  stp x10, x11, [x9, #88]  // mtime
+  ldp x10, x11, [sp, #64]
+  stp x10, x11, [x9, #104] // ctime
+  str xzr, [x9, #120]
+  add sp, sp, #144
+  mov x0, #0
+  b ende
+
+l_unbekannt:               // laut: "lyxc-macOS: Linux-Syscall N ..." und exit 1
+  sub sp, sp, #32
+  add x10, sp, #31
+  mov w11, #10
+  strb w11, [x10]
+  mov x9, x8
+  mov x12, #10
+2:
+  udiv x11, x9, x12
+  msub x13, x11, x12, x9
+  add w13, w13, #48
+  strb w13, [x10, #-1]!
+  mov x9, x11
+  cbnz x9, 2b
+  mov x14, x10
+  mov x0, #2
+  adr x1, text
+  mov x2, #textende - text
+  mov x16, #4
+  svc #0x80
+  mov x0, #2
+  mov x1, x14
+  add x2, sp, #32
+  sub x2, x2, x14
+  mov x16, #4
+  svc #0x80
+  mov x0, #1
+  mov x16, #1
+  svc #0x80
+  brk #0
+text:
+  .ascii "lyxc-macOS: Syscall ohne BSD-Entsprechung (#3785), Linux-Nummer "
+textende:
+  .balign 4
