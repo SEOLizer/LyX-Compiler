@@ -9,7 +9,7 @@
 #      EVEX-Befehl auf einer CPU ohne AVX-512 endet in SIGILL, und zwar beim
 #      Anwender, nicht beim Bauen.
 #   2. MIT Zusage stehen Lade-, Rechen- und Schreibbefehl in 512 Bit da, UND
-#      die Treppe 64 -> 32 -> 16 -> skalar ist vollstaendig. Vorhandensein
+#      der Rest laeuft maskiert (#2896). Vorhandensein
 #      allein sagt nichts ueber die Schrittweiten; eine falsche Weite liest und
 #      schreibt hinter dem Feldende (#2184 hat genau das einmal getan).
 #   3. DIE WERTE -- nur auf einer CPU mit AVX-512, sonst SKIP. Der
@@ -119,19 +119,15 @@ else
   no "f64-Rechnung ohne W=1" "vaddpd (62 f1 fd 48 58) fehlt -- rechnet sie in f32?"
 fi
 
-# Die TREPPE: sub rcx,64 / add rax,64 / add rcx,32 muessen in dieser
-# Reihenfolge stehen. Ohne sie koennte der 64er-Block mit einer falschen
-# Schranke laufen und hinter dem Feldende lesen UND schreiben.
+# #2896: seit den Maskenregistern gibt es keine Treppe mehr -- nach dem
+# 64er-Block folgt EINE maskierte Runde (Werte und Feldenden:
+# tests/x86_avx512_maske_2896_test.sh).
 if grep -q "4883e940" "$TMP/h512"; then ok "Schranke: sub rcx, 64"
 else no "Schranke fehlt" "sub rcx,64 (48 83 e9 40) nicht gefunden"; fi
 if grep -q "4883c040" "$TMP/h512"; then ok "Schrittweite: add rax, 64"
 else no "Schrittweite fehlt" "add rax,64 (48 83 c0 40) nicht gefunden"; fi
-if grep -q "4883c120" "$TMP/h512"; then ok "Staffelung zur 32er-Stufe: add rcx, 32"
-else no "Staffelung fehlt" "add rcx,32 (48 83 c1 20) nicht gefunden"; fi
-# Und die 256er-Stufe muss WEITER da sein -- der 512er-Block ist ein Vorlauf,
-# kein Ersatz. Faellt sie weg, rechnet ein Rest von 32..63 Byte skalar.
-if grep -q "c5fc1004\|c5fc1104" "$TMP/h512"; then ok "256-Bit-Stufe bleibt als Vorlauf erhalten"
-else no "256-Bit-Stufe fehlt" "der 512er-Block hat sie ersetzt statt ihr vorauszulaufen"; fi
+if grep -q "c5f892ca" "$TMP/h512"; then ok "Rest maskiert: kmovw k1,edx"
+else no "Maske fehlt" "kmovw (c5 f8 92 ca) nicht gefunden"; fi
 
 # --- 3: die Werte, nur mit AVX-512 ------------------------------------------
 cat > "$TMP/f.lyx" <<'LYX'
