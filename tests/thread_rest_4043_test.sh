@@ -173,8 +173,8 @@ lauf pool1 's=5050|'
 lauf pool4 's=5050|'
 lauf pool0 's=5050|'
 
-# macOS hat hier kein Geraet: am Erzeugnis pruefen, dass _apoolThreads mit
-# Bindung 1 ist und ohne 0. Eine eigene std.alloc rahmt die Zelle mit Marken.
+# macOS hat hier kein Geraet: am Erzeugnis pruefen, dass _apoolThreads ohne
+# Bindung 0 ist (extern fn weist macosx64 seit #2836 ab). Eine eigene std.alloc rahmt die Zelle mit Marken.
 mkdir -p "$TMP/m/std"
 cat > "$TMP/m/std/alloc.lyx" <<'LYX'
 unit std.alloc;
@@ -183,10 +183,9 @@ pub var _apoolThreads: int64 := 0;
 pub var _mB: int64 := 0x7766554433221199;
 pub fn Zelle(): int64 { return _mA + _apoolThreads + _mB; }
 LYX
-printf 'import std.alloc;\n@cap(system.unsafe.format_string)\nextern fn pthread_self(): int64 link "libSystem.B.dylib";\nfn main(): int64 { var p: int64 := pthread_self(); return Zelle(); }\n' > "$TMP/m/mit.lyx"
 printf 'import std.alloc;\nfn main(): int64 { return Zelle(); }\n' > "$TMP/m/ohne.lyx"
 LYXC_ABS="$(realpath "$LYXC")"
-for f in mit:1 ohne:0; do
+for f in ohne:0; do
   n="${f%:*}"
   # aus $TMP/m heraus: das Arbeitsverzeichnis schlaegt --std-path
   if (cd "$TMP/m" && "$LYXC_ABS" --std-path="$TMP/m" --target=macos-x86_64 "$n.lyx" -o "$n" > "$n.log" 2>&1); then
