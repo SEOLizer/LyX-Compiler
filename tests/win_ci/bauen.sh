@@ -15,3 +15,7 @@ bau windows-arm64 out/gen/mb.lyx  $A/mb.exe  --target-cpu=+aes
 bau windows-arm64 out/gen/ctr.lyx $A/ctr.exe --target-cpu=+aes
 cp out/gen/exp.txt $A/mb.out; cp out/gen/ctr_exp.txt $A/ctr.out
 cp tests/win_ci/lauf.ps1 $A/
+# #3324: Symlink/Readlink und Canary-Rueckfall (x64)
+bau win64 tests/win_ci/symlink.lyx $X/symlink.exe
+bau win64 tests/win_ci/canary.lyx  $X/canary.exe
+cp tests/win_ci/symlink.ps1 tests/win_ci/canary.ps1 $X/
