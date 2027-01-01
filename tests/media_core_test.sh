@@ -35,4 +35,9 @@ for p in g0 g1; do
 done
 "$LYXC" "$TMP/g2.lyx" -o "$TMP/g2" --std-path="$ROOT" > "$TMP/g2.log" 2>&1 && { echo "FAIL file source built without fs.read"; exit 1; }
 grep -q 'fs\.read' "$TMP/g2.log" || { echo "FAIL g2 failed for another reason"; tail -5 "$TMP/g2.log"; exit 1; }
+# #4207: the package build compiles these units for lyxos too
+for u in source file decode demux; do
+  ( ulimit -v 4000000; timeout 300 "$LYXC" --std-path="$ROOT" --compile-unit "$ROOT/std/media/$u.lyx" --target=lyxos -o "$TMP/$u.lyu" ) > "$TMP/$u.log" 2>&1
+  [ $? -eq 0 ] && [ -s "$TMP/$u.lyu" ] || { echo "FAIL std.media.$u does not build for lyxos"; tail -5 "$TMP/$u.log"; exit 1; }
+done
 echo "PASS media core"
